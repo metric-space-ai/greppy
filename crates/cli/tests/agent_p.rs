@@ -1211,12 +1211,16 @@ fn greppy_p_puts_appended_instructions_into_the_system_prompt() {
     assert_eq!(output.status.code(), Some(0), "stderr={stderr}");
     let wire = messages.lock().unwrap();
     let request = wire.first().expect("one Messages request");
-    let system = request["system"].as_str().expect("system as text for a non-Claude model");
+    let system = request["system"]
+        .as_str()
+        .expect("system as text for a non-Claude model");
     let signed = greppy_agent::system_prompt_with_capabilities(
         greppy_agent::BuiltinPromptMode::OneShot,
         greppy_agent::CapabilitySet::default(),
     );
-    let rest = system.strip_prefix(signed.as_str()).expect("greppy's signed prompt stays in front");
+    let rest = system
+        .strip_prefix(signed.as_str())
+        .expect("greppy's signed prompt stays in front");
     assert_eq!(rest.trim(), "CALLER-RULE-7f3a: answer in German.");
     assert!(
         !request["messages"].to_string().contains("CALLER-RULE-7f3a"),
