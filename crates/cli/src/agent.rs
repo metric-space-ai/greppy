@@ -313,6 +313,9 @@ struct ServeArgs {
     /// Include a capability manual from the first turn (`web`, `desktop`, or both).
     #[arg(long, value_name = "web|desktop")]
     enable: Vec<String>,
+    /// Instructions of the caller, placed in the system prompt behind greppy's own.
+    #[arg(long, value_name = "TEXT")]
+    append_system_prompt: Option<String>,
 }
 
 /// Data root and logical project used by the agent session store for `repo_root`.
@@ -415,6 +418,7 @@ fn run_agent_serve_invocation(rest: &[std::ffi::OsString]) -> u8 {
             resume: serve.resume,
             json: true,
             enable: serve.enable,
+            append_system_prompt: serve.append_system_prompt,
         };
         run_agent(
             args,
@@ -3556,6 +3560,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         assert_eq!(validate_args(&a, false), Err(EXIT_USAGE));
     }
@@ -3579,6 +3584,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         assert_eq!(validate_args(&a, false), Err(EXIT_USAGE));
     }
@@ -3923,6 +3929,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         let wt = unique("sb-off");
         fs::create_dir_all(&wt).unwrap();
@@ -3961,6 +3968,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         let wt = unique("sb-on");
         fs::create_dir_all(&wt).unwrap();
