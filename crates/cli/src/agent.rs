@@ -95,12 +95,12 @@ use `greppy -e -p …` (or place `-p` later in the invocation).
 
 Usage:
   greppy agent [\"INITIAL TASK\"]
-  greppy agent stdio [--model M] [--endpoint URL]
+  greppy agent stdio [--model M] [--endpoint URL] [--append-system-prompt TEXT]
   greppy -p \"TASK\" [--model M] [--endpoint URL] [--max-turns N]
                    [--deadline-secs N] [--apply] [--diff] [--keep-worktree]
                    [--no-sandbox] [--skip-selfcheck]
                    [--continue | --resume ID] [--json]
-                   [--enable web|desktop]
+                   [--enable web|desktop] [--append-system-prompt TEXT]
   greppy -p --help
 
 Flags:
@@ -128,6 +128,9 @@ Flags:
   --json              Stream newline-delimited JSON events on stdout (`greppy -p` only)
   --enable CAP        Include web and/or desktop manuals from the first turn
                       (`--enable web`, `--enable desktop`, or `--enable web,desktop`)
+  --append-system-prompt TEXT
+                      Put the caller's instructions into the system prompt,
+                      behind greppy's own signed prompt (also for agent stdio)
 
 Interactive keys and commands (`greppy agent`):
   Enter               Send the prompt
@@ -257,6 +260,11 @@ pub struct AgentArgs {
     /// commands stay refused until `greppy capabilities enable`.
     #[arg(long, value_name = "web|desktop")]
     pub enable: Vec<String>,
+
+    /// Instructions of the caller, placed in the system prompt behind greppy's
+    /// own (not in the task). An embedding harness passes its rules here.
+    #[arg(long, value_name = "TEXT")]
+    pub append_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -1117,9 +1125,10 @@ fn run_agent(
         context_summary: headless_session
             .as_ref()
             .and_then(|(record, _)| record.context_summary.clone()),
-        system: Some(greppy_agent::system_prompt_with_capabilities(
+        system: Some(greppy_agent::system_prompt_with_appended(
             prompt_mode,
             capabilities,
+            args.append_system_prompt.as_deref(),
         )),
         model: model.clone(),
         deadline,
