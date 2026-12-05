@@ -165,6 +165,26 @@ pub fn system_prompt_with_capabilities(mode: BuiltinPromptMode, caps: Capability
     system
 }
 
+/// The signed start prompt followed by the caller's own instructions
+/// (`--append-system-prompt`). The signed part stays byte-identical in front;
+/// the caller's text is not part of the signed contract. Blank text adds nothing.
+pub fn system_prompt_with_appended(
+    mode: BuiltinPromptMode,
+    caps: CapabilitySet,
+    appended: Option<&str>,
+) -> String {
+    let mut system = system_prompt_with_capabilities(mode, caps);
+    if let Some(text) = appended.map(str::trim).filter(|text| !text.is_empty()) {
+        if !system.ends_with('\n') {
+            system.push('\n');
+        }
+        system.push('\n');
+        system.push_str(text);
+        system.push('\n');
+    }
+    system
+}
+
 pub const UNTRUSTED_DESKTOP_OPEN: &str = "UNTRUSTED_DESKTOP_CONTENT\n";
 pub const UNTRUSTED_DESKTOP_CLOSE: &str = "END_UNTRUSTED_DESKTOP_CONTENT";
 
@@ -362,6 +382,40 @@ mod tests {
                     crate::prompt_contract::approved_start_sha256(mode, web, desktop),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn appended_instructions_follow_the_signed_start_unchanged() {
+        for mode in crate::prompt_contract::render::BUILTIN_MODES {
+            let caps = CapabilitySet {
+                web: true,
+                desktop: false,
+            };
+            let signed = system_prompt_with_capabilities(mode, caps);
+            assert_eq!(system_prompt_with_appended(mode, caps, None), signed);
+            assert_eq!(
+                system_prompt_with_appended(mode, caps, Some(" \n ")),
+                signed
+            );
+            let text =
+                system_prompt_with_appended(mode, caps, Some("CALLER RULE: answer in German.\n"));
+            let rest = text
+                .strip_prefix(signed.as_str())
+                .expect("the signed start stays in front");
+            assert_eq!(rest.trim(), "CALLER RULE: answer in German.");
+            assert!(
+                rest.starts_with('\n'),
+                "the caller's text stands apart from the signed start"
+            );
+            // A checkpoint summary restored later goes behind the caller's text, not into it.
+            let mut system = Some(text.clone());
+            crate::context::restore_summary(&mut system, Some("kept summary"));
+            let restored = system.unwrap();
+            let head = restored
+                .split_once(crate::context::CHECKPOINT_MARKER)
+                .map_or(restored.as_str(), |(head, _)| head);
+            assert!(head.contains("CALLER RULE: answer in German."));
         }
     }
 

@@ -62,6 +62,8 @@ pub(crate) struct AcpConfig {
     pub api_key: Option<String>,
     pub max_turns: usize,
     pub capabilities: greppy_agent::CapabilitySet,
+    /// Caller instructions placed in the system prompt behind the signed start.
+    pub append_system_prompt: Option<String>,
     pub data_root: Option<PathBuf>,
     #[cfg(test)]
     pub after_messages: Option<PersistenceFault>,
@@ -82,6 +84,7 @@ impl Default for AcpConfig {
                 .filter(|key| !key.is_empty()),
             max_turns: DEFAULT_MAX_TURNS,
             capabilities: greppy_agent::CapabilitySet::default(),
+            append_system_prompt: None,
             data_root: None,
             #[cfg(test)]
             after_messages: None,
@@ -115,6 +118,10 @@ struct StdioArgs {
     /// Include a capability manual from the first turn (`web`, `desktop`, or both).
     #[arg(long, value_name = "web|desktop")]
     enable: Vec<String>,
+    /// Instructions of the caller, placed in the system prompt of every
+    /// session behind greppy's own (not in a user message).
+    #[arg(long, value_name = "TEXT")]
+    append_system_prompt: Option<String>,
 }
 
 /// Parse and serve `greppy agent stdio`.
@@ -156,10 +163,20 @@ pub(crate) fn run(rest: &[std::ffi::OsString]) -> u8 {
         max_output_tokens: args.max_output_tokens,
         max_turns: args.max_turns,
         capabilities,
+        append_system_prompt: args.append_system_prompt,
         ..defaults
     };
     let stdin = io::stdin();
     serve(stdin.lock(), io::stdout(), config)
+}
+
+/// The system prompt a session starts with: greppy's signed start, then the caller's instructions.
+fn start_system(config: &AcpConfig) -> String {
+    greppy_agent::system_prompt_with_appended(
+        BuiltinPromptMode::Acp,
+        config.capabilities,
+        config.append_system_prompt.as_deref(),
+    )
 }
 
 /// Read ACP frames from `input` and write frames to `output`.
@@ -1135,10 +1152,7 @@ fn run_prompt(
     };
     let agent_config = AgentConfig {
         max_turns: config.max_turns,
-        system: Some(greppy_agent::system_prompt_with_capabilities(
-            BuiltinPromptMode::Acp,
-            config.capabilities,
-        )),
+        system: Some(start_system(config)),
         model: prepared.model.clone(),
         cancel: Some(Arc::clone(&prepared.cancel)),
         compact_at_tokens: crate::agent_tui::AgentSettings::load().compaction_thresholds(),

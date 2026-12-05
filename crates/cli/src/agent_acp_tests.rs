@@ -259,6 +259,7 @@ fn fixture(root: &Path) -> (Server, Receiver<Value>) {
         max_turns: 2,
         max_output_tokens: None,
         capabilities: greppy_agent::CapabilitySet::default(),
+        append_system_prompt: None,
         data_root: Some(root.join("state")),
         after_messages: None,
         after_import_rename: None,
@@ -876,4 +877,26 @@ fn same_session_cross_process_writer_cannot_overwrite_a_successful_turn() {
     assert_eq!(reopened.messages.len(), 4);
     assert_eq!(reopened.turns, 2);
     assert_eq!(reopened.model, "after-release");
+}
+
+#[test]
+fn stdio_sessions_start_with_the_appended_instructions_in_the_system_prompt() {
+    let args = StdioArgs::try_parse_from([
+        "greppy agent stdio",
+        "--append-system-prompt",
+        "CALLER-RULE-7f3a: answer in German.",
+    ])
+    .expect("the flag parses");
+    let config = AcpConfig {
+        append_system_prompt: args.append_system_prompt,
+        ..AcpConfig::default()
+    };
+    let signed =
+        greppy_agent::system_prompt_with_capabilities(BuiltinPromptMode::Acp, config.capabilities);
+    let system = start_system(&config);
+    let rest = system
+        .strip_prefix(signed.as_str())
+        .expect("greppy's signed prompt stays in front");
+    assert_eq!(rest.trim(), "CALLER-RULE-7f3a: answer in German.");
+    assert_eq!(start_system(&AcpConfig::default()), signed);
 }

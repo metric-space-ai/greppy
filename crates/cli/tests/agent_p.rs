@@ -1171,6 +1171,68 @@ fn greppy_p_text_only_end_turn_proposes_nothing() {
 }
 
 #[test]
+fn greppy_p_puts_appended_instructions_into_the_system_prompt() {
+    let repo = unique_temp("append-repo");
+    init_repo(&repo);
+    let store = unique_temp("append-store");
+    let provider_root = unique_temp("append-provider");
+    let provider = spawn_fake_provider(&provider_root, &repo);
+    let messages: GatewayMessages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (endpoint, stop, handle) = spawn_gateway_observed(
+        vec![stub_gateway_response()],
+        r#"{"data":[{"id":"test","max_completion_tokens":1024}]}"#,
+        None,
+        Some(Arc::clone(&messages)),
+    );
+    let output = Command::new(binary_path())
+        .current_dir(&repo)
+        .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_WORKSPACE_DIR", &provider.data)
+        .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+        .env_remove("GREPPY_MODEL")
+        .env_remove("GREPPY_ENDPOINT")
+        .args([
+            "-p",
+            "say hi",
+            "--model",
+            "test",
+            "--endpoint",
+            &endpoint,
+            "--private-store",
+            "--skip-selfcheck",
+            "--append-system-prompt",
+            "CALLER-RULE-7f3a: answer in German.",
+        ])
+        .output()
+        .expect("spawn greppy -p");
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr={stderr}");
+    let wire = messages.lock().unwrap();
+    let request = wire.first().expect("one Messages request");
+    let system = request["system"]
+        .as_str()
+        .expect("system as text for a non-Claude model");
+    let signed = greppy_agent::system_prompt_with_capabilities(
+        greppy_agent::BuiltinPromptMode::OneShot,
+        greppy_agent::CapabilitySet::default(),
+    );
+    let rest = system
+        .strip_prefix(signed.as_str())
+        .expect("greppy's signed prompt stays in front");
+    assert_eq!(rest.trim(), "CALLER-RULE-7f3a: answer in German.");
+    assert!(
+        !request["messages"].to_string().contains("CALLER-RULE-7f3a"),
+        "the caller's instructions are not part of a message"
+    );
+    drop(provider);
+    for path in [repo, store, provider_root] {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+#[test]
 fn caller_output_limit_reaches_wire_and_continues() {
     let repo = unique_temp("caller-limit-repo");
     init_repo(&repo);
