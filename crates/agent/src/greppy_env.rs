@@ -102,6 +102,8 @@ pub struct GreppyEnv {
     /// Web and desktop manuals enabled for this run. Shared so `&self` tool
     /// calls (including a batch) can record `capabilities enable`.
     capabilities: Arc<std::sync::atomic::AtomicU8>,
+    /// The part of them whose manual is in the system prompt.
+    prompted: u8,
 }
 
 impl GreppyEnv {
@@ -134,6 +136,7 @@ impl GreppyEnv {
             sandbox: SandboxMode::Off,
             context_status: None,
             capabilities: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            prompted: 0,
         })
     }
 
@@ -191,7 +194,8 @@ impl GreppyEnv {
     }
 
     /// Manuals included from the first turn (`--enable`), before any tool call.
-    pub fn with_capabilities(self, caps: crate::prompt::CapabilitySet) -> Self {
+    pub fn with_capabilities(mut self, caps: crate::prompt::CapabilitySet) -> Self {
+        self.prompted |= caps.bits();
         self.capabilities.fetch_or(caps.bits(), Ordering::Relaxed);
         self
     }
@@ -239,7 +243,7 @@ impl GreppyEnv {
     fn greppy_tool_def() -> ToolDefinition {
         ToolDefinition {
             name: "greppy".to_string(),
-            description: "Large outputs are retained: use [\"expand\", \"agent-output-ID\", \"--offset\", \"0\"] to retrieve a page (next offsets are printed). Answers every question about this repository (search, navigate, read, edit) and runs commands via bash-smart. Pass argv as an array, e.g. [\"who-calls\", \"my_func\"] or [\"bash-smart\", \"--\", \"cargo\", \"test\"]. bash-smart returns compacted output: verdict line, then errors and warnings.".to_string(),
+            description: "Large outputs are retained: use [\"expand\", \"agent-output-ID\", \"--offset\", \"0\"] to retrieve a page (next offsets are printed). Answers every question about this repository (search, navigate, read, edit), reads the public web, and runs commands via bash-smart. Pass argv as an array. Web is available without asking: [\"web\", \"read\", \"https://example.com\"], [\"web\", \"search\", \"QUERY\"], [\"web\", \"research\", \"QUERY\"]. Repository example: [\"who-calls\", \"my_func\"]. Commands: [\"bash-smart\", \"--\", \"cargo\", \"test\"]. bash-smart returns compacted output: verdict line, then errors and warnings.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -366,6 +370,14 @@ impl GreppyEnv {
         }
         if let Some(msg) = greppy_guard(&args) {
             return ToolOutcome::err(msg);
+        }
+        // A manual that is already part of the instructions is not sent twice.
+        if let Some(name) = capability_enable_name(&args) {
+            if self.prompted & capability_bit(name) != 0 {
+                return ToolOutcome::ok(format!(
+                    "{name} is already enabled; its manual is in your instructions."
+                ));
+            }
         }
         let desktop_screenshot = args.first().map(String::as_str) == Some("desktop")
             && args.get(1).map(String::as_str) == Some("screenshot");
@@ -510,12 +522,8 @@ impl GreppyEnv {
                 }
                 if actual_success {
                     if let Some(name) = capability_enable_name(&args) {
-                        let bit = match name {
-                            "web" => crate::prompt::CapabilitySet::WEB,
-                            "desktop" => crate::prompt::CapabilitySet::DESKTOP,
-                            _ => 0,
-                        };
-                        self.capabilities.fetch_or(bit, Ordering::Relaxed);
+                        self.capabilities
+                            .fetch_or(capability_bit(name), Ordering::Relaxed);
                     }
                 }
                 if actual_success {
@@ -1122,6 +1130,14 @@ unsafe fn libc_kill_pg(pgid: i32, sig: i32) -> i32 {
     unsafe { killpg(pgid, sig) }
 }
 
+fn capability_bit(name: &str) -> u8 {
+    match name {
+        "web" => crate::prompt::CapabilitySet::WEB,
+        "desktop" => crate::prompt::CapabilitySet::DESKTOP,
+        _ => 0,
+    }
+}
+
 fn capability_enable_name(args: &[String]) -> Option<&'static str> {
     let mut parts = args
         .iter()
@@ -1631,6 +1647,18 @@ mod tests {
             "description must teach bash-smart: {}",
             defs[0].description
         );
+        assert!(
+            defs[0].description.contains("web"),
+            "description must teach web read: {}",
+            defs[0].description
+        );
+        assert!(
+            defs[0]
+                .description
+                .contains("[\"web\", \"read\", \"https://example.com\"]"),
+            "description={}",
+            defs[0].description
+        );
     }
 
     #[test]
@@ -1775,6 +1803,22 @@ printf '%s\n' '{"schema":"greppy.desktop.v1","ok":true,"command":"screenshot","d
             .unwrap();
             assert_eq!(result.stop, crate::LoopStop::EndTurn);
         }
+    }
+
+    #[test]
+    fn a_manual_in_the_instructions_is_not_sent_again() {
+        let (env, _, _) = env_with_stub("echo MANUAL\n");
+        let enable = json!({"args": ["capabilities", "enable", "web"]});
+        let mut plain = env;
+        assert!(plain
+            .call_tool("greppy", &enable)
+            .content
+            .contains("MANUAL"));
+        let mut prompted = plain.with_capabilities(crate::prompt::CapabilitySet::from_bits(1));
+        let reply = prompted.call_tool("greppy", &enable);
+        assert!(!reply.is_error);
+        assert!(!reply.content.contains("MANUAL"), "{}", reply.content);
+        assert!(reply.content.contains("already enabled"));
     }
 
     #[test]

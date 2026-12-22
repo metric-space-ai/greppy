@@ -203,7 +203,7 @@ fn known_runtime_routes(root: Option<&str>) -> Vec<SessionRoute> {
         .collect()
 }
 
-fn remove_session_route(root: Option<&str>, session: &str) {
+pub(super) fn remove_session_route(root: Option<&str>, session: &str) {
     let _ = std::fs::remove_file(session_route_path(root, session));
 }
 
@@ -273,6 +273,17 @@ pub(super) fn is_missing_session(error: &ErrorObject) -> bool {
     // Only the runtime's typed missing-session result can invalidate a cached
     // session; diagnostic wording is not a lifecycle signal.
     error.code == "session_not_found"
+}
+
+/// A stale `current.json` session should be replaced. An explicit session id
+/// that was never the remembered one must still fail as not found.
+pub(super) fn should_recreate_cached_session(
+    root: Option<&str>,
+    rejected_session: &str,
+    error: &ErrorObject,
+) -> bool {
+    is_missing_session(error)
+        && read_current_scope(root).session.as_deref() == Some(rejected_session)
 }
 
 pub(super) fn read_current_scope(root: Option<&str>) -> CurrentScope {
@@ -1317,15 +1328,25 @@ pub(super) fn rpc_response(
     payload: serde_json::Value,
     session_id: Option<String>,
 ) -> std::result::Result<Response, ErrorObject> {
-    let requested_session = requested_rpc_session(&payload, session_id.as_deref());
-    match supervisor_for_session(
+    rpc_response_with_spawn(
         root,
+        operation,
+        payload,
+        session_id,
         &SupervisorSpawn::default(),
-        requested_session.as_deref(),
-    ) {
-        Ok(ctx) => rpc_on_response(&ctx, operation, payload, session_id),
-        Err(error) => Err(error),
-    }
+    )
+}
+
+pub(super) fn rpc_response_with_spawn(
+    root: Option<&str>,
+    operation: &str,
+    payload: serde_json::Value,
+    session_id: Option<String>,
+    spawn: &SupervisorSpawn,
+) -> std::result::Result<Response, ErrorObject> {
+    let requested_session = requested_rpc_session(&payload, session_id.as_deref());
+    let ctx = supervisor_for_session(root, spawn, requested_session.as_deref())?;
+    rpc_on_response(&ctx, operation, payload, session_id)
 }
 
 pub(super) fn rpc_on_response(
@@ -1515,12 +1536,19 @@ fn ensure_supervisor_with_identity(
             if let Some(cookie) = load_attach_cookie(&socket) {
                 crate::web_attach::adopt_persistent_token(cookie);
             } else if socket_connected(&socket) {
-                return Err(not_owned(
-                    "web-runtime is running but this process has no inherited attach token",
-                ));
+                // A sibling may still be writing the cookie. Failing here was
+                // exit 32 for one of four parallel session creates on 1 vCPU.
+                match wait_for_attach_cookie(&socket, Duration::from_secs(5)) {
+                    Some(cookie) => crate::web_attach::adopt_persistent_token(cookie),
+                    None => {
+                        return Err(not_owned(
+                            "web-runtime is running but this process has no inherited attach token",
+                        ));
+                    }
+                }
             }
         }
-        let capability = match crate::web_attach::current_token() {
+        let mut capability = match crate::web_attach::current_token() {
             Some(token) => {
                 let _ = crate::web_attach::claim_persistent_parent();
                 token
@@ -1563,8 +1591,6 @@ fn ensure_supervisor_with_identity(
             }
             RuntimeDisposition::Spawn => {}
         }
-        save_attach_cookie(&socket, &capability);
-        let _ = std::fs::remove_file(&socket);
         let spawned_child: RefCell<Option<std::process::Child>> = RefCell::new(None);
         let issued_for_child = capability.clone();
         let mut attach_pass = None;
@@ -1572,6 +1598,11 @@ fn ensure_supervisor_with_identity(
         let mut startup_log = None;
         let mut spawn_error = None;
         let spawned = crate::inference_daemon::spawn_once(&endpoint, || {
+            // Only the spawn winner may publish the token or unlink the socket.
+            // A contending process that did this deleted the live socket and
+            // replaced the owner cookie, so its session create returned exit 32.
+            save_attach_cookie(&socket, &issued_for_child);
+            let _ = std::fs::remove_file(&socket);
             // A regular private file cannot backpressure a worker like an
             // inherited stderr pipe. Retain it only on failure; its path makes
             // engine startup errors inspectable instead of discarding them.
@@ -1645,8 +1676,13 @@ fn ensure_supervisor_with_identity(
             )));
         }
         match spawned {
-            crate::inference_daemon::SpawnOutcome::Spawned
-            | crate::inference_daemon::SpawnOutcome::Contended => {}
+            crate::inference_daemon::SpawnOutcome::Spawned => {}
+            crate::inference_daemon::SpawnOutcome::Contended => {
+                if let Some(cookie) = wait_for_attach_cookie(&socket, Duration::from_secs(5)) {
+                    crate::web_attach::adopt_persistent_token(cookie.clone());
+                    capability = cookie;
+                }
+            }
             crate::inference_daemon::SpawnOutcome::Cooldown => {
                 crate::inference_daemon::record_spawn_failure(&endpoint, spawned.attempted());
                 return Err(unavailable(
@@ -1737,6 +1773,19 @@ fn spawn_coordination_unavailable(error: String) -> ErrorObject {
 
 fn attach_cookie_path(socket: &Path) -> PathBuf {
     socket.with_extension("attach")
+}
+
+fn wait_for_attach_cookie(socket: &Path, budget: Duration) -> Option<String> {
+    let started = Instant::now();
+    loop {
+        if let Some(cookie) = load_attach_cookie(socket) {
+            return Some(cookie);
+        }
+        if started.elapsed() >= budget {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn load_attach_cookie(socket: &Path) -> Option<String> {
@@ -3009,6 +3058,31 @@ mod scope_tests {
             read_current_scope(Some(root)).tab.as_deref(),
             Some("new_tab")
         );
+    }
+
+    #[test]
+    fn only_the_remembered_session_is_recreated_after_the_runtime_forgets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        write_current_scope(Some(root), "wrs_stale", None).unwrap();
+        let mut missing = invalid("session wrs_stale was not found");
+        missing.code = "session_not_found".into();
+        assert!(should_recreate_cached_session(
+            Some(root),
+            "wrs_stale",
+            &missing
+        ));
+        assert!(!should_recreate_cached_session(
+            Some(root),
+            "wrs_explicit",
+            &missing
+        ));
+        missing.code = "engine_error".into();
+        assert!(!should_recreate_cached_session(
+            Some(root),
+            "wrs_stale",
+            &missing
+        ));
     }
 
     fn restore(name: &str, value: Option<String>) {

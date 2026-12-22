@@ -158,7 +158,7 @@ fn compile_action(command: ActCommand, json_out: bool) -> std::result::Result<Co
     }
     let expect = opts.expect.map(|query| Expectation {
         condition: Condition {
-            query: Some(query),
+            query: Some(super::see::normalize_node_query(&query)),
             absent: opts.expect_absent,
             ..Condition::default()
         },
@@ -196,7 +196,7 @@ fn compile(command: WebCommand, json_out: bool) -> std::result::Result<Compiled,
             }
             Ok(Compiled {
                 step: Step { action: None, expect: Some(Expectation {
-                    condition: Condition { query: condition.query, url: condition.url, title: condition.title, absent: condition.absent },
+                    condition: Condition { query: condition.query.as_deref().map(super::see::normalize_node_query), url: condition.url, title: condition.title, absent: condition.absent },
                     timeout_ms: timeout,
                 }) }, session: condition.session, tab: condition.tab, open: false,
             })

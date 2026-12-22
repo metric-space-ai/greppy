@@ -467,6 +467,41 @@ mod tests {
     }
 
     #[test]
+    fn words_are_looked_up_as_text() {
+        for (typed, meant) in [
+            ("93073", "text~/93073/i"),
+            ("Suchen", "text~/Suchen/i"),
+            (
+                "TRUMPF SE + Co. KG",
+                r"text~/TRUMPF\s+SE\s+\+\s+Co\.\s+KG/i",
+            ),
+            ("Felix-Wankel", "text~/Felix-Wankel/i"),
+            ("Telefon: 0711/34", r"text~/Telefon:\s+0711\/34/i"),
+            ("\"Save draft\"", r"text~/Save\s+draft/i"),
+            ("text~=Suche", "text~/Suche/i"),
+            ("text~Johann-Maus", "text~/Johann-Maus/i"),
+            ("text~=/a|b/", "text~/a|b/"),
+        ] {
+            assert!(validate_query(typed).is_ok(), "{typed}");
+            assert_eq!(normalize_node_query(typed), meant, "{typed}");
+        }
+        for selector in [
+            "button",
+            "main a",
+            "ul li:first-child",
+            ".card",
+            "div.card, span",
+            "h2 + p",
+            "my-widget",
+            "#btn",
+            "text~/x/i",
+            "text=Save draft",
+        ] {
+            assert_eq!(normalize_node_query(selector), selector);
+        }
+    }
+
+    #[test]
     fn node_queries_preserve_bare_css_operators() {
         for query in [
             "input[name=quantity]",
@@ -664,7 +699,8 @@ fn css_projection_suffix(query: &str) -> bool {
 }
 
 fn validate_query_impl(query: &str, validate_regex: bool) -> std::result::Result<(), String> {
-    let trimmed = query.trim();
+    let text = text_query(query);
+    let trimmed = text.as_deref().unwrap_or(query).trim();
     if trimmed.is_empty() {
         return Err("empty query; expected css=, xpath=, text=, role=, id= or tag=".into());
     }
@@ -724,6 +760,80 @@ fn validate_query_impl(query: &str, validate_regex: bool) -> std::result::Result
     Ok(())
 }
 
+/// Words are looked up as text: `Felix-Wankel-Str. 2`, `"Save draft"` and
+/// `text~word` mean elements containing them, whatever the case. A bare
+/// argument that names elements, classes or CSS syntax stays a selector.
+fn text_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if let Some(rest) = trimmed.strip_prefix("text~") {
+        let value = rest.strip_prefix('=').unwrap_or(rest).trim();
+        return match value.chars().next() {
+            None => None,
+            Some('/') => (value.len() < rest.len()).then(|| format!("text~{value}")),
+            Some(_) => Some(containing(value.trim_matches('"'))),
+        };
+    }
+    let quoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|inner| !inner.trim().is_empty() && !inner.contains('"'));
+    if let Some(inner) = quoted {
+        return Some(containing(inner));
+    }
+    if trimmed.is_empty()
+        || trimmed.contains([
+            '=', '[', ']', '#', '*', '>', '~', '{', '"', '\'', '\\', '|', '@',
+        ])
+    {
+        return None;
+    }
+    (!trimmed.split_whitespace().all(names_elements)).then(|| containing(trimmed))
+}
+
+/// Could this word of a bare query be a CSS selector for HTML?
+fn names_elements(word: &str) -> bool {
+    const TAGS: &str =
+        " a abbr address area article aside audio b base bdi bdo blockquote body br \
+        button canvas caption cite code col colgroup data datalist dd del details dfn dialog div \
+        dl dt em embed fieldset figcaption figure footer form g h1 h2 h3 h4 h5 h6 head header \
+        hgroup hr html i iframe img input ins kbd label legend li link main map mark menu meta \
+        meter nav noscript object ol optgroup option output p param path picture pre progress q \
+        rp rt ruby s samp script search section select slot small source span strong style sub \
+        summary sup svg table tbody td template textarea tfoot th thead time title tr track u ul \
+        var video wbr ";
+    let word = word.trim_matches(',');
+    if word.is_empty() || word == "+" {
+        return true;
+    }
+    if word.ends_with([':', '.']) {
+        return false;
+    }
+    let name = word.split(['.', ':']).next().unwrap_or(word);
+    name.is_empty()
+        || TAGS.contains(&format!(" {name} "))
+        || (name.contains('-')
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+fn containing(words: &str) -> String {
+    let mut pattern = String::new();
+    for (index, word) in words.split_whitespace().enumerate() {
+        if index > 0 {
+            pattern.push_str(r"\s+");
+        }
+        for ch in word.chars() {
+            if r"\.+*?()|[]{}^$/".contains(ch) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+    }
+    format!("text~/{pattern}/i")
+}
+
 /// Build the expression for a query-based command.
 pub(super) fn query_expression_pub(query: &str, body: &str) -> String {
     query_expression(query, body)
@@ -740,6 +850,9 @@ fn query_expression(query: &str, body: &str) -> String {
 }
 
 pub(super) fn normalize_node_query(query: &str) -> String {
+    if let Some(text) = text_query(query) {
+        return text;
+    }
     let trimmed = query.trim();
     let Some((kind, value)) = trimmed.split_once('=') else {
         return trimmed.to_owned();

@@ -41,6 +41,8 @@ mod rendering_backend;
 pub mod session;
 pub mod object_usage;
 pub mod supervisor;
+pub mod text_mode;
+pub mod tab_swap;
 #[cfg(feature = "content-runtime")]
 pub mod web_api_shims;
 pub mod worker;

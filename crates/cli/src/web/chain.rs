@@ -395,7 +395,36 @@ fn split_steps(steps: &[String]) -> Vec<Vec<String>> {
     if !cur.is_empty() {
         out.push(cur);
     }
+    // `web do "click @802" :: "wait 1000"`: a step written as one argument is
+    // still command and operands; the operand keeps its spaces.
+    for step in &mut out {
+        if let [whole] = step.as_slice() {
+            if whole.trim().contains(char::is_whitespace) {
+                *step = quoted_words(whole);
+            }
+        }
+    }
     out
+}
+
+/// Split at whitespace outside single or double quotes; the quotes go away.
+fn quoted_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for ch in line.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                word.get_or_insert_default();
+            }
+            None if ch.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(ch),
+        }
+    }
+    words.extend(word);
+    words
 }
 
 fn compact_chain_enabled() -> bool {
@@ -605,6 +634,28 @@ fn run_chain_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_written_as_one_argument_is_split_into_words() {
+        let steps = [
+            "click @802",
+            "::",
+            "wait --timeout 1000 'text=Two words'",
+            "::",
+            "fill",
+            "@1",
+            "Hans Turck",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            split_steps(&steps),
+            [
+                vec!["click", "@802"],
+                vec!["wait", "--timeout", "1000", "text=Two words"],
+                vec!["fill", "@1", "Hans Turck"],
+            ]
+        );
+    }
 
     #[test]
     fn steps_split_on_the_double_colon() {

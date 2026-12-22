@@ -4,7 +4,7 @@ use super::common::*;
 use clap::Subcommand;
 use greppy_core::error::Result;
 use greppy_web_client::ErrorObject;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::Path;
 
 // Keep URL arguments in a separate derive so the large results parser does not
@@ -221,6 +221,45 @@ pub(super) fn requests_json(command: &ResultsCommand) -> bool {
     }
 }
 
+/// Run one page request. The remembered session may have ended meanwhile;
+/// nobody asked for that one in particular, so a new one takes its place.
+fn rpc_in_live_session(
+    root: Option<&str>,
+    json_out: bool,
+    operation: &str,
+    mut payload: Value,
+    session: String,
+    spawn: &SupervisorSpawn,
+    profile: &str,
+) -> Result<i32> {
+    let send = |payload: Value, session: &str| {
+        rpc_response_with_spawn(root, operation, payload, Some(session.to_owned()), spawn)
+    };
+    let mut session = session;
+    let mut response = send(payload.clone(), &session);
+    let ended = response
+        .as_ref()
+        .map_or_else(Some, |answer| answer.error.as_ref())
+        .is_some_and(|error| should_recreate_cached_session(root, &session, error));
+    if ended && forget_current_session(root, &session) {
+        remove_session_route(root, &session);
+        session = match super::nav::create_session(root, json_out, spawn, profile) {
+            Ok(fresh) => fresh,
+            Err(code) => return Ok(code),
+        };
+        payload["session_id"] = json!(session);
+        response = send(payload, &session);
+    }
+    let code = match response {
+        Ok(response) => emit_response(json_out, response)?,
+        Err(error) => emit_error(json_out, error)?,
+    };
+    if code == 0 {
+        let _ = write_current_scope(root, &session, None);
+    }
+    Ok(code)
+}
+
 pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i32> {
     match command {
         ResultsCommand::Run {
@@ -309,7 +348,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 Ok(session) => session,
                 Err(code) => return Ok(code),
             };
-            rpc_with_spawn(
+            rpc_in_live_session(
                 root,
                 json,
                 "web.search",
@@ -319,8 +358,9 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                     "limit": result_limit,
                     "session_id": session
                 }),
-                Some(session),
-                spawn,
+                session,
+                &spawn,
+                super::nav::standalone_profile(&spawn, None),
             )
         }
         ResultsCommand::Read(ReadArgs {
@@ -350,13 +390,15 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 Ok(session) => session,
                 Err(code) => return Ok(code),
             };
-            rpc_with_spawn(
+            let profile = super::nav::standalone_profile(&spawn, Some(&url));
+            rpc_in_live_session(
                 root,
                 json,
                 "web.read",
                 json!({ "url": url, "query": query, "session_id": session }),
-                Some(session),
-                spawn,
+                session,
+                &spawn,
+                profile,
             )
         }
         ResultsCommand::Research {
@@ -393,7 +435,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 Ok(session) => session,
                 Err(code) => return Ok(code),
             };
-            rpc_with_spawn(
+            rpc_in_live_session(
                 root,
                 json,
                 "web.research",
@@ -403,8 +445,9 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                     "depth": depth,
                     "session_id": session
                 }),
-                Some(session),
-                spawn,
+                session,
+                &spawn,
+                super::nav::standalone_profile(&spawn, None),
             )
         }
         ResultsCommand::Artifacts { session, json } => {
