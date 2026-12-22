@@ -932,9 +932,7 @@ impl CompactionTrigger {
                 return Some(COMPACTION_BYTES);
             }
             // After a failed checkpoint `threshold_tokens` asks for growth.
-            let Some(budget) = self.prompt_budget else {
-                return None;
-            };
+            let budget = self.prompt_budget?;
             let estimated = self.estimated_tokens(messages, system);
             let deferred = self.threshold_tokens != u64::MAX && estimated < self.threshold_tokens;
             return (estimated >= budget && !deferred)
