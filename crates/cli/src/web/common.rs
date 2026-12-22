@@ -1756,8 +1756,10 @@ fn ensure_supervisor_with_identity(
         }
         crate::inference_daemon::record_spawn_failure(&endpoint, spawned.attempted());
         let retained_log = startup_log.and_then(|log| log.keep().ok().map(|(_, path)| path));
+        let cause = retained_log.as_deref().and_then(last_line);
         Err(unavailable(&format!(
-            "web-runtime did not create its socket; executable: {}; {}; {}",
+            "web-runtime did not create its socket{}; executable: {}; {}; {}",
+            cause.map_or_else(String::new, |cause| format!(": {cause}")),
             executable.display(),
             startup_exit.unwrap_or_else(|| "startup readiness deadline exceeded".to_owned()),
             retained_log.map_or_else(
@@ -1766,6 +1768,13 @@ fn ensure_supervisor_with_identity(
             )
         )))
     }
+}
+
+/// What a program that did not start said last.
+fn last_line(log: &Path) -> Option<String> {
+    let text = String::from_utf8_lossy(&std::fs::read(log).ok()?).into_owned();
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(line.trim().chars().take(400).collect())
 }
 
 fn spawn_coordination_unavailable(error: String) -> ErrorObject {

@@ -831,6 +831,11 @@ fn web_status_resolves_packaged_dist_env() {
     #[cfg(unix)]
     {
         assert!(stdout.contains("startup stderr retained at"), "{stdout}");
+        // The reason itself, not only where to look for it.
+        assert!(
+            stdout.contains("did not create its socket: fixture worker initialization failed"),
+            "{stdout}"
+        );
         assert!(stdout.contains("exit status: 1"), "{stdout}");
         let logs: Vec<_> = std::fs::read_dir(runtime_root.path())
             .unwrap()

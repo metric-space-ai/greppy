@@ -228,7 +228,8 @@ fn network_records(
     let object = payload
         .as_object_mut()
         .expect("network payload is an object");
-    if let Some(query) = query {
+    // An empty query filters nothing, exactly like none.
+    if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
         object.insert("query".into(), json!(query));
     }
     if failed {

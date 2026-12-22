@@ -105,20 +105,46 @@ impl SilentHosts {
 
 /// The search engine answers a burst of queries with a page that has neither
 /// hits nor the sentence it prints when nothing was found, for any words, and
-/// keeps doing so for a while. Asking on only prolongs that, so searches pause.
+/// keeps doing so for a while. Asking on only prolongs that, so searches pause:
+/// briefly at first, since it is often over soon, and longer each time it is not.
 #[derive(Default)]
-pub struct SearchPause(Option<std::time::Instant>);
+pub struct SearchPause {
+    until: Option<std::time::Instant>,
+    in_a_row: u32,
+}
 
 impl SearchPause {
-    pub const EXPLANATION: &'static str = "the search engine is turning away queries from this machine for now, so this says nothing about your words and other words will not help; open addresses directly with greppy web read URL, for example the organisation's own site, and search again in a few minutes";
-    const LENGTH: std::time::Duration = std::time::Duration::from_secs(300);
+    pub const EXPLANATION: &'static str = "the search engine is turning away queries from this machine for now, so this says nothing about your words and other words will not help; open addresses directly with greppy web read URL, for example the organisation's own site";
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(40);
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(300);
+
+    fn left(&self) -> std::time::Duration {
+        self.until.map_or(std::time::Duration::ZERO, |until| {
+            until.saturating_duration_since(std::time::Instant::now())
+        })
+    }
 
     pub fn is_active(&self) -> bool {
-        self.0.is_some_and(|since| since.elapsed() < Self::LENGTH)
+        !self.left().is_zero()
     }
 
     pub fn note(&mut self, turned_away: bool) {
-        self.0 = turned_away.then(std::time::Instant::now);
+        if turned_away {
+            let length = (Self::FIRST * 2u32.pow(self.in_a_row.min(3))).min(Self::LONGEST);
+            self.until = Some(std::time::Instant::now() + length);
+            self.in_a_row += 1;
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    /// Why there is no search now, and when there will be one again.
+    pub fn explanation(&self) -> String {
+        format!(
+            "{}; searching works again in {} seconds at the earliest",
+            Self::EXPLANATION,
+            self.left().as_secs() + 1
+        )
     }
 
     /// `source` is the result page as read, `hits` the pages it links.
@@ -446,6 +472,13 @@ mod tests {
         assert!(!pause.is_active());
         pause.note(true);
         assert!(pause.is_active());
+        assert!(pause.explanation().contains("again in 40 seconds"), "{}", pause.explanation());
+        pause.note(true);
+        assert!(pause.explanation().contains("again in 80 seconds"), "{}", pause.explanation());
+        for _ in 0..9 {
+            pause.note(true);
+        }
+        assert!(pause.explanation().contains("again in 300 seconds"), "{}", pause.explanation());
         pause.note(false);
         assert!(!pause.is_active());
     }

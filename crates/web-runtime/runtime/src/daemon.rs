@@ -3171,7 +3171,7 @@ impl Daemon {
                     "query": query,
                     "results": [],
                     "source": null,
-                    "search_unavailable": crate::text_mode::SearchPause::EXPLANATION,
+                    "search_unavailable": self.search_pause.explanation(),
                     "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
                 }),
             );
@@ -3221,7 +3221,7 @@ impl Daemon {
                         });
                         if turned_away {
                             result["search_unavailable"] =
-                                json!(crate::text_mode::SearchPause::EXPLANATION);
+                                json!(self.search_pause.explanation());
                         }
                         Response::ok(request, result)
                     }

@@ -206,6 +206,9 @@ fn document_text(operation: &str, result: &Value) -> Option<String> {
                     out.push_str(&format!("incomplete, {key}: {}\n", quote(&value)));
                 }
             }
+            if text.trim().is_empty() {
+                out.push_str("no text: the page loaded but shows none; it is empty, drawn as pictures, or the site does not serve this browser; use another address or source\n");
+            }
             let mut blank = true;
             for line in text.lines().map(str::trim_end) {
                 // Layout leaves runs of empty lines; one separates as well.
@@ -1870,6 +1873,18 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("whole page"), "{shown}");
+    }
+
+    #[test]
+    fn a_page_without_text_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut read = json!({"operation":"web.read", "status":"ok", "result":{
+            "source":{"title":"Lapp", "http_status":200, "text":" \n"}}});
+        let shown = render(&read, Scope::default(), tmp.path()).unwrap();
+        assert!(shown.contains("no text: the page loaded"), "{shown}");
+        read["result"]["source"]["text"] = json!("Impressum");
+        let shown = render(&read, Scope::default(), tmp.path()).unwrap();
+        assert!(!shown.contains("no text:"), "{shown}");
     }
 
     #[test]
