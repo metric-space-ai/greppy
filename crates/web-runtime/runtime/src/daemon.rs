@@ -1116,6 +1116,7 @@ struct Daemon {
     run_control: Arc<RunControl>,
     workflow_deadline: Option<Instant>,
     silent_hosts: crate::text_mode::SilentHosts,
+    search_pause: crate::text_mode::SearchPause,
     workflow_defer_observation: bool,
     /// Content CPU already spent in this operation by a worker that was replaced.
     content_cpu_carry_ns: u64,
@@ -1283,6 +1284,7 @@ impl Daemon {
             run_control,
             workflow_deadline: None,
             silent_hosts: Default::default(),
+            search_pause: Default::default(),
             workflow_defer_observation: false,
             content_cpu_carry_ns: 0,
             content_cpu_baseline: None,
@@ -3162,6 +3164,18 @@ impl Daemon {
             .and_then(|v| v.as_u64())
             .unwrap_or(5)
             .max(1) as usize;
+        if self.search_pause.is_active() {
+            return Response::ok(
+                request,
+                json!({
+                    "query": query,
+                    "results": [],
+                    "source": null,
+                    "search_unavailable": crate::text_mode::SearchPause::EXPLANATION,
+                    "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
+                }),
+            );
+        }
         match self.with_session_page(request, "web.search") {
             Err(response) => response,
             Ok((session_id, page)) => {
@@ -3181,7 +3195,12 @@ impl Daemon {
                             .map(str::trim)
                             .filter(|value| !value.is_empty());
                         let text = source.get("text").and_then(|text| text.as_str()).unwrap_or("");
-                        let results: Vec<_> = crate::text_mode::search_results(&links, text)
+                        let hits = crate::text_mode::search_results(&links, text);
+                        // Only the built-in engine's wording is known.
+                        let turned_away = self.search_endpoint.is_none()
+                            && crate::text_mode::SearchPause::turned_away(&source, hits.len());
+                        self.search_pause.note(turned_away);
+                        let results: Vec<_> = hits
                             .into_iter()
                             .filter(|link| match domain {
                                 Some(domain) => link
@@ -3194,15 +3213,17 @@ impl Daemon {
                             .collect();
                         source["classification"] = json!("aggregator");
                         self.finish_session(&session_id);
-                        Response::ok(
-                            request,
-                            json!({
-                                "query": query,
-                                "results": results,
-                                "source": source,
-                                "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
-                            }),
-                        )
+                        let mut result = json!({
+                            "query": query,
+                            "results": results,
+                            "source": source,
+                            "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
+                        });
+                        if turned_away {
+                            result["search_unavailable"] =
+                                json!(crate::text_mode::SearchPause::EXPLANATION);
+                        }
+                        Response::ok(request, result)
                     }
                     Err(response) => {
                         self.finish_session(&session_id);
@@ -3237,6 +3258,11 @@ impl Daemon {
         if search.status != "ok" {
             return search;
         }
+        let unavailable = search
+            .result
+            .as_ref()
+            .and_then(|value| value.get("search_unavailable"))
+            .cloned();
         let results = search
             .result
             .as_ref()
@@ -3302,19 +3328,20 @@ impl Daemon {
         } else {
             serde_json::Value::Null
         };
-        Response::ok(
-            request,
-            json!({
-                "query_summary": query,
-                "admitted_sources": admitted.len(),
-                "omitted": omitted,
-                "omitted_reasons": omitted_reasons,
-                "evidence": snippets,
-                "sources": admitted,
-                "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
-                "continuation_token": continuation,
-            }),
-        )
+        let mut result = json!({
+            "query_summary": query,
+            "admitted_sources": admitted.len(),
+            "omitted": omitted,
+            "omitted_reasons": omitted_reasons,
+            "evidence": snippets,
+            "sources": admitted,
+            "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
+            "continuation_token": continuation,
+        });
+        if let Some(unavailable) = unavailable {
+            result["search_unavailable"] = unavailable;
+        }
+        Response::ok(request, result)
     }
 
     fn web_artifacts(&mut self, request: &Request) -> Response {

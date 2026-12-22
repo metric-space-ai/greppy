@@ -36,6 +36,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   commands that work there.
 - Pages are painted only during a command and 3 s after it.
 - A runtime that is busy is waited for instead of being reported missing.
+- `web search` and `web research` say when the search engine is turning queries
+  away, and pause for five minutes. That used to read `no results; use fewer or
+  other words`, so an agent kept searching.
+- A page listing names each address once: unnamed and repeated links to an
+  address that is listed anyway are left out and counted.
 
 ### Web runtime on small machines
 

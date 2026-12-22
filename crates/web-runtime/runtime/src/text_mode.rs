@@ -103,6 +103,36 @@ impl SilentHosts {
     }
 }
 
+/// The search engine answers a burst of queries with a page that has neither
+/// hits nor the sentence it prints when nothing was found, for any words, and
+/// keeps doing so for a while. Asking on only prolongs that, so searches pause.
+#[derive(Default)]
+pub struct SearchPause(Option<std::time::Instant>);
+
+impl SearchPause {
+    pub const EXPLANATION: &'static str = "the search engine is turning away queries from this machine for now, so this says nothing about your words and other words will not help; open addresses directly with greppy web read URL, for example the organisation's own site, and search again in a few minutes";
+    const LENGTH: std::time::Duration = std::time::Duration::from_secs(300);
+
+    pub fn is_active(&self) -> bool {
+        self.0.is_some_and(|since| since.elapsed() < Self::LENGTH)
+    }
+
+    pub fn note(&mut self, turned_away: bool) {
+        self.0 = turned_away.then(std::time::Instant::now);
+    }
+
+    /// `source` is the result page as read, `hits` the pages it links.
+    pub fn turned_away(source: &serde_json::Value, hits: usize) -> bool {
+        let text = source
+            .get("text")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        // A page that did not load completely proves nothing either way.
+        let partial = source.get("partial") == Some(&serde_json::Value::Bool(true));
+        hits == 0 && !partial && !text.contains("No results found")
+    }
+}
+
 /// The server had already closed the kept connection this request went out on.
 /// Nothing was received, so the same request may be sent once more.
 pub fn connection_was_stale(message: &str) -> bool {
@@ -397,6 +427,27 @@ mod tests {
         assert!(hosts.is_silent("https://a.test/other") && !hosts.is_silent("https://b.test/"));
         hosts.note("https://a.test/", Ok(()));
         assert!(!hosts.is_silent("https://a.test/x"));
+    }
+
+    #[test]
+    fn a_search_engine_that_turns_queries_away_is_not_an_empty_result() {
+        let page = |text: &str| serde_json::json!({ "text": text });
+        assert!(SearchPause::turned_away(&page(""), 0));
+        assert!(!SearchPause::turned_away(&page("Pilz DE"), 1));
+        assert!(!SearchPause::turned_away(
+            &page("No results found for \"qzxv\"\nSuggestions :"),
+            0
+        ));
+        let mut cut_off = page("");
+        mark_partial(&mut cut_off, "timed out");
+        assert!(!SearchPause::turned_away(&cut_off, 0));
+
+        let mut pause = SearchPause::default();
+        assert!(!pause.is_active());
+        pause.note(true);
+        assert!(pause.is_active());
+        pause.note(false);
+        assert!(!pause.is_active());
     }
 
     #[test]
