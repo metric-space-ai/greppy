@@ -149,12 +149,13 @@ def prepare_machine():
     if cuda:
         os.environ["CUDA_HOME"] = os.environ["CUDA_PATH"] = cuda
         paths.append(f"{cuda}/bin")
-    if not shutil.which("python"):
-        programs = target / "toolchains/bin"
-        programs.mkdir(parents=True, exist_ok=True)
-        if not (programs / "python").exists():
-            (programs / "python").symlink_to(sys.executable)
-        paths.append(str(programs))
+    # The workflows say `python` and mean 3, as on GitHub's runners.
+    names = target / "toolchains/names"
+    names.mkdir(parents=True, exist_ok=True)
+    python = names / "python"
+    python.unlink(missing_ok=True)
+    python.symlink_to(sys.executable)
+    paths.insert(0, str(names))
     os.environ["PATH"] = os.pathsep.join(paths + [os.environ["PATH"]])
     # clang looks only beside the newest GCC, which may be installed without C++.
     headers = sorted(pathlib.Path("/usr/include/c++").glob("*"), key=lambda p: [int(n) for n in re.findall(r"\d+", p.name)])
@@ -267,6 +268,11 @@ def main():
         missing = [tool for tool in tools if not shutil.which(tool)]
         if missing:
             raise SystemExit(f"this machine has no {', '.join(missing)}")
+        if args.gate != "rustsec":
+            # The target directory outlives the checkout. Dependencies may be
+            # reused; our own crates are always built from the commit under test.
+            for manifest in ("Cargo.toml", "crates/web-runtime/Cargo.toml"):
+                subprocess.run(["cargo", "clean", "--workspace", "--manifest-path", manifest], check=True)
         if args.gate == "real-assets":
             restore_models(target)
         records = []

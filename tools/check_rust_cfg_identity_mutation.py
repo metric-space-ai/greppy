@@ -60,7 +60,11 @@ if subprocess.run(["git", "cat-file", "-e", LEGACY_BASE + "^{commit}"], cwd=ROOT
                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
     checked(["git", "fetch", "--no-tags", "--depth=1", "origin", LEGACY_BASE])
 changed = checked(["git", "diff", "--no-renames", "--name-only", LEGACY_BASE, "--", "crates"]).splitlines()
-production = [ROOT / name for name in changed if "/src/" in name and name.endswith(".rs")]
+# Cargo.toml and build.rs stay current, so what they need stays current too: the
+# policy that build.rs includes and the crate that the manifests name.
+BUILD_ONLY = ("crates/cli/src/build_policy.rs", "crates/git/")
+production = [ROOT / name for name in changed
+              if "/src/" in name and name.endswith(".rs") and not name.startswith(BUILD_ONLY)]
 assert EXTRACT in production and POLICY in production
 original = read_sources(production)
 old = legacy_sources(production)
