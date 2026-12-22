@@ -76,7 +76,8 @@ try:
     try:
         write_sources(old)
         assert read_sources(production) == old, "legacy production source snapshot mismatch"
-        checked(["cargo", "build", "--locked", "--jobs", "2", "-p", "greppy", "--features", "ci-test-assets", "--bin", "greppy"])
+        # The old source refuses a build without a GPU backend unless it is named.
+        checked(["cargo", "build", "--locked", "--jobs", "2", "-p", "greppy", "--features", "ci-test-assets,cpu-only", "--bin", "greppy"])
         shutil.copy2(target / "debug" / "greppy", legacy)
         print(f"mutation: actual legacy CLI built from exact {LEGACY_BASE} production sources; binary SHA256={hashlib.sha256(legacy.read_bytes()).hexdigest()}; extractor SHA256={hashlib.sha256(old[EXTRACT]).hexdigest()}", flush=True)
     finally:
