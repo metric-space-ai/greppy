@@ -19,10 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
+      - name: Toolchain and crates
+        run: |
+          cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked
+          CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path crates/web-runtime/Cargo.toml
+
       - name: Run the check
         env:
           GATE: ${{ inputs.gate }}
           COMMIT: ${{ inputs.commit }}
-        run: |
-          cargo --version | grep '^cargo 1\.95\.'
-          python3 tools/workjet_gate.py "$GATE" "$COMMIT"
+        run: python3 tools/workjet_gate.py "$GATE" "$COMMIT"
