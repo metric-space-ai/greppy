@@ -77,9 +77,8 @@ scratch dir (TMPDIR), the worktree's greppy store + lock namespace, and
 supported yet (the agent worktree cannot reset them safely).
 
 Localhost contract: greppy -p talks to an Anthropic-Messages-compatible
-gateway at GREPPY_ENDPOINT (default http://127.0.0.1:8317). The client has
-no TLS stack — only plain-HTTP endpoints (localhost gateways) are reachable;
-https is impossible. The standard is CLIProxyAPI, which translates all major
+gateway at GREPPY_ENDPOINT (default http://127.0.0.1:8317). Plain HTTP and
+https addresses work. The standard is CLIProxyAPI, which translates all major
 chat formats/providers to that wire. GREPPY_MODEL / --model is the model id
 passed through unchanged. If the gateway requires an API key (CLIProxyAPI
 usually does), set GREPPY_API_KEY; it is sent as x-api-key and
@@ -93,6 +92,8 @@ Linux ~/.config/greppy, or GREPPY_CONFIG_DIR), keyed by the exact model id:
   \"models\": {\"M\": {\"context_window\": 1000000, \"compact_at_tokens\": 800000}}
 The checkpoint then starts when the prompt size the gateway reports reaches
 compact_at_tokens (default 80 % of context_window).
+
+MCP servers added with `greppy mcp add` are available to every run.
 
 Leading `-p` is reserved for the agent; to grep for the literal pattern `-p`,
 use `greppy -e -p …` (or place `-p` later in the invocation).
@@ -1185,6 +1186,11 @@ fn run_agent(
             .with_output_storage(output_storage)
             .with_sandbox(sandbox_mode.clone())
             .with_capabilities(capabilities)
+            .with_mcp(std::sync::Arc::new(greppy_agent::mcp::McpHub::from_file(
+                &crate::mcp::config_path(),
+                Default::default(),
+                workspace.worktree_path(),
+            )))
             .with_context_status(
                 workspace.run_id().to_owned(),
                 crate::context_status::agent_notice,
@@ -3792,10 +3798,9 @@ mod tests {
             help.contains("bash-smart"),
             "help must mention bash-smart: {help}"
         );
-        // Plain-HTTP / no-TLS localhost contract (client has no TLS stack).
         assert!(
-            help.contains("no TLS") || help.contains("plain-HTTP") || help.contains("plain HTTP"),
-            "help must state plain-HTTP/no-TLS: {help}"
+            help.contains("Plain HTTP and\nhttps addresses work"),
+            "help must state which addresses work: {help}"
         );
         // Wall-clock deadline: flag + between-turns semantics.
         assert!(

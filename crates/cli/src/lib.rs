@@ -60,6 +60,7 @@ macro_rules! println {
 mod capabilities;
 mod cli_surface;
 mod desktop;
+mod mcp;
 mod self_update;
 mod web;
 mod web_attach;
@@ -617,6 +618,7 @@ const SUBCOMMANDS: &[&str] = &[
     "web",
     "desktop",
     "capabilities",
+    "mcp",
     "trial",
     "stats",
     "diagnostics",
@@ -1484,6 +1486,7 @@ fn subcommand_usage(sub: &str) -> Option<&'static str> {
         }
         "desktop" => "greppy desktop status|snapshot|click|type|screenshot [--json]",
         "capabilities" => "greppy capabilities enable|show web|desktop",
+        "mcp" => "greppy mcp list|describe|call|add|remove",
         _ => return None,
     })
 }
@@ -1520,6 +1523,7 @@ fn command_skips_automatic_cache_maintenance(command: Option<&Command>) -> bool 
         // must be diagnosed before unrelated cache maintenance can do writes.
         Some(
             Command::Prompt { .. }
+            | Command::Mcp { .. }
             | Command::ReadFile { .. }
             | Command::Cache { .. }
             | Command::ReplaceText { .. }
@@ -3142,6 +3146,7 @@ fn dispatch_subcommand(
             desktop::dispatch(json, command, CLI_MAX_BYTES.with(std::cell::Cell::get))
         }
         Command::Capabilities { command } => capabilities::dispatch(command),
+        Command::Mcp { command } => mcp::dispatch(command, root),
         Command::WhoCalls {
             symbols,
             path_opts,

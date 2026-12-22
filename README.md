@@ -72,6 +72,10 @@ greppy -p "keep going" --continue              # resume this project's most rece
 greppy agent --model MODEL                     # full-screen session, same isolated workspace
 greppy agent --continue --model MODEL          # restore this project's most recent session
 
+# Tools of MCP servers, for every agent run (docs/mcp.md):
+greppy mcp add treg https://treg.to/mcp/ --bearer-env TREG_TOKEN
+greppy mcp list
+
 # In 0.4.1, agents and ordinary linked Git worktrees share immutable Base data:
 greppy index --agent-worktree                  # build or validate the shared Base ahead of time
 greppy index .                                 # first worktree creates the Base; later worktrees index only their Delta

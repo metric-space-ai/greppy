@@ -14,7 +14,7 @@ mod redaction;
 mod render;
 mod session;
 pub(crate) use session::{ImportHistoryCommit, TurnCommit};
-mod settings;
+pub(crate) mod settings;
 mod state;
 mod terminal;
 mod theme;

@@ -1,6 +1,6 @@
 //! Blocking Anthropic Messages client for a localhost gateway.
 //!
-//! Speaks plain HTTP (no TLS) against a CLIProxyAPI-style proxy, default
+//! Speaks HTTP or HTTPS to a CLIProxyAPI-style proxy, default
 //! base `http://127.0.0.1:8317`. Streaming is assembled into a single
 //! assistant [`Message`] plus stop reason and usage.
 

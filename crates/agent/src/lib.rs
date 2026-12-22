@@ -10,6 +10,7 @@
 //! - [`model_profile`] — response limit and context window greppy finds out itself.
 //! - [`env`] — [`ExecutionEnv`] tool boundary (agent proposes, host executes).
 //! - [`greppy_env`] — production [`GreppyEnv`]: single `greppy` tool over self-invocation.
+//! - [`mcp`] — client for MCP servers over Streamable HTTP and stdio.
 //! - [`sandbox`] — write-confinement for tool subprocesses (Seatbelt / Landlock).
 //! - [`workspace`] — per-repository agent worktree isolation and review-patch proposals.
 //! - [`agent_loop`] — ported multi-turn agent loop (pi v0.80.2 semantics, MIT).
@@ -30,6 +31,7 @@ pub mod client;
 pub mod context;
 pub mod env;
 pub mod greppy_env;
+pub mod mcp;
 pub mod model;
 pub mod model_profile;
 pub mod prompt;

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::env::{ExecutionEnv, ToolOutcome};
+use crate::mcp::{McpHub, MCP_INLINE_BYTES};
 use crate::protocol::ToolDefinition;
 use crate::sandbox::{self, SandboxMode};
 
@@ -104,6 +105,8 @@ pub struct GreppyEnv {
     capabilities: Arc<std::sync::atomic::AtomicU8>,
     /// The part of them whose manual is in the system prompt.
     prompted: u8,
+    /// MCP servers of this run. The parent talks to them itself.
+    mcp: Option<Arc<McpHub>>,
 }
 
 impl GreppyEnv {
@@ -137,6 +140,7 @@ impl GreppyEnv {
             context_status: None,
             capabilities: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prompted: 0,
+            mcp: None,
         })
     }
 
@@ -200,6 +204,12 @@ impl GreppyEnv {
         self
     }
 
+    /// Connect the run to MCP servers (`greppy mcp list|describe|call`).
+    pub fn with_mcp(mut self, hub: Arc<McpHub>) -> Self {
+        self.mcp = Some(hub);
+        self
+    }
+
     pub fn capabilities(&self) -> crate::prompt::CapabilitySet {
         crate::prompt::CapabilitySet::from_bits(self.capabilities.load(Ordering::Relaxed))
     }
@@ -223,6 +233,11 @@ impl GreppyEnv {
     /// naturally next to the env they just built.
     pub fn startup_self_check(&mut self) -> Result<SelfCheckOk, SelfCheckError> {
         run_startup_self_check(self)
+    }
+
+    /// Remove the per-run scratch directory of an env used for one command.
+    pub fn discard_scratch(self) {
+        let _ = std::fs::remove_dir_all(&self.run_scratch);
     }
 
     /// Repository root this env operates on.
@@ -263,7 +278,17 @@ impl GreppyEnv {
     }
 
     fn fold_output(&self, body: String, stdout: &[u8], stderr: &[u8]) -> String {
-        if self.max_output_bytes == 0 || body.len() <= self.max_output_bytes {
+        self.fold_output_at(self.max_output_bytes, body, stdout, stderr)
+    }
+
+    fn fold_output_at(
+        &self,
+        inline_bytes: usize,
+        body: String,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> String {
+        if inline_bytes == 0 || body.len() <= inline_bytes {
             return body;
         }
         let bytes = body
@@ -331,7 +356,7 @@ impl GreppyEnv {
                 .collect::<String>(),
             blake3::hash(&manifest_bytes).to_hex()
         );
-        let mut end = self.max_output_bytes;
+        let mut end = inline_bytes;
         while !body.is_char_boundary(end) {
             end -= 1;
         }
@@ -371,6 +396,9 @@ impl GreppyEnv {
         if let Some(msg) = greppy_guard(&args) {
             return ToolOutcome::err(msg);
         }
+        if let Some(outcome) = self.call_mcp(&args) {
+            return outcome;
+        }
         // A manual that is already part of the instructions is not sent twice.
         if let Some(name) = capability_enable_name(&args) {
             if self.prompted & capability_bit(name) != 0 {
@@ -407,6 +435,9 @@ impl GreppyEnv {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         prepare_tool_env(&mut cmd);
+        for name in self.mcp.iter().flat_map(|hub| hub.credential_variables()) {
+            cmd.env_remove(name);
+        }
         // Only a write-confined child needs its caches inside the sandbox roots. Unconfined, the
         // tools keep the user's HOME and package caches (Go modules, Cargo, npm, pip, …) like any
         // shell: redirecting them to an empty scratch forced re-downloads and broke offline builds.
@@ -542,6 +573,25 @@ impl GreppyEnv {
             }
             Err(msg) => ToolOutcome::err(msg),
         }
+    }
+}
+
+impl GreppyEnv {
+    /// `mcp …` runs here: a tool child is confined and has no credentials.
+    /// Help goes to the child, which prints it like any other command's.
+    fn call_mcp(&self, args: &[String]) -> Option<ToolOutcome> {
+        let hub = self.mcp.as_ref()?;
+        let (first, rest) = args.split_first()?;
+        if first != "mcp" || rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return None;
+        }
+        let deadline = self.deadline.map(|deadline| deadline + self.deadline_grace);
+        let mut outcome = hub.run(rest, deadline);
+        let full = std::mem::take(&mut outcome.content);
+        let inline = MCP_INLINE_BYTES.min(self.max_output_bytes);
+        let raw = full.clone();
+        outcome.content = self.fold_output_at(inline, full, raw.as_bytes(), b"");
+        Some(outcome)
     }
 }
 
@@ -811,6 +861,13 @@ fn prepare_tool_cache_env(cmd: &mut Command, scratch: &Path) {
 /// need another grant.
 pub fn agent_desktop_state_dir(scratch: &Path) -> PathBuf {
     scratch.join("agent-desktop")
+}
+
+/// Credential variables no child process of greppy inherits.
+pub(crate) fn credential_variables() -> impl Iterator<Item = String> {
+    CREDENTIAL_ENV_BLOCKLIST
+        .iter()
+        .map(|name| (*name).to_owned())
 }
 
 /// Strip credential / secret env vars from a tool `Command`.
@@ -1105,7 +1162,7 @@ fn executable_busy(error: &io::Error) -> bool {
 
 /// Kill the spawned tool process and, on Unix, its process group so shell
 /// grandchildren cannot keep stdio pipes open after a timeout.
-fn kill_child_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // process_group(0) made the child the leader of a new group with pgid == pid.

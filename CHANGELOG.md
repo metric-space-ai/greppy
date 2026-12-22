@@ -4,6 +4,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### MCP servers
+
+- `greppy mcp add` registers a Streamable HTTP or stdio server once; every
+  agent run can then use its tools with `mcp list`, `mcp describe` and
+  `mcp call`. ACP clients can pass servers in `mcpServers`.
+- A call is sent once. An unclear outcome is reported as such and is not
+  repeated without `--again`. Tokens come from environment variables or files.
+  See `docs/mcp.md`.
+
 ### `greppy -p` starts without settings
 
 - The model, its context length and its output limit are found by asking the

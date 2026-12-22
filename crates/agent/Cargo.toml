@@ -15,10 +15,12 @@ sha2 = { workspace = true }
 blake3 = { workspace = true }
 greppy-workspace-core = { path = "../workspace-core" }
 filetime = { workspace = true }
-# Plain HTTP only (localhost gateway). No TLS stack. All modes share this
-# fallible request-local transport so buffered response errors cannot panic.
-# Async I/O stays on a request-local runtime so ACP can drop blocked reads.
-reqwest = { version = "0.12.28", default-features = false }
+# The model gateway is plain HTTP on localhost. TLS is for remote MCP servers;
+# the root certificates are compiled in, so a start reads no system store.
+# All modes share this fallible request-local transport so buffered response
+# errors cannot panic. Async I/O stays on a request-local runtime so ACP can
+# drop blocked reads.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
 tokio = { version = "1", features = ["rt", "time", "net", "macros"] }
 
 # Landlock write-confinement for tool subprocesses (Linux only; macOS uses

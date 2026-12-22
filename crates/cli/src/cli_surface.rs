@@ -875,6 +875,11 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::capabilities::CapabilitiesVerb,
     },
+    /// Use tools of MCP servers, over Streamable HTTP or stdio.
+    Mcp {
+        #[command(subcommand)]
+        command: crate::mcp::McpVerb,
+    },
     /// Internal: warm Qwen3.5 summarization daemon for `brief`.
     #[cfg(any(unix, windows))]
     #[command(hide = true, name = "summarize-daemon")]

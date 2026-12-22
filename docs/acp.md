@@ -136,8 +136,10 @@ missing id and Workjet/Effect's empty-string id. Outbound notifications include
 an empty id and headers array for that client. Typed failures include the
 Effect `Cause`/`Fail` representation as well as the JSON-RPC error code/message.
 
-Images, audio, embedded resource context, externally supplied MCP servers,
-forking, and pagination cursors are unsupported and fail explicitly. A session
+MCP servers in `mcpServers` are used over Streamable HTTP and stdio; see
+[mcp.md](mcp.md). An entry greppy cannot use does not end the session, the
+agent is told why. Images, audio, embedded resource context, forking, and
+pagination cursors are unsupported and fail explicitly. A session
 cannot receive overlapping prompts. Stream size/event caps remain those of the
 existing Messages client.
 
