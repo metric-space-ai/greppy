@@ -13,33 +13,38 @@ pub enum RuntimeStatusProbe {
     Starting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusProbeError {
     NotRunning,
     NotOwned,
     Transport,
     Malformed,
-    Rejected,
+    /// The runtime answered with an error of its own: its code and message.
+    Rejected(String),
     Starting,
+    /// It is there, but works on other commands and did not get to this one.
+    Busy,
 }
 
 impl StatusProbeError {
     pub fn into_error(self) -> ErrorObject {
         let (code, exit, message, recovery) = match self {
             Self::NotOwned => (
-                "session_not_owned", 32, "web-runtime explicitly rejected this run or attach capability",
+                "session_not_owned", 32, "web-runtime explicitly rejected this run or attach capability".to_owned(),
                 "resume through the issuing Greppy parent; standalone shells must use the same workspace, runtime installation and saved owner route",
             ),
             other => (
                 "runtime_unavailable", 31,
-                match other {
+                match &other {
                     Self::NotRunning => "saved web-runtime socket is unavailable",
                     Self::Transport => "web-runtime status transport failed; ownership is unverified",
                     Self::Malformed => "web-runtime status response is invalid; ownership is unverified",
-                    Self::Rejected => "web-runtime rejected status without an ownership denial",
+                    Self::Rejected(reason) => reason.as_str(),
                     Self::Starting => "web-runtime is still starting; ownership is unverified",
+                    Self::Busy => "web-runtime is busy with other commands and did not answer in time",
                     Self::NotOwned => unreachable!(),
-                },
+                }
+                .to_owned(),
                 "inspect greppy web doctor and the original owner context; preserve the saved session route and do not automatically repeat the failed operation",
             ),
         };
@@ -75,7 +80,8 @@ pub fn probe_runtime_status_within(
     let mut request = Request::new(run_id, "web.status", serde_json::json!({}));
     request.capability = capability.to_owned();
     let response =
-        crate::unix_request(socket, &request, patience).map_err(|error| match error {
+        crate::unix_request_in_turn(socket, &request, patience).map_err(|error| match error {
+            error if error.is_timeout() => StatusProbeError::Busy,
             UnixClientError::Connect(error)
                 if matches!(
                     error.kind(),
@@ -98,6 +104,9 @@ pub fn probe_runtime_status_within(
     {
         return Err(StatusProbeError::Malformed);
     }
+    if crate::turned_away(&response) {
+        return Err(StatusProbeError::Busy);
+    }
     if let Some(error) = response.error {
         if response.status != "error" || response.result.is_some() {
             return Err(StatusProbeError::Malformed);
@@ -105,7 +114,10 @@ pub fn probe_runtime_status_within(
         return match error.code.as_str() {
             "session_not_owned" if error.exit_code == 32 => Err(StatusProbeError::NotOwned),
             "starting" => Ok(RuntimeStatusProbe::Starting),
-            _ => Err(StatusProbeError::Rejected),
+            code => Err(StatusProbeError::Rejected(format!(
+                "web-runtime cannot work now: {} ({code})",
+                error.message
+            ))),
         };
     }
     if response.status != "ok" {
@@ -190,8 +202,36 @@ mod tests {
                 &Response::ok(&request, json!({"runtime_build_id":"image"})),
             );
         };
-        assert_eq!(exchange(answer), Err(StatusProbeError::Transport));
+        assert_eq!(exchange(answer), Err(StatusProbeError::Busy));
         assert!(exchange_within(Duration::from_secs(20), answer).is_ok());
+    }
+
+    #[test]
+    fn a_request_the_runtime_had_no_room_for_waits_its_turn() {
+        let directory = std::env::temp_dir().join(format!("gp-turn-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("s");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            for round in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request: Request = read_frame(&mut stream).unwrap();
+                let (code, message) = match round {
+                    0..=2 => ("resource_limit", crate::INBOX_FULL),
+                    // Another limit is an answer, not a missing turn.
+                    _ => ("resource_limit", "page too large"),
+                };
+                let id = request.request_id.clone();
+                let error = ErrorObject::new(code, message, id, 37, "wait");
+                write_frame(&mut stream, &Response::error(&request, error)).unwrap();
+            }
+        });
+        let request = Request::new("turn", "web.click", json!({}));
+        let answer = crate::unix_request_in_turn(&socket, &request, Duration::from_secs(5));
+        server.join().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(&*answer.unwrap().error.unwrap().message, "page too large");
     }
 
     #[test]
@@ -269,7 +309,12 @@ mod tests {
             .unwrap();
         })
         .unwrap_err();
-        assert_eq!(rejected, StatusProbeError::Rejected);
+        let shown = rejected.into_error();
+        assert_eq!(shown.code, "runtime_unavailable");
+        assert!(
+            shown.message.contains("not ready (unavailable)"),
+            "{shown:?}"
+        );
         let ready = exchange(|mut stream, request| {
             write_frame(
                 &mut stream,
@@ -321,7 +366,7 @@ mod tests {
     fn status_probe_silent_connected_peer_is_not_an_ownership_denial() {
         let error =
             exchange(|_stream, _request| thread::sleep(Duration::from_millis(650))).unwrap_err();
-        assert_eq!(error, StatusProbeError::Transport);
+        assert_eq!(error, StatusProbeError::Busy);
         let error = error.into_error();
         assert_eq!(error.code, "runtime_unavailable");
         assert_eq!(error.exit_code, 31);

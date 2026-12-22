@@ -284,6 +284,37 @@ pub fn connect_timeout(socket: impl AsRef<Path>, timeout: Duration) -> io::Resul
     Ok(stream)
 }
 
+/// How the runtime turns a request away while one runs and one waits.
+pub const INBOX_FULL: &str = "runtime request inbox is full";
+
+/// The runtime never began this request, so sending it again repeats nothing.
+pub fn turned_away(response: &Response) -> bool {
+    response
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "resource_limit" && &*error.message == INBOX_FULL)
+}
+
+/// `request`, but waits its turn: agents and shells send several commands at
+/// once, and the runtime holds only one besides the running one. After
+/// `timeout` without a turn the refusal itself is the answer.
+pub fn request_in_turn(
+    socket: &Path,
+    message: &Request,
+    timeout: Duration,
+) -> Result<Response, UnixClientError> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(10);
+    loop {
+        let response = request(socket, message, timeout)?;
+        if !turned_away(&response) || started.elapsed() + pause >= timeout {
+            return Ok(response);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(160));
+    }
+}
+
 /// One absolute deadline covers connect, frame write, and frame read.
 pub fn request(
     socket: impl AsRef<Path>,
