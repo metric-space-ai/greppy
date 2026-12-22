@@ -48,8 +48,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Linux 5.19 to 6.1, such as Debian 12: the commands of an agent are now
   confined to its folder. They used to run without a sandbox there, because
   this kernel cannot forbid truncation; a system call filter does that now.
-- Dependencies: `serde_json` 1.0.157 and `url` 2.5.9 close RUSTSEC-2026-0592,
-  -0649, -0650 and -0659.
+- Dependencies: `serde_json` 1.0.157, `url` 2.5.9, `cookie` 0.18.4,
+  `curve25519-dalek` 5.1.0 and `p521` 0.14.1 close seven RustSec advisories
+  (RUSTSEC-2026-0592, -0594, -0620, -0649, -0650, -0659, -0662).
 - Linux: the workspace service gives up after five failed starts in a minute.
   When its program had been removed it was started every two seconds forever.
 - Markdown files are no longer checked for syntax errors. `greppy write` used

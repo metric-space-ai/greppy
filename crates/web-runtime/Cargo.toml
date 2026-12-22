@@ -28,3 +28,6 @@ servo-script-traits = { path = "vendor/servo-script-traits" }
 # Preserve the pinned Servo API while using patched bundled SQLite.
 servo-storage = { path = "vendor/servo-storage" }
 sea-query-rusqlite = { path = "vendor/sea-query-rusqlite" }
+
+# 0.53.0 without its unused dependency on cookie 0.16 (RUSTSEC-2026-0594).
+webdriver = { path = "vendor/webdriver" }

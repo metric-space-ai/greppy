@@ -103,6 +103,10 @@ are in `crates/web-runtime/vendor/sqlite-security-patches.md`. No upstream Rust
 source is modified. Both resolved workspaces use the patched bundled SQLite
 3.54.1 through libsqlite3-sys 0.39.1; SQLCipher is not enabled.
 
+It also vendors `webdriver` 0.53.0 (MPL-2.0) without its dependency on `cookie`
+0.16, which the crate names in `src/lib.rs` but never uses: no release of it
+accepts the version that closes RUSTSEC-2026-0594. Remove the copy once one does.
+
 ## Native filesystem adapters
 
 ### WinFsp 2.1 (Windows filesystem transport)
