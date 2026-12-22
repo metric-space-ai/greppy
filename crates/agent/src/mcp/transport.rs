@@ -545,6 +545,14 @@ impl StdioLink {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // What it printed last explains the end, so the reader may finish. It
+        // drops its share then; a grandchild can keep the pipe open longer.
+        for _ in 0..50 {
+            if status.is_none() || Arc::strong_count(&self.stderr) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let tail = self
             .stderr
             .lock()

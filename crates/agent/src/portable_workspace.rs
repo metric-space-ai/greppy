@@ -1563,13 +1563,41 @@ pub fn discard_proposal(repository: &Path, ref_name: &str) -> Result<(), Workspa
     let _operation_lease = acquire_repository_operation_lease(&core, repository, ref_name)?;
     core.remove_proposal(ref_name)?;
     git_ok(repository, &["update-ref", "-d", ref_name])?;
-    if let Some(run) = ref_name.strip_prefix("refs/greppy/agent/") {
-        git_ok(
-            repository,
-            &["update-ref", "-d", &format!("refs/greppy/baselines/{run}")],
-        )?;
+    if let Some(name) = ref_name.strip_prefix(AGENT_REFS) {
+        let run = checkpoint_of(name).unwrap_or(name);
+        if !other_deliveries(repository, run, ref_name)? {
+            git_ok(
+                repository,
+                &["update-ref", "-d", &format!("refs/greppy/baselines/{run}")],
+            )?;
+        }
     }
     Ok(())
+}
+
+const AGENT_REFS: &str = "refs/greppy/agent/";
+
+/// The run whose numbered checkpoint `name` is: `<run>-turn-<number>`.
+fn checkpoint_of(name: &str) -> Option<&str> {
+    let (run, number) = name.rsplit_once("-turn-")?;
+    (!run.is_empty() && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(run)
+}
+
+/// Whether `run` has a delivery besides `ref_name`. All deliveries of a run
+/// share one baseline ref, so it may only go with the last of them.
+fn other_deliveries(repository: &Path, run: &str, ref_name: &str) -> Result<bool, WorkspaceError> {
+    let repository = git_compatible_path(repository)?;
+    let refs = git_ok(
+        &repository,
+        &["for-each-ref", "--format=%(refname)", AGENT_REFS],
+    )?;
+    Ok(refs
+        .lines()
+        .map(str::trim)
+        .filter(|other| *other != ref_name)
+        .filter_map(|other| other.strip_prefix(AGENT_REFS))
+        .any(|name| name == run || checkpoint_of(name) == Some(run)))
 }
 
 /// Apply a persisted proposal after its agent workspace has been cleaned up.
@@ -1834,13 +1862,19 @@ fn recover_proposal_publish_journal_locked(
         &journal.proposal_commit,
         journal_path,
     )?;
-    delete_ref_if_expected(
+    if !other_deliveries(
         &journal.repository,
-        &journal.baseline_ref,
-        baseline_ref,
-        &journal.baseline_view_commit,
-        journal_path,
-    )?;
+        &journal.workspace_id,
+        &journal.ref_name,
+    )? {
+        delete_ref_if_expected(
+            &journal.repository,
+            &journal.baseline_ref,
+            baseline_ref,
+            &journal.baseline_view_commit,
+            journal_path,
+        )?;
+    }
     if proposal.is_some() {
         core.remove_proposal(&journal.ref_name)?;
     }
@@ -1861,8 +1895,10 @@ fn validate_proposal_publish_journal(
         return Err(invalid("unsupported proposal publication journal schema"));
     }
     validate_run_id(&journal.workspace_id)?;
-    if journal.ref_name != format!("refs/greppy/agent/{}", journal.workspace_id)
-        || journal.baseline_ref != format!("refs/greppy/baselines/{}", journal.workspace_id)
+    let name = journal.ref_name.strip_prefix(AGENT_REFS);
+    if !name.is_some_and(|name| {
+        name == journal.workspace_id || checkpoint_of(name) == Some(journal.workspace_id.as_str())
+    }) || journal.baseline_ref != format!("refs/greppy/baselines/{}", journal.workspace_id)
     {
         return Err(invalid(
             "proposal publication refs do not match the workspace id",
@@ -7588,6 +7624,50 @@ mod tests {
         match previous {
             Some(value) => std::env::set_var("GREPPY_WORKSPACE_DIR", value),
             None => std::env::remove_var("GREPPY_WORKSPACE_DIR"),
+        }
+    }
+
+    #[test]
+    fn a_hosted_session_delivers_one_checkpoint_per_prompt() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let data = temp.path().join("data");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("tracked.txt"), b"base\n").unwrap();
+        git(&repo, &["add", "tracked.txt"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let previous = std::env::var_os("GREPPY_WORKSPACE_DIR");
+        std::env::set_var("GREPPY_WORKSPACE_DIR", &data);
+        let workspace = AgentWorkspace::create(&repo, "hosted").unwrap();
+        for turn in 1..=2u64 {
+            let text = format!("prompt {turn}\n");
+            fs::write(workspace.worktree_path().join("tracked.txt"), &text).unwrap();
+            let outcome = workspace.finish_checkpoint("one prompt", turn).unwrap();
+            let RunOutcome::Proposal { ref_name, .. } = outcome else {
+                panic!("expected a checkpoint");
+            };
+            assert_eq!(ref_name, format!("refs/greppy/agent/hosted-turn-{turn}"));
+            let shown = git(&repo, &["show", &format!("{ref_name}:tracked.txt")]);
+            assert_eq!(shown.trim(), text.trim());
+        }
+        // The checkpoints share a baseline; it goes with the last of them.
+        let baselines = || git(&repo, &["for-each-ref", "refs/greppy/baselines/"]);
+        discard_proposal(&repo, "refs/greppy/agent/hosted-turn-1").unwrap();
+        assert!(!baselines().trim().is_empty());
+        discard_proposal(&repo, "refs/greppy/agent/hosted-turn-2").unwrap();
+        assert!(baselines().trim().is_empty());
+        workspace.cleanup().unwrap();
+        match previous {
+            Some(value) => std::env::set_var("GREPPY_WORKSPACE_DIR", value),
+            None => std::env::remove_var("GREPPY_WORKSPACE_DIR"),
+        }
+        assert_eq!(checkpoint_of("a-turn-12"), Some("a"));
+        for other in ["a", "a-turn-", "-turn-1", "a-turn-1x"] {
+            assert_eq!(checkpoint_of(other), None, "{other}");
         }
     }
 
