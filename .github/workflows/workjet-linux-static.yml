@@ -1,0 +1,50 @@
+# The static Linux file of the release, built by Workjet Actions on one machine
+# of the team. Keep greppy-linux-static-x86_64.tar.gz and its .sha256.
+name: Workjet Linux static file
+
+on: workflow_dispatch
+
+jobs:
+  static:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 240
+    env:
+      RUSTUP_TOOLCHAIN: "1.95.0"
+      CARGO_NET_OFFLINE: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Toolchain
+        run: |
+          rustup toolchain list | grep -q '^1.95.0' ||
+            rustup toolchain install 1.95.0 --profile minimal
+          # clang does not find the C++ headers when a newer GCC has none.
+          headers=$(ls -d /usr/include/c++/* | sort -V | tail -1)
+          machine=$(ls -d /usr/include/*-linux-gnu/c++/"${headers##*/}" | head -1)
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-I$headers -I$machine" >> "$GITHUB_ENV"
+
+      - name: Models
+        run: tools/fetch_model_assets.sh
+
+      - name: Build
+        run: platform/linux/build-static.sh --features cpu
+
+      - name: Pack
+        run: |
+          built="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release"
+          mkdir -p "$RUNNER_TEMP/static"
+          for program in greppy greppy-workspace-provider; do
+            strip -o "$RUNNER_TEMP/static/$program" "$built/$program"
+          done
+          platform/linux/package-static.sh "$RUNNER_TEMP/static/greppy" \
+            "$RUNNER_TEMP/static/greppy-workspace-provider" greppy-linux-static-x86_64.tar.gz
+          sha256sum greppy-linux-static-x86_64.tar.gz | tee greppy-linux-static-x86_64.tar.gz.sha256
+
+      - name: Start it without anything around it
+        run: |
+          mkdir -p "$RUNNER_TEMP/empty"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          env -i HOME="$RUNNER_TEMP/empty" "$RUNNER_TEMP/static/greppy" --version | tee /dev/stderr |
+            grep -q "^greppy $version "
