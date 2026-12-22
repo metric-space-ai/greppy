@@ -199,6 +199,10 @@ impl Painter {
             clear_color[3] as f32,
         );
 
+        let software_webrender = webrender_gl
+            .get_string(RENDERER)
+            .starts_with("Software WebRender");
+
         // Use same texture upload method as Gecko with ANGLE:
         // https://searchfox.org/mozilla-central/source/gfx/webrender_bindings/src/bindings.rs#1215-1219
         let upload_method = if webrender_gl.get_string(RENDERER).starts_with("ANGLE") {
@@ -235,7 +239,10 @@ impl Painter {
                 enable_aa: pref!(gfx_text_antialiasing_enabled),
                 enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
-                enable_dithering: true,
+                // greppy: the built-in software renderer has no shaders for the
+                // one and no depth mode for the other; Firefox sets both alike.
+                enable_dithering: !software_webrender,
+                clear_caches_with_quads: !software_webrender,
                 clear_color,
                 upload_method,
                 workers,

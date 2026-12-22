@@ -201,6 +201,8 @@ fn run_late() -> Result<i32, String> {
         .as_nanos();
     let work = parent.join(format!("namespace-link-{}-{stamp}", std::process::id()));
     fs::create_dir(&work).map_err(|e| e.to_string())?;
+    // Only then does the C++ library of V8 meet that of the compiler.
+    let fully_static = original.iter().any(|arg| arg == "-static");
     let mut copies = std::collections::BTreeMap::new();
     let mut originals = Vec::new();
     for path in sm
@@ -212,7 +214,7 @@ fn run_late() -> Result<i32, String> {
         let before = identity(path)?;
         let hash = digest(path)?;
         originals.push((path.clone(), before, hash.clone()));
-        if v8.contains(path) {
+        if v8.contains(path) && !fully_static {
             continue;
         }
         let copy = work.join(path.file_name().ok_or("archive has no filename")?);
@@ -268,6 +270,9 @@ fn run_late() -> Result<i32, String> {
         return Err("old personality reference names remain in the private archive".into());
     }
     assert_symbol_intersection(private_sm, &v8[0])?;
+    if fully_static {
+        separate_c_libraries(&original, private_sm, &copies[&v8[0]])?;
+    }
     let final_args = original
         .iter()
         .map(|arg| {
@@ -325,6 +330,47 @@ fn run_late() -> Result<i32, String> {
     Ok(code)
 }
 
+/// V8 brings its own C++ library. Exceptions and type information have the same
+/// names in both libraries but not the same insides, so V8 keeps its copy under
+/// names of its own. SpiderMonkey likewise replaces `abort` of the C library.
+fn separate_c_libraries(args: &[OsString], sm: &Path, v8: &Path) -> Result<(), String> {
+    let of = |name: &str| {
+        library(args, name)
+            .ok_or(format!("a static link needs {name}"))
+            .and_then(|path| defined_globals(&path))
+    };
+    let overlaps = defined_globals(v8)?
+        .intersection(&of("libstdc++.a")?)
+        .filter(|name| !is_allocation(name))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    redefine_linux_archive_symbols(v8, &overlaps, "__greppy_v8_")?;
+    verify_symbols_absent(v8, &overlaps, "C++ library")?;
+    verify_symbols_renamed(v8, &overlaps, "__greppy_v8_", "C++ library")?;
+
+    let abort = BTreeSet::from(["abort".to_owned()]);
+    if defined_globals(sm)?.contains("abort") && of("libc.a")?.contains("abort") {
+        redefine_linux_archive_symbols(sm, &abort, "__greppy_sm_")?;
+        verify_symbols_absent(sm, &abort, "C library")?;
+    }
+    Ok(())
+}
+
+/// `new` and `delete` belong to the whole program: what one library allocates
+/// another may free.
+fn is_allocation(name: &str) -> bool {
+    ["_Znw", "_Zna", "_Zdl", "_Zda"]
+        .iter()
+        .any(|start| name.starts_with(start))
+}
+
+fn library(args: &[OsString], name: &str) -> Option<PathBuf> {
+    args.iter()
+        .filter_map(|arg| arg.as_bytes().strip_prefix(b"-L"))
+        .map(|directory| Path::new(OsStr::from_bytes(directory)).join(name))
+        .find(|path| path.is_file())
+}
+
 fn delegate(driver: &OsStr, args: &[OsString]) -> Result<i32, String> {
     use std::os::unix::process::ExitStatusExt;
     let status = Command::new(driver)
@@ -363,6 +409,24 @@ mod late_link_contracts {
         assert_eq!(response_words(&response_bytes(&bytes)).unwrap(), bytes);
         assert!(response_words(b"unterminated\\").is_err());
         assert!(response_words(b"'unterminated").is_err());
+    }
+
+    #[test]
+    fn a_static_link_shares_allocation_but_not_exceptions() {
+        assert!(is_allocation("_ZnwmRKSt9nothrow_t"));
+        assert!(is_allocation("_ZdlPvm"));
+        assert!(!is_allocation("_ZNSt9exceptionD1Ev"));
+        assert!(!is_allocation("__cxa_begin_catch"));
+
+        let directory = env::temp_dir().join(format!("late-link-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("libc.a"), b"").unwrap();
+        let mut search = OsString::from("-L");
+        search.push(&directory);
+        let args = [OsString::from("-L/none"), search];
+        assert_eq!(library(&args, "libc.a"), Some(directory.join("libc.a")));
+        assert_eq!(library(&args, "libm.a"), None);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

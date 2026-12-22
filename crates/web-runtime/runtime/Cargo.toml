@@ -7,7 +7,7 @@ publish = false
 [features]
 default = ["controller-runtime", "content-runtime"]
 controller-runtime = ["dep:deno_core", "dep:deno_error", "dep:tokio"]
-content-runtime = ["dep:servo", "dep:dpi", "dep:png", "dep:http", "dep:surfman"]
+content-runtime = ["dep:servo", "dep:dpi", "dep:png", "dep:http", "dep:surfman", "dep:swgl", "dep:gleam", "dep:glow"]
 
 [dependencies]
 greppy-web-client = { path = "../../web-client" }
@@ -25,6 +25,11 @@ servo = { version = "=0.5.0", optional = true }
 # has no other backend argument; without sm-x11 a missing Wayland socket
 # fails the content worker before any headless GL context exists.
 surfman = { version = "=0.13.0", optional = true, features = ["chains", "sm-x11"] }
+# WebRender's software renderer, for machines without any graphics libraries.
+# Same release as the `webrender` Servo uses.
+swgl = { version = "=0.70.0", optional = true }
+gleam = { version = "0.15", optional = true }
+glow = { version = "0.17", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "macros"] }
 png = { version = "0.17", optional = true }
 http = { version = "1", optional = true }

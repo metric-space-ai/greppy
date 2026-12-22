@@ -153,6 +153,29 @@ all namespace, Chunk-CAS, recovery, dirty-baseline and Git logic remains Rust.
 
 ## Linked third-party crates
 
+### libgit2 (built-in Git)
+
+`crates/git` links libgit2 through the `git2` and `libgit2-sys` crates (MIT or
+Apache-2.0). libgit2 is licensed under the GNU General Public License, version
+2, with this exception: "In addition to the permissions in the GNU General
+Public License, the authors give you unlimited permission to link the compiled
+version of this library into combinations with other programs, and to distribute
+those combinations without any restriction coming from the use of this file."
+greppy links it unmodified. Source: https://github.com/libgit2/libgit2
+
+### SWGL and Servo fonts (browser on Linux)
+
+The web runtime links `swgl`, the software renderer of WebRender (Mozilla Public
+License 2.0, unmodified, from crates.io), and carries a modified copy of
+`servo-fonts` in `crates/web-runtime/vendor/servo-fonts` (MPL-2.0; the change is
+in `platform/freetype/font_list.rs`).
+
+### DejaVu fonts
+
+`DejaVu Sans`, `DejaVu Sans Bold`, `DejaVu Serif` and `DejaVu Sans Mono` are
+part of the web runtime on Linux, unmodified. Their license, that of Bitstream
+Vera, is in `crates/web-runtime/vendor/servo-fonts/platform/freetype/fonts/LICENSE`.
+
 ### agent-desktop (accessibility computer use)
 
 - Purpose: platform accessibility adapters used by `greppy desktop` (macOS AX,

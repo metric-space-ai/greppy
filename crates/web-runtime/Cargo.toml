@@ -16,6 +16,8 @@ servo-embedder-traits = { path = "vendor/servo-embedder-traits" }
 # whole token slice per line (Θ(N²) over a large document); the fork walks
 # ancestors instead. See vendor/servo-layout/flow/inline/inline_box.rs.
 servo-layout = { path = "vendor/servo-layout" }
+# Reads the font directories itself instead of asking libfontconfig.
+servo-fonts = { path = "vendor/servo-fonts" }
 servo-net = { path = "vendor/servo-net" }
 servo-net-traits = { path = "vendor/servo-net-traits" }
 # One render worker pool per live process generation, shared by isolated Painters.

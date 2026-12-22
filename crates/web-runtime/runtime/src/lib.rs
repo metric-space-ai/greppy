@@ -38,6 +38,8 @@ pub mod protocol;
 pub mod record_usage;
 pub mod retained_records;
 mod rendering_backend;
+#[cfg(feature = "content-runtime")]
+mod software_rendering;
 pub mod session;
 pub mod object_usage;
 pub mod supervisor;
