@@ -13,6 +13,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+flate2 = "1.1"
+greppy-git = { path = "../git" }
 greppy-agent = { path = "../agent" }
 greppy-core = { path = "../core" }
 greppy-edit = { path = "../edit" }
@@ -91,4 +93,5 @@ cpu = []
 cpu-only = ["cpu"]
 
 [build-dependencies]
+flate2 = "1.1"
 sha2 = { workspace = true }

@@ -720,7 +720,7 @@ impl AgentWorkspace {
                 &proposal.final_tree,
             ],
         )?;
-        let mut child = Command::new("git")
+        let mut child = greppy_git::command()
             .arg("-C")
             .arg(&self.worktree)
             .args(["apply", "--binary", "--whitespace=nowarn", "-"])
@@ -1843,7 +1843,7 @@ fn read_optional_commit_ref(
 ) -> Result<Option<String>, WorkspaceError> {
     let expression = format!("{ref_name}^{{commit}}");
     let git_repository = git_compatible_path(repository)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["rev-parse", "--verify", "--quiet", &expression])
         .current_dir(git_repository)
         .output()?;
@@ -2029,7 +2029,7 @@ fn apply_from_core(
     let final_index = journal_path.with_extension("final-index");
     let git_target = git_compatible_path(&canonical_target)?;
     let git_final_index = git_compatible_path(&final_index)?;
-    let read_final = Command::new("git")
+    let read_final = greppy_git::command()
         .args([
             "-C",
             path_text(&git_target)?,
@@ -2045,13 +2045,13 @@ fn apply_from_core(
             &read_final,
         ));
     }
-    let _ = Command::new("git")
+    let _ = greppy_git::command()
         .args(["-C", path_text(&git_target)?, "update-index", "--refresh"])
         .env("GIT_INDEX_FILE", &git_final_index)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
-    let final_check = Command::new("git")
+    let final_check = greppy_git::command()
         .args([
             "-C",
             path_text(&git_target)?,
@@ -2082,7 +2082,7 @@ fn validate_proposal_git_binding(
 ) -> Result<(), WorkspaceError> {
     let git_repository = git_compatible_path(repository)?;
     let read_git = |args: &[&str], subject: &str| -> Result<String, WorkspaceError> {
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .args(args)
             .current_dir(&git_repository)
             .output()?;
@@ -2205,7 +2205,7 @@ fn validate_commit_hardlink_binding(
     hardlink_groups: &[Vec<String>],
 ) -> Result<(), WorkspaceError> {
     let git_repository = git_compatible_path(repository)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["show", "-s", "--format=%B", proposal_commit])
         .current_dir(git_repository)
         .output()?;
@@ -3531,7 +3531,7 @@ fn make_scratch_repository(path: &Path) -> Result<(), WorkspaceError> {
 }
 
 fn git_is_work_tree(path: &Path) -> bool {
-    Command::new("git")
+    greppy_git::command()
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(path)
         .output()
@@ -3540,7 +3540,7 @@ fn git_is_work_tree(path: &Path) -> bool {
 }
 
 fn git_run(path: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(args)
         .current_dir(path)
         .output()
@@ -3556,7 +3556,7 @@ fn git_run(path: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
 }
 
 fn git_succeeds(path: &Path, args: &[&str]) -> bool {
-    Command::new("git")
+    greppy_git::command()
         .args(args)
         .current_dir(path)
         .output()
@@ -3579,7 +3579,7 @@ fn ensure_scratch_commit(root: &Path) -> Result<(), WorkspaceError> {
     if git_succeeds(root, &["rev-parse", "--verify", "HEAD"]) {
         return Ok(());
     }
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args([
             "-c",
             "user.email=greppy@localhost",
@@ -4319,11 +4319,12 @@ fn ensure_git_control_template(
         )?;
         write_git_alternates(&alternates, &[&layer.objects, source_objects])?;
         fs::copy(&layer.index, payload.join("index"))?;
-        let shared_name = layer
-            .shared_index
-            .file_name()
-            .ok_or_else(|| io::Error::other("shared Git index has no file name"))?;
-        fs::copy(&layer.shared_index, payload.join(shared_name))?;
+        if let Some(shared_index) = &layer.shared_index {
+            let shared_name = shared_index
+                .file_name()
+                .ok_or_else(|| io::Error::other("shared Git index has no file name"))?;
+            fs::copy(shared_index, payload.join(shared_name))?;
+        }
         configure_git_control_template(&payload)?;
         let baseline_view_commit = commit_tree_in_git_dir(
             &payload,
@@ -4624,12 +4625,19 @@ struct SharedGitLayerManifest {
     base_commit: String,
     baseline_tree: String,
     object_format: String,
+    /// The built-in Git keeps the whole index in one file.
+    #[serde(default = "split_index_by_default")]
+    split_index: bool,
+}
+
+fn split_index_by_default() -> bool {
+    true
 }
 
 struct SharedGitLayer {
     objects: PathBuf,
     index: PathBuf,
-    shared_index: PathBuf,
+    shared_index: Option<PathBuf>,
     baseline_tree: String,
 }
 
@@ -4699,15 +4707,17 @@ fn ensure_shared_git_layer(
             Some(&seed_index),
             &["update-index", "--split-index"],
         )?;
+        let mut split_index = false;
         for entry in fs::read_dir(&repository)? {
             let entry = entry?;
             let name = entry.file_name();
             if name.to_string_lossy().starts_with("sharedindex.") {
                 fs::rename(entry.path(), indexes.join(name))?;
+                split_index = true;
             }
         }
         let seed_bytes = fs::metadata(&seed_index)?.len();
-        if seed_bytes > 512 * 1024 {
+        if split_index && seed_bytes > 512 * 1024 {
             return Err(WorkspaceError::Unsupported(format!(
                 "private split-index seed is {seed_bytes} bytes; 0.3.4 requires at most 512 KiB"
             )));
@@ -4718,6 +4728,7 @@ fn ensure_shared_git_layer(
             base_commit: baseline.base_commit.clone(),
             baseline_tree,
             object_format: object_format.into(),
+            split_index,
         })
     })();
     let manifest = match build {
@@ -4793,16 +4804,19 @@ fn open_shared_git_layer(
         })
         .collect::<Vec<_>>();
     shared_indexes.sort();
-    if shared_indexes.len() != 1 || !shared_indexes[0].is_file() {
+    if shared_indexes.len() != usize::from(manifest.split_index)
+        || !shared_indexes.iter().all(|path| path.is_file())
+    {
         return Err(WorkspaceError::Tampered {
             path: root.into(),
-            detail: "shared Git layer must contain exactly one complete shared index".into(),
+            detail: "shared Git layer must contain exactly the shared index it was built with"
+                .into(),
         });
     }
     Ok(SharedGitLayer {
         objects,
         index,
-        shared_index: shared_indexes.remove(0),
+        shared_index: shared_indexes.pop(),
         baseline_tree: manifest.baseline_tree,
     })
 }
@@ -4983,13 +4997,13 @@ fn git_private(
 fn private_git_command() -> Command {
     #[cfg(windows)]
     {
-        let mut command = Command::new("git");
+        let mut command = greppy_git::command();
         command.args(["-c", "core.longpaths=true"]);
         command
     }
     #[cfg(not(windows))]
     {
-        Command::new("git")
+        greppy_git::command()
     }
 }
 
@@ -5025,7 +5039,7 @@ fn commit_tree(
     message: &str,
 ) -> Result<String, WorkspaceError> {
     let worktree = git_compatible_path(worktree)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args([
             "-C",
             path_text(&worktree)?,
@@ -5046,7 +5060,7 @@ fn commit_tree(
 
 fn git_ok(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let git_cwd = git_compatible_path(cwd)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["-C", path_text(&git_cwd)?])
         .args(args)
         .output()?;
@@ -5059,7 +5073,7 @@ fn git_ok(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
 fn git_with_index(cwd: &Path, index: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let git_cwd = git_compatible_path(cwd)?;
     let git_index = git_compatible_path(index)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["-C", path_text(&git_cwd)?])
         .args(args)
         .env("GIT_INDEX_FILE", git_index)
@@ -5173,7 +5187,7 @@ fn run_git_nul_stream(
 ) -> Result<(), WorkspaceError> {
     let worktree = git_compatible_path(worktree)?;
     let index = git_compatible_path(index)?;
-    let mut child = Command::new("git")
+    let mut child = greppy_git::command()
         .args(["-C", path_text(&worktree)?])
         .args(args)
         .env("GIT_INDEX_FILE", index)
@@ -5262,7 +5276,7 @@ fn filter_ignored_paths(
     }
     let git_worktree = git_compatible_path(worktree)?;
     let git_index = git_compatible_path(index)?;
-    let mut child = Command::new("git")
+    let mut child = greppy_git::command()
         .args([
             "-C",
             path_text(&git_worktree)?,
@@ -5360,7 +5374,7 @@ fn filter_agent_owned_ephemeral_paths(
 
 fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, WorkspaceError> {
     let git_cwd = git_compatible_path(cwd)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["-C", path_text(&git_cwd)?])
         .args(args)
         .output()?;
@@ -5792,7 +5806,7 @@ mod tests {
         ));
         let venv = root.join(".venv");
         fs::create_dir_all(&venv).unwrap();
-        let status = Command::new("git")
+        let status = greppy_git::command()
             .args(["init", "-q"])
             .current_dir(&root)
             .status()
@@ -6208,7 +6222,7 @@ mod tests {
 
     fn git(path: &Path, args: &[&str]) -> String {
         let path = git_compatible_path(path).unwrap();
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -6496,6 +6510,7 @@ mod tests {
             base_commit: "1".repeat(40),
             baseline_tree: "2".repeat(40),
             object_format: "sha1".into(),
+            split_index: true,
         };
         let colliding = SharedGitLayerManifest {
             baseline_hash: second,
@@ -6685,13 +6700,19 @@ mod tests {
         );
         assert!(workspace.linked_git_dir().join("index").is_file());
         assert!(fs::metadata(workspace.git_index_path()).unwrap().len() <= 512 * 1024);
-        assert!(fs::read_dir(workspace.linked_git_dir())
+        let shared_index = fs::read_dir(workspace.linked_git_dir())
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .any(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("sharedindex.")));
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sharedindex.")
+            });
+        // The built-in Git keeps the index in one file.
+        let version = greppy_git::command().arg("--version").output().unwrap();
+        let builtin = String::from_utf8_lossy(&version.stdout).contains("greppy");
+        assert_eq!(shared_index, !builtin);
         assert!(git(workspace.worktree_path(), &["status", "--porcelain"]).is_empty());
         assert_eq!(
             filter_ignored_paths(

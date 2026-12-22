@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -612,7 +612,7 @@ fn capture_repository_incremental_once(
 fn dirty_paths_for_candidates(repository: &Path, candidates: &[String]) -> Result<Vec<String>> {
     let mut dirty = BTreeSet::new();
     for batch in candidates.chunks(256) {
-        let mut diff = Command::new("git");
+        let mut diff = greppy_git::command();
         diff.env("GIT_OPTIONAL_LOCKS", "0")
             .args(["diff", "--name-only", "-z", "HEAD", "--"])
             .args(batch)
@@ -626,7 +626,7 @@ fn dirty_paths_for_candidates(repository: &Path, candidates: &[String]) -> Resul
         }
         dirty.extend(nul_paths(&output.stdout)?);
 
-        let mut untracked = Command::new("git");
+        let mut untracked = greppy_git::command();
         untracked
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args(["ls-files", "--others", "--exclude-standard", "-z", "--"])
@@ -1003,7 +1003,7 @@ fn preflight_repository_with_observer(
     )?;
     observe_phase("snapshot-preflight-tracked-complete");
     observe_phase("snapshot-preflight-filter-check-start");
-    let mut check = Command::new("git")
+    let mut check = greppy_git::command()
         .args(["check-attr", "-z", "--stdin", "filter"])
         .current_dir(repository)
         .stdin(Stdio::piped())
@@ -1057,7 +1057,7 @@ fn preflight_repository_with_observer(
 /// Filter names Git would run or insist on: those with a `clean`, `smudge` or
 /// `process` command, or marked `required`, in any configuration scope.
 fn configured_filter_drivers(repository: &Path) -> Result<BTreeSet<String>> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args([
             "config",
             "-z",
@@ -1169,7 +1169,7 @@ fn repository_may_define_filter_attributes(repository: &Path, git_dir: &Path) ->
 }
 
 fn configured_attributes_file(repository: &Path) -> Result<Option<PathBuf>> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["config", "--path", "--get", "core.attributesFile"])
         .current_dir(repository)
         .output()?;
@@ -1190,7 +1190,7 @@ fn configured_attributes_file(repository: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn repository_root(path: &Path) -> Result<PathBuf> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(path)
         .output()?;
@@ -1221,7 +1221,7 @@ fn git_text(repository: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_output(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .current_dir(repository)
@@ -1336,7 +1336,7 @@ mod tests {
     use super::*;
 
     fn git(path: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .args(args)
             .current_dir(path)
             .output()

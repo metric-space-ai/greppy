@@ -3088,21 +3088,21 @@ exit 0
             }
             let root = temp_root();
             // Fixture worktree with an initial commit ready for a second one.
-            let init = Command::new("git")
+            let init = greppy_git::command()
                 .args(["init"])
                 .current_dir(&root)
                 .output()
                 .expect("git init");
             assert!(init.status.success(), "git init");
             fs::write(root.join("file.txt"), b"hello\n").unwrap();
-            let add = Command::new("git")
+            let add = greppy_git::command()
                 .args(["add", "file.txt"])
                 .current_dir(&root)
                 .output()
                 .expect("git add");
             assert!(add.status.success(), "git add");
             // First commit outside the sandbox (setup).
-            let c1 = Command::new("git")
+            let c1 = greppy_git::command()
                 .args([
                     "-c",
                     "user.email=t@t.com",

@@ -174,6 +174,23 @@ fn http_body_read_errors_remain_explicit() {
 }
 
 #[test]
+fn a_slow_model_list_is_not_an_absent_gateway() {
+    // Accepts, like a gateway behind a slow network, and does not answer.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = Client::new(&format!("http://{address}"), "fixture-model");
+    let result = client.models_body(Duration::from_millis(200));
+    assert!(matches!(result, Err(ProbeError::TimedOut(_))), "{result:?}");
+
+    drop(listener);
+    let result = client.probe();
+    assert!(
+        matches!(result, Err(ProbeError::Unreachable(ref cause)) if cause.contains("refused")),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn model_discovery_preserves_auth_and_does_not_nest_runtimes() {
     for interruptible in [false, true] {
         let (client, server) = fixture(

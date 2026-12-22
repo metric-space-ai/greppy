@@ -89,6 +89,8 @@ const GATEWAY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 pub enum ProbeError {
     /// Could not connect to the gateway at all.
     Unreachable(String),
+    /// The gateway may be there, but the model list did not arrive in time.
+    TimedOut(String),
     /// Connected but response was non-2xx or unreadable.
     BadResponse(String),
 }
@@ -97,6 +99,7 @@ impl std::fmt::Display for ProbeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProbeError::Unreachable(m) => write!(f, "gateway unreachable: {m}"),
+            ProbeError::TimedOut(m) => write!(f, "gateway too slow: {m}"),
             ProbeError::BadResponse(m) => write!(f, "bad probe response: {m}"),
         }
     }
@@ -324,8 +327,9 @@ impl Client {
 
     /// Probe the gateway: `GET {base}/v1/models` (2 s to connect, 15 s to answer).
     ///
-    /// Distinguishes connect failures ([`ProbeError::Unreachable`]) from
-    /// non-2xx / garbage ([`ProbeError::BadResponse`]).
+    /// Distinguishes connect failures ([`ProbeError::Unreachable`]) and late
+    /// answers ([`ProbeError::TimedOut`]) from non-2xx / garbage
+    /// ([`ProbeError::BadResponse`]).
     pub fn probe(&self) -> Result<(), ProbeError> {
         self.models_body(GATEWAY_RESPONSE_TIMEOUT).map(|_| ())
     }
@@ -340,6 +344,7 @@ impl Client {
             .map_err(|error| {
                 ProbeError::Unreachable(format!("create model HTTP runtime: {error}"))
             })?;
+        let started = std::time::Instant::now();
         runtime.block_on(async {
             let client = reqwest::Client::builder()
                 .connect_timeout(GATEWAY_CONNECT_TIMEOUT)
@@ -352,7 +357,13 @@ impl Client {
                 .authed(client.get(self.models_url()))
                 .send()
                 .await
-                .map_err(|error| ProbeError::Unreachable(error.to_string()))?;
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        ProbeError::TimedOut(with_causes(&error))
+                    } else {
+                        ProbeError::Unreachable(with_causes(&error))
+                    }
+                })?;
             let status = response.status();
             let body = response_text(response).await;
             if !status.is_success() {
@@ -365,10 +376,12 @@ impl Client {
                 )));
             }
             body.map_err(|error| {
-                ProbeError::BadResponse(format!(
-                    "read HTTP {} models response: {error}",
-                    status.as_u16()
-                ))
+                let message = format!("read HTTP {} models response: {error}", status.as_u16());
+                if started.elapsed() >= timeout {
+                    ProbeError::TimedOut(message)
+                } else {
+                    ProbeError::BadResponse(message)
+                }
             })
         })
     }
@@ -1173,6 +1186,17 @@ fn parse_arguments(raw: &str) -> Value {
         return Value::Object(serde_json::Map::new());
     }
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+}
+
+/// An HTTP error names only the address; why it failed is in its causes.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        text.push_str(&format!(": {error}"));
+        cause = error.source();
+    }
+    text
 }
 
 /// Map a probe/transport classification for tests without opening sockets.

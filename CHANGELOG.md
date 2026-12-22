@@ -13,6 +13,20 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   repeated without `--again`. Tokens come from environment variables or files.
   See `docs/mcp.md`.
 
+### Nothing to install
+
+- greppy brings its own Git. Where none is installed it uses that one, for
+  itself and for the programs an agent starts; an installed Git is still
+  preferred. `GREPPY_GIT=builtin|system|PATH` chooses. Sparse checkouts need an
+  installed Git and say so.
+- Linux: the browser draws with a renderer that is compiled in and reads the
+  font directories itself. libwayland, EGL, Mesa and fontconfig are no longer
+  needed, and four fonts are included for a machine that has none. WebGL is not
+  available this way; `GREPPY_WEB_RENDERER=system` uses the system's OpenGL.
+- Linux: greppy and the browser can be built fully static, with the browser
+  inside the greppy file (`GREPPY_EMBED_WEB_RUNTIME`). That one file runs on any
+  x86-64 distribution, whatever its C library.
+
 ### Effort
 
 - `--effort low|medium|high|xhigh|max` (or `GREPPY_EFFORT`, or `effort` in
@@ -31,6 +45,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - macOS: the default data root is `~/Library/Application Support/greppy`
   unless the workspace extension is mounted, so a start no longer asks for
   access to other apps' data.
+
+- `greppy -p` goes on when the provider is slow to list its models. It used to
+  end the run and to say that there was no gateway.
 
 ### Web commands
 

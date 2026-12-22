@@ -3,7 +3,6 @@
 //! without a circular dependency.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Same shape as `WorkspaceFingerprint` in `greppy-freshness`, but
 /// defined here so both crates can construct it.
@@ -80,7 +79,7 @@ impl GitFingerprint {
 }
 
 fn git_rev_parse(root: &Path, arg: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = greppy_git::command()
         .current_dir(root)
         .arg("rev-parse")
         .arg(arg)
@@ -98,7 +97,7 @@ fn git_rev_parse(root: &Path, arg: &str) -> Option<String> {
 }
 
 fn git_rev_parse_stdout(root: &Path, sub: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = greppy_git::command();
     cmd.current_dir(root).arg(sub).args(args);
     let out = cmd.output().ok()?;
     if !out.status.success() {
@@ -198,7 +197,6 @@ fn index_signature_at(git_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn tempdir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -214,7 +212,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git")
+        let ok = std::process::Command::new("git")
             .current_dir(dir)
             .args(args)
             .status()
@@ -290,7 +288,7 @@ mod tests {
             "{}-wt",
             repo.file_name().unwrap().to_string_lossy()
         ));
-        let ok = Command::new("git")
+        let ok = std::process::Command::new("git")
             .current_dir(&repo)
             .args(["worktree", "add", "-q", "-b", "feature"])
             .arg(&worktree)
@@ -323,7 +321,7 @@ mod tests {
         let after = GitFingerprint::capture(&worktree).index_signature;
         assert_ne!(before, after);
 
-        let _ = Command::new("git")
+        let _ = std::process::Command::new("git")
             .current_dir(&repo)
             .args(["worktree", "remove", "--force"])
             .arg(&worktree)

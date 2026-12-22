@@ -1,0 +1,17 @@
+[package]
+name = "greppy-git"
+description = "The git greppy brings along for machines without one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# libgit2, compiled in. No default features: no network transports, no OpenSSL.
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
+# Compiled in as well, so that no system zlib is needed.
+libz-sys = { version = "1", default-features = false, features = ["static", "libc"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

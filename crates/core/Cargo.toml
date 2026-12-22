@@ -8,6 +8,7 @@ publish.workspace = true
 description = "greppy core types and error definitions"
 
 [dependencies]
+greppy-git = { path = "../git" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

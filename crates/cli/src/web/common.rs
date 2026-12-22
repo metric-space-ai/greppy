@@ -2226,6 +2226,14 @@ pub(super) fn resolve_runtime() -> std::result::Result<ResolvedRuntime, ErrorObj
             return runtime;
         }
     }
+    if let Some(unpacked) = crate::embedded_web_runtime::path() {
+        return unpacked
+            .map(|executable| ResolvedRuntime {
+                dist: None,
+                executable,
+            })
+            .map_err(|error| unavailable(&error.to_string()));
+    }
     images_from_path_env().ok_or_else(|| unavailable("web-runtime distributable is not installed"))
 }
 

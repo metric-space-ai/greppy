@@ -666,7 +666,7 @@ fn persisted_sparse_delta_blobs(
     if rel_paths.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let mut command = Command::new("git");
+    let mut command = greppy_git::command();
     command
         .arg("-C")
         .arg(root)
@@ -704,7 +704,7 @@ fn persisted_sparse_delta_blobs(
         return Ok(std::collections::HashMap::new());
     }
 
-    let child = Command::new("git")
+    let child = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["cat-file", "--batch"])
@@ -1849,7 +1849,7 @@ impl TemporaryBaseWorktree {
         let lease = greppy_core::cache::create_base_build_staging_lease(parent.path())
             .map_err(|error| Error::io("lease clean Base checkout", error))?;
         let path = parent.path().join("worktree");
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .arg("-C")
             .arg(primary)
             .args(["worktree", "add", "--detach", "--force"])
@@ -2133,7 +2133,7 @@ fn verified_previous_indexer_base_layout(
 
 impl Drop for TemporaryBaseWorktree {
     fn drop(&mut self) {
-        let _ = Command::new("git")
+        let _ = greppy_git::command()
             .arg("-C")
             .arg(&self.primary)
             .args(["worktree", "remove", "--force"])
@@ -2146,7 +2146,7 @@ fn primary_worktree_root(root: &Path) -> Result<PathBuf> {
     let expected_repository = canonical_repository_identity(root)?;
     let paths = compatible_worktree_paths(
         || {
-            let mut command = Command::new("git");
+            let mut command = greppy_git::command();
             command
                 .arg("-C")
                 .arg(root)
@@ -3028,7 +3028,7 @@ fn canonical_repository_common_dir(repo: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn visibility_against(root: &Path, base_commit: &str) -> Result<VisibilityIndex> {
-    let diff = Command::new("git")
+    let diff = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args([
@@ -3076,7 +3076,7 @@ pub(crate) fn visibility_against(root: &Path, base_commit: &str) -> Result<Visib
         }
     }
 
-    let untracked = Command::new("git")
+    let untracked = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -3181,7 +3181,7 @@ fn add_size_mismatched_base_paths(
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(args)
@@ -3207,7 +3207,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_path_output(root: &Path, args: &[&str]) -> Result<PathBuf> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(args)

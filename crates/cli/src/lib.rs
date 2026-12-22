@@ -912,6 +912,23 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
         }
     }
 
+    // greppy's own Git, for machines without one: `greppy __git …`, or through
+    // the `git` link an agent run offers to the programs it starts.
+    let called_git = argv
+        .first()
+        .map(std::path::Path::new)
+        .and_then(|program| program.file_stem())
+        .is_some_and(|name| name == "git");
+    if called_git {
+        return greppy_git::run(argv.into_iter().skip(1)).clamp(0, 255) as u8;
+    }
+    if argv
+        .get(1)
+        .is_some_and(|word| word == greppy_git::BUILTIN_ARG)
+    {
+        return greppy_git::run(argv.into_iter().skip(2)).clamp(0, 255) as u8;
+    }
+
     // Invoked THROUGH a grep/rg filesystem name (symlink or shim to the
     // greppy binary): the caller wanted that tool, verbatim — argv[1..]
     // must never be parsed as greppy subcommands (`rg index .` is a
@@ -5104,7 +5121,7 @@ fn first_index_from_sources_of_large_repository(
 pub(crate) fn checkout_file_count(root: &std::path::Path) -> usize {
     use std::io::Read as _;
     let limit = large_repository_files();
-    let listed = std::process::Command::new("git")
+    let listed = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z"])
@@ -8252,7 +8269,7 @@ fn dirty_overlay_locking(
     root_path: &std::path::Path,
     allow_optional_locks: bool,
 ) -> Result<DirtyOverlay> {
-    let mut command = std::process::Command::new("git");
+    let mut command = greppy_git::command();
     if !allow_optional_locks {
         command.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -10440,6 +10457,77 @@ fn prepare_query_path_filters(
     Ok(QueryPathFilters::from_args(&resolve_root(root)?, paths))
 }
 
+/// The browser of a one-file installation: packed into greppy, unpacked beside
+/// the models at its first use.
+mod embedded_web_runtime {
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+
+    pub const NAME: &str = "web-runtime";
+
+    struct Packed {
+        gzip: &'static [u8],
+        sha256: &'static str,
+        length: usize,
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/web_runtime.rs"));
+
+    /// `None` when this build carries no browser.
+    pub fn path() -> Option<std::io::Result<PathBuf>> {
+        PACKED.as_ref().map(unpack)
+    }
+
+    fn unpack(packed: &Packed) -> std::io::Result<PathBuf> {
+        let model_root = Path::new(NAME);
+        let ready = greppy_core::cache::ensure_model_entry(NAME, packed.sha256)?.join(NAME);
+        let marker = ready.with_extension("sha256");
+        if super::embedded_asset_marker_matches(&ready, &marker, packed.sha256, packed.length) {
+            return Ok(ready);
+        }
+        let mut bytes = Vec::with_capacity(packed.length);
+        flate2::read::GzDecoder::new(packed.gzip).read_to_end(&mut bytes)?;
+        super::extract_embedded_asset(model_root, packed.sha256, NAME, &bytes)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "could not unpack the browser to {} ({} MB); is the disk full or read-only?",
+                    ready.display(),
+                    packed.length / 1_000_000
+                ))
+            })
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn the_browser_is_unpacked_once_and_can_be_started() {
+        use std::io::Write;
+        let program = format!("#!/bin/sh\necho started-{}\n", std::process::id());
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(program.as_bytes()).unwrap();
+        let packed = Packed {
+            gzip: gzip.finish().unwrap().leak(),
+            sha256: super::embedded_asset_sha256(program.as_bytes()).leak(),
+            length: program.len(),
+        };
+        let path = unpack(&packed).unwrap();
+        let output = std::process::Command::new(&path).output().unwrap();
+        assert!(output.stdout.starts_with(b"started-"));
+
+        let written = path.metadata().unwrap().modified().unwrap();
+        assert_eq!(unpack(&packed).unwrap(), path);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), written);
+
+        // A damaged copy is replaced, not started.
+        std::fs::write(&path, "x".repeat(program.len())).unwrap();
+        assert_eq!(
+            std::fs::read(unpack(&packed).unwrap()).unwrap(),
+            program.as_bytes()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
 static EMBEDDED_ASSET_TMP_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -10621,6 +10709,14 @@ fn embedded_asset_sha256_file(path: &std::path::Path) -> std::io::Result<String>
 }
 
 fn make_embedded_asset_private(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with(embedded_web_runtime::NAME)) {
+            return std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
     greppy_core::cache::secure_private_file(path)
 }
 

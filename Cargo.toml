@@ -11,6 +11,7 @@ members = [
     "crates/embed-native",
     "crates/qwen35-native",
     "crates/freshness",
+    "crates/git",
     "crates/greppy",
     "crates/cli",
     "crates/edit",

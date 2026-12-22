@@ -962,7 +962,7 @@ mod tests {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }
 
-        let init = std::process::Command::new("git")
+        let init = greppy_git::command()
             .args(["init", "-q"])
             .current_dir(&root)
             .env("HOME", &home)
@@ -1005,7 +1005,7 @@ mod tests {
             entries.into_iter().map(|e| e.rel_path).collect();
 
         for rel in candidates {
-            let ignored_by_git = std::process::Command::new("git")
+            let ignored_by_git = greppy_git::command()
                 .args(["check-ignore", "--quiet", "--", rel])
                 .current_dir(&root)
                 .env("HOME", &home)

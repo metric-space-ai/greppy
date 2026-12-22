@@ -452,7 +452,7 @@ struct GitOutput {
 }
 
 fn git_output(root: &Path, args: &[&str]) -> std::result::Result<GitOutput, String> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(args)
@@ -514,7 +514,7 @@ impl TrialScratch {
 
     fn add_worktree(&mut self, arm: Arm, commit: &str) -> std::result::Result<(), String> {
         let path = self.worktree(arm);
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .arg("-C")
             .arg(&self.source_root)
             .args(["worktree", "add", "--detach"])
@@ -551,7 +551,7 @@ impl TrialScratch {
             if !path.exists() {
                 continue;
             }
-            let output = Command::new("git")
+            let output = greppy_git::command()
                 .arg("-C")
                 .arg(&self.source_root)
                 .args(["worktree", "remove", "--force"])

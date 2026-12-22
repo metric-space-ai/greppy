@@ -121,6 +121,8 @@ fn main() {
         println!("cargo:rustc-link-arg=/STACK:8388608");
     }
 
+    pack_web_runtime(&prompt_out);
+
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     if std::env::var_os("CARGO_FEATURE_CI_TEST_ASSETS").is_some() {
         assert_ne!(
@@ -157,6 +159,38 @@ fn main() {
     export_path("GREPPY_EMBEDDED_QWEN35_GGUF_PATH", &qwen_gguf);
     export_qwen35_gguf_size(&qwen_gguf);
     export_path("GREPPY_EMBEDDED_QWEN35_TOK_PATH", &qwen_tokenizer);
+}
+
+/// `GREPPY_EMBED_WEB_RUNTIME` names a web-runtime executable to carry along, so
+/// that one file is a complete installation. Packages that install the browser
+/// beside greppy leave it unset.
+fn pack_web_runtime(out: &Path) {
+    use std::io::Write;
+
+    println!("cargo:rerun-if-env-changed=GREPPY_EMBED_WEB_RUNTIME");
+    let source = std::env::var_os("GREPPY_EMBED_WEB_RUNTIME").filter(|path| !path.is_empty());
+    let code = match source.map(PathBuf::from) {
+        None => "static PACKED: Option<Packed> = None;".to_owned(),
+        Some(source) => {
+            println!("cargo:rerun-if-changed={}", source.display());
+            let bytes = std::fs::read(&source)
+                .unwrap_or_else(|error| panic!("read web runtime {}: {error}", source.display()));
+            let packed = out.join("web-runtime.gz");
+            let file = std::fs::File::create(&packed).expect("create packed web runtime");
+            let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::new(7));
+            gzip.write_all(&bytes)
+                .and_then(|()| gzip.finish()?.sync_all())
+                .expect("pack web runtime");
+            format!(
+                "static PACKED: Option<Packed> = Some(Packed {{ gzip: include_bytes!({:?}), \
+                 sha256: {:?}, length: {} }});",
+                packed,
+                sha256_file(&source),
+                bytes.len()
+            )
+        }
+    };
+    std::fs::write(out.join("web_runtime.rs"), code).expect("write packed web runtime");
 }
 
 fn configure_ci_test_assets(manifest: &Path) {

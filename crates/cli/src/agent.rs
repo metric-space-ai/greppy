@@ -966,6 +966,12 @@ fn run_agent(
     if !interactive && !serve {
         match client.probe() {
             Ok(()) => {}
+            // The model is named, so its list is not needed. If the gateway is
+            // gone after all, the first request says so after its retries.
+            Err(ProbeError::TimedOut(detail)) => eprintln!(
+                "greppy -p: {endpoint} has not listed its models in time; \
+                 continuing with {model}. Cause: {detail}"
+            ),
             Err(ProbeError::Unreachable(detail)) => {
                 let message = format!(
                     "greppy -p needs a local model gateway and found none at {endpoint}.\n\
@@ -1184,6 +1190,10 @@ fn run_agent(
     // Some platforms also honour TMP/TEMP.
     std::env::set_var("TMP", &scratch_dir);
     std::env::set_var("TEMP", &scratch_dir);
+    // The model and the project's own scripts call `git` too.
+    if let Err(error) = greppy_git::offer_to_children(&scratch_dir.join("bin")) {
+        eprintln!("greppy -p: commands of this run find no git: {error}");
+    }
 
     let capabilities = match greppy_agent::CapabilitySet::parse_list(&args.enable) {
         Ok(capabilities) => capabilities,
@@ -2735,7 +2745,7 @@ fn run_interactive_session(
 }
 
 fn git_branch(path: &Path) -> String {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(path)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
