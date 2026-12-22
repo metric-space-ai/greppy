@@ -1,0 +1,28 @@
+# One required check of main, run by Workjet Actions on a machine of the team.
+# tools/workjet_gate.py reads the commands from the GitHub workflows.
+name: Workjet gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: Name of the check, see tools/workjet_gate.py
+        required: true
+      commit:
+        description: Full id of the pushed commit
+        required: true
+
+jobs:
+  gate:
+    runs-on: [self-hosted, linux, x64, work-gib-80]
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Run the check
+        env:
+          GATE: ${{ inputs.gate }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          cargo --version | grep '^cargo 1\.95\.'
+          python3 tools/workjet_gate.py "$GATE" "$COMMIT"

@@ -202,7 +202,9 @@ mod tests {
         };
         assert!(validate_output_budget(&command, json_cli.max_bytes).is_ok());
 
-        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _lock = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let previous = std::env::var_os("GREPPY_WEB_VIEW");
         unsafe { std::env::set_var("GREPPY_WEB_VIEW", "raw") };
         let raw_cli = Cli::try_parse_from([

@@ -134,11 +134,8 @@ fn disposable_initializers_use_ensured_path_after_late_durable_store() {
         return;
     }
     let _restore = EnvRestore::capture(&["HOME", "GREPPY_STORE_DIR"]);
-    let base = tempfile::tempdir().unwrap();
-    assert!(
-        base.path().starts_with(volume),
-        "fixture TMPDIR must use disposable volume"
-    );
+    // On the disposable volume wherever TMPDIR points.
+    let base = tempfile::tempdir_in(volume).unwrap();
     // SAFETY: env-mutating tests hold TEST_ENV_LOCK and restore their variables.
     unsafe {
         std::env::set_var("HOME", base.path().join("home"));
