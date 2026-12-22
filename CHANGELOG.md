@@ -4,6 +4,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.9] — 2026-12-22
+
 ### What a run hands in
 
 - Every `greppy -p` run ends with a commit, also one that only answered, ran
