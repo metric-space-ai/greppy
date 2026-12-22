@@ -8,7 +8,9 @@ WIRE = ROOT / "crates/agent/src/wire.rs"
 CLIENT = ROOT / "crates/agent/src/client.rs"
 CLI = ROOT / "crates/cli/src/agent.rs"
 ACP = ROOT / "crates/cli/src/agent_acp.rs"
+PROFILE = ROOT / "crates/agent/src/model_profile.rs"
 FILTER = "required_anthropic_output_limit"
+METADATA = "client::metadata_tests::output_limit_"
 
 
 def run(filter_name, red=None, cli=False, acp=False):
@@ -25,8 +27,8 @@ def run(filter_name, red=None, cli=False, acp=False):
         timeout=600,
     )
     if red is None:
-        if result.returncode != 0:
-            raise AssertionError(result.stdout)
+        if result.returncode != 0 or " ... ok" not in result.stdout:
+            raise AssertionError("Contract did not run successfully:\n" + result.stdout)
         if acp and "agent_acp::tests::" + filter_name + " ... ok" not in result.stdout:
             raise AssertionError("ACP contract did not execute successfully:\n" + result.stdout)
     elif not (result.returncode == 101 and "test result: FAILED" in result.stdout
@@ -47,10 +49,11 @@ def mutate(path, fixed, mutant, red, label, filter_name=FILTER, cli=False, acp=F
                 raise AssertionError("Wrong ACP dispatch failure:\n" + result.stdout)
             print("mutation: advertised ACP method exits101 with Method not found when dispatch is removed", flush=True)
         if cli:
-            diagnostic = "no advertised or registered output limit"
+            # The gateway asserts the limit it receives: ours instead of the caller's.
+            diagnostic = "left: Some(32000)"
             if diagnostic not in result.stdout:
                 raise AssertionError("Wrong caller-limit failure:\n" + result.stdout)
-            print("mutation: " + red + " exits101; missing caller bound fails locally: "
+            print("mutation: " + red + " exits101; the caller's bound does not reach the wire: "
                   + diagnostic, flush=True)
         print("mutation: " + label + " turns the real request contract red", flush=True)
     finally:
@@ -58,6 +61,7 @@ def mutate(path, fixed, mutant, red, label, filter_name=FILTER, cli=False, acp=F
 
 
 run(FILTER)
+run(METADATA)
 mutate(
     WIRE, '    body["max_tokens"] = json!(max_tokens);',
     '    // mutation: omit required max_tokens',
@@ -68,17 +72,25 @@ mutate(
     CLIENT,
     '"kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => Some(65536),',
     '"kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" => None,',
-    "client::metadata_tests::required_anthropic_output_limit_uses_exact_metadata_or_registry",
-    "dropping the source-backed registry limit",
+    METADATA + "comes_from_metadata_registry_or_default",
+    "dropping the source-backed registry limit", filter_name=METADATA,
+)
+mutate(
+    PROFILE,
+    ".map_or(DEFAULT_OUTPUT_TOKENS, |window| {",
+    ".map_or(u64::MAX, |window| {",
+    METADATA + "comes_from_metadata_registry_or_default",
+    "sending no finite limit for an unknown model", filter_name=METADATA,
 )
 mutate(
     CLIENT,
     '        base\n    } else {\n        model\n    }\n}',
     '        model\n    } else {\n        model\n    }\n}',
-    "client::metadata_tests::required_anthropic_output_limit_preserves_gateway_reasoning_suffix",
-    "restoring literal-only capability lookup",
+    METADATA + "understands_the_gateway_reasoning_suffix",
+    "restoring literal-only capability lookup", filter_name=METADATA,
 )
 run(FILTER)
+run(METADATA)
 run("max_tokens_continues")
 print("mutation: restored schema/metadata contracts green; truncated response continues", flush=True)
 run("caller_output_limit", cli=True)
