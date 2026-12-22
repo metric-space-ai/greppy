@@ -417,7 +417,11 @@ impl AgentWorkspace {
         recover_ordinary_cleanup_journals(&data_root, &core)?;
         recover_proposal_publish_journals(&core)?;
         recover_apply_journals(&core)?;
-        reap_expired_agent_workspaces(&data_root)?;
+        // An old workspace that cannot be removed is no reason to refuse a new
+        // one; it stays listed and is tried again on the next start.
+        if let Err(error) = reap_expired_agent_workspaces(&data_root) {
+            eprintln!("greppy: an expired agent workspace was not removed: {error}");
+        }
         trace_workspace_phase(run_id, "recovery-complete", started);
         let git_run_id = git_workspace_id(run_id);
         let initial_git_link = prepare_provider_git_link(provider.as_ref(), &git_run_id)?;
@@ -3450,6 +3454,24 @@ fn sync_directory(path: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
+/// Where the FSKit extension mounts agent workspaces, below the home directory.
+#[cfg(target_os = "macos")]
+pub const MACOS_WORKSPACE_MOUNT: &str = "Library/Application Support/greppy/workspace-mount";
+
+/// Data root shared with the sandboxed FSKit extension.
+#[cfg(target_os = "macos")]
+pub fn macos_provider_data_root(home: &Path) -> PathBuf {
+    home.join("Library/Group Containers/group.ai.metricspace.greppy/workspace")
+}
+
+#[cfg(target_os = "macos")]
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+    let own = device(path);
+    own.is_some() && own != path.parent().and_then(device)
+}
+
 pub fn workspace_data_root() -> Result<PathBuf, WorkspaceError> {
     if let Some(path) = std::env::var_os("GREPPY_WORKSPACE_DIR") {
         let path = PathBuf::from(path);
@@ -3462,7 +3484,15 @@ pub fn workspace_data_root() -> Result<PathBuf, WorkspaceError> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(home_dir()?.join("Library/Group Containers/group.ai.metricspace.greppy/workspace"))
+        let home = home_dir()?;
+        // The application-group container belongs to the FSKit extension. macOS
+        // asks the user before any other program may read it, and asks again on
+        // every start. Enter it only while the extension serves the mount.
+        Ok(if is_mount_point(&home.join(MACOS_WORKSPACE_MOUNT)) {
+            macos_provider_data_root(&home)
+        } else {
+            home.join("Library/Application Support/greppy/workspace")
+        })
     }
     #[cfg(target_os = "windows")]
     {

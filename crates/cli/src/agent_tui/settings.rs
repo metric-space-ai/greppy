@@ -17,9 +17,20 @@ pub struct AgentSettings {
     pub skip_selfcheck: bool,
     pub acceleration: String,
     pub workspace_backend: String,
+    /// Route of the last successful `greppy -p`; the next one without
+    /// `--model` takes it when no `model` is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<ModelRoute>,
     /// Context limits per exact model id. Read by `greppy -p` as well.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelLimits>,
+}
+
+/// A model and the gateway that serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoute {
+    pub endpoint: String,
+    pub model: String,
 }
 
 /// Context limits of one model, in tokens of that model's tokenizer.
@@ -56,6 +67,7 @@ impl Default for AgentSettings {
             skip_selfcheck: false,
             acceleration: "auto".into(),
             workspace_backend: "auto".into(),
+            last_used: None,
             models: BTreeMap::new(),
         }
     }
@@ -81,6 +93,11 @@ impl AgentSettings {
             .filter_map(|(model, limits)| Some((model.clone(), limits.compaction_threshold()?)))
             .collect()
     }
+}
+
+/// Model limits greppy learned from providers, beside the settings.
+pub fn model_profiles_path() -> PathBuf {
+    settings_path().with_file_name("model-profiles.json")
 }
 
 pub fn settings_path() -> PathBuf {

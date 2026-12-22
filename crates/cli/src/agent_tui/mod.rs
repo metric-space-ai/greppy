@@ -47,7 +47,7 @@ pub use session::{
     protocol_from_persisted, read_session_log_lines, ImportAck, SessionLogLine, SessionRecord,
     SessionStore,
 };
-pub use settings::AgentSettings;
+pub use settings::{model_profiles_path, AgentSettings, ModelRoute};
 pub use state::HeaderState;
 pub use terminal::{tty_suitable, unsupported_tty_message, TerminalCaps, TerminalGuard};
 pub use theme::Theme;

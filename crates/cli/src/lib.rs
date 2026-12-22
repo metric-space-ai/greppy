@@ -2293,6 +2293,18 @@ fn dispatch_workspace_admin(command: WorkspaceCommand) -> Result<i32> {
         .map_err(|error| Error::Invalid(error.to_string()))?;
     match command {
         WorkspaceCommand::Setup => {
+            // Setup prepares the extension, so it works on the extension's own
+            // data root before anything is mounted.
+            #[cfg(target_os = "macos")]
+            let data_root = match (
+                std::env::var_os("GREPPY_WORKSPACE_DIR"),
+                std::env::var_os("HOME"),
+            ) {
+                (None, Some(home)) => {
+                    greppy_agent::workspace::macos_provider_data_root(std::path::Path::new(&home))
+                }
+                _ => data_root,
+            };
             let provider = workspace_setup::setup(&data_root).map_err(Error::Invalid)?;
             println!(
                 "portable workspace provider installed and healthy — {:?} at {}",

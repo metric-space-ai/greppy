@@ -321,6 +321,9 @@ pub fn run_agent_loop_with_history(
     let mut final_text = String::new();
     let mut turn_budget_advised = false;
     let mut deadline_advised = false;
+    // Set when the provider refused the prompt as too long: checkpoint now,
+    // whatever the trigger says, then ask again.
+    let mut prompt_refused = false;
 
     // An optional action cap reserves a final reporting response without tools.
     loop {
@@ -340,7 +343,13 @@ pub fn run_agent_loop_with_history(
 
         // Snapshot the pre-compaction window only when a checkpoint is due,
         // not on every turn.
-        if let Some(max_bytes) = compaction.due(&messages, system.as_deref()) {
+        compaction.prompt_budget = model.prompt_budget(&config.model);
+        let due = if prompt_refused {
+            compaction.half_of(&messages)
+        } else {
+            compaction.due(&messages, system.as_deref())
+        };
+        if let Some(max_bytes) = due {
             let template = ModelRequest {
                 model: config.model.clone(),
                 system: system.clone(),
@@ -444,8 +453,16 @@ pub fn run_agent_loop_with_history(
                 last_stop = LoopStop::Cancelled;
                 break;
             }
+            Err(error) if error.is_context_overflow() && !prompt_refused => {
+                prompt_refused = true;
+                if report_only {
+                    messages.pop();
+                }
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
+        prompt_refused = false;
         turns += 1;
         total_usage = sum_usage(total_usage, turn.usage);
         // A degenerate response (thousands of argument-less calls in one
@@ -863,6 +880,10 @@ const FLOOR_BYTES_PER_TOKEN: usize = 6;
 /// overestimate of tool results appended since.
 struct CompactionTrigger {
     configured_tokens: Option<u64>,
+    /// What fits the model's window as far as greppy knows it. It only brings
+    /// a checkpoint forward: a large window is no reason to pay for a long
+    /// history on every turn.
+    prompt_budget: Option<u64>,
     threshold_tokens: u64,
     threshold_bytes: usize,
     /// Reported prompt tokens of the last turn and the history length after it.
@@ -874,6 +895,7 @@ impl CompactionTrigger {
         let configured_tokens = configured_tokens.filter(|tokens| *tokens > 0);
         Self {
             configured_tokens,
+            prompt_budget: None,
             threshold_tokens: configured_tokens.unwrap_or(u64::MAX),
             threshold_bytes: COMPACTION_BYTES,
             measured: None,
@@ -906,13 +928,27 @@ impl CompactionTrigger {
     /// The byte budget to plan the checkpoint with, when one is due.
     fn due(&self, messages: &[Message], system: Option<&str>) -> Option<usize> {
         if self.configured_tokens.is_none() {
-            return crate::context::compaction_due(messages, self.threshold_bytes)
-                .then_some(COMPACTION_BYTES);
+            if crate::context::compaction_due(messages, self.threshold_bytes) {
+                return Some(COMPACTION_BYTES);
+            }
+            // After a failed checkpoint `threshold_tokens` asks for growth.
+            let Some(budget) = self.prompt_budget else {
+                return None;
+            };
+            let estimated = self.estimated_tokens(messages, system);
+            let deferred = self.threshold_tokens != u64::MAX && estimated < self.threshold_tokens;
+            return (estimated >= budget && !deferred)
+                .then(|| self.half_of(messages))
+                .flatten();
         }
         if self.estimated_tokens(messages, system) < self.threshold_tokens {
             return None;
         }
-        // Keep about half of the current history, like the byte budget does.
+        self.half_of(messages)
+    }
+
+    /// Keep about half of the current history, like the byte budget does.
+    fn half_of(&self, messages: &[Message]) -> Option<usize> {
         let budget = crate::context::history_bytes(messages).saturating_sub(1);
         crate::context::compaction_due(messages, budget).then_some(budget)
     }
@@ -926,7 +962,7 @@ impl CompactionTrigger {
     fn deferred(&mut self, messages: &[Message], system: Option<&str>) {
         self.threshold_bytes =
             crate::context::history_bytes(messages).saturating_add(COMPACTION_RETRY_GROWTH_BYTES);
-        if self.configured_tokens.is_some() {
+        if self.configured_tokens.or(self.prompt_budget).is_some() {
             self.threshold_tokens = self
                 .estimated_tokens(messages, system)
                 .saturating_add(COMPACTION_RETRY_GROWTH_TOKENS);

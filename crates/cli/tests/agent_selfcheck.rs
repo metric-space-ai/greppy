@@ -194,6 +194,7 @@ fn selfcheck_passes_on_healthy_fixture() {
         .args(["index"])
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .output()
@@ -210,6 +211,7 @@ fn selfcheck_passes_on_healthy_fixture() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env_remove("GREPPY_MODEL")
@@ -272,6 +274,7 @@ fn selfcheck_passes_on_healthy_hidden_only_repository() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         // A healthy empty graph in the explicit fixture mode must not depend
         // on the test host having an available inference GPU.
@@ -332,6 +335,7 @@ fn skip_selfcheck_bypasses_probes() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env_remove("GREPPY_MODEL")

@@ -1106,10 +1106,11 @@ fn run_prompt(
     pending: &Arc<Mutex<HashMap<String, PendingPermission>>>,
     next_request_id: &Arc<AtomicU64>,
 ) -> Result<PromptDone, String> {
-    let mut client = Client::new(&config.endpoint, &prepared.model);
-    if let Some(key) = &config.api_key {
-        client = client.with_api_key(key);
-    }
+    let client = crate::agent::client_for_endpoint(
+        &config.endpoint,
+        &prepared.model,
+        config.api_key.as_deref(),
+    );
     let mut client = CancelModel {
         client,
         cancel: Arc::clone(&prepared.cancel),
@@ -1231,6 +1232,10 @@ impl ModelStream for CancelModel {
     ) -> Result<TurnResult, ClientError> {
         self.client
             .stream_turn_interruptible(request, on_event, &self.cancel)
+    }
+
+    fn prompt_budget(&self, model: &str) -> Option<u64> {
+        self.client.prompt_budget(model)
     }
 }
 

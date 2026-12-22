@@ -7,6 +7,7 @@
 //! - [`client`] — blocking HTTP client aimed at a localhost gateway
 //!   (CLIProxyAPI-style, default `http://127.0.0.1:8317`).
 //! - [`model`] — [`ModelStream`] trait so the loop is testable without network.
+//! - [`model_profile`] — response limit and context window greppy finds out itself.
 //! - [`env`] — [`ExecutionEnv`] tool boundary (agent proposes, host executes).
 //! - [`greppy_env`] — production [`GreppyEnv`]: single `greppy` tool over self-invocation.
 //! - [`sandbox`] — write-confinement for tool subprocesses (Seatbelt / Landlock).
@@ -30,6 +31,7 @@ pub mod context;
 pub mod env;
 pub mod greppy_env;
 pub mod model;
+pub mod model_profile;
 pub mod prompt;
 pub mod protocol;
 pub mod sandbox;

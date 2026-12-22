@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::model_profile::{from_catalog_entry, refusal, ModelProfile, ModelProfiles, Refusal};
 use crate::protocol::{ContentPart, Message, ModelRequest, Role, StopReason, StreamEvent, Usage};
 use crate::wire::{to_messages_request_body_with_limit, SseItem, SseParser};
 
@@ -69,6 +70,14 @@ impl std::fmt::Display for ClientError {
 
 impl std::error::Error for ClientError {}
 
+impl ClientError {
+    /// The provider refused the prompt because it does not fit the window.
+    pub(crate) fn is_context_overflow(&self) -> bool {
+        matches!(self, Self::Http { status, body }
+            if matches!(refusal(*status, body, 0), Some(Refusal::ContextOverflow { .. })))
+    }
+}
+
 /// An absent local gateway refuses the connection at once; a present one may
 /// sit behind a tunnel or VPN and need well over 2 s to list its models, so
 /// only the connect is bounded tightly.
@@ -105,7 +114,10 @@ pub struct Client {
     stream_byte_cap: usize,
     /// Injectable stream event cap (tests use a small value).
     stream_event_cap: usize,
-    output_limits: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Option<u64>>>>,
+    /// Limits from the gateway's model list, fetched once per model.
+    advertised: std::sync::Arc<std::sync::Mutex<BTreeMap<String, ModelProfile>>>,
+    /// Limits the provider named when it refused a request.
+    learned: std::sync::Arc<std::sync::Mutex<ModelProfiles>>,
 }
 
 // Manual impl: the api key must never reach logs or error output.
@@ -133,7 +145,8 @@ impl Client {
             api_key: None,
             stream_byte_cap: DEFAULT_STREAM_BYTE_CAP,
             stream_event_cap: DEFAULT_STREAM_EVENT_CAP,
-            output_limits: Default::default(),
+            advertised: Default::default(),
+            learned: Default::default(),
         }
     }
 
@@ -179,38 +192,83 @@ impl Client {
     pub fn messages_url(&self) -> String {
         format!("{}/v1/messages", self.base_url)
     }
-    /// Resolve a finite per-response bound without limiting the agent's turn budget.
-    fn request_body(&self, req: &ModelRequest) -> Result<Value, ClientError> {
-        let limit = if req.max_tokens != u64::MAX {
-            Some(req.max_tokens)
-        } else {
-            let cached = self
-                .output_limits
-                .lock()
+    /// Keep learned model limits in this file across runs.
+    pub fn with_profiles(mut self, path: std::path::PathBuf) -> Self {
+        self.learned = std::sync::Arc::new(std::sync::Mutex::new(ModelProfiles::open(path)));
+        self
+    }
+
+    /// Everything known about `model` at this endpoint; see [`crate::model_profile`].
+    pub fn profile(&self, model: &str) -> ModelProfile {
+        let learned = self
+            .learned
+            .lock()
+            .map(|profiles| profiles.get(&self.base_url, model))
+            .unwrap_or_default();
+        let known = self
+            .advertised
+            .lock()
+            .ok()
+            .and_then(|profiles| profiles.get(model).copied());
+        let advertised = known.unwrap_or_else(|| {
+            let profile = self
+                .models_body(Duration::from_secs(2))
                 .ok()
-                .and_then(|limits| limits.get(&req.model).copied());
-            let advertised = match cached {
-                Some(limit) => limit,
-                None => {
-                    let limit = self
-                        .models_body(Duration::from_secs(2))
-                        .ok()
-                        .and_then(|data| advertised_output_limit(&data, &req.model));
-                    if let Ok(mut limits) = self.output_limits.lock() {
-                        limits.insert(req.model.clone(), limit);
-                    }
-                    limit
-                }
-            };
-            advertised.or_else(|| registered_output_limit(&req.model))
+                .map(|data| advertised_profile(&data, model))
+                .unwrap_or_default();
+            if let Ok(mut profiles) = self.advertised.lock() {
+                profiles.insert(model.to_owned(), profile);
+            }
+            profile
+        });
+        learned.or(advertised).or(ModelProfile {
+            max_output_tokens: registered_output_limit(model),
+            context_window: None,
+        })
+    }
+
+    /// The response limit for this request: the caller's, or the model's.
+    fn output_limit(&self, req: &ModelRequest) -> u64 {
+        if req.max_tokens != u64::MAX {
+            return req.max_tokens;
+        }
+        self.profile(&req.model).output_tokens()
+    }
+
+    /// Take over what a refusal says about the model. Returns the response
+    /// limit to try next, or `None` when the error is not about it.
+    fn learn_from(&self, model: &str, error: &ClientError, sent: u64) -> Option<u64> {
+        let ClientError::Http { status, body } = error else {
+            return None;
         };
-        let limit = limit.filter(|n| *n > 0 && *n != u64::MAX).ok_or_else(|| {
-            ClientError::Transport(format!(
-                "Anthropic Messages requires a finite positive max_tokens; model {} has no advertised or registered output limit",
-                req.model
-            ))
-        })?;
-        to_messages_request_body_with_limit(req, limit).map_err(ClientError::Transport)
+        let (news, next) = match refusal(*status, body, sent)? {
+            Refusal::OutputLimit { profile, stated } => {
+                let next = profile.max_output_tokens;
+                (
+                    if stated {
+                        profile
+                    } else {
+                        ModelProfile::default()
+                    },
+                    next,
+                )
+            }
+            Refusal::ContextOverflow { window } => (
+                ModelProfile {
+                    max_output_tokens: None,
+                    context_window: window,
+                },
+                None,
+            ),
+        };
+        if news != ModelProfile::default() {
+            if let Ok(mut profiles) = self.learned.lock() {
+                if let Err(error) = profiles.learn(&self.base_url, model, news) {
+                    eprintln!("greppy: model limits not saved: {error}");
+                }
+            }
+        }
+        next
     }
 
     /// List model ids advertised by `GET {base}/v1/models`.
@@ -300,7 +358,33 @@ impl Client {
         }
         // Model-limit discovery may itself need a request-local runtime. Resolve
         // it before entering the streaming runtime, never by nesting block_on.
-        let body = serde_json::to_string(&self.request_body(req)?)
+        let mut limit = self.output_limit(req);
+        // A refused response limit names the right one: twice at most, first a
+        // cautious value, then the stated one.
+        for _ in 0..2 {
+            let result = self.stream_limited(req, limit, on_event, cancel);
+            match result
+                .as_ref()
+                .err()
+                .and_then(|error| self.learn_from(&req.model, error, limit))
+            {
+                Some(next) => limit = next,
+                None => return result,
+            }
+        }
+        self.stream_limited(req, limit, on_event, cancel)
+    }
+
+    fn stream_limited(
+        &self,
+        req: &ModelRequest,
+        limit: u64,
+        on_event: &mut dyn FnMut(StreamEvent),
+        cancel: &AtomicBool,
+    ) -> Result<TurnResult, ClientError> {
+        let body =
+            to_messages_request_body_with_limit(req, limit).map_err(ClientError::Transport)?;
+        let body = serde_json::to_string(&body)
             .map_err(|error| ClientError::Transport(format!("serialize model request: {error}")))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -567,29 +651,26 @@ fn truncate(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Read output limits from the exact advertised model, without guessing from context size.
-fn advertised_output_limit(data: &str, model: &str) -> Option<u64> {
-    let value: Value = serde_json::from_str(data).ok()?;
-    let models = value
-        .get("data")
-        .or_else(|| value.get("models"))?
-        .as_array()?;
-    let lookup = |id: &str| {
-        let metadata = models
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some(id))?;
-        [
-            "/max_completion_tokens",
-            "/max_output_tokens",
-            "/output_token_limit",
-            "/max_tokens",
-            "/limits/max_output_tokens",
-        ]
-        .iter()
-        .filter_map(|path| metadata.pointer(path).and_then(Value::as_u64))
-        .find(|n| *n > 0 && *n != u64::MAX)
+/// Limits of the exact advertised model.
+fn advertised_profile(data: &str, model: &str) -> ModelProfile {
+    let Ok(value) = serde_json::from_str::<Value>(data) else {
+        return ModelProfile::default();
     };
-    lookup(model).or_else(|| lookup(capability_model_id(model)))
+    let Some(models) = value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .and_then(Value::as_array)
+    else {
+        return ModelProfile::default();
+    };
+    let lookup = |id: &str| {
+        models
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+            .map(from_catalog_entry)
+            .unwrap_or_default()
+    };
+    lookup(model).or(lookup(capability_model_id(model)))
 }
 
 /// Recognize only gateway thinking grammar for capability lookup; never rewrite the wire ID.
@@ -624,90 +705,47 @@ fn registered_output_limit(model: &str) -> Option<u64> {
 mod metadata_tests {
     use super::*;
 
-    #[test]
-    fn required_anthropic_output_limit_uses_exact_metadata_or_registry() {
-        let client = Client::new("http://127.0.0.1:1", "kimi-k3.1-pro");
-        let mut req = ModelRequest {
-            model: "kimi-k3.1-pro".into(),
-            system: None,
-            messages: vec![],
-            tools: vec![],
-            tool_choice: crate::protocol::ToolChoice::Auto,
-            max_tokens: u64::MAX,
-        };
-        // A successfully fetched catalog without caps: no network call in this contract.
-        client
-            .output_limits
-            .lock()
-            .unwrap()
-            .insert(req.model.clone(), None);
-        assert_eq!(client.request_body(&req).unwrap()["max_tokens"], 65536);
-        client
-            .output_limits
-            .lock()
-            .unwrap()
-            .insert(req.model.clone(), Some(16000));
-        assert_eq!(client.request_body(&req).unwrap()["max_tokens"], 16000);
-        req.model = "unregistered".into();
-        client
-            .output_limits
-            .lock()
-            .unwrap()
-            .insert(req.model.clone(), None);
-        assert!(client
-            .request_body(&req)
-            .unwrap_err()
-            .to_string()
-            .contains("unregistered"));
-        req.max_tokens = 1234;
-        assert_eq!(client.request_body(&req).unwrap()["max_tokens"], 1234);
-        req.max_tokens = 0;
-        assert!(client.request_body(&req).is_err());
-        assert_eq!(
-            advertised_output_limit(
-                r#"{"data":[{"id":"m","max_completion_tokens":32000}]}"#,
-                "m"
-            ),
-            Some(32000)
-        );
-        assert_eq!(registered_output_limit("kimi-k3.1-pro-extra"), None);
-    }
-    #[test]
-    fn required_anthropic_output_limit_preserves_gateway_reasoning_suffix() {
-        let model = "kimi-k3.1-pro(high)";
-        let client = Client::new("http://127.0.0.1:1", model);
-        let mut req = ModelRequest {
+    fn request(model: &str, max_tokens: u64) -> ModelRequest {
+        ModelRequest {
             model: model.into(),
             system: None,
             messages: vec![],
             tools: vec![],
             tool_choice: crate::protocol::ToolChoice::Auto,
-            max_tokens: u64::MAX,
-        };
-        client
-            .output_limits
-            .lock()
-            .unwrap()
-            .insert(req.model.clone(), None);
-        let body = client
-            .request_body(&req)
-            .expect("gateway-supported reasoning suffix");
-        assert_eq!(body["model"], model);
-        assert_eq!(body["max_tokens"], 65536);
-        let metadata = r#"{"data":[{"id":"kimi-k3.1-pro","max_completion_tokens":11111},{"id":"kimi-k3.1-pro(high)","max_completion_tokens":22222}]}"#;
-        assert_eq!(advertised_output_limit(metadata, model), Some(22222));
-        let base_only = r#"{"data":[{"id":"kimi-k3.1-pro","max_completion_tokens":11111}]}"#;
-        assert_eq!(advertised_output_limit(base_only, model), Some(11111));
-        for suffix in ["HIGH", "4096", "08192", "+1", "0", "-1", "none", "auto"] {
-            req.model = format!("kimi-k3.1-pro({suffix})");
-            client
-                .output_limits
-                .lock()
-                .unwrap()
-                .insert(req.model.clone(), None);
-            let body = client.request_body(&req).expect("formal gateway suffix");
-            assert_eq!(body["model"], req.model);
-            assert_eq!(body["max_tokens"], 65536);
+            max_tokens,
+        }
+    }
+
+    /// The limit sent for `model` when the catalog states `advertised`.
+    fn limit(client: &Client, model: &str, advertised: Option<u64>) -> u64 {
+        client.advertised.lock().unwrap().insert(
+            model.into(),
+            ModelProfile {
+                max_output_tokens: advertised,
+                context_window: None,
+            },
+        );
+        client.output_limit(&request(model, u64::MAX))
+    }
+
+    #[test]
+    fn output_limit_comes_from_metadata_registry_or_default() {
+        let client = Client::new("http://127.0.0.1:1", "kimi-k3.1-pro");
+        assert_eq!(limit(&client, "kimi-k3.1-pro", None), 65536);
+        assert_eq!(limit(&client, "kimi-k3.1-pro", Some(16000)), 16000);
+        assert_eq!(limit(&client, "unregistered", None), 32_000);
+        assert_eq!(client.output_limit(&request("unregistered", 1234)), 1234);
+        assert_eq!(registered_output_limit("kimi-k3.1-pro-extra"), None);
+    }
+
+    #[test]
+    fn output_limit_understands_the_gateway_reasoning_suffix() {
+        let client = Client::new("http://127.0.0.1:1", "kimi-k3.1-pro(high)");
+        for suffix in [
+            "high", "HIGH", "4096", "08192", "+1", "0", "-1", "none", "auto",
+        ] {
+            let model = format!("kimi-k3.1-pro({suffix})");
+            assert_eq!(limit(&client, &model, None), 65536, "{model}");
         }
         for unknown in [
             "kimi-k3.1-pro-extra(high)",
@@ -718,23 +756,26 @@ mod metadata_tests {
             "kimi-k3.1-pro(１２３)",
             "kimi-k3.1-pro(١٢٣)",
         ] {
-            req.model = unknown.into();
-            client
-                .output_limits
-                .lock()
-                .unwrap()
-                .insert(req.model.clone(), None);
-            assert!(client.request_body(&req).is_err(), "{unknown}");
+            assert_eq!(limit(&client, unknown, None), 32_000, "{unknown}");
         }
+        let model = "kimi-k3.1-pro(high)";
+        let metadata = r#"{"data":[{"id":"kimi-k3.1-pro","max_completion_tokens":11111},{"id":"kimi-k3.1-pro(high)","max_completion_tokens":22222}]}"#;
+        assert_eq!(output(metadata, model), Some(22222));
+        let base_only = r#"{"data":[{"id":"kimi-k3.1-pro","max_completion_tokens":11111}]}"#;
+        assert_eq!(output(base_only, model), Some(11111));
+    }
+
+    fn output(metadata: &str, model: &str) -> Option<u64> {
+        advertised_profile(metadata, model).max_output_tokens
     }
 
     #[test]
-    fn only_exact_advertised_output_limit_is_used() {
+    fn only_exact_advertised_limits_are_used() {
         let metadata = r#"{"data":[{"id":"m","context_length":100000,"max_output_tokens":16000},{"id":"other","max_output_tokens":64000}]}"#;
-        assert_eq!(advertised_output_limit(metadata, "m"), Some(16000));
-        assert_eq!(advertised_output_limit(metadata, "missing"), None);
+        assert_eq!(output(metadata, "m"), Some(16000));
+        assert_eq!(output(metadata, "missing"), None);
         assert_eq!(
-            advertised_output_limit(r#"{"data":[{"id":"m","context_length":100000}]}"#, "m"),
+            output(r#"{"data":[{"id":"m","context_length":100000}]}"#, "m"),
             None
         );
     }

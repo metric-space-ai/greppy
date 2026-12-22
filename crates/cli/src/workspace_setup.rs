@@ -60,7 +60,7 @@ fn macos_mount_root(home: &Path) -> Result<PathBuf, String> {
     if !home.is_absolute() {
         return Err(format!("HOME is not absolute: {}", home.display()));
     }
-    Ok(home.join("Library/Application Support/greppy/workspace-mount"))
+    Ok(home.join(greppy_agent::workspace::MACOS_WORKSPACE_MOUNT))
 }
 
 fn sibling(current_exe: &Path, name: &str) -> Result<PathBuf, String> {

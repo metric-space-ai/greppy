@@ -470,6 +470,24 @@ fn run_agent_invocation(argv: &[std::ffi::OsString], interactive: bool) -> u8 {
     if interactive {
         settings = crate::agent_tui::AgentSettings::load();
         apply_interactive_settings(&mut args, &after_p, &settings);
+    } else if args.model.is_none() {
+        let named = has_long_option(&after_p, "--endpoint")
+            || std::env::var_os("GREPPY_ENDPOINT").is_some();
+        match choose_model(
+            &crate::agent_tui::AgentSettings::load(),
+            named.then_some(args.endpoint.as_str()),
+            |endpoint| gateway_client(endpoint, "").list_models().ok(),
+        ) {
+            Ok((route, reason)) => {
+                eprintln!("model: {} at {} ({reason})", route.model, route.endpoint);
+                args.model = Some(route.model);
+                args.endpoint = route.endpoint;
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                return EXIT_USAGE;
+            }
+        }
     }
 
     if let Err(code) = validate_args(&args, interactive) {
@@ -491,7 +509,81 @@ fn run_agent_invocation(argv: &[std::ffi::OsString], interactive: bool) -> u8 {
         None
     };
 
-    run_agent(args, interactive, false, None, bootstrap, settings)
+    let used = args
+        .model
+        .clone()
+        .map(|model| crate::agent_tui::ModelRoute {
+            endpoint: args.endpoint.trim().to_owned(),
+            model: model.trim().to_owned(),
+        });
+    let code = run_agent(args, interactive, false, None, bootstrap, settings);
+    if code == EXIT_OK && !interactive {
+        let mut settings = crate::agent_tui::AgentSettings::load();
+        if used.is_some() && settings.last_used != used {
+            settings.last_used = used;
+            if let Err(error) = settings.save() {
+                eprintln!("greppy: model choice not saved: {error}");
+            }
+        }
+    }
+    code
+}
+
+/// Model and gateway for a `greppy -p` without `--model`: the configured one,
+/// else the last one that worked, else the only one the gateway offers.
+/// `endpoint` is the gateway the caller named, if any.
+fn choose_model(
+    settings: &crate::agent_tui::AgentSettings,
+    endpoint: Option<&str>,
+    offered: impl Fn(&str) -> Option<Vec<String>>,
+) -> Result<(crate::agent_tui::ModelRoute, &'static str), String> {
+    use crate::agent_tui::ModelRoute;
+    let at_named = |route: &ModelRoute| endpoint.is_none_or(|named| named == route.endpoint);
+    let saved_endpoint = settings
+        .endpoint
+        .as_deref()
+        .filter(|e| !e.trim().is_empty());
+    if let Some(model) = settings.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        let route = ModelRoute {
+            endpoint: saved_endpoint
+                .or(endpoint)
+                .unwrap_or(DEFAULT_ENDPOINT)
+                .into(),
+            model: model.into(),
+        };
+        if at_named(&route) {
+            return Ok((route, "configured"));
+        }
+    }
+    if let Some(route) = settings.last_used.clone().filter(at_named) {
+        return Ok((route, "used last"));
+    }
+    let endpoint = endpoint.or(saved_endpoint).unwrap_or(DEFAULT_ENDPOINT);
+    let next = "Choose one with --model NAME; greppy remembers it.";
+    match offered(endpoint) {
+        Some(mut models) if models.len() == 1 => Ok((
+            ModelRoute {
+                endpoint: endpoint.into(),
+                model: models.remove(0),
+            },
+            "the only one offered",
+        )),
+        Some(models) if !models.is_empty() => Err(format!(
+            "greppy -p: no model chosen yet. {endpoint} offers:\n  {}\n{next}",
+            models.join("\n  ")
+        )),
+        _ => Err(format!(
+            "greppy -p: no model chosen yet, and {endpoint} does not list its models.\n\
+             {next} Another gateway: --endpoint URL; a key: GREPPY_API_KEY."
+        )),
+    }
+}
+
+/// Client for one route, with the key from the environment and the model
+/// limits greppy has learned so far.
+fn gateway_client(endpoint: &str, model: &str) -> Client {
+    let key = std::env::var("GREPPY_API_KEY").ok();
+    client_for_endpoint(endpoint, model, key.as_deref())
 }
 
 fn has_long_option(argv: &[std::ffi::OsString], name: &str) -> bool {
@@ -812,10 +904,7 @@ fn run_agent(
         screen.advance(1, "Preparing persistent data store");
     }
 
-    let mut client = Client::new(&endpoint, &model);
-    if let Ok(key) = std::env::var("GREPPY_API_KEY") {
-        client = client.with_api_key(key);
-    }
+    let mut client = gateway_client(&endpoint, &model);
     if !interactive && !serve {
         match client.probe() {
             Ok(()) => {}
@@ -854,10 +943,7 @@ fn run_agent(
     } else if model.is_empty() {
         model = "auto".into();
         json_session.model = model.clone();
-        client = Client::new(&endpoint, &model);
-        if let Ok(key) = std::env::var("GREPPY_API_KEY") {
-            client = client.with_api_key(key);
-        }
+        client = gateway_client(&endpoint, &model);
     }
 
     // Isolate greppy's on-disk store for this agent run into a dedicated data
@@ -3140,8 +3226,9 @@ fn start_semantic_index(worktree_path: &Path) -> Option<crate::BackgroundJobLaun
     crate::spawn_agent_background_index(Some(&root), "agent-startup")
 }
 
-fn client_for_endpoint(endpoint: &str, model: &str, api_key: Option<&str>) -> Client {
-    let client = Client::new(endpoint, model);
+pub(crate) fn client_for_endpoint(endpoint: &str, model: &str, api_key: Option<&str>) -> Client {
+    let client =
+        Client::new(endpoint, model).with_profiles(crate::agent_tui::model_profiles_path());
     match api_key {
         Some(key) => client.with_api_key(key),
         None => client,
