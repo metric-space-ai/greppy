@@ -20,7 +20,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import urllib.request
 
 REPOSITORY = "metric-space-ai/greppy"
 JOBS = {
@@ -117,7 +116,9 @@ def bind_source(commit):
         raise SystemExit("COMMIT has to be a full commit id")
     if not pathlib.Path(".git").exists():
         subprocess.run(["git", "init", "-q"], check=True)
-        subprocess.run(["git", "fetch", "-q", "--depth", "1", f"https://github.com/{REPOSITORY}", commit], check=True)
+        # Some mutation proofs fetch an older commit from origin.
+        subprocess.run(["git", "remote", "add", "origin", f"https://github.com/{REPOSITORY}"], check=True)
+        subprocess.run(["git", "fetch", "-q", "--depth", "1", "origin", commit], check=True)
         subprocess.run(["git", "update-ref", "HEAD", commit], check=True)
         subprocess.run(["git", "reset", "-q", "--mixed", commit], check=True)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -219,13 +220,15 @@ def codeql(target, language):
 
 
 def dependency_review(commit):
-    """What dependency-review-action does with `fail-on-severity: high`."""
-    url = f"https://api.github.com/repos/{REPOSITORY}/dependency-graph/compare/main...{commit}"
-    request = urllib.request.Request(url, headers={
-        "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ci"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        warnings = response.headers.get("x-github-dependency-graph-snapshot-warnings")
-        changes = json.load(response)
+    """What dependency-review-action does with `fail-on-severity: high`.
+
+    GitHub answers only a signed-in caller, so this one runs where `gh` is.
+    """
+    answer = subprocess.check_output(["gh", "api", "--include",
+                                      f"repos/{REPOSITORY}/dependency-graph/compare/main...{commit}"], text=True)
+    headers, body = answer.replace("\r\n", "\n").split("\n\n", 1)
+    warnings = re.search(r"^x-github-dependency-graph-snapshot-warnings:[ \t]*(\S.*)$", headers, re.I | re.M)
+    changes = json.loads(body)
     added = [c for c in changes if c["change_type"] == "added" and c.get("scope", "unknown") == "runtime"]
     bad = [c for c in added if any(v["severity"] in ("high", "critical") for v in c.get("vulnerabilities", []))]
     print(f"{len(changes)} dependency changes, {len(added)} added at run time, {len(bad)} with a high or critical advisory")
@@ -251,7 +254,7 @@ def main():
             print(f"--- {name}\n{script if script is not None else '(tool of the machine)'}")
         return 0
     bind_source(args.commit)
-    target = prepare_machine()
+    target = None if args.gate == "dependency-review" else prepare_machine()
     os.environ["GITHUB_SHA"] = args.commit
     os.environ["GITHUB_WORKSPACE"] = context["github.workspace"]
     os.environ["RUNNER_TEMP"] = context["runner.temp"]
