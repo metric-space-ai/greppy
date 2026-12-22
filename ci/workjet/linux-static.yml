@@ -6,7 +6,7 @@ on: workflow_dispatch
 
 jobs:
   static:
-    runs-on: [self-hosted, linux, x64, work-gib-80]
+    runs-on: [self-hosted, linux, x64, work-gib-16]
     timeout-minutes: 240
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
@@ -57,3 +57,6 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           env -i HOME="$RUNNER_TEMP/empty" "$RUNNER_TEMP/static/greppy" --version | tee /dev/stderr |
             grep -q "^greppy $version "
+
+      - name: Free the build
+        run: rm -rf "${CARGO_TARGET_DIR:?}/web" "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu"

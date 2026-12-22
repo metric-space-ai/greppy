@@ -1,4 +1,4 @@
-# gate.yml for the checks that need little disk; Workjet reads the size as written.
+# Every required check of main but linux-check (gate.yml); measured peaks up to 6 GiB.
 # tools/workjet_gate.py reads the commands from the GitHub workflows.
 name: Workjet gate, small
 
@@ -14,7 +14,7 @@ on:
 
 jobs:
   gate:
-    runs-on: [self-hosted, linux, x64, work-gib-32]
+    runs-on: [self-hosted, linux, x64, work-gib-8]
     timeout-minutes: 480
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5

@@ -165,6 +165,13 @@ def prepare_machine():
     return target
 
 
+def clean_own_crates():
+    """The target directory outlives the checkout. Dependencies may be reused;
+    our own crates are always built from the commit under test."""
+    for manifest in ("Cargo.toml", "crates/web-runtime/Cargo.toml"):
+        subprocess.run(["cargo", "clean", "--workspace", "--manifest-path", manifest], check=True)
+
+
 def digest(path):
     with open(path, "rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest() if hasattr(hashlib, "file_digest") \
@@ -269,16 +276,15 @@ def main():
         if missing:
             raise SystemExit(f"this machine has no {', '.join(missing)}")
         if args.gate != "rustsec":
-            # The target directory outlives the checkout. Dependencies may be
-            # reused; our own crates are always built from the commit under test.
-            for manifest in ("Cargo.toml", "crates/web-runtime/Cargo.toml"):
-                subprocess.run(["cargo", "clean", "--workspace", "--manifest-path", manifest], check=True)
+            clean_own_crates()
         if args.gate == "real-assets":
             restore_models(target)
         records = []
         for name, script, environment in job_steps(args.gate, context):
             if script is not None and script.strip():
                 records.append(execute(name, ["bash", "-eo", "pipefail", "-c", script], environment))
+        if args.gate != "rustsec":
+            clean_own_crates()  # up to 20 GiB that no later job may use
     check_clean("after the gate")
     failed = [r["step"] for r in records if r["exit"]]
     print("\nGATE " + json.dumps({"context": title, "commit": args.commit,
