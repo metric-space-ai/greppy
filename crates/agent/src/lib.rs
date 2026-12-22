@@ -29,6 +29,7 @@ pub const AGENT_RUN_ENV: &str = "GREPPY_AGENT_RUN";
 pub mod agent_loop;
 pub mod client;
 pub mod context;
+pub mod download;
 pub mod env;
 pub mod greppy_env;
 pub mod mcp;
@@ -46,6 +47,7 @@ pub use agent_loop::{
     LoopStop,
 };
 pub use client::{Client, ClientError, Effort, ProbeError, TurnResult};
+pub use download::{download, download_text};
 pub use env::{ExecutionEnv, ToolOutcome};
 pub use greppy_env::{
     parse_where_am_i_file_count, run_startup_self_check, GreppyEnv, SelfCheckError, SelfCheckOk,

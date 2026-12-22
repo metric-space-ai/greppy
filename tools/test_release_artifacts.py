@@ -424,7 +424,7 @@ class ReleaseArtifactTests(unittest.TestCase):
         )
         names = [asset["name"] for asset in contract["assets"]]
 
-        self.assertEqual(len(names), 35)
+        self.assertEqual(len(names), 38)
         self.assertEqual(len(names), len(set(names)))
         self.assertIn(release.TRAINING_ARCHIVE_NAME, names)
         self.assertIn("build-environment-windows-x86_64.json", names)
@@ -443,6 +443,10 @@ class ReleaseArtifactTests(unittest.TestCase):
         # not a release gate; CUDA inference acceptance stays on the CUDA lane.
         self.assertNotIn("runtime-footprint-linux-x86_64-cpu.json", names)
         self.assertIn("greppy-linux-x86_64-cpu.deb", names)
+        # One file for every distribution. The installer looks for "linux-x86_64"
+        # and must not take it instead of the package with GPU support.
+        self.assertIn("greppy-linux-static-x86_64.tar.gz", names)
+        self.assertNotIn("linux-x86_64", "greppy-linux-static-x86_64.tar.gz")
         self.assertNotIn("greppy-agent-benchmark.tar.gz", names)
         self.assertNotIn("greppy-agent-benchmark.tar.gz.sha256", names)
         self.assertNotIn("greppy-coding-benchmark.tar.gz", names)

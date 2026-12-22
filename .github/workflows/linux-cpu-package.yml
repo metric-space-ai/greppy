@@ -74,7 +74,13 @@ jobs:
             "BINDGEN_EXTRA_CLANG_ARGS=-resource-dir=$resource_dir" >> "$GITHUB_ENV"
 
       - name: Build CPU release binaries
-        run: cargo build --locked --release --bin greppy --bin greppy-workspace-provider --features cpu
+        shell: bash
+        run: |
+          platform/linux/build-static.sh --features cpu
+          built=x86_64-unknown-linux-gnu/release
+          mkdir -p target/release crates/web-runtime/target/release
+          cp "target/$built/greppy" "target/$built/greppy-workspace-provider" target/release/
+          cp "crates/web-runtime/target/$built/web-runtime" crates/web-runtime/target/release/
 
       - name: Show version and accept --device cpu
         shell: bash
@@ -84,15 +90,6 @@ jobs:
           echo "$version"
           echo "$version" | grep -E '^greppy [0-9]+\.[0-9]+\.[0-9]+ \(([0-9a-f]+|unknown)\)$'
           target/release/greppy --device cpu --version
-          ! ldd target/release/greppy | grep -E 'cudart|cublas|nvrtc'
-
-      - name: Build the linked web runtime
-        shell: bash
-        run: |
-          cargo build --locked --release \
-            --manifest-path crates/web-runtime/Cargo.toml \
-            --package web-runtime \
-            --bin web-runtime
 
       - name: Stage the linked web runtime distributable
         shell: bash
@@ -113,12 +110,16 @@ jobs:
             greppy-linux-x86_64-cpu.deb \
             greppy-linux-x86_64-cpu.rpm \
             dist
-          sha256sum greppy-linux-x86_64-cpu.deb greppy-linux-x86_64-cpu.rpm
+          platform/linux/package-static.sh \
+            target/release/greppy \
+            target/release/greppy-workspace-provider \
+            greppy-linux-static-x86_64.tar.gz
+          sha256sum greppy-linux-x86_64-cpu.deb greppy-linux-x86_64-cpu.rpm greppy-linux-static-x86_64.tar.gz
           {
             echo "### Linux x86_64 CPU package"
             echo
-            echo "Install \`greppy-linux-x86_64-cpu.deb\` from this job's artifacts."
-            echo "The binary is \`cargo build --release --features cpu\` with LTO off and 16 codegen units."
+            echo "Install \`greppy-linux-x86_64-cpu.deb\`, or unpack \`greppy-linux-static-x86_64.tar.gz\` on any distribution."
+            echo "The binary is built by \`platform/linux/build-static.sh\` with LTO off and 16 codegen units."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload CPU package
@@ -128,5 +129,6 @@ jobs:
           path: |
             greppy-linux-x86_64-cpu.deb
             greppy-linux-x86_64-cpu.rpm
+            greppy-linux-static-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 14

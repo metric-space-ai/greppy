@@ -132,6 +132,15 @@ sudo installer -pkg "$asset" -target /            # macOS
 #        sudo rpm -U ./greppy-linux-x86_64.rpm
 ```
 
+*One file for any Linux* (x86-64, CPU): no library, Git, browser or font has to
+be there, whatever the distribution.
+
+```bash
+curl -fL https://github.com/metric-space-ai/greppy/releases/latest/download/greppy-linux-static-x86_64.tar.gz \
+  | tar -xz --strip-components 1 greppy-linux-static-x86_64/greppy
+sudo install greppy /usr/local/bin/greppy      # later: greppy update
+```
+
 Windows has no 0.4.1 package: the private WinFsp transport requires a returned
 Microsoft Hardware Dev Center HLK/dashboard signature before Greppy will ship
 its driver. Windows developers may build the CLI from source; the Web Runtime
