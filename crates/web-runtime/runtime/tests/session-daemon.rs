@@ -778,15 +778,49 @@ fn assert_no_leftover_web_runtime_processes(run_id: &str) {
     );
 }
 
-fn cpu_percent(pid: u32) -> f64 {
+/// CPU seconds `pid` has used since it started.
+#[cfg(target_os = "linux")]
+fn cpu_seconds(pid: u32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let mut fields = fields.split_whitespace();
+    let user: f64 = fields.nth(11)?.parse().ok()?;
+    let system: f64 = fields.next()?.parse().ok()?;
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (ticks > 0).then(|| (user + system) / ticks as f64)
+}
+
+/// CPU seconds `pid` has used since it started.
+#[cfg(not(target_os = "linux"))]
+fn cpu_seconds(pid: u32) -> Option<f64> {
     let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "%cpu="])
+        .args(["-p", &pid.to_string(), "-o", "time="])
         .output()
-        .expect("ps cpu");
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(100.0)
+        .ok()?;
+    // [[hours:]minutes:]seconds.hundredths
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    text.split(':').try_fold(0.0, |total, part| {
+        Some(total * 60.0 + part.parse::<f64>().ok()?)
+    })
+}
+
+/// The busiest of `pids` during `window`, in percent of one core. `ps %cpu`
+/// cannot answer this: on Linux it is the average since the process started,
+/// so a two-second-old worker still shows its start-up work. A process that
+/// cannot be read counts as fully busy.
+fn busiest_cpu_percent(pids: &[u32], window: Duration) -> f64 {
+    let before: Vec<_> = pids.iter().map(|pid| cpu_seconds(*pid)).collect();
+    let started = Instant::now();
+    thread::sleep(window);
+    pids.iter()
+        .zip(before)
+        .map(|(pid, before)| match (before, cpu_seconds(*pid)) {
+            (Some(before), Some(after)) => {
+                (after - before) / started.elapsed().as_secs_f64() * 100.0
+            }
+            _ => 100.0,
+        })
+        .fold(0.0, f64::max)
 }
 
 fn serve_fixture(
@@ -13303,10 +13337,9 @@ fn supervisor_starts_from_stamped_dist_without_worker_flags() {
     let peak_rss_bytes = tree_rss_bytes(guard.child.id());
     assert!(peak_rss_bytes > 0, "packaged session RSS must be sampled");
     thread::sleep(Duration::from_millis(1500));
-    let mut idle_cpu_percent = cpu_percent(guard.child.id());
-    for worker in descendant_pids(guard.child.id()) {
-        idle_cpu_percent = idle_cpu_percent.max(cpu_percent(worker));
-    }
+    let mut pids = descendant_pids(guard.child.id());
+    pids.push(guard.child.id());
+    let idle_cpu_percent = busiest_cpu_percent(&pids, Duration::from_millis(1500));
     assert!(
         idle_cpu_percent < 25.0,
         "idle packaged workers cpu {idle_cpu_percent}"
