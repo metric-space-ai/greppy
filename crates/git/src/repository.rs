@@ -397,6 +397,36 @@ pub fn branch(context: &Context, args: &[String]) -> Outcome {
                 println!("{} {name}", if Some(name) == current { "*" } else { " " });
             }
         }
+        [option, names @ ..]
+            if !names.is_empty() && matches!(option.as_str(), "-d" | "-D" | "--delete") =>
+        {
+            for name in names {
+                let mut branch = repository
+                    .find_branch(name, git2::BranchType::Local)
+                    .map_err(|_| Failure::Error(format!("branch '{name}' not found.")))?;
+                let id = branch.get().peel_to_commit()?.id();
+                if branch.is_head() {
+                    return Err(Failure::Error(format!(
+                        "Cannot delete branch '{name}' checked out at '{}'",
+                        repository.workdir().map_or_else(String::new, |path| {
+                            path.display().to_string().trim_end_matches('/').to_owned()
+                        })
+                    )));
+                }
+                let kept = head.as_ref().and_then(|head| head.target());
+                let merged = kept.is_some_and(|kept| {
+                    kept == id || repository.graph_descendant_of(kept, id).unwrap_or(false)
+                });
+                if option != "-D" && !merged {
+                    return Err(Failure::Error(format!(
+                        "The branch '{name}' is not fully merged.\n\
+                         If you are sure you want to delete it, run 'git branch -D {name}'."
+                    )));
+                }
+                branch.delete()?;
+                println!("Deleted branch {name} (was {}).", &id.to_string()[..7]);
+            }
+        }
         [option, ..] if option.starts_with('-') => return Err(unknown_option("branch", option)),
         [name] | [name, _] => {
             let at = resolve(&repository, args.get(1).map_or("HEAD", String::as_str))?;

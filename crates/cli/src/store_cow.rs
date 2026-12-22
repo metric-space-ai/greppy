@@ -6659,6 +6659,9 @@ export function caller() { target(); }
 
     #[test]
     fn sparse_checkout_delta_freshness_uses_the_staged_blob() {
+        if std::env::var_os("GREPPY_GIT").is_some_and(|git| git != "system") {
+            return; // The built-in Git refuses sparse checkouts, and says so.
+        }
         let repo = fixture();
         let base = git(repo.path(), &["rev-parse", "HEAD"]);
         std::fs::create_dir_all(repo.path().join("docs")).unwrap();

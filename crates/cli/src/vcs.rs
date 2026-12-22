@@ -58,6 +58,9 @@ mod tests {
 
     #[test]
     fn real_git_sparse_checkout_excludes_only_skip_worktree_entries() {
+        if std::env::var_os("GREPPY_GIT").is_some_and(|git| git != "system") {
+            return; // The built-in Git refuses sparse checkouts, and says so.
+        }
         let root = std::env::temp_dir().join(format!(
             "greppy-sparse-coverage-{}-{}",
             std::process::id(),

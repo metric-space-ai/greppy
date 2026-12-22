@@ -333,6 +333,8 @@ fn run_late() -> Result<i32, String> {
 /// V8 brings its own C++ library. Exceptions and type information have the same
 /// names in both libraries but not the same insides, so V8 keeps its copy under
 /// names of its own. SpiderMonkey likewise replaces `abort` of the C library.
+/// It also wraps `getenv` and its like, and looks for the real ones with
+/// `dlsym`, which a static program does not have: the wrappers are left out.
 fn separate_c_libraries(args: &[OsString], sm: &Path, v8: &Path) -> Result<(), String> {
     let of = |name: &str| {
         library(args, name)
@@ -348,13 +350,25 @@ fn separate_c_libraries(args: &[OsString], sm: &Path, v8: &Path) -> Result<(), S
     verify_symbols_absent(v8, &overlaps, "C++ library")?;
     verify_symbols_renamed(v8, &overlaps, "__greppy_v8_", "C++ library")?;
 
+    let removed = Command::new("ar")
+        .arg("d")
+        .arg(sm)
+        .arg(INTERPOSERS)
+        .status()
+        .map_err(|e| format!("ar d {}: {e}", sm.display()))?;
+    let sm_globals = defined_globals(sm)?;
+    if !removed.success() || sm_globals.contains("getenv") {
+        return Err(format!("{INTERPOSERS} remains in {}", sm.display()));
+    }
     let abort = BTreeSet::from(["abort".to_owned()]);
-    if defined_globals(sm)?.contains("abort") && of("libc.a")?.contains("abort") {
+    if sm_globals.contains("abort") && of("libc.a")?.contains("abort") {
         redefine_linux_archive_symbols(sm, &abort, "__greppy_sm_")?;
         verify_symbols_absent(sm, &abort, "C library")?;
     }
     Ok(())
 }
+
+const INTERPOSERS: &str = "Unified_cpp_mozglue_interposers0.o";
 
 /// `new` and `delete` belong to the whole program: what one library allocates
 /// another may free.
