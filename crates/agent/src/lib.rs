@@ -45,7 +45,7 @@ pub use agent_loop::{
     run_agent_loop, run_agent_loop_with_history, AgentConfig, LoopError, LoopEvent, LoopResult,
     LoopStop,
 };
-pub use client::{Client, ClientError, ProbeError, TurnResult};
+pub use client::{Client, ClientError, Effort, ProbeError, TurnResult};
 pub use env::{ExecutionEnv, ToolOutcome};
 pub use greppy_env::{
     parse_where_am_i_file_count, run_startup_self_check, GreppyEnv, SelfCheckError, SelfCheckOk,

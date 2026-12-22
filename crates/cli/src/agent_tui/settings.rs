@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 pub struct AgentSettings {
     pub endpoint: Option<String>,
     pub model: Option<String>,
+    /// `low`, `medium`, `high`, `xhigh` or `max`; read by every agent mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub language: String,
     pub private_store: bool,
     pub no_sandbox: bool,
@@ -61,6 +64,7 @@ impl Default for AgentSettings {
         Self {
             endpoint: None,
             model: None,
+            effort: None,
             language: "English".into(),
             private_store: false,
             no_sandbox: false,

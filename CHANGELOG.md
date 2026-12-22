@@ -13,6 +13,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   repeated without `--again`. Tokens come from environment variables or files.
   See `docs/mcp.md`.
 
+### Effort
+
+- `--effort low|medium|high|xhigh|max` (or `GREPPY_EFFORT`, or `effort` in
+  `agent-settings.json`) sets how much the model thinks, for `greppy -p`,
+  `greppy agent` and ACP. Without it nothing is sent, as before.
+
 ### `greppy -p` starts without settings
 
 - The model, its context length and its output limit are found by asking the

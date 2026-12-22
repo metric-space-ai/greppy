@@ -15,7 +15,7 @@ use clap::Parser;
 use greppy_agent::BuiltinPromptMode;
 use greppy_agent::{
     run_agent_loop_with_history, sandbox as agent_sandbox, AgentConfig, AgentWorkspace, Client,
-    GreppyEnv, LoopEvent, LoopStop, OutputTokenLimit, ProbeError, RunOutcome, SandboxError,
+    Effort, GreppyEnv, LoopEvent, LoopStop, OutputTokenLimit, ProbeError, RunOutcome, SandboxError,
     SandboxMode, StopReason, StreamEvent, Usage, WorkspaceError,
 };
 
@@ -119,6 +119,9 @@ Flags:
                       Omit it: greppy asks the provider and learns the limit
                       from its answer. Model/endpoint changes discard this value;
                       it is not persisted, a context size, or a turn budget.
+  --effort LEVEL      How much the model thinks: low, medium, high, xhigh or max
+                      (env GREPPY_EFFORT, or \"effort\" in agent-settings.json).
+                      Omit it: the provider decides
   --max-turns N       Optional cap on action turns, followed by one tool-free
                       report turn (unlimited by default)
   --deadline-secs N   Wall-clock budget in seconds (env GREPPY_DEADLINE_SECS);
@@ -186,6 +189,11 @@ pub struct AgentArgs {
     /// Caller-verified finite positive response limit for this model and endpoint.
     #[arg(long, value_name = "N", requires = "model")]
     pub max_output_tokens: Option<OutputTokenLimit>,
+
+    /// How much the model thinks: low, medium, high, xhigh or max. Also a
+    /// setting (`effort`). Without either, the provider decides.
+    #[arg(long, env = "GREPPY_EFFORT", value_name = "LEVEL")]
+    pub effort: Option<Effort>,
 
     /// Maximum assistant turns.
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_name = "N")]
@@ -289,6 +297,10 @@ struct ServeArgs {
     /// Caller-verified response limit; discarded on model/endpoint changes.
     #[arg(long, value_name = "N", requires = "model")]
     max_output_tokens: Option<OutputTokenLimit>,
+    /// How much the model thinks: low, medium, high, xhigh or max. Also a
+    /// setting (`effort`). Without either, the provider decides.
+    #[arg(long, env = "GREPPY_EFFORT", value_name = "LEVEL")]
+    effort: Option<Effort>,
     #[arg(long = "continue")]
     continue_session: bool,
     #[arg(long, value_name = "SESSION_ID", conflicts_with = "continue_session")]
@@ -412,6 +424,7 @@ fn run_agent_serve_invocation(rest: &[std::ffi::OsString]) -> u8 {
             model: serve.model,
             endpoint: serve.endpoint,
             max_output_tokens: serve.max_output_tokens,
+            effort: serve.effort,
             max_turns: serve.max_turns,
             deadline_secs: None,
             apply: false,
@@ -731,6 +744,7 @@ fn run_agent(
         );
         return EXIT_USAGE;
     }
+    choose_effort(args.effort);
     let task = args.task.as_deref().unwrap_or("").trim().to_string();
     let mut model = args.model.as_deref().unwrap_or("").trim().to_string();
     let endpoint = args.endpoint.trim().to_string();
@@ -3278,9 +3292,32 @@ fn start_semantic_index(worktree_path: &Path) -> Option<crate::BackgroundJobLaun
     crate::spawn_agent_background_index(Some(&root), "agent-startup")
 }
 
+static EFFORT: std::sync::OnceLock<Effort> = std::sync::OnceLock::new();
+
+/// Remember `--effort` for every client of this process.
+pub(crate) fn choose_effort(effort: Option<Effort>) {
+    if let Some(effort) = effort {
+        let _ = EFFORT.set(effort);
+    }
+}
+
+/// `--effort` or `GREPPY_EFFORT`, else the setting, else nothing is sent.
+fn configured_effort() -> Option<Effort> {
+    static SETTING: std::sync::OnceLock<Option<Effort>> = std::sync::OnceLock::new();
+    EFFORT.get().copied().or_else(|| {
+        *SETTING.get_or_init(|| {
+            let text = crate::agent_tui::AgentSettings::load().effort?;
+            text.parse()
+                .map_err(|error| eprintln!("greppy: effort in agent-settings.json: {error}"))
+                .ok()
+        })
+    })
+}
+
 pub(crate) fn client_for_endpoint(endpoint: &str, model: &str, api_key: Option<&str>) -> Client {
-    let client =
-        Client::new(endpoint, model).with_profiles(crate::agent_tui::model_profiles_path());
+    let client = Client::new(endpoint, model)
+        .with_profiles(crate::agent_tui::model_profiles_path())
+        .with_effort(configured_effort());
     match api_key {
         Some(key) => client.with_api_key(key),
         None => client,
@@ -3684,6 +3721,7 @@ mod tests {
             model: None,
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
@@ -3708,6 +3746,7 @@ mod tests {
             model: Some("m".into()),
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
@@ -4057,6 +4096,7 @@ mod tests {
             model: Some("m".into()),
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
@@ -4096,6 +4136,7 @@ mod tests {
             model: Some("m".into()),
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,

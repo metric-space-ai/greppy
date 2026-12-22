@@ -113,6 +113,10 @@ struct StdioArgs {
     /// Model changes discard it; a new route requires freshly verified metadata.
     #[arg(long, value_name = "N", requires = "model")]
     max_output_tokens: Option<OutputTokenLimit>,
+    /// How much the model thinks: low, medium, high, xhigh or max. Also a
+    /// setting (`effort`). Without either, the provider decides.
+    #[arg(long, env = "GREPPY_EFFORT", value_name = "LEVEL")]
+    effort: Option<greppy_agent::Effort>,
     /// Maximum assistant turns for one prompt.
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_name = "N")]
     max_turns: usize,
@@ -153,6 +157,7 @@ pub(crate) fn run(rest: &[std::ffi::OsString]) -> u8 {
             return EXIT_USAGE;
         }
     };
+    crate::agent::choose_effort(args.effort);
     let defaults = AcpConfig::default();
     let config = AcpConfig {
         endpoint: args.endpoint,

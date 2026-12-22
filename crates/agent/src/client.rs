@@ -104,12 +104,47 @@ impl std::fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// How much a model thinks before it answers, sent as `output_config.effort`.
+/// Which levels exist depends on the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::str::FromStr for Effort {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        [Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max]
+            .into_iter()
+            .find(|level| level.as_str().eq_ignore_ascii_case(text.trim()))
+            .ok_or_else(|| format!("{text:?} is not one of low, medium, high, xhigh, max"))
+    }
+}
+
 /// Blocking client for a single model against a localhost Messages gateway.
 #[derive(Clone)]
 pub struct Client {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    effort: Option<Effort>,
     /// Injectable stream byte cap (tests use a small value).
     stream_byte_cap: usize,
     /// Injectable stream event cap (tests use a small value).
@@ -143,6 +178,7 @@ impl Client {
             base_url: normalize_base_url(base_url),
             model: model.to_string(),
             api_key: None,
+            effort: None,
             stream_byte_cap: DEFAULT_STREAM_BYTE_CAP,
             stream_event_cap: DEFAULT_STREAM_EVENT_CAP,
             advertised: Default::default(),
@@ -155,6 +191,12 @@ impl Client {
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.api_key = if key.is_empty() { None } else { Some(key) };
+        self
+    }
+
+    /// Ask for this effort on every request. `None` leaves it to the provider.
+    pub fn with_effort(mut self, effort: Option<Effort>) -> Self {
+        self.effort = effort;
         self
     }
 
@@ -382,8 +424,11 @@ impl Client {
         on_event: &mut dyn FnMut(StreamEvent),
         cancel: &AtomicBool,
     ) -> Result<TurnResult, ClientError> {
-        let body =
+        let mut body =
             to_messages_request_body_with_limit(req, limit).map_err(ClientError::Transport)?;
+        if let Some(effort) = self.effort {
+            body["output_config"] = serde_json::json!({ "effort": effort.as_str() });
+        }
         let body = serde_json::to_string(&body)
             .map_err(|error| ClientError::Transport(format!("serialize model request: {error}")))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
