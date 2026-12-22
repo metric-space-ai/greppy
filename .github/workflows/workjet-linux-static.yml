@@ -6,27 +6,36 @@ on: workflow_dispatch
 
 jobs:
   static:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, linux, x64, work-gib-80]
     timeout-minutes: 240
     env:
-      RUSTUP_TOOLCHAIN: "1.95.0"
-      CARGO_NET_OFFLINE: "false"
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
-      - name: Toolchain
+      - name: Toolchain and crates
         run: |
-          rustup toolchain list | grep -q '^1.95.0' ||
-            rustup toolchain install 1.95.0 --profile minimal
+          cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked
+          CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path crates/web-runtime/Cargo.toml
+          echo "GREPPY_STATIC_WEB_TARGET_DIR=$CARGO_TARGET_DIR/web" >> "$GITHUB_ENV"
           # clang does not find the C++ headers when a newer GCC has none.
           headers=$(ls -d /usr/include/c++/* | sort -V | tail -1)
           machine=$(ls -d /usr/include/*-linux-gnu/c++/"${headers##*/}" | head -1)
           echo "BINDGEN_EXTRA_CLANG_ARGS=-I$headers -I$machine" >> "$GITHUB_ENV"
 
       - name: Models
-        run: tools/fetch_model_assets.sh
+        # Kept beside the build cache; the script checks every digest.
+        run: |
+          kept="$CARGO_TARGET_DIR/model-assets"
+          mkdir -p "$kept"
+          cp -R "$kept/." crates/cli/assets/
+          tools/fetch_model_assets.sh
+          jq -r '.assets[].dest' crates/cli/assets/MODEL_ASSETS.json | while read -r file; do
+            mkdir -p "$kept/$(dirname "${file#crates/cli/assets/}")"
+            cp "$file" "$kept/${file#crates/cli/assets/}"
+          done
 
       - name: Build
         run: platform/linux/build-static.sh --features cpu

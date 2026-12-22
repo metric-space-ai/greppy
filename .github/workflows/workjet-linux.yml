@@ -1,28 +1,25 @@
 # The Linux checks of ci.yml for Workjet Actions, which runs one job on one
-# machine of the team: scripts only, nothing installed with sudo, no secrets.
+# machine of the team: scripts only, no other actions. The machine brings the
+# toolchain 1.95.0 and keeps Cargo offline, so one step fetches the crates.
 name: Workjet Linux checks
 
 on: workflow_dispatch
 
 jobs:
   linux:
-    runs-on: [self-hosted, linux]
+    runs-on: [self-hosted, linux, x64, work-gib-80]
     timeout-minutes: 240
     env:
-      RUSTUP_TOOLCHAIN: "1.95.0"
-      CARGO_NET_OFFLINE: "false"
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
       # The full CLI parser exceeds the 2 MiB stack of a debug test thread.
       RUST_MIN_STACK: "8388608"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
 
-      - name: Toolchain
+      - name: Toolchain and crates
         run: |
-          rustup toolchain list | grep -q '^1.95.0' ||
-            rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
-          cargo --version
-          cargo fetch --locked
+          cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked
 
       - name: Format
         run: cargo fmt --all -- --check

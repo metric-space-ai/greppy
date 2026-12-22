@@ -13,7 +13,12 @@ target=${GREPPY_STATIC_TARGET:-$(rustc -vV | sed -n 's/^host: //p')}
 flags_name="CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_RUSTFLAGS"
 # getrandom looks for its system call with dlsym, which finds nothing in a static
 # program; it would then open /dev/urandom, which the browser's sandbox refuses.
-export "$flags_name=-C target-feature=+crt-static --cfg getrandom_backend=\"linux_getrandom\""
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+  # A build host's own flags win over the variable below, so ours join them.
+  export CARGO_ENCODED_RUSTFLAGS+=$'\x1f-Ctarget-feature=+crt-static\x1f--cfg=getrandom_backend="linux_getrandom"'
+else
+  export "$flags_name=-C target-feature=+crt-static --cfg getrandom_backend=\"linux_getrandom\""
+fi
 
 web_target=${GREPPY_STATIC_WEB_TARGET_DIR:-$PWD/crates/web-runtime/target}
 CARGO_TARGET_DIR="$web_target" cargo build --locked --release --target "$target" \
