@@ -75,8 +75,8 @@ pub(super) fn dispatch(command: RuntimesCommand, root: Option<&str>) -> Result<i
 
 /// Wrap a snippet so it runs with an open page and can simply `return`.
 ///
-/// The controller rejects scripts from system directories, so the generated
-/// file goes next to the workspace state rather than into a temp dir.
+/// The program travels as text: the runtime does not share the caller's
+/// working directory and may not see its files at all.
 fn pw(
     root: Option<&str>,
     code: Option<String>,
@@ -152,20 +152,6 @@ fn pw(
          __value = await (async () => {{ {body} }})();\n\
          console.log({marker_literal} + JSON.stringify(__value === undefined ? null : __value));\n"
     );
-    let dir = std::path::Path::new(root.unwrap_or(".")).join(".greppy/web/pw");
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        return emit_error(
-            json_out,
-            invalid(&format!("web pw: cannot create {}: {error}", dir.display())),
-        );
-    }
-    let path = dir.join(format!("snippet-{}.mjs", std::process::id()));
-    if let Err(error) = std::fs::write(&path, program) {
-        return emit_error(
-            json_out,
-            invalid(&format!("web pw: cannot write {}: {error}", path.display())),
-        );
-    }
     let session = match resolve_session(root, session) {
         Ok(session) => session,
         Err(error) => return emit_error(json_out, error),
@@ -175,13 +161,12 @@ fn pw(
         "web.run",
         json!({
             "session_id": session,
-            "script_source": "file",
-            "script_file": path.display().to_string(),
+            "script_source": "stdin",
+            "script_text": program,
             "bind_session_page": true,
         }),
         Some(session),
     );
-    let _ = std::fs::remove_file(&path);
     // Successful snippets return through captured controller stdout, never by
     // throwing an exception. An engine/script failure remains a failure even
     // if its message contains something that looks like a result marker.

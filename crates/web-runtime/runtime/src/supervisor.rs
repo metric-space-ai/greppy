@@ -1253,6 +1253,10 @@ fn spawn_unix_in_window(
             // the sandbox forbids Mesa's disk cache; skipping LLVM optimization passes
             // cuts that start-up cost without changing rendered pixels.
             command.env("GALLIVM_PERF", "nopt");
+            // llvmpipe starts one thread per host core, even in a container or VM
+            // that may use two of them. Pages here are small; four are plenty.
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+            command.env("LP_NUM_THREADS", threads.to_string());
             let mut caches = vec![mesa_shader_cache_dir()];
             let fallback = PathBuf::from("/var/cache/greppy/mesa-shader-cache");
             if caches[0] != fallback {

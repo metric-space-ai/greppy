@@ -1615,13 +1615,17 @@ fn report_base_phase(path: Option<&Path>, phase: &str) {
     let _ = crate::write_background_job(path, &job);
 }
 
+/// The lease to build this Base, or `None` once another run has published it.
+/// That run keeps reading the Base for as long as it lives, so waiting for the
+/// exclusive lease alone would run simultaneous starts one after the other.
 fn acquire_base_builder(
     layout: &BaseStoreLayout,
     identity_hash: &str,
+    published: &dyn Fn() -> bool,
     progress_path: Option<&Path>,
     deadline: Option<std::time::Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<BaseBuilderLease> {
+) -> Result<Option<BaseBuilderLease>> {
     loop {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(Error::Lock(format!(
@@ -1641,8 +1645,16 @@ fn acquire_base_builder(
             .acquire_builder(true)
             .map_err(|error| Error::io("acquire Base Store builder lease", error))?
         {
-            return Ok(lease);
+            return Ok(Some(lease));
         }
+        // Readers only: the builder is done.
+        let readable = layout
+            .acquire_reader(true)
+            .map_err(|error| Error::io("acquire Base Store reader lease", error))?;
+        if readable.is_some() && published() {
+            return Ok(None);
+        }
+        drop(readable);
         report_base_phase(progress_path, "waiting_for_base_builder");
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -2264,39 +2276,37 @@ fn prepare_base_store_paths(
         .map_err(|error| Error::io("hash Base Store identity", error))?;
     let layout = BaseStoreLayout::new(shared_data_root, &identity)
         .map_err(|error| Error::io("construct Base Store layout", error))?;
-    if let Ok(manifest) = layout.read_verified_manifest() {
-        if validate_base_contents(worktree_path, &layout.graph, &identity).is_ok()
-            && validate_base_summary_cache(
-                worktree_path,
-                &layout.graph,
-                &layout.summary_cache,
-                &identity,
-            )
-            .is_ok()
-        {
-            return prepared_base_with_reader(&layout, manifest, true);
-        }
+    let published = || {
+        let manifest = layout.read_verified_manifest().ok()?;
+        validate_base_contents(worktree_path, &layout.graph, &identity).ok()?;
+        validate_base_summary_cache(
+            worktree_path,
+            &layout.graph,
+            &layout.summary_cache,
+            &identity,
+        )
+        .ok()?;
+        Some(manifest)
+    };
+    if let Some(manifest) = published() {
+        return prepared_base_with_reader(&layout, manifest, true);
     }
 
     // Poll rather than blocking in flock so progress remains observable. A
     // matching live builder owns publication; wait for its OS lock to release,
     // then validate and reuse its completed Base below. If it dies or fails,
     // the same lock release elects this caller as the replacement builder.
-    let builder_lease =
-        acquire_base_builder(&layout, &identity_hash, progress_path, deadline, cancel)?;
-    if let Ok(manifest) = layout.read_verified_manifest() {
-        if validate_base_contents(worktree_path, &layout.graph, &identity).is_ok()
-            && validate_base_summary_cache(
-                worktree_path,
-                &layout.graph,
-                &layout.summary_cache,
-                &identity,
-            )
-            .is_ok()
-        {
-            drop(builder_lease);
-            return prepared_base_with_reader(&layout, manifest, true);
-        }
+    let builder_lease = acquire_base_builder(
+        &layout,
+        &identity_hash,
+        &|| published().is_some(),
+        progress_path,
+        deadline,
+        cancel,
+    )?;
+    if let Some(manifest) = published() {
+        drop(builder_lease);
+        return prepared_base_with_reader(&layout, manifest, true);
     }
     layout
         .quarantine_current()
@@ -3263,6 +3273,9 @@ mod tests {
                 "GREPPY_STORE_DIR",
                 greppy_core::cache::ENV_BASE_BUILD_STAGING_LEASES,
             ]);
+            // Other tests run at the same time; their directories must not land
+            // in, and vanish with, this one.
+            let _ = tempfile::env::override_temp_dir(&std::env::temp_dir());
             std::env::set_var("TMPDIR", path);
             // Mac defaults intentionally ignore TMPDIR. These fixtures exercise
             // caller-supplied TMPDIR placement with an explicit isolated store.
@@ -6184,6 +6197,7 @@ export function caller() { target(); }
         let error = match acquire_base_builder(
             &layout,
             &identity_hash,
+            &|| false,
             Some(&progress_path),
             Some(deadline),
             None,
@@ -6209,11 +6223,17 @@ export function caller() { target(); }
         assert_eq!(progress["completed_spans"], 0);
         assert_eq!(progress["total_spans"], 0);
         drop(held);
-        let free_error =
-            match acquire_base_builder(&layout, &identity_hash, None, Some(deadline), None) {
-                Ok(_) => panic!("expired caller acquired a free Base builder lease"),
-                Err(error) => error,
-            };
+        let free_error = match acquire_base_builder(
+            &layout,
+            &identity_hash,
+            &|| false,
+            None,
+            Some(deadline),
+            None,
+        ) {
+            Ok(_) => panic!("expired caller acquired a free Base builder lease"),
+            Err(error) => error,
+        };
         assert!(free_error
             .to_string()
             .contains("deadline reached while waiting for immutable Base"));
@@ -6230,7 +6250,14 @@ export function caller() { target(); }
         let held = layout.acquire_builder(true).unwrap().unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
 
-        let error = match acquire_base_builder(&layout, &identity_hash, None, None, Some(&cancel)) {
+        let error = match acquire_base_builder(
+            &layout,
+            &identity_hash,
+            &|| false,
+            None,
+            None,
+            Some(&cancel),
+        ) {
             Ok(_) => panic!("cancelled consumer acquired the held Base builder lease"),
             Err(error) => error,
         };
@@ -6238,14 +6265,44 @@ export function caller() { target(); }
         assert!(message.contains("cancelled while waiting for immutable Base"));
         assert!(message.contains(&identity_hash));
         drop(held);
-        let free_error =
-            match acquire_base_builder(&layout, &identity_hash, None, None, Some(&cancel)) {
-                Ok(_) => panic!("cancelled consumer acquired a free Base builder lease"),
-                Err(error) => error,
-            };
+        let free_error = match acquire_base_builder(
+            &layout,
+            &identity_hash,
+            &|| false,
+            None,
+            None,
+            Some(&cancel),
+        ) {
+            Ok(_) => panic!("cancelled consumer acquired a free Base builder lease"),
+            Err(error) => error,
+        };
         assert!(free_error
             .to_string()
             .contains("cancelled while waiting for immutable Base"));
+    }
+
+    #[test]
+    fn a_base_published_by_a_running_agent_is_used_without_waiting_for_its_end() {
+        let repo = fixture();
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        let identity = base_identity_parts(repo.path(), &commit).unwrap();
+        let identity_hash = identity.hash().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let layout = BaseStoreLayout::new(data_root.path(), &identity).unwrap();
+        let _running_agent = layout.acquire_reader(false).unwrap().unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let wait = |published: bool| {
+            acquire_base_builder(
+                &layout,
+                &identity_hash,
+                &|| published,
+                None,
+                Some(limit),
+                None,
+            )
+        };
+        assert!(wait(true).unwrap().is_none());
+        assert!(wait(false).is_err(), "an unpublished Base needs the lease");
     }
 
     #[test]
@@ -6263,8 +6320,15 @@ export function caller() { target(); }
         let waiting_identity = identity_hash.clone();
         let waiting_publication = publication.clone();
         let waiter = std::thread::spawn(move || {
-            let lease = acquire_base_builder(&waiting_layout, &waiting_identity, None, None, None)
-                .expect("consumer must acquire the lifecycle lease after its owner publishes");
+            let lease = acquire_base_builder(
+                &waiting_layout,
+                &waiting_identity,
+                &|| false,
+                None,
+                None,
+                None,
+            )
+            .expect("consumer must acquire the lifecycle lease after its owner publishes");
             sent.send((lease, waiting_publication.is_file())).unwrap();
         });
 

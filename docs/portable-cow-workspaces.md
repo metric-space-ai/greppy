@@ -155,7 +155,9 @@ baselines remain pinned until their refs are removed.
   File System Extensions pane directly and names the `Greppy Workspace FS`
   switch; enable it and rerun `greppy workspace setup`. This does not bypass
   the macOS security boundary. Private provider data remains in the signed application-group
-  container, while the actual FSKit mount is
+  container and is read only while the extension serves the mount; otherwise Greppy
+  keeps its workspaces in `~/Library/Application Support/greppy/workspace`, so
+  macOS has no reason to ask for access to another app's data. The actual FSKit mount is
   `~/Library/Application Support/greppy/workspace-mount`; macOS rejects
   filesystem mounts inside managed Group Container directories.
 

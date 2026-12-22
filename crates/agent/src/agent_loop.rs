@@ -1602,6 +1602,58 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_refused_as_too_long_is_compacted_once_and_sent_again() {
+        /// Refuses every prompt until it has been asked for a checkpoint.
+        struct SmallWindow {
+            actions: usize,
+            full: bool,
+            refused: usize,
+            checkpoints: usize,
+        }
+        impl ModelStream for SmallWindow {
+            fn stream_turn(
+                &mut self,
+                req: &ModelRequest,
+                _: &mut dyn FnMut(StreamEvent),
+            ) -> Result<TurnResult, ClientError> {
+                if req.tools.is_empty() {
+                    self.checkpoints += 1;
+                    self.full = false;
+                    let state = json!({"task":"Count", "constraints":[], "decisions":[],
+                        "changed_files":[], "tests_results":[], "open_work":["Report"],
+                        "recovery_ids":[]});
+                    return text_turn(&state.to_string(), usage(1, 1)).result;
+                }
+                if self.actions < 6 {
+                    self.actions += 1;
+                    let id = format!("call-{}", self.actions);
+                    return tool_turn(None, vec![(&id, "echo", json!({}))], usage(1, 1)).result;
+                }
+                if self.full {
+                    self.refused += 1;
+                    return Err(ClientError::Http {
+                        status: 400,
+                        body: "prompt is too long: 9000 tokens > 8000 maximum".into(),
+                    });
+                }
+                text_turn("Done", usage(1, 1)).result
+            }
+        }
+        let mut model = SmallWindow {
+            actions: 0,
+            full: true,
+            refused: 0,
+            checkpoints: 0,
+        };
+        let mut env = FakeEnv::new(vec![echo_tool()])
+            .with_outcome("echo", ToolOutcome::ok("evidence ".repeat(2000)));
+        let config = AgentConfig::default().with_model("fixture");
+        let (result, _) = run(&mut model, &mut env, &config, "Count").unwrap();
+        assert_eq!((model.refused, model.checkpoints), (1, 1));
+        assert_eq!(result.stop, LoopStop::EndTurn);
+    }
+
+    #[test]
     fn long_task_compacts_in_the_real_loop_and_resumes_with_its_checkpoint() {
         struct CheckpointModel {
             actions: usize,

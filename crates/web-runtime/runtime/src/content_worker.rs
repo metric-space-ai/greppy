@@ -4,7 +4,7 @@ use crate::policy_proxy::PolicyProxy;
 use crate::protocol::{
     read_message, timeout_ms_from_json, write_message, Message, WorkerKind, MAX_FRAME_BYTES,
 };
-use crate::selector_runtime::SELECTOR_RUNTIME;
+use crate::selector_runtime::{OFF_PAGE_JS, SELECTOR_RUNTIME};
 use crate::web_api_shims::shim_source;
 use crate::worker::require_worker_auth;
 use dpi::PhysicalSize;
@@ -115,6 +115,37 @@ fn call_timeout(params: &serde_json::Value) -> Duration {
         20,
         120_000,
     ))
+}
+
+/// How long pages keep animating after the last engine call. An agent thinks
+/// for seconds between two calls; painting a carousel or a map meanwhile kept
+/// one core busy for the whole run and nobody saw the frames.
+const FRAMES_AFTER_LAST_CALL: Duration = Duration::from_secs(3);
+
+/// When this worker last served an engine call.
+struct LastCall(Mutex<CallState>);
+
+enum CallState {
+    None,
+    Running,
+    EndedAt(Instant),
+}
+
+static LAST_CALL: LastCall = LastCall(Mutex::new(CallState::None));
+
+impl LastCall {
+    fn set(&self, state: CallState) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = state;
+    }
+
+    /// A page that is still loading needs its frames however long the call
+    /// takes: scripts wait for them before they finish the document.
+    fn wants_frames(&self, now: Instant) -> bool {
+        match *self.0.lock().unwrap_or_else(|error| error.into_inner()) {
+            CallState::None | CallState::Running => true,
+            CallState::EndedAt(end) => now.saturating_duration_since(end) < FRAMES_AFTER_LAST_CALL,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -621,7 +652,7 @@ impl WebViewDelegate for Delegate {
         *self.new_frame_ready.borrow_mut() = true;
         // Text reads do not need llvmpipe. Painting here was most of the
         // content CPU on a one-core host.
-        if !self.text_only.get() {
+        if !self.text_only.get() && LAST_CALL.wants_frames(Instant::now()) {
             webview.paint();
         }
         self.wake.wake();
@@ -2070,10 +2101,11 @@ impl ContentEngine {
         let key = Self::wait_slot_key(&token);
         let key_js = serde_json::to_string(&key).map_err(io::Error::other)?;
         let source_js = serde_json::to_string(script).map_err(io::Error::other)?;
-        let wrapper = format!(
-            r#"(function(key, source) {{
+        let wrapper = |value_of: &str, source_js: &str| {
+            format!(
+                r#"(function(key, source) {{
   var value;
-  try {{ value = eval(source); }} catch (error) {{
+  try {{ value = {value_of}; }} catch (error) {{
     return [-1, {{ name: String(error && error.name || "Error"), message: String(error && error.message || error) }}];
   }}
   if (!value || typeof value.then !== "function") return [0, value];
@@ -2087,13 +2119,19 @@ impl ContentEngine {
   }});
   return [1, null];
 }})({key_js}, {source_js})"#
-        );
+            )
+        };
         let document_generation = delegate.document_generation.get();
-        let first = match self.evaluate_until(
-            webview.clone(),
-            &wrapper,
-            deadline.saturating_duration_since(Instant::now()),
-        ) {
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let first =
+            self.evaluate_until(webview.clone(), &wrapper("eval(source)", &source_js), remaining());
+        if first.as_ref().is_ok_and(eval_is_forbidden) {
+            self.drop_wait_slot(&webview, &token, None);
+            return Err(io::Error::other(
+                "this page's security policy forbids scripts from outside; use `greppy web extract QUERY --fields text,href`, `web find` or `web read` instead",
+            ));
+        }
+        let first = match first {
             Ok(value) => value,
             Err(error) => {
                 self.drop_wait_slot(&webview, &token, None);
@@ -3120,15 +3158,51 @@ impl ContentEngine {
                 let loading = webview.clone();
                 let expected = url.clone();
                 let denied = Rc::clone(&delegate);
-                let until = WaitUntil::from_params(&params)?;
+                // Advertising and trackers can keep `load` away for minutes on a
+                // page that is long readable. With a grace the caller gets the
+                // parsed document and at most that much more waiting.
+                let load_grace = params
+                    .get("loadGraceMs")
+                    .and_then(|value| value.as_u64())
+                    .map(Duration::from_millis);
+                let until = match load_grace {
+                    Some(_) => WaitUntil::DomContentLoaded,
+                    None => WaitUntil::from_params(&params)?,
+                };
                 let engine = &*self;
                 let mut last_stamp = Instant::now() - Duration::from_millis(200);
+                // A script that never returns blocks this navigation and every
+                // later command on the site. Say so instead of waiting it out.
+                let stuck_after = params
+                    .get("stuckAfterMs")
+                    .and_then(|value| value.as_u64())
+                    .map(Duration::from_millis);
+                let stuck = Cell::new(false);
+                let mut asked = Instant::now();
+                let mut answered = asked;
+                let mut scripts_hang = || {
+                    let Some(limit) = stuck_after else {
+                        return false;
+                    };
+                    if asked.elapsed() >= limit / 5 {
+                        if engine
+                            .evaluate_until(loading.clone(), "1", limit / 10)
+                            .is_ok()
+                        {
+                            answered = Instant::now();
+                        }
+                        asked = Instant::now();
+                        stuck.set(answered.elapsed() >= limit);
+                    }
+                    stuck.get()
+                };
                 if !self.spin_until_loaded_until(
                     &loading,
                     call_timeout(&params),
                     until,
                     || {
-                        denied.denied_navigation.borrow().is_some()
+                        scripts_hang()
+                            || denied.denied_navigation.borrow().is_some()
                             || denied
                                 .navigation_failure_after("no_document", navigation_epoch_before)
                                 .is_some()
@@ -3145,8 +3219,13 @@ impl ContentEngine {
                                     && denied.document_generation.get()
                                         != document_generation_before)
                         });
-                        if !url_settled || !stamped {
+                        if !url_settled || !same_url {
                             return url_settled;
+                        }
+                        // The old document was too busy to take the stamp. Its
+                        // URL already matches, so only a new document counts.
+                        if !stamped {
+                            return denied.document_generation.get() != document_generation_before;
                         }
                         // Poll at the same 25ms cadence the readyState probe uses.
                         if last_stamp.elapsed() < Duration::from_millis(25) {
@@ -3163,13 +3242,26 @@ impl ContentEngine {
                         )
                     },
                 )? {
+                    let current = webview.url();
+                    let status = webview.load_status();
+                    let arrived = status != LoadStatus::Started
+                        && current.as_ref().is_some_and(|at| urls_match(at, &url));
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!(
-                            "timed out navigating to {url} (status={:?}, url={:?})",
-                            webview.load_status(),
-                            webview.url()
-                        ),
+                        if arrived {
+                            format!("timed out navigating to {url} (status={status:?})")
+                        } else {
+                            format!(
+                                "timed out navigating to {url}: {} did not answer; use another source or try later",
+                                url.host_str().unwrap_or("the server")
+                            )
+                        },
+                    ));
+                }
+                if stuck.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out navigating to {url}{}", crate::text_mode::STUCK_PAGE),
                     ));
                 }
                 if let Some(reason) = delegate.denied_navigation.borrow().clone() {
@@ -3208,6 +3300,16 @@ impl ContentEngine {
                         ));
                     }
                 }
+                let still_loading = match load_grace {
+                    Some(grace) => !self.spin_until_loaded_until(
+                        &loading,
+                        grace,
+                        WaitUntil::Load,
+                        || false,
+                        || true,
+                    )?,
+                    None => false,
+                };
                 // Hypothese 11 (Fund 023): die Navigation nimmt dem View den
                 // Zustand, den die Eingabezustellung braucht. show() wurde beim
                 // Anlegen gerufen, nach load() aber nie wieder.
@@ -3304,6 +3406,7 @@ impl ContentEngine {
                     },
                     "ok": status < 400,
                     "headers": headers,
+                    "stillLoading": still_loading,
                 }))
             }
             "locator.click" => {
@@ -5059,6 +5162,8 @@ impl ContentEngine {
         let mut last = String::from("failed_check=unobserved");
         let mut stable: Option<ResolvedNode> = None;
         let mut stable_since: Option<Instant> = None;
+        let mut off_page_since: Option<Instant> = None;
+        let mut covered_since: Option<Instant> = None;
         let timeout_err = |last: &str| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -5110,6 +5215,29 @@ impl ContentEngine {
                     last = format!(
                         "failed_check={failed_check}; count={count} width={width} height={height} offsetLeft={offset_left} offsetTop={offset_top} disabled={disabled} readonly={readonly} visible={visible} hit={hit}"
                     );
+                    if bool_field(&values, "offPage").unwrap_or(false) {
+                        // A menu that is just sliding in gets time to arrive.
+                        let since = *off_page_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(2) {
+                            return Err(io::Error::other(
+                                "the element lies outside the page, as in a closed menu, and cannot be reached; open that menu first, or run `greppy web observe` and use the visible element with the same name",
+                            ));
+                        }
+                    } else {
+                        off_page_since = None;
+                    }
+                    match values.get("coveredBy") {
+                        Some(JSValue::String(cover)) if !cover.is_empty() => {
+                            // Fades and loading veils end by themselves.
+                            let since = *covered_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs(5) {
+                                return Err(io::Error::other(format!(
+                                    "the element is covered by {cover}; close or use that first, or click it without a pointer: `greppy web js \"document.querySelector('SELECTOR').click()\"`",
+                                )));
+                            }
+                        }
+                        _ => covered_since = None,
+                    }
                     if count == 1 && visible && hit && !disabled && (!need_editable || !readonly) {
                         let node = ResolvedNode {
                             x: number_field(&values, "x")?,
@@ -5321,9 +5449,19 @@ struct ResolvedNode {
     offset_top: f64,
 }
 
+/// The answer of the `eval` wrapper on a page whose policy forbids `eval`.
+fn eval_is_forbidden(answer: &JSValue) -> bool {
+    let JSValue::Array(parts) = answer else {
+        return false;
+    };
+    matches!(parts.get(1), Some(JSValue::Object(error))
+        if matches!(error.get("name"), Some(JSValue::String(name)) if name == "EvalError"))
+}
+
 fn resolve_script(selector: &serde_json::Value) -> String {
     format!(
         "(function(selector) {{ {SELECTOR_RUNTIME}
+          {OFF_PAGE_JS}
           function greppyStyleHidden(el) {{
             var n = el;
             while (n && n.nodeType === 1) {{
@@ -5341,6 +5479,12 @@ fn resolve_script(selector: &serde_json::Value) -> String {
             var top = doc.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
             if (!top) return false;
             return el === top || el.contains(top);
+          }}
+          function greppyCover(el, rect) {{
+            var top = (el.ownerDocument || document).elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            if (!top || top.contains(el)) return '';
+            var words = String(top.innerText || '').replace(/[ \\t\\n]+/g, ' ').trim().slice(0, 60);
+            return top.tagName.toLowerCase() + (top.id ? '#' + top.id : '') + (words ? ' (' + words + ')' : '');
           }}
           function greppyActionRect(el) {{
             var bounds = el.getBoundingClientRect();
@@ -5394,7 +5538,9 @@ fn resolve_script(selector: &serde_json::Value) -> String {
             disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
             readonly: !!(el.readOnly || el.getAttribute('readonly') != null || el.getAttribute('aria-readonly') === 'true'),
             visible: visible,
-            hit: !!(hit && visible)
+            hit: !!(hit && visible),
+            offPage: !hit && greppyOffPage(el),
+            coveredBy: !hit && visible ? greppyCover(el, rect) : ''
           }};
         }})({selector})"
     )
@@ -6045,8 +6191,8 @@ mod serialize_tests {
             assert_eq!(preferences.layout_threads, 3);
         }
         let mut tightened = Preferences::default();
-        apply_small_host_memory(&mut tightened);
-        assert_eq!(tightened.js_mem_max, 255);
+        apply_ram_budget(&mut tightened, 1 << 30);
+        assert!((1..256).contains(&tightened.js_mem_max));
         assert_eq!(tightened.session_history_max_length, 0);
     }
 
@@ -6254,6 +6400,18 @@ mod serialize_tests {
         }
         assert_eq!(notices.borrow().get(a).map(String::as_str), Some("ok"));
         assert_eq!(notices.borrow().get(b).map(String::as_str), Some("timeout"));
+    }
+
+    #[test]
+    fn frames_run_during_a_call_and_stop_shortly_after_it() {
+        let last = LastCall(Mutex::new(CallState::None));
+        let now = Instant::now();
+        assert!(last.wants_frames(now), "a new worker paints");
+        last.set(CallState::Running);
+        assert!(last.wants_frames(now + Duration::from_secs(60)));
+        last.set(CallState::EndedAt(now));
+        assert!(last.wants_frames(now + Duration::from_secs(1)));
+        assert!(!last.wants_frames(now + Duration::from_secs(10)));
     }
 
     #[test]
@@ -6551,14 +6709,14 @@ mod serialize_tests {
         )
         .expect("small screenshot must fit the worker frame");
 
-        let large = vec![0xA5; 900_000];
+        let large = vec![0xA5; MAX_FRAME_BYTES * 7 / 8];
         let large_inline = json!({
             "png_base64": base64_encode(&large),
             "byte_count": large.len(),
         });
         assert!(
             engine_result_frame_len(&large_inline) > MAX_FRAME_BYTES,
-            "900 KiB PNG base64 must exceed the 1 MiB worker frame"
+            "its base64 must exceed the worker frame"
         );
         let mut too_big = Vec::new();
         let inline_err = write_message(
@@ -6590,6 +6748,7 @@ mod serialize_tests {
 }
 
 const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml, expectedSnapshot) {
+  __GREPPY_OFF_PAGE__
   __GREPPY_NATIVE_LABEL_TEXT__
   __GREPPY_SELECT_CHOICES__
   __GREPPY_WORKING_SCOPE__
@@ -6617,7 +6776,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
   }
   const candidates = snapshot == null ? [] : Array.from(document.querySelectorAll(
     'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="option"],[role="tab"],[role="combobox"],[role="textbox"],[contenteditable="true"]'
-  )).filter(function(node) { return inScope(node) && visible(node); });
+  )).filter(function(node) { return inScope(node) && visible(node) && !greppyOffPage(node); });
   const scopePlan = snapshot == null || selectedScope ? null : greppyWorkingScopePlan(document, visible);
   // Container/focus refs share the exact same bounded document allocation.
   // Reserve space before capping controls; do not invent unallocated refs.
@@ -6787,6 +6946,7 @@ fn observe_script(
             "__GREPPY_QUERY_RESOLVER__",
             greppy_web_client::NODE_QUERY_RESOLVER_JS,
         )
+        .replace("__GREPPY_OFF_PAGE__", OFF_PAGE_JS)
         .replace(
             "__GREPPY_REF_REGISTRY__",
             include_str!("observed-ref-registry.js"),
@@ -7138,6 +7298,7 @@ pub fn run() -> io::Result<()> {
                     }
                     Instant::now()
                 });
+                LAST_CALL.set(CallState::Running);
                 let reply = match engine.handle(&method, params) {
                     Ok(result) => Message::engine_result(request_id, true, result, None),
                     Err(error) => Message::engine_result(
@@ -7147,6 +7308,7 @@ pub fn run() -> io::Result<()> {
                         Some(error.to_string()),
                     ),
                 };
+                LAST_CALL.set(CallState::EndedAt(Instant::now()));
                 if let Some(started) = call_started {
                     if crate::supervisor::phase_trace_enabled() {
                         eprintln!(

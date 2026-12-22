@@ -3499,13 +3499,35 @@ pub fn ensure_agent_repository(cwd: &Path) -> Result<(PathBuf, bool), WorkspaceE
             false,
         ));
     }
-    let scratch = workspace_data_root()?.join("scratch-repo");
-    fs::create_dir_all(&scratch)?;
-    if !git_is_work_tree(&scratch) {
-        git_run(&scratch, &["init"])?;
+    let root = workspace_data_root()?;
+    fs::create_dir_all(&root)?;
+    let scratch = root.join("scratch-repo");
+    if !is_scratch_repository(&scratch) {
+        // Several runs may start at once on a new machine: each builds its own
+        // copy, the first rename wins, and nobody sees a half-made repository.
+        let staging = tempfile::Builder::new()
+            .prefix("scratch-repo.")
+            .tempdir_in(&root)?;
+        let ready = staging.path().join("repo");
+        fs::create_dir(&ready)?;
+        make_scratch_repository(&ready)?;
+        if fs::rename(&ready, &scratch).is_err() && !is_scratch_repository(&scratch) {
+            // Left unfinished by an interrupted run.
+            make_scratch_repository(&scratch)?;
+        }
     }
-    ensure_scratch_commit(&scratch)?;
     Ok((fs::canonicalize(&scratch)?, true))
+}
+
+fn is_scratch_repository(path: &Path) -> bool {
+    path.join(".git").exists() && git_succeeds(path, &["rev-parse", "--verify", "HEAD"])
+}
+
+fn make_scratch_repository(path: &Path) -> Result<(), WorkspaceError> {
+    if !git_is_work_tree(path) {
+        git_run(path, &["init"])?;
+    }
+    ensure_scratch_commit(path)
 }
 
 fn git_is_work_tree(path: &Path) -> bool {
@@ -5512,6 +5534,17 @@ mod tests {
         let (second, again) = ensure_agent_repository(&cwd).unwrap();
         assert!(again);
         assert_eq!(first, second);
+        // Several runs starting at once on a new machine all get it.
+        fs::remove_dir_all(&store).unwrap();
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ensure_agent_repository(&cwd)))
+                .collect();
+            for run in runs {
+                assert_eq!(run.join().unwrap().unwrap().0, first);
+            }
+        });
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
         let repo = tmp.join("real");
         fs::create_dir_all(&repo).unwrap();
         git_run(&repo, &["init"]).unwrap();

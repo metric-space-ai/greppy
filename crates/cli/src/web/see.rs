@@ -533,6 +533,8 @@ mod tests {
             );
             assert!(!error.contains("unknown query kind"), "{query}: {error}");
         }
+        let limit = validate_query("timeout=8000").expect_err("timeout");
+        assert!(limit.contains("--timeout 8000"), "{limit}");
         let title = validate_query("title=One Stop Market").expect_err("title");
         assert!(title.contains("--title"), "{title}");
         for css_sibling in [
@@ -728,6 +730,11 @@ fn validate_query_impl(query: &str, validate_regex: bool) -> std::result::Result
         // div~span remains a bare CSS general-sibling selector.
         return Ok(());
     }
+    if op == "=" && kind == "timeout" {
+        return Err(format!(
+            "the time limit is an option, not a condition: `greppy web wait 'text~=Word' --timeout {value}` (milliseconds)"
+        ));
+    }
     if !KINDS.contains(&kind) {
         return Err(format!(
             "unknown query kind `{kind}`; expected one of {}",
@@ -758,6 +765,16 @@ fn validate_query_impl(query: &str, validate_regex: bool) -> std::result::Result
         Regex::new(pattern).map_err(|error| format!("invalid regex: {error}"))?;
     }
     Ok(())
+}
+
+/// A click target without a prefix: visible words are its text, anything that
+/// reads like a selector is CSS.
+pub(super) fn bare_target(target: &str) -> (&'static str, String) {
+    let words = target.trim().trim_matches('"');
+    match text_query(target) {
+        Some(_) if !target.trim_start().starts_with("text~") => ("text", words.to_owned()),
+        _ => ("css", target.trim().to_owned()),
+    }
 }
 
 /// Words are looked up as text: `Felix-Wankel-Str. 2`, `"Save draft"` and

@@ -3583,6 +3583,83 @@ fn network_query_filters_real_http_and_https_responses() {
 }
 
 #[test]
+fn unreachable_targets_and_script_policies_are_explained() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\"><title>menu</title>\
+         <nav style='position:absolute;left:-400px;width:300px'><a id=far href='#far'>Search</a></nav><a id=near href='#near'>Search</a>\
+         <p style='position:relative'><a id=under href='#under'>Terms</a><span id=banner style='position:absolute;left:0;top:0;width:300px;height:40px'>Cookies</span></p>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-edge-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_page_edge", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_page_edge", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+
+    let observed = call("web.observe", json!({ "session_id": id }));
+    let offered = observed.result.as_ref().unwrap()["actionables"].to_string();
+    assert!(offered.contains("#near") && !offered.contains("#far"), "{offered}");
+
+    let started = Instant::now();
+    let far = call("web.click", json!({ "session_id": id, "selector": { "type": "css", "value": "#far" } }));
+    let message = far.error.expect("unreachable link").message;
+    assert!(message.contains("outside the page"), "{message}");
+    assert!(started.elapsed() < Duration::from_secs(15));
+
+    let under = call("web.click", json!({ "session_id": id, "selector": { "type": "css", "value": "#under" } }));
+    let message = under.error.expect("covered link").message;
+    assert!(message.contains("covered by span#banner"), "{message}");
+
+    let script = call("web.evaluate", json!({ "session_id": id, "source": "document.title" }));
+    let message = script.error.expect("policy").message;
+    assert!(message.contains("security policy") && message.contains("web extract"), "{message}");
+}
+
+#[test]
+fn a_page_whose_script_never_returns_does_not_block_the_session() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><title>loop</title><p>text</p><script>if (!location.search) setTimeout(() => { while (true) {} }, 200)</script>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-loop-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_endless_script", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_endless_script", method, payload),
+            Duration::from_secs(70),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    thread::sleep(Duration::from_secs(1));
+
+    let calm = format!("{}?calm=1", page.trim_end_matches('/'));
+    let next = call("web.goto", json!({ "session_id": id, "url": calm }));
+    assert_eq!(next.status, "ok", "{next:?}");
+    let arrived = next.result.as_ref().unwrap()["url"].to_string();
+    assert!(arrived.contains("calm=1"), "the old page was reported: {arrived}");
+    let read = call("web.read", json!({ "session_id": id, "url": calm }));
+    assert_eq!(read.status, "ok", "{read:?}");
+}
+
+#[test]
 fn native_transport_failure_is_typed_without_classifying_page_words() {
     let reset = spawn_reset_server();
     let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("closed port");
@@ -5618,7 +5695,8 @@ fn web_read_waits_for_deferred_text_but_not_unrelated_images() {
         let outcome = unix_request(&socket_read, &read, Duration::from_secs(30));
         let _ = sent.send(outcome);
     });
-    fixture.wait_for_all(&["/read-defer-gate.js", "/read-image-gate.png"]);
+    // A text read does not ask for the image at all; if it did, it must not wait.
+    fixture.wait_for_all(&["/read-defer-gate.js"]);
     let early = received.recv_timeout(Duration::from_millis(300));
     let waited_for_defer = matches!(&early,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout));

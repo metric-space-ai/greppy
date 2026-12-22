@@ -70,6 +70,49 @@ pub fn hard_failure(message: &str) -> bool {
         || message.contains("certificate")
 }
 
+/// Ends a navigation error when the page's scripts no longer answer.
+pub const STUCK_PAGE: &str = "; the page's scripts do not answer";
+
+/// Hosts that let a whole page load pass without answering. Asking such a host
+/// again costs seconds, not another half minute.
+#[derive(Default)]
+pub struct SilentHosts(std::collections::HashMap<String, std::time::Instant>);
+
+impl SilentHosts {
+    pub const NO_ANSWER: &'static str = "did not answer";
+    pub const RETRY_LIMIT_MS: u64 = 8_000;
+    const REMEMBERED: std::time::Duration = std::time::Duration::from_secs(600);
+
+    pub fn is_silent(&self, url: &str) -> bool {
+        self.0
+            .get(host_of(url))
+            .is_some_and(|since| since.elapsed() < Self::REMEMBERED)
+    }
+
+    pub fn note(&mut self, url: &str, outcome: Result<(), &str>) {
+        let host = host_of(url);
+        match outcome {
+            Err(error) if error.contains(Self::NO_ANSWER) => {
+                self.0.insert(host.to_owned(), std::time::Instant::now());
+            }
+            Err(_) => {}
+            Ok(()) => {
+                self.0.remove(host);
+            }
+        }
+    }
+}
+
+/// The server had already closed the kept connection this request went out on.
+/// Nothing was received, so the same request may be sent once more.
+pub fn connection_was_stale(message: &str) -> bool {
+    message.contains("client error (SendRequest)")
+}
+
+pub fn page_is_stuck(message: &str) -> bool {
+    message.ends_with(STUCK_PAGE)
+}
+
 /// Budget and transport caps become a successful, degraded read.
 pub fn degrade_reason(message: &str) -> Option<&'static str> {
     if hard_failure(message) {
@@ -345,6 +388,27 @@ pub fn may_replace_runtime_socket(will_spawn: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_host_is_remembered_until_it_answers() {
+        let mut hosts = SilentHosts::default();
+        hosts.note("https://a.test/x", Err("timed out: a.test did not answer"));
+        hosts.note("https://b.test/", Err("HTTP failure"));
+        assert!(hosts.is_silent("https://a.test/other") && !hosts.is_silent("https://b.test/"));
+        hosts.note("https://a.test/", Ok(()));
+        assert!(!hosts.is_silent("https://a.test/x"));
+    }
+
+    #[test]
+    fn only_a_closed_kept_connection_is_asked_again() {
+        assert!(connection_was_stale(
+            "navigation failed: HTTP failure: client error (SendRequest)"
+        ));
+        assert!(!connection_was_stale(
+            "navigation failed: HTTP failure: client error (Connect)"
+        ));
+        assert!(page_is_stuck(&format!("timed out{STUCK_PAGE}")));
+    }
 
     #[test]
     fn text_reads_skip_images_fonts_and_trackers() {

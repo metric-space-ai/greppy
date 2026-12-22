@@ -204,3 +204,52 @@ fn model_discovery_preserves_auth_and_does_not_nest_runtimes() {
         );
     }
 }
+
+/// Answers each request in turn and records the `max_tokens` it carried.
+fn limits_sent(replies: Vec<(u16, &'static str)>) -> (String, thread::JoinHandle<Vec<u64>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut sent = Vec::new();
+        for (status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, request) = read_request(&mut stream);
+            if headers.starts_with("POST") {
+                let request: Value = serde_json::from_slice(&request).unwrap();
+                sent.push(request["max_tokens"].as_u64().unwrap());
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        sent
+    });
+    (base, server)
+}
+
+#[test]
+fn a_refused_response_limit_is_learned_and_kept_for_the_next_run() {
+    const DONE: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let store = tempfile::tempdir().unwrap();
+    let file = store.path().join("model-profiles.json");
+    let (base, server) = limits_sent(vec![
+        (404, "{}"),
+        (
+            400,
+            r#"{"error":{"message":"max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens for fixture-model"}}"#,
+        ),
+        (200, DONE),
+        (404, "{}"),
+        (200, DONE),
+    ]);
+    let mut request = request();
+    request.max_tokens = u64::MAX;
+    for _run in 0..2 {
+        let client = Client::new(&base, "fixture-model").with_profiles(file.clone());
+        let _ = client.stream_turn(&request, &mut |_| {});
+    }
+    assert_eq!(server.join().unwrap(), [32_000, 8192, 8192]);
+}

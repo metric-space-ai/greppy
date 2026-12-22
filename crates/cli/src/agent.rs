@@ -108,15 +108,15 @@ Usage:
   greppy -p --help
 
 Flags:
-  --model M           One-shot model override (`greppy agent` can configure
-                      and persist this through /setup)
+  --model M           Model for this run. Omit it to use the configured model,
+                      the last one that worked, or the only one offered
   --endpoint URL      Gateway base URL (env GREPPY_ENDPOINT, else
                       http://127.0.0.1:8317)
   --max-output-tokens N
                       Verified finite positive per-response limit for --model
                       at this endpoint; also accepted by agent serve/stdio.
-                      Omit to resolve provider metadata. Unknown limits fail
-                      clearly. Model/endpoint changes discard this value;
+                      Omit it: greppy asks the provider and learns the limit
+                      from its answer. Model/endpoint changes discard this value;
                       it is not persisted, a context size, or a turn budget.
   --max-turns N       Optional cap on action turns, followed by one tool-free
                       report turn (unlimited by default)
@@ -3093,7 +3093,7 @@ pub(crate) fn agent_runtime_dir(run_id: &str) -> std::path::PathBuf {
     greppy_agent::greppy_env::agent_runtime_dir(run_id)
 }
 
-/// Removes only this invocation's empty browser-runtime directory.
+/// Removes this invocation's browser-runtime directory with its page views.
 ///
 /// The web shutdown guard is scoped inside the one-shot session and therefore
 /// runs before this outer guard.  `remove_dir` deliberately refuses a
@@ -3114,6 +3114,8 @@ impl AgentRuntimeDirCleanup {
 
 impl Drop for AgentRuntimeDirCleanup {
     fn drop(&mut self) {
+        // This run's own page views; nobody reads them after it has ended.
+        let _ = std::fs::remove_dir_all(self.path.join("view-snapshots"));
         match std::fs::remove_dir(&self.path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -4030,6 +4032,11 @@ mod tests {
         fs::create_dir_all(&runtime_dir).unwrap();
         drop(AgentRuntimeDirCleanup::new(&run_id));
         assert!(!runtime_dir.exists());
+
+        fs::create_dir_all(runtime_dir.join("view-snapshots")).unwrap();
+        fs::write(runtime_dir.join("view-snapshots/page"), b"view").unwrap();
+        drop(AgentRuntimeDirCleanup::new(&run_id));
+        assert!(!runtime_dir.exists(), "page views stay behind");
 
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::write(runtime_dir.join("unexpected-owner"), b"preserve").unwrap();

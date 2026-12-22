@@ -1115,6 +1115,7 @@ struct Daemon {
     attach_capability: String,
     run_control: Arc<RunControl>,
     workflow_deadline: Option<Instant>,
+    silent_hosts: crate::text_mode::SilentHosts,
     workflow_defer_observation: bool,
     /// Content CPU already spent in this operation by a worker that was replaced.
     content_cpu_carry_ns: u64,
@@ -1281,6 +1282,7 @@ impl Daemon {
             attach_capability,
             run_control,
             workflow_deadline: None,
+            silent_hosts: Default::default(),
             workflow_defer_observation: false,
             content_cpu_carry_ns: 0,
             content_cpu_baseline: None,
@@ -3535,6 +3537,47 @@ impl Daemon {
         }
     }
 
+    /// Navigate; if the page's scripts hang, replace the content worker and try
+    /// once more. Otherwise that one page fails every later command.
+    fn goto_past_a_stuck_page(
+        &mut self,
+        session_id: &str,
+        page: String,
+        mut params: serde_json::Value,
+    ) -> Result<(String, serde_json::Value), String> {
+        params["page"] = json!(page);
+        let url = params["url"].as_str().unwrap_or_default().to_owned();
+        if self.silent_hosts.is_silent(&url) {
+            let limit = crate::text_mode::SilentHosts::RETRY_LIMIT_MS;
+            params["timeout"] = json!(params["timeout"].as_u64().unwrap_or(limit).min(limit));
+        }
+        let mut first = params.clone();
+        if self.workflow_deadline.is_none() {
+            first["stuckAfterMs"] = json!(15_000);
+        }
+        let mut answer = self.engine_call("page.goto", first.clone());
+        if answer.as_ref().is_err_and(|error| crate::text_mode::connection_was_stale(error)) {
+            answer = self.engine_call("page.goto", first);
+        }
+        let outcome = answer.as_ref().map(|_| ()).map_err(String::as_str);
+        self.silent_hosts.note(&url, outcome);
+        let error = match answer {
+            Ok(result) => return Ok((page, result)),
+            Err(error) => error,
+        };
+        if !crate::text_mode::page_is_stuck(&error) {
+            return Err(error);
+        }
+        self.carry_replaced_content_cpu();
+        self.respawn_content_after_cancel(&format!("page scripts hang: {error}"))?;
+        self.arm_content_cpu_baseline();
+        let page = self.open_session_page(session_id)?;
+        self.apply_session_profile(session_id, &page)?;
+        params["page"] = json!(page);
+        let result = self.engine_call("page.goto", params)?;
+        Ok((page, result))
+    }
+
     fn web_goto(&mut self, request: &Request) -> Response {
         let Some(url) = request
             .payload
@@ -3547,22 +3590,24 @@ impl Daemon {
         let url = url.to_owned();
         match self.with_session_page(request, "web.goto") {
             Err(response) => response,
-            Ok((session_id, page)) => match self.engine_call(
-                "page.goto",
-                json!({ "page": page, "url": url, "timeout": 30_000 }),
+            Ok((session_id, page)) => match self.goto_past_a_stuck_page(
+                &session_id,
+                page,
+                json!({ "url": url, "timeout": 30_000, "loadGraceMs": 8_000 }),
             ) {
-                Ok(result) => self.finish_action_with_page_state(
-                    request,
-                    &session_id,
-                    &page,
-                    json!({
+                Ok((page, result)) => {
+                    let mut receipt = json!({
                         "session_id": session_id,
                         "url": result.get("url").cloned().unwrap_or(json!(url)),
                         "status": result.get("status").cloned().unwrap_or(json!(0)),
                         "ok": result.get("ok").cloned().unwrap_or(json!(false)),
                         "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
-                    }),
-                ),
+                    });
+                    if result.get("stillLoading") == Some(&json!(true)) {
+                        receipt["still_loading"] = json!(true);
+                    }
+                    self.finish_action_with_page_state(request, &session_id, &page, receipt)
+                }
                 Err(error) => {
                     self.finish_session(&session_id);
                     engine_error(request, error, 34)
@@ -4750,35 +4795,8 @@ impl Daemon {
                         "web.wait requires an existing page; open or select a tab first",
                     ));
                 }
-                let storage_key = self
-                    .sessions
-                    .get(&session_id)
-                    .and_then(|session| session.persistent_profile.as_ref())
-                    .map(|name| format!("persistent-{name}"))
-                    .unwrap_or_else(|| format!("ephemeral-{session_id}"));
-                match self.engine_call(
-                    "session.ensurePage",
-                    json!({ "session": session_id, "storage_key": storage_key }),
-                ) {
-                    Ok(result) => {
-                        let page = result
-                            .get("page")
-                            .and_then(|value| value.as_str())
-                            .map(str::to_owned);
-                        let Some(page) = page else {
-                            self.finish_session(&session_id);
-                            return Err(engine_error(request, "session has no page", 34));
-                        };
-                        if let Some(session) = self.sessions.get_mut(&session_id) {
-                            session.page_id = Some(page.clone());
-                            session.engine_context_id = result
-                                .get("context")
-                                .and_then(|value| value.as_str())
-                                .map(str::to_owned);
-                            crate::object_usage::note_default_page(session);
-                        }
-                        page
-                    }
+                match self.open_session_page(&session_id) {
+                    Ok(page) => page,
                     Err(error) => {
                         self.finish_session(&session_id);
                         return Err(engine_error(request, error, 34));
@@ -4813,10 +4831,7 @@ impl Daemon {
                 )
             }
         } else {
-            self.engine_call(
-                "session.setProfile",
-                json!({ "page": page, "profile": profile.as_str(), "record_memory_bytes": self.record_memory_limit(&session_id), "__download_session": session_id.clone(), "max_download_bytes": self.download_byte_limit(&session_id) }),
-            )
+            self.apply_session_profile(&session_id, &page)
         };
         if let Err(error) = profile_result {
             self.finish_session(&session_id);
@@ -4830,6 +4845,50 @@ impl Daemon {
             return Err(engine_error(request, error, 34));
         }
         Ok((session_id, page))
+    }
+
+    /// Create the session's page in the current content worker.
+    fn open_session_page(&mut self, session_id: &str) -> Result<String, String> {
+        let storage_key = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.persistent_profile.as_ref())
+            .map(|name| format!("persistent-{name}"))
+            .unwrap_or_else(|| format!("ephemeral-{session_id}"));
+        let result = self.engine_call(
+            "session.ensurePage",
+            json!({ "session": session_id, "storage_key": storage_key }),
+        )?;
+        let page = result
+            .get("page")
+            .and_then(|value| value.as_str())
+            .ok_or("session has no page")?
+            .to_owned();
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.page_id = Some(page.clone());
+            session.engine_context_id = result
+                .get("context")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
+            crate::object_usage::note_default_page(session);
+        }
+        Ok(page)
+    }
+
+    fn apply_session_profile(
+        &mut self,
+        session_id: &str,
+        page: &str,
+    ) -> Result<serde_json::Value, String> {
+        let profile = self
+            .sessions
+            .get(session_id)
+            .map(|session| session.profile)
+            .unwrap_or(NetworkProfile::Research);
+        self.engine_call(
+            "session.setProfile",
+            json!({ "page": page, "profile": profile.as_str(), "record_memory_bytes": self.record_memory_limit(session_id), "__download_session": session_id, "max_download_bytes": self.download_byte_limit(session_id) }),
+        )
     }
 
     fn navigate_and_extract(
@@ -4883,7 +4942,13 @@ impl Daemon {
             // different page than 4 GiB hosts. --deadline is the optional stop.
         }
         let mut partial_reason: Option<String> = None;
-        if let Err(error) = self.engine_call("page.goto", goto_params) {
+        let (page, error) = match self.goto_past_a_stuck_page(session_id, page.to_owned(), goto_params)
+        {
+            Ok((page, _)) => (page, None),
+            Err(error) => (page.to_owned(), Some(error)),
+        };
+        let page = page.as_str();
+        if let Some(error) = error {
             if crate::text_mode::incomplete_worker_frame(&error)
                 || error.contains("died while reading")
             {
@@ -7735,6 +7800,7 @@ mod redirect_chain_tests {
             console_bytes: 0,
             download_bytes: 0,
             network_bytes,
+            retention_overflow: false,
         };
         super::apply_record_limits(&mut sessions, "nav", &usage(80)).unwrap();
         assert_eq!(sessions["nav"].navigation_network_bytes, 80);

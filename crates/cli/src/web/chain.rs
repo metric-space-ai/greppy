@@ -381,6 +381,13 @@ fn run_saved(
 
 /// Split the trailing argument list on the literal `::` separator.
 fn split_steps(steps: &[String]) -> Vec<Vec<String>> {
+    // `web do "open URL :: wait text=Kontakt"`: the whole chain in one argument.
+    if let [whole] = steps {
+        let words = quoted_words(whole);
+        if words.iter().any(|word| word == "::") {
+            return split_steps(&words);
+        }
+    }
     let mut out: Vec<Vec<String>> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     for token in steps {
@@ -654,6 +661,14 @@ mod tests {
                 vec!["wait", "--timeout", "1000", "text=Two words"],
                 vec!["fill", "@1", "Hans Turck"],
             ]
+        );
+    }
+
+    #[test]
+    fn a_chain_in_one_argument_is_still_a_chain() {
+        assert_eq!(
+            split_steps(&["open URL :: wait 'text=Zum Kontakt'".to_owned()]),
+            vec![vec!["open", "URL"], vec!["wait", "text=Zum Kontakt"]]
         );
     }
 

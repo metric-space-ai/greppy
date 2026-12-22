@@ -1128,8 +1128,12 @@ pub(super) fn supervisor_for_session(
                 matches_current_image(&route.runtime_image_id, route.legacy),
             );
             if let Some(capability) = capability {
-                if let Some(live) = route_runtime_status(&route_socket, &route_run_id, &capability)?
-                {
+                if let Some(live) = route_runtime_status(
+                    &route_socket,
+                    &route_run_id,
+                    &capability,
+                    RUNTIME_BUSY_BUDGET,
+                )? {
                     if live.runtime_image_id == route.runtime_image_id {
                         return Ok(SupervisorCtx {
                             socket: route_socket,
@@ -1190,9 +1194,12 @@ pub(super) fn supervisor_for_session(
         if let Some(legacy_socket) = web_runtime_socket(&legacy_identity) {
             let capability = load_attach_cookie(&legacy_socket);
             if let Some(capability) = capability {
-                if let Some(live) =
-                    route_runtime_status(&legacy_socket, &legacy_run_id, &capability)?
-                {
+                if let Some(live) = route_runtime_status(
+                    &legacy_socket,
+                    &legacy_run_id,
+                    &capability,
+                    RUNTIME_BUSY_BUDGET,
+                )? {
                     if runtime_has_session(&legacy_socket, &legacy_run_id, &capability, session) {
                         let ctx = SupervisorCtx {
                             socket: legacy_socket,
@@ -1943,14 +1950,18 @@ pub(super) fn not_owned(message: &str) -> ErrorObject {
     error
 }
 
+/// Longest wait for the answer of a runtime that is working on another command.
+const RUNTIME_BUSY_BUDGET: Duration = Duration::from_secs(75);
+
 fn route_runtime_status(
     socket: &Path,
     run_id: &str,
     capability: &str,
+    patience: Duration,
 ) -> std::result::Result<Option<LiveRuntimeStatus>, ErrorObject> {
     #[cfg(unix)]
     {
-        match greppy_web_client::probe_runtime_status(socket, run_id, capability) {
+        match greppy_web_client::probe_runtime_status_within(socket, run_id, capability, patience) {
             Ok(RuntimeStatusProbe::Ready(status)) => Ok(Some(status)),
             Ok(RuntimeStatusProbe::Starting) => Err(StatusProbeError::Starting.into_error()),
             Err(StatusProbeError::NotRunning) => Ok(None),
@@ -1959,7 +1970,7 @@ fn route_runtime_status(
     }
     #[cfg(not(unix))]
     {
-        let _ = (socket, run_id, capability);
+        let _ = (socket, run_id, capability, patience);
         Ok(None)
     }
 }
@@ -1971,7 +1982,7 @@ fn live_runtime_status(
 ) -> Option<LiveRuntimeStatus> {
     #[cfg(unix)]
     {
-        route_runtime_status(socket, run_id, capability)
+        route_runtime_status(socket, run_id, capability, Duration::from_millis(400))
             .ok()
             .flatten()
     }
@@ -2547,9 +2558,15 @@ fn parse_target_atom(input: &str) -> std::result::Result<(TargetAtom, &str), Err
             "regex targets (text~/…/, name~/…/) land with find/extract",
         ));
     }
-    Err(query_syntax(
-        "target must start with css=, xpath=, text=, or role=",
-    ))
+    if input.is_empty() {
+        return Err(query_syntax(
+            "target is empty; name the visible text, a CSS selector, or a @ref",
+        ));
+    }
+    Ok(match super::see::bare_target(input) {
+        ("text", value) => (TargetAtom::Text(value), ""),
+        (_, value) => (TargetAtom::Css(value), ""),
+    })
 }
 
 fn parse_selector_value(input: &str) -> std::result::Result<(String, &str), ErrorObject> {
@@ -2891,6 +2908,20 @@ mod target_tests {
         let quoted = parse_target(r#"css="a b""#, false, false, None).unwrap();
         assert_eq!(unquoted.selector, json!({ "type": "css", "value": "a b" }));
         assert_eq!(quoted.selector, unquoted.selector);
+    }
+
+    #[test]
+    fn a_target_without_prefix_is_visible_text_or_css() {
+        for (typed, kind, value) in [
+            ("Kontakt", "text", "Kontakt"),
+            ("Alle Cookies ablehnen", "text", "Alle Cookies ablehnen"),
+            ("\"Save draft\"", "text", "Save draft"),
+            ("button.primary", "css", "button.primary"),
+            ("#search > input", "css", "#search > input"),
+        ] {
+            let selector = parse_target(typed, false, false, None).unwrap().selector;
+            assert_eq!(selector, json!({ "type": kind, "value": value }), "{typed}");
+        }
     }
 
     #[test]

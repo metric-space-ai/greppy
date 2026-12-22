@@ -4,6 +4,39 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### `greppy -p` starts without settings
+
+- The model, its context length and its output limit are found by asking the
+  provider; an unknown limit is learned from the provider's answer instead of
+  ending the run. An empty folder is a valid starting point.
+- Several runs may start at once on one machine: the scratch repository is
+  published in one step, and a run uses a Base another run has published
+  instead of waiting until that run ends. A finished run leaves nothing in the
+  temporary directory.
+- macOS: the default data root is `~/Library/Application Support/greppy`
+  unless the workspace extension is mounted, so a start no longer asks for
+  access to other apps' data.
+
+### Web commands
+
+- A page whose script never returns no longer blocks the session: the engine
+  process is replaced and the page is opened again.
+- `goto` to an address with the path of the current page counts only when the
+  new document has arrived. A busy old page used to be reported as the new one.
+- `goto` returns once the page is readable and at most 8 s later; `still_loading`
+  says that parts are missing. A host that did not answer is given 8 s, not
+  30 s, when it is asked again within ten minutes. A request that went out on
+  a connection the server had already closed is sent once more.
+- `observe` lists only what can be reached. A click on something outside the
+  page or under something else says so, and names the cover, instead of
+  waiting 30 s.
+- `web wait 5s` pauses. `web pw CODE` works from every directory. A chain may be
+  one argument. Plain words are looked up as text.
+- `web js` on a page whose security policy forbids outside scripts names the
+  commands that work there.
+- Pages are painted only during a command and 3 s after it.
+- A runtime that is busy is waited for instead of being reported missing.
+
 ### Web runtime on small machines
 
 - The runtime image is hashed once per file identity: a private per-user

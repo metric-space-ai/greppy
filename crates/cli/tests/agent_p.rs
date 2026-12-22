@@ -1195,36 +1195,28 @@ fn caller_output_limit_reaches_wire_and_continues() {
         r#"{"data":[{"id":"glm-5.3"}]}"#,
         Some(("glm-5.3", 65536)),
     );
-    let invoke = |bound: Option<&str>| {
-        let mut command = Command::new(binary_path());
-        command
-            .current_dir(&repo)
-            .env("GREPPY_STORE_DIR", &store)
-            .env("GREPPY_CONFIG_DIR", &store)
-            .env("GREPPY_WORKSPACE_DIR", &provider.data)
-            .env("GREPPY_TEST_SKIP_INFERENCE", "1")
-            .env_remove("GREPPY_MODEL")
-            .env_remove("GREPPY_ENDPOINT")
-            .args([
-                "-p",
-                "say hi",
-                "--model",
-                "glm-5.3",
-                "--endpoint",
-                &endpoint,
-                "--private-store",
-                "--skip-selfcheck",
-            ]);
-        if let Some(bound) = bound {
-            command.args(["--max-output-tokens", bound]);
-        }
-        command.output().expect("spawn caller-bound CLI")
-    };
-    let unknown = invoke(None);
-    assert_eq!(unknown.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&unknown.stderr)
-        .contains("no advertised or registered output limit"));
-    let bounded = invoke(Some("65536"));
+    let bounded = Command::new(binary_path())
+        .current_dir(&repo)
+        .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
+        .env("GREPPY_WORKSPACE_DIR", &provider.data)
+        .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+        .env_remove("GREPPY_MODEL")
+        .env_remove("GREPPY_ENDPOINT")
+        .args([
+            "-p",
+            "say hi",
+            "--model",
+            "glm-5.3",
+            "--endpoint",
+            &endpoint,
+            "--private-store",
+            "--skip-selfcheck",
+            "--max-output-tokens",
+            "65536",
+        ])
+        .output()
+        .expect("spawn caller-bound CLI");
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("actual request body contract");
     assert_eq!(

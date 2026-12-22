@@ -544,9 +544,9 @@ fn web_fill_requires_session() {
 
 #[test]
 fn web_click_rejects_unknown_target_syntax() {
-    let (code, stdout, _stderr) = run(&["web", "click", "button", "--session", "wrs_1", "--json"]);
+    let (code, stdout, _stderr) = run(&["web", "click", "@button", "--session", "wrs_1", "--json"]);
     assert_eq!(code, 30, "stdout={stdout}");
-    assert!(stdout.contains("QUERY_SYNTAX") || stdout.contains("css="));
+    assert!(stdout.contains("QUERY_SYNTAX"), "{stdout}");
 }
 
 #[test]

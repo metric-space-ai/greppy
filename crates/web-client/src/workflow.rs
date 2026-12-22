@@ -339,10 +339,10 @@ impl Workflow {
         let guidance = match (field, syntax) {
             ("action.selector", "css") => "correct this action's CSS selector (css=SELECTOR); quote the complete target as one argument",
             ("action.selector", "xpath") => "correct this action's XPath selector (xpath=EXPRESSION); quote the complete target as one argument",
-            ("expectation.query", "css") => "correct the CSS query; if you intended text, use --expect 'text=EXPECTED TEXT' for exact element text or --expect 'text~/REGEX/i' for partial text. Shell quoting alone does not change bare input from CSS to text",
+            ("expectation.query", "css") => "correct the CSS query; for text use --expect 'text=EXPECTED TEXT' (exact element text) or --expect 'text~/REGEX/i' (partial)",
             ("expectation.query", "xpath") => "correct --expect 'xpath=EXPRESSION'; quote the complete query as one argument",
             ("expectation.query", "text-regex") => "correct --expect 'text~/REGEX/i' (supported flags: i, m, s, u); use --expect 'text=EXPECTED TEXT' for literal exact text",
-            ("expectation.query", _) => "use --expect with css=, xpath=, text=, text~/REGEX/i, role=, id=, tag= or @N; quote the complete query as one argument. Bare queries are CSS",
+            ("expectation.query", _) => "use --expect with css=, xpath=, text=, text~/REGEX/i, role=, id=, tag= or @N; quote the complete query as one argument. Bare words are text, selectors are CSS",
             ("expectation.url", _) => "correct the URL condition: an exact URL or ~/REGEX/flags (supported flags: i, m, s, u). In the CLI use a wait --url step and quote the complete pattern",
             ("expectation.title", _) => "correct the title condition: exact title text or ~/REGEX/flags (supported flags: i, m, s, u). In the CLI use a wait --title step and quote the complete pattern",
             _ => unreachable!("validated preflight context"),
@@ -536,7 +536,7 @@ mod tests {
         assert!(error.message.contains("CSS"));
         assert!(error.message.contains("no actions executed"));
         assert!(error.next_action.contains("--expect 'text=EXPECTED TEXT'"));
-        assert!(error.next_action.contains("Shell quoting alone"));
+        assert!(error.next_action.contains("text~/REGEX/i"));
         assert!(!error.message.contains("arbitrary engine text"));
         assert_eq!(workflow, before);
     }

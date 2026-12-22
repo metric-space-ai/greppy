@@ -34,6 +34,24 @@ mod response_tests {
     }
 
     #[test]
+    fn a_plain_duration_is_a_pause() {
+        use clap::Parser;
+        let pause_of = |args: &[&str]| {
+            let parsed = TestCli::try_parse_from([&["test", "wait"], args].concat()).unwrap();
+            let ExpectCommand::Wait { condition, .. } = parsed.command else {
+                panic!("wait")
+            };
+            pause(&condition)
+        };
+        assert_eq!(pause_of(&["5s"]), Some(Duration::from_secs(5)));
+        assert_eq!(pause_of(&["500ms"]), Some(Duration::from_millis(500)));
+        for other in ["css=#late", "5 items", "s", "2024"] {
+            assert_eq!(pause_of(&[other]), None, "{other}");
+        }
+        assert_eq!(pause_of(&["5s", "--absent"]), None);
+    }
+
+    #[test]
     fn reference_conditions_use_bound_nodes_not_css_and_reject_bad_refs() {
         use clap::Parser;
         let parsed = TestCli::try_parse_from(["test", "assert", "@3", "--absent"]).unwrap();
@@ -259,6 +277,7 @@ pub enum ExpectCommand {
     ///
     ///   greppy web wait 'css=#late'
     ///   greppy web wait --url '~/\/dashboard/' --timeout 10000
+    ///   greppy web wait 2s                      just pause
     Wait {
         #[command(flatten)]
         condition: Condition,
@@ -554,7 +573,32 @@ fn wait_native(root: Option<&str>, condition: Condition, timeout: u64) -> Result
     }
 }
 
+/// `wait 5s` and `wait 500ms` mean a pause, not a text to look for.
+fn pause(condition: &Condition) -> Option<Duration> {
+    if condition.url.is_some() || condition.title.is_some() || condition.absent {
+        return None;
+    }
+    let query = condition.query.as_deref()?.trim();
+    let (number, unit) = query.split_at(query.find(|c: char| !c.is_ascii_digit())?);
+    let number = number.parse::<u64>().ok()?;
+    let pause = match unit {
+        "s" => Duration::from_secs(number),
+        "ms" => Duration::from_millis(number),
+        _ => return None,
+    };
+    Some(pause.min(Duration::from_secs(30)))
+}
+
 fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -> Result<i32> {
+    if let Some(pause) = pause(&condition) {
+        std::thread::sleep(pause);
+        return ok_envelope(
+            condition.json,
+            "web.wait",
+            json!({ "held": true, "waited_ms": pause.as_millis() as u64 }),
+            0,
+        );
+    }
     let source = match condition_expression(&condition) {
         Ok(source) => source,
         Err(message) => {

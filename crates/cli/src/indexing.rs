@@ -1425,7 +1425,13 @@ fn dispatch_index_health_with_detail(
             .ok()
             .flatten()
     };
+    // An empty folder has nothing to embed. Its index is complete, not broken;
+    // files the index should have seen are reported by the coverage check.
+    let nothing_to_embed = project_diag.is_some_and(|p| p.stats.file_count == 0);
     let embedding_complete = graph_generation.is_some_and(|generation| {
+        if nothing_to_embed {
+            return true;
+        }
         let Some(model) = configured_embedding_model.as_ref() else {
             return false;
         };
@@ -1453,7 +1459,8 @@ fn dispatch_index_health_with_detail(
         graph_generation,
         git_tracked,
     );
-    let vectors_missing_with_model = configured_embedding_model.is_some()
+    let vectors_missing_with_model = !nothing_to_embed
+        && configured_embedding_model.is_some()
         && store
             .vector_model_ids(&project)
             .map(|v| v.is_empty())

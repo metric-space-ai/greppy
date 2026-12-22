@@ -84,3 +84,44 @@ fn caller_output_limit_is_discarded_when_the_session_model_changes() {
         "switching back needs fresh caller metadata"
     );
 }
+
+#[test]
+fn the_model_is_configured_then_last_used_then_the_only_one_offered() {
+    use crate::agent_tui::{AgentSettings, ModelRoute};
+    let none = AgentSettings::default();
+    let one = |_: &str| Some(vec!["only".to_string()]);
+    let route = |endpoint: &str, model: &str| ModelRoute {
+        endpoint: endpoint.into(),
+        model: model.into(),
+    };
+    let (chosen, why) = choose_model(&none, Some("http://gw"), one).unwrap();
+    assert_eq!(
+        (chosen.model.as_str(), why),
+        ("only", "the only one offered")
+    );
+
+    let last = AgentSettings {
+        last_used: Some(route("http://gw", "before")),
+        ..AgentSettings::default()
+    };
+    assert_eq!(choose_model(&last, None, one).unwrap().0.model, "before");
+    // A model used at another gateway is not carried over.
+    let other = choose_model(&last, Some("http://other"), one).unwrap();
+    assert_eq!(other.0.model, "only");
+
+    let configured = AgentSettings {
+        model: Some("fixed".into()),
+        ..last
+    };
+    assert_eq!(
+        choose_model(&configured, None, one).unwrap().0.model,
+        "fixed"
+    );
+
+    let two = |_: &str| Some(vec!["a".to_string(), "b".to_string()]);
+    let answer = choose_model(&none, None, two).unwrap_err();
+    assert!(
+        answer.contains("a\n  b") && answer.contains("--model"),
+        "{answer}"
+    );
+}

@@ -298,7 +298,12 @@ route identity is rejected; a busy/closed session cannot change its metadata.
 This free-form value does not use standard ACP configuration selectors. See
 [the extension contract](docs/acp.md#verified-route-output-metadata).
 With no caller value, Greppy
-resolves advertised/registered output metadata and clearly refuses unknown limits.
+uses advertised or registered output metadata and otherwise starts with 32,000
+tokens. A provider that refuses a request names its real output limit or context
+window; Greppy takes that over, repeats the request, and keeps the limits per
+endpoint and model in `model-profiles.json` beside its settings. `greppy -p`
+without `--model` uses the configured model, else the last one that worked, else
+the only one the gateway offers; with several it lists them.
 Rust callers can validate metadata with `greppy_agent::OutputTokenLimit::try_from`
 and pass `limit.get()` to the existing `with_max_tokens` builder.
 
