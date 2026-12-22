@@ -103,6 +103,16 @@ fn map_messages(messages: &[Message]) -> Vec<Value> {
         .collect()
 }
 
+/// Providers refuse a history whose tool input is not an object, which would end
+/// the run over one malformed call. The model still sees what it sent.
+fn tool_input(arguments: &Value) -> Value {
+    match arguments {
+        Value::Object(_) => arguments.clone(),
+        Value::Null => json!({}),
+        other => json!({ "invalid_arguments": other }),
+    }
+}
+
 fn map_content(parts: &[ContentPart]) -> Vec<Value> {
     // Anthropic requires tool results before other user content, including images.
     parts
@@ -129,7 +139,7 @@ fn map_content(parts: &[ContentPart]) -> Vec<Value> {
                 "type": "tool_use",
                 "id": id,
                 "name": name,
-                "input": arguments,
+                "input": tool_input(arguments),
             }),
             ContentPart::ToolResult {
                 call_id,
@@ -935,6 +945,33 @@ mod tests {
                     "data": "aaa",
                 },
             })]
+        );
+    }
+
+    /// Seen with DeepSeek-Flash: one malformed call, then HTTP 400 for the next
+    /// request ("tool_use.input: Input should be a valid dictionary").
+    #[test]
+    fn a_malformed_tool_call_stays_an_object_in_the_history() {
+        let input = |arguments: Value| {
+            let call = ContentPart::ToolCall {
+                id: "call_1".to_owned(),
+                name: "greppy".to_owned(),
+                arguments,
+            };
+            map_content(&[call])[0]["input"].clone()
+        };
+        assert_eq!(
+            input(json!({"args": ["stats"]})),
+            json!({"args": ["stats"]})
+        );
+        assert_eq!(input(Value::Null), json!({}));
+        assert_eq!(
+            input(json!("{\"args\": [")),
+            json!({"invalid_arguments": "{\"args\": ["})
+        );
+        assert_eq!(
+            input(json!(["stats"])),
+            json!({"invalid_arguments": ["stats"]})
         );
     }
 
