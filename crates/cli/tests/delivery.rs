@@ -526,6 +526,11 @@ fn a_run_on_a_processor_does_not_wait_for_embeddings() {
             }
         }
     }
+    // The job that embeds in the background is gone, and so are its files.
+    let left = std::fs::read_dir(desk.root.path().join("workspace/agent-data"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "{stderr}");
     let note = b"store_cow.embedding_deferred.v1:";
     assert_eq!(graphs.len(), 1, "{stderr}");
     assert!(graphs[0].windows(note.len()).any(|bytes| bytes == note));

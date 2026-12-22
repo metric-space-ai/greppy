@@ -953,7 +953,11 @@ fn assert_provider_optional_proposal(installed_inactive: bool) {
         .args(["diff-tree", "--no-commit-id", "--name-only", "-r", proposal])
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&paths.stdout).trim(), "hello.txt");
+    assert_eq!(
+        String::from_utf8_lossy(&paths.stdout).trim(),
+        "hello.txt",
+        "{stdout}\n{stderr}"
+    );
     let session = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

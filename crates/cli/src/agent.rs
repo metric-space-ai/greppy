@@ -1365,10 +1365,10 @@ fn run_agent(
         }
     }
 
-    // Not before the self-check, which wants an index at rest. The job ends
-    // with the run: it works for as long as somebody asks for it.
-    let _embedding_job = embeds_later
-        .and_then(|cfg| crate::spawn_agent_background_embed(workspace.worktree_path(), &cfg));
+    // Not before the self-check, which wants an index at rest.
+    let embedding_job = embeds_later
+        .and_then(|cfg| crate::spawn_agent_background_embed(workspace.worktree_path(), &cfg))
+        .map(JobOfThisRun);
 
     let _ = greppy_agent::greppy_env::BEFORE_GREPPY_CALL.set(crate::start_embed_daemon_for);
 
@@ -1632,6 +1632,8 @@ fn run_agent(
 
     let commit_message = proposal_answer_message(&session.final_answer);
     let json_mode = json.is_some();
+    // Before the folders of the run go: the job would create its own again.
+    drop(embedding_job);
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     if one_shot && ending.reason.is_none() {
@@ -3712,6 +3714,24 @@ fn monitor_index_startup_with_health(
             return Ok(ready);
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A background job that ends with the run. What it has embedded so far is in
+/// the shared cache, the store it was writing belongs to the run.
+struct JobOfThisRun(crate::BackgroundJobLaunch);
+
+impl Drop for JobOfThisRun {
+    fn drop(&mut self) {
+        if let crate::BackgroundJobLaunch::Owned { child, .. } = &mut self.0 {
+            // The job leads its own process group, admission wrapper included.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
