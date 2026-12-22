@@ -14,7 +14,7 @@ on:
 
 jobs:
   gate:
-    runs-on: [self-hosted, linux, x64, work-gib-40]
+    runs-on: [self-hosted, linux, x64, work-gib-32]
     timeout-minutes: 480
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
