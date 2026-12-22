@@ -150,6 +150,11 @@ impl GreppyEnv {
         self
     }
 
+    /// Change the limit for one command of the caller; returns the old one.
+    pub fn set_bash_timeout(&mut self, timeout: Duration) -> Duration {
+        std::mem::replace(&mut self.bash_timeout, timeout)
+    }
+
     /// Override the wall-clock timeout used for non-`bash-smart` greppy invocations.
     pub fn with_greppy_timeout(mut self, timeout: Duration) -> Self {
         self.greppy_timeout = timeout;

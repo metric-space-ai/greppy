@@ -700,6 +700,11 @@ impl AgentWorkspace {
         self.verify_identity()?;
         let proposal = self.core.proposal(ref_name)?;
         validate_proposal_git_binding(&self.repo_root, &proposal)?;
+        // A run that changed nothing leaves nothing to restore, whatever has
+        // happened to the source since.
+        if proposal.repository == self.repo_root && proposal.final_tree == proposal.baseline_tree {
+            return Ok(());
+        }
         if proposal.repository != self.repo_root
             || proposal.baseline_hash != self.baseline_hash
             || proposal.baseline_tree != self.baseline_tree
@@ -801,7 +806,31 @@ impl AgentWorkspace {
     }
 
     pub fn finish(&self, message: &str) -> Result<RunOutcome, WorkspaceError> {
-        self.finish_with_ref(message, self.ref_name())
+        self.finish_with_ref(message, self.ref_name(), false)
+    }
+
+    /// Like [`Self::finish`], but a run that changed no file leaves a commit
+    /// too: its message is the answer.
+    pub fn deliver(&self, message: &str) -> Result<RunOutcome, WorkspaceError> {
+        self.finish_with_ref(message, self.ref_name(), true)
+    }
+
+    /// The commit a delivery is based on: the start commit, plus the changes
+    /// that were not committed when the run began.
+    pub fn baseline_view_commit(&self) -> &str {
+        &self.baseline_view_commit
+    }
+
+    /// Paths that differ from the baseline now, as `(status letter, path)`.
+    /// The index the Agent's own `git status` reads is left as it was.
+    pub fn pending_changes(&self) -> Result<Vec<(char, String)>, WorkspaceError> {
+        self.verify_identity()?;
+        let index = fs::read(&self.private_index)?;
+        let changes = self
+            .staged_tree()
+            .and_then(|(tree, _)| changed_files(&self.worktree, &self.baseline_tree, &tree));
+        fs::write(&self.private_index, index)?;
+        changes
     }
 
     /// Publish an immutable per-prompt checkpoint while a hosted session remains open.
@@ -810,7 +839,11 @@ impl AgentWorkspace {
         message: &str,
         sequence: u64,
     ) -> Result<RunOutcome, WorkspaceError> {
-        self.finish_with_ref(message, format!("{}-turn-{sequence}", self.ref_name()))
+        self.finish_with_ref(
+            message,
+            format!("{}-turn-{sequence}", self.ref_name()),
+            false,
+        )
     }
 
     /// Stage raw backend paths through one shared ignore/index/hardlink policy.
@@ -885,12 +918,8 @@ impl AgentWorkspace {
         Ok(hardlink_groups)
     }
 
-    fn finish_with_ref(
-        &self,
-        message: &str,
-        ref_name: String,
-    ) -> Result<RunOutcome, WorkspaceError> {
-        self.verify_identity()?;
+    /// The tree of everything the run changed, and its hard links.
+    fn staged_tree(&self) -> Result<(String, Vec<Vec<String>>), WorkspaceError> {
         let backend_changed_paths = match &self.backend {
             WorkspaceBackend::Provider { .. } => self.core.changed_paths(&self.handle)?,
             WorkspaceBackend::Ordinary { .. } => {
@@ -898,8 +927,19 @@ impl AgentWorkspace {
             }
         };
         let hardlink_groups = self.stage_proposal_paths(backend_changed_paths)?;
-        let final_tree = git_with_index(&self.worktree, &self.private_index, &["write-tree"])?;
-        if final_tree == self.baseline_tree {
+        let tree = git_with_index(&self.worktree, &self.private_index, &["write-tree"])?;
+        Ok((tree, hardlink_groups))
+    }
+
+    fn finish_with_ref(
+        &self,
+        message: &str,
+        ref_name: String,
+        always: bool,
+    ) -> Result<RunOutcome, WorkspaceError> {
+        self.verify_identity()?;
+        let (final_tree, hardlink_groups) = self.staged_tree()?;
+        if final_tree == self.baseline_tree && !always {
             return Ok(RunOutcome::Clean);
         }
         let commit_message = proposal_commit_message(message, &hardlink_groups);
@@ -1484,6 +1524,52 @@ fn wait_for_tracker_path(
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Files that differ between two trees or commits, as `(status letter, path)`.
+pub fn changed_files(
+    repository: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(char, String)>, WorkspaceError> {
+    let listing = git_bytes(
+        repository,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            from,
+            to,
+        ],
+    )?;
+    let mut fields = listing
+        .split(|byte| *byte == 0)
+        .map(|field| String::from_utf8_lossy(field).into_owned());
+    let mut files = Vec::new();
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        files.push((status.chars().next().unwrap_or('M'), path));
+    }
+    Ok(files)
+}
+
+/// Remove a delivery: its record and its refs. The commit stays in the object
+/// store until Git collects it.
+pub fn discard_proposal(repository: &Path, ref_name: &str) -> Result<(), WorkspaceError> {
+    let data_root = workspace_data_root()?;
+    let core = WorkspaceCore::open(data_root.join("core"))?;
+    recover_proposal_publish_journals(&core)?;
+    let _operation_lease = acquire_repository_operation_lease(&core, repository, ref_name)?;
+    core.remove_proposal(ref_name)?;
+    git_ok(repository, &["update-ref", "-d", ref_name])?;
+    if let Some(run) = ref_name.strip_prefix("refs/greppy/agent/") {
+        git_ok(
+            repository,
+            &["update-ref", "-d", &format!("refs/greppy/baselines/{run}")],
+        )?;
+    }
+    Ok(())
 }
 
 /// Apply a persisted proposal after its agent workspace has been cleaned up.

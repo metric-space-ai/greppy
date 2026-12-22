@@ -880,6 +880,11 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::mcp::McpVerb,
     },
+    /// Show, accept, reject or export what `greppy -p` runs handed in.
+    Delivery {
+        #[command(subcommand)]
+        command: crate::delivery::DeliveryCommand,
+    },
     /// Internal: warm Qwen3.5 summarization daemon for `brief`.
     #[cfg(any(unix, windows))]
     #[command(hide = true, name = "summarize-daemon")]

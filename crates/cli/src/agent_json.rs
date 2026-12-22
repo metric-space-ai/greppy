@@ -18,6 +18,8 @@ pub struct JsonSession {
     pub endpoint: String,
     pub sandbox: String,
     pub resumed: bool,
+    /// What the run handed in, once it has.
+    pub delivery: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,7 @@ pub struct JsonResult {
     pub applied: bool,
     pub apply_error: Option<String>,
     pub final_answer: String,
+    pub delivery: Value,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +137,7 @@ impl JsonEmitter {
             "applied": result.applied,
             "apply_error": result.apply_error,
             "final_answer": result.final_answer,
+            "delivery": result.delivery,
         }));
     }
 }
@@ -214,6 +218,10 @@ pub fn emit_error_result(
         applied: false,
         apply_error: None,
         final_answer: String::new(),
+        delivery: session
+            .delivery
+            .clone()
+            .unwrap_or_else(|| crate::delivery::nothing(&session.run_id, message)),
     });
 }
 

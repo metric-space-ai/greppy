@@ -59,7 +59,9 @@ macro_rules! println {
 
 mod capabilities;
 mod cli_surface;
+mod delivery;
 mod desktop;
+mod json_schema;
 mod mcp;
 mod self_update;
 mod web;
@@ -619,6 +621,7 @@ const SUBCOMMANDS: &[&str] = &[
     "desktop",
     "capabilities",
     "mcp",
+    "delivery",
     "trial",
     "stats",
     "diagnostics",
@@ -1504,6 +1507,7 @@ fn subcommand_usage(sub: &str) -> Option<&'static str> {
         "desktop" => "greppy desktop status|snapshot|click|type|screenshot [--json]",
         "capabilities" => "greppy capabilities enable|show web|desktop",
         "mcp" => "greppy mcp list|describe|call|add|remove",
+        "delivery" => "greppy delivery list|show|accept|reject|export [ID]",
         _ => return None,
     })
 }
@@ -1541,6 +1545,7 @@ fn command_skips_automatic_cache_maintenance(command: Option<&Command>) -> bool 
         Some(
             Command::Prompt { .. }
             | Command::Mcp { .. }
+            | Command::Delivery { .. }
             | Command::ReadFile { .. }
             | Command::Cache { .. }
             | Command::ReplaceText { .. }
@@ -3164,6 +3169,7 @@ fn dispatch_subcommand(
         }
         Command::Capabilities { command } => capabilities::dispatch(command),
         Command::Mcp { command } => mcp::dispatch(command, root),
+        Command::Delivery { command } => delivery::dispatch(command),
         Command::WhoCalls {
             symbols,
             path_opts,

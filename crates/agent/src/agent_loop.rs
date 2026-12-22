@@ -447,7 +447,7 @@ pub fn run_agent_loop_with_history(
             max_tokens: config.max_tokens,
         };
 
-        let mut turn = match stream_turn_with_retry(model, &req, on_event) {
+        let mut turn = match stream_turn_with_retry(model, &req, config, on_event) {
             Ok(turn) => turn,
             Err(ClientError::Cancelled) => {
                 last_stop = LoopStop::Cancelled;
@@ -742,20 +742,46 @@ const MODEL_RETRY_DELAYS: [std::time::Duration; 5] = [std::time::Duration::from_
 /// HTTP statuses (429 and the 5xx family, incl. Anthropic's 529). Client
 /// errors (4xx other than 429) are surfaced immediately — retrying a bad
 /// request or auth failure only burns quota.
+///
+/// The run's deadline and a cancellation end the waiting: whoever set a time
+/// limit gets the failure then, not a minute later.
 fn stream_turn_with_retry(
     model: &mut dyn ModelStream,
     req: &ModelRequest,
+    config: &AgentConfig,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<TurnResult, ClientError> {
     let mut result = call_model(model, req, on_event);
     for delay in MODEL_RETRY_DELAYS {
         match &result {
-            Err(error) if is_retryable(error) => std::thread::sleep(delay),
+            Err(error) if is_retryable(error) && pause(delay, config) => {}
             _ => return result,
         }
         result = call_model(model, req, on_event);
     }
     result
+}
+
+/// Wait before a retry. `false` when the run ends before the wait does.
+fn pause(delay: std::time::Duration, config: &AgentConfig) -> bool {
+    let until = std::time::Instant::now() + delay;
+    if config.deadline.is_some_and(|deadline| until >= deadline) {
+        return false;
+    }
+    loop {
+        if config
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return false;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+    }
 }
 
 fn is_retryable(err: &ClientError) -> bool {
@@ -1937,6 +1963,20 @@ mod tests {
         assert!(err.to_string().contains("still down"));
         // Initial attempt + one retry per backoff step.
         assert_eq!(model.calls, 1 + MODEL_RETRY_DELAYS.len());
+    }
+
+    #[test]
+    fn retries_do_not_outlast_the_deadline_or_a_cancellation() {
+        let hour = std::time::Duration::from_secs(3600);
+        let started = std::time::Instant::now();
+        let mut config = AgentConfig::default();
+        assert!(pause(std::time::Duration::from_millis(1), &config));
+        config.deadline = Some(started + std::time::Duration::from_secs(5));
+        assert!(!pause(hour, &config));
+        config.deadline = None;
+        config.cancel = Some(std::sync::Arc::new(true.into()));
+        assert!(!pause(hour, &config));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

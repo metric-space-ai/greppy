@@ -4,6 +4,19 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### What a run hands in
+
+- Every `greppy -p` run ends with a commit, also one that only answered, ran
+  out of time or had no repository. `greppy delivery list|show|accept|reject`
+  handle it, `greppy delivery export` writes it for another machine, and
+  `greppy -p "…" --on ID` continues from it.
+- `--deliver` names the files that are expected, their JSON Schemas and a check
+  command. greppy checks them and returns failures to the agent, at most three
+  times unless `attempts` says otherwise. An unfinished delivery exits with 5.
+- The `result` event of `--json` has a `delivery` with status, reason, commit,
+  files and checks, whatever ended the run. See `docs/delivery.md`.
+- A run with a deadline no longer retries a failing provider past it.
+
 ### MCP servers
 
 - `greppy mcp add` registers a Streamable HTTP or stdio server once; every
@@ -24,8 +37,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   needed, and four fonts are included for a machine that has none. WebGL is not
   available this way; `GREPPY_WEB_RENDERER=system` uses the system's OpenGL.
 - Linux: greppy and the browser can be built fully static, with the browser
-  inside the greppy file (`GREPPY_EMBED_WEB_RUNTIME`). That one file runs on any
-  x86-64 distribution, whatever its C library.
+  inside the greppy file. The release carries it as
+  `greppy-linux-static-x86_64.tar.gz`: one file for any x86-64 distribution,
+  whatever its C library. `greppy update` replaces it without curl or a shell.
+
+### Agent
+
+- Linux 5.19 to 6.1, such as Debian 12: the commands of an agent are now
+  confined to its folder. They used to run without a sandbox there, because
+  this kernel cannot forbid truncation; a system call filter does that now.
+- Markdown files are no longer checked for syntax errors. `greppy write` used
+  to refuse a file that ends with a heading.
 
 ### Effort
 
@@ -69,8 +91,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Pages are painted only during a command and 3 s after it.
 - A runtime that is busy is waited for instead of being reported missing.
 - `web search` and `web research` say when the search engine is turning queries
-  away, and pause for five minutes. That used to read `no results; use fewer or
-  other words`, so an agent kept searching.
+  away, and when to search again: after 40 s, later up to five minutes. That
+  used to read `no results; use fewer or other words`, so an agent kept searching.
+- `web read` says when a page has no text. `web network ""` lists everything.
+  A browser that does not start names the reason.
 - A page listing names each address once: unnamed and repeated links to an
   address that is listed anyway are left out and counted.
 

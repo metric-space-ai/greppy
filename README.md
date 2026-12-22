@@ -72,6 +72,10 @@ greppy -p "keep going" --continue              # resume this project's most rece
 greppy agent --model MODEL                     # full-screen session, same isolated workspace
 greppy agent --continue --model MODEL          # restore this project's most recent session
 
+# Expected files and a check that greppy runs itself (docs/delivery.md):
+greppy -p "TASK" --deliver '{"files":["result.json"],"check":"sh check.sh"}'
+greppy delivery list                           # show, accept, reject, export; --on ID reworks one
+
 # Tools of MCP servers, for every agent run (docs/mcp.md):
 greppy mcp add treg https://treg.to/mcp/ --bearer-env TREG_TOKEN
 greppy mcp list
