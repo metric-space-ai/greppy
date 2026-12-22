@@ -768,6 +768,9 @@ class ReleaseArtifactTests(unittest.TestCase):
             '"$app/Contents/Resources/bin/web-runtime/bin/web-runtime"',
             macos_app_builder,
         )
+        # `--version` ends with the commit; the built-in Git needs iconv.
+        self.assertIn("--version | awk '{print $2}'", macos_app_builder)
+        self.assertIn("    -liconv \\\n", macos_app_builder)
         macos_pkg_builder = (
             REPOSITORY_ROOT / "platform/macos/build-fskit-pkg.sh"
         ).read_text(encoding="utf-8")

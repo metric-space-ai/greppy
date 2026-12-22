@@ -17,7 +17,7 @@ ffi_archive="$cargo_target/aarch64-apple-darwin/release/libgreppy_workspace_ffi.
 cli_binary=${GREPPY_CLI_BINARY:-}
 web_runtime_dist=${GREPPY_WEB_RUNTIME_DIST:-}
 if [ -n "$cli_binary" ]; then
-    package_version=$("$cli_binary" --version | awk '{print $NF}')
+    package_version=$("$cli_binary" --version | awk '{print $2}')
 else
     package_version=${GREPPY_PACKAGE_VERSION:-$(
         cargo metadata --manifest-path "$repository_root/Cargo.toml" \
@@ -168,6 +168,7 @@ swiftc \
     -framework FSKit \
     -framework Foundation \
     -lsqlite3 \
+    -liconv \
     -Xlinker -e -Xlinker _NSExtensionMain \
     -Xlinker -fatal_warnings \
     -o "$extension/Contents/MacOS/GreppyWorkspaceFSExtension"
