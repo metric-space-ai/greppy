@@ -218,7 +218,9 @@ fn document_text(operation: &str, result: &Value) -> Option<String> {
         }
         "web.search" => {
             let results = result.get("results")?.as_array()?;
-            if results.is_empty() {
+            if let Some(why) = field(result, "search_unavailable") {
+                out.push_str(&format!("no search: {}\n", plain(&why)));
+            } else if results.is_empty() {
                 out.push_str("no results; use fewer or other words\n");
             }
             for (index, hit) in results.iter().enumerate() {
@@ -314,6 +316,50 @@ fn v2_presentation_default(key: &str, value: &Value) -> bool {
         "name_source" => matches!(value.as_str(), Some("label" | "contents" | "aria-label")),
         _ => false,
     }
+}
+
+fn is_link(control: &Value) -> bool {
+    control["role"] == "link" && control["tag"] == "a"
+}
+
+/// Links that add nothing to another row: pages link one address from an icon,
+/// a picture and a title. A row counts as repeated when it has no name and a
+/// named row has its address, or when an earlier row has both. Links that
+/// carry a state stay, and so does one row for every address.
+fn repeated_links(actions: &[Value]) -> Vec<bool> {
+    let label = |control: &Value| -> String {
+        ["name", "text"]
+            .iter()
+            .filter_map(|key| control[*key].as_str())
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let address = |control: &Value| -> Option<String> {
+        let stateless = ["checked", "selected", "expanded", "disabled"]
+            .iter()
+            .all(|key| matches!(control[*key], Value::Null | Value::Bool(false)));
+        (is_link(control) && stateless)
+            .then(|| control["href"].as_str().map(str::to_owned))
+            .flatten()
+    };
+    let named: std::collections::HashSet<_> = actions
+        .iter()
+        .filter(|control| !label(control).is_empty())
+        .filter_map(&address)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    actions
+        .iter()
+        .map(|control| {
+            let Some(href) = address(control) else {
+                return false;
+            };
+            let label = label(control);
+            (label.is_empty() && named.contains(&href)) || !seen.insert((href, label))
+        })
+        .collect()
 }
 
 /// Compact only the complete, known projection grammar. Unknown versions,
@@ -536,8 +582,19 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                     body.push_str(&format!("{key}: {value}\n"));
                 }
             }
-            body.push_str(&format!("controls: {} returned\n", actions.len()));
-            for a in actions {
+            let repeated = if actionable_v2 {
+                repeated_links(actions)
+            } else {
+                vec![false; actions.len()]
+            };
+            body.push_str(&format!("controls: {} returned", actions.len()));
+            match repeated.iter().filter(|again| **again).count() {
+                0 => body.push('\n'),
+                left_out => body.push_str(&format!(
+                    "; {left_out} repeated or unnamed links to an address listed here left out\n"
+                )),
+            }
+            for (a, _) in actions.iter().zip(&repeated).filter(|(_, again)| !**again) {
                 if !a.is_object() {
                     body.push_str(&format!("unrecognized control record: {a}\n"));
                     continue;
@@ -554,7 +611,8 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                     .unwrap_or_else(|| "null".into());
                 body.push_str(&format!("{reference} {kind}"));
                 if a.get("role").is_some_and(|v| !v.is_null()) && a.get("tag") != a.get("role") {
-                    if let Some(tag) = a.get("tag") {
+                    let plain_link = actionable_v2 && is_link(a);
+                    if let Some(tag) = a.get("tag").filter(|_| !plain_link) {
                         body.push_str(&format!(" tag={tag}"));
                     }
                 }
@@ -562,7 +620,10 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                     "name", "text", "value", "type", "checked", "selected", "disabled", "expanded",
                     "invalid", "href",
                 ] {
-                    if key == "text" && a.get("text") == a.get("name") {
+                    if key == "text"
+                        && (a.get("text") == a.get("name")
+                            || (actionable_v2 && a.get("text") == Some(&json!(""))))
+                    {
                         continue;
                     }
                     if let Some(value) = a.get(key).filter(|v| !v.is_null()) {
@@ -1809,6 +1870,68 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("whole page"), "{shown}");
+    }
+
+    #[test]
+    fn a_search_that_was_turned_away_does_not_blame_the_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut search = json!({"operation":"web.search", "status":"ok", "result":{
+            "query":"a", "results":[], "source":null}});
+        let shown = render(&search, Scope::default(), tmp.path()).unwrap();
+        assert!(shown.contains("no results; use fewer"), "{shown}");
+        search["result"]["search_unavailable"] = json!("the engine is turning queries away");
+        let shown = render(&search, Scope::default(), tmp.path()).unwrap();
+        assert!(
+            shown.contains("no search: the engine is turning queries away"),
+            "{shown}"
+        );
+        assert!(!shown.contains("use fewer"), "{shown}");
+    }
+
+    #[test]
+    fn one_address_is_listed_once_unless_the_link_says_something_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = |reference: &str, name: &str, href: &str| json!({"ref":reference, "role":"link", "tag":"a", "name":name, "text":"", "href":href});
+        let mut payload = observed("Company");
+        payload["result"]["actionable_schema"] = json!("greppy.web.actionable.v2");
+        payload["result"]["actionables"] = json!([
+            link("@1", "", "https://a.test/1"),
+            link("@2", "Trade mark", "https://a.test/1"),
+            link("@3", "Trade mark", "https://a.test/1"),
+            link("@4", "2024", "https://a.test/1"),
+            link("@5", "", "https://a.test/icon-only"),
+            link("@6", "Trade mark", "https://a.test/2"),
+        ]);
+        let mut menu = link("@7", "", "https://a.test/1");
+        menu["expanded"] = json!(true);
+        payload["result"]["actionables"]
+            .as_array_mut()
+            .unwrap()
+            .push(menu);
+        let out = render(&payload, scope(), tmp.path()).unwrap();
+        assert!(out.contains("controls: 7 returned; 2 repeated"), "{out}");
+        for (reference, listed) in [
+            ("@1", false),
+            ("@2", true),
+            ("@3", false),
+            ("@4", true),
+            ("@5", true),
+            ("@6", true),
+            ("@7", true),
+        ] {
+            assert_eq!(out.contains(&format!("\"{reference}\" ")), listed, "{out}");
+        }
+        assert!(
+            out.contains("\"@2\" \"link\" name=\"Trade mark\" href=\"https://a.test/1\"\n"),
+            "{out}"
+        );
+        // An unknown schema is shown as it came.
+        payload["result"]["actionable_schema"] = json!("greppy.web.actionable.v99");
+        let out = render(&payload, scope(), tmp.path()).unwrap();
+        assert!(
+            out.contains("controls: 7 returned\n") && out.contains("\"@3\""),
+            "{out}"
+        );
     }
 
     #[test]
