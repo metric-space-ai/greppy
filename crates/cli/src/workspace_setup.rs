@@ -99,7 +99,9 @@ fn render_systemd_user_unit(
     Ok(format!(
         "[Unit]\n\
          Description=Greppy portable CoW workspace provider\n\
-         After=default.target\n\n\
+         After=default.target\n\
+         StartLimitIntervalSec=60\n\
+         StartLimitBurst=5\n\n\
          [Service]\n\
          Type=simple\n\
          ExecStart={} --data-root {} --mount-root {}\n\
@@ -1093,6 +1095,9 @@ mod tests {
              --mount-root \"/home/test/workspace mount\""
         ));
         assert!(unit.contains("Restart=on-failure"));
+        // At one start every two seconds systemd's own limit is never reached:
+        // a removed provider was started 43,000 times a day.
+        assert!(unit.contains("StartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]"));
         assert!(unit.contains("WantedBy=default.target"));
     }
 

@@ -1,6 +1,8 @@
 [Unit]
 Description=Greppy portable CoW workspace provider
 After=default.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
