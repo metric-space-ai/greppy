@@ -81,6 +81,7 @@ mkdir -p -m 700 "$RUNTIME_BASE"
 export XDG_RUNTIME_DIR="$RUNTIME_BASE"
 
 cleanup() {
+  touch "$WORK/load.stop"
   pkill -f -- "-daemon --socket $RUNTIME_BASE/" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -409,16 +410,31 @@ jq -e '.response.error == "request too large or incomplete" and .elapsed_s >= 4 
 section "concurrency: 32+ connections, single owner, classified queue-limit rejections"
 
 BEFORE_COMPLETED="$(python3 "$CLIENT" status "$EMBED_SOCK" | jq -r '.completed_requests')"
+# Each lane keeps asking until the flood is through: on a fast GPU five single
+# queries are answered before the probe can see one in flight.
+LOAD_STOP="$WORK/load.stop"
+rm -f "$LOAD_STOP"
+load_lane() {
+  local round=0
+  while :; do
+    round=$((round + 1))
+    "$BIN" --root "$REPO_EMBED" search --json "$(unique_query "burst-$1-$round")" \
+      >"$WORK/out/burst-$1.json" 2>"$WORK/out/burst-$1.err" || return 1
+    jq -e '.status == "ok" and (.hits | length) >= 1' "$WORK/out/burst-$1.json" >/dev/null \
+      || return 1
+    [ ! -e "$LOAD_STOP" ] || return 0
+  done
+}
 CLI_PIDS=""
 for i in 1 2 3 4 5; do
-  "$BIN" --root "$REPO_EMBED" search --json "$(unique_query "burst-$i")" \
-    >"$WORK/out/burst-$i.json" 2>"$WORK/out/burst-$i.err" &
+  load_lane "$i" &
   CLI_PIDS="$CLI_PIDS $!"
 done
 
 python3 "$CLIENT" wait-active "$EMBED_SOCK" 60 >/dev/null \
   || fail "no in-flight inference observed while 5 CLI clients were queued"
 python3 "$CLIENT" flood "$EMBED_SOCK" 48 20 >"$WORK/out/flood.json"
+touch "$LOAD_STOP"
 jq -e '.sent == 48 and .responded == 48 and .echo_ok == 48 and .capacity == 0 and .client_errors == 0' \
   "$WORK/out/flood.json" >/dev/null \
   || fail "ping flood was shed or dropped: $(cat "$WORK/out/flood.json")"
