@@ -7239,6 +7239,60 @@ pub(crate) fn spawn_agent_background_index(
     spawn_background_job_handle(root, cause, "index", None)
 }
 
+/// The embedding configuration if this machine embeds on its processor.
+pub(crate) fn embeds_on_processor() -> Option<EmbeddingModelConfig> {
+    let cfg = embedding_config_for_daemon_probe(EmbeddingCliArgs {
+        device: None,
+        no_gpu: false,
+    })
+    .ok()
+    .flatten()?;
+    (embedding_backend_plan(&cfg).0 == "cpu").then_some(cfg)
+}
+
+/// Start the embedding daemon for a tool call of the agent that searches by
+/// meaning. The call itself is confined and could only wait for a daemon that
+/// never comes. Does not hold the call up: it waits for the daemon anyway.
+pub(crate) fn start_embed_daemon_for(args: &[String]) {
+    if !searches_by_meaning(args) {
+        return;
+    }
+    #[cfg(any(unix, windows))]
+    std::thread::spawn(|| {
+        let no_args = EmbeddingCliArgs {
+            device: None,
+            no_gpu: false,
+        };
+        if let Ok(Some(cfg)) = embedding_config_optional(no_args) {
+            embed_daemon::prewarm_from_env(&cfg, &embedding_query_cache_key(&cfg));
+        }
+    });
+}
+
+fn searches_by_meaning(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("search" | "plus") => true,
+        Some("bash-smart") => ["greppy search ", "greppy plus "]
+            .iter()
+            .any(|call| args.join(" ").contains(call)),
+        _ => false,
+    }
+}
+
+/// Embed the worktree of an agent in the background, unless it is so large
+/// that this is left to `greppy index --with-embeddings`, or empty.
+pub(crate) fn spawn_agent_background_embed(
+    worktree: &std::path::Path,
+    cfg: &EmbeddingModelConfig,
+) -> Option<BackgroundJobLaunch> {
+    let files = checkout_file_count(worktree);
+    if files == 0 || !may_index_by_itself(|| files) {
+        return None;
+    }
+    let root = worktree.to_string_lossy();
+    spawn_background_job_handle(Some(&root), "agent-startup", "embedding", Some(cfg))
+}
+
 /// Kick off the complete atomic graph + embedding snapshot as a detached
 /// child. The resolved inference policy is propagated so explicit CPU/Metal/
 /// CUDA choices and automatic GPU priority remain identical in the child.
@@ -7497,6 +7551,10 @@ fn summarize_source_cached(
         &inference_source,
     ) {
         inference_daemon::RequestOutcome::Response(bullets) if !bullets.is_empty() => bullets,
+        inference_daemon::RequestOutcome::NoDaemon => {
+            SUMMARIES_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
         _ => return None,
     };
     if let Some(cache) = cache {
@@ -7516,6 +7574,8 @@ fn summarize_source_cached(
 /// A purpose line is a convenience; an `impact` tree over a few hundred
 /// definitions otherwise keeps the model busy for many minutes. Summaries
 /// already in a cache are not counted, so a repeated command shows more.
+/// A processor needs seconds for each of them, so there it is only asked when
+/// the variable says so.
 const ENV_SUMMARIES_PER_COMMAND: &str = "GREPPY_SUMMARIES_PER_COMMAND";
 const DEFAULT_SUMMARIES_PER_COMMAND: usize = 12;
 
@@ -7523,8 +7583,20 @@ fn summaries_per_command() -> usize {
     std::env::var(ENV_SUMMARIES_PER_COMMAND)
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_SUMMARIES_PER_COMMAND)
+        .unwrap_or_else(|| {
+            static ON_PROCESSOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ON_PROCESSOR.get_or_init(|| embeds_on_processor().is_some()) {
+                0
+            } else {
+                DEFAULT_SUMMARIES_PER_COMMAND
+            }
+        })
 }
+
+/// No daemon answered this command. Each further attempt would wait for one
+/// again, three seconds for every line of the output.
+static SUMMARIES_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn summary_inference_allowed() -> bool {
     // The unit tests of this crate share one process; none of them is a command.
@@ -7532,7 +7604,8 @@ fn summary_inference_allowed() -> bool {
         return true;
     }
     static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < summaries_per_command()
+    !SUMMARIES_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+        && ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < summaries_per_command()
 }
 
 /// Preserve a representative head and tail for very large single-line data

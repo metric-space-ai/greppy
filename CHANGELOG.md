@@ -49,6 +49,28 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Markdown files are no longer checked for syntax errors. `greppy write` used
   to refuse a file that ends with a heading.
 
+### Small machines without a graphics card
+
+- `greppy -p` no longer waits until the whole repository is embedded. On a
+  processor it starts with the graph, and the embeddings follow in the
+  background while the model answers. In a repository of 200 small files on a
+  virtual machine with one core the first request to the model went out after
+  about one second instead of after more than a minute.
+- Embedding on processors with AVX2 but without AVX-VNNI, which is most
+  servers, uses the fast kernels too. It is several times faster there and
+  needs well under half the memory.
+- Runs share the unpacked model and the embeddings. Each run used to unpack
+  260 MB of its own and to embed unchanged code again.
+- `greppy search` works in an agent run although no embedding daemon is up yet.
+  The sandbox kept the command from starting one, so it failed.
+- A run that changes nothing no longer marks a repository without embeddings as
+  completely embedded.
+- One-line descriptions by the summary model are off by default on a
+  processor, where the model takes seconds for each and 1.7 GB of memory.
+  `GREPPY_SUMMARIES_PER_COMMAND=12` turns them on. Known ones are still shown.
+- Without a summary daemon a command gives up after the first attempt. It used
+  to wait three seconds for each of up to twelve descriptions.
+
 ### Effort
 
 - `--effort low|medium|high|xhigh|max` (or `GREPPY_EFFORT`, or `effort` in

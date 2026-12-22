@@ -493,3 +493,40 @@ fn a_wrong_contract_ends_the_run_before_it_starts() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("none.json"));
     assert!(requests.lock().unwrap().is_empty());
 }
+
+/// Embedding a repository on a processor takes minutes to hours. The first
+/// request must not wait for it: the index is published without embeddings.
+#[cfg(all(target_os = "linux", not(feature = "cuda")))]
+#[test]
+fn a_run_on_a_processor_does_not_wait_for_embeddings() {
+    let desk = Desk::new(true);
+    let (endpoint, requests) = model(vec![Say::Text("done")]);
+    let output = desk.greppy(&[
+        "-p",
+        "do it",
+        "--model",
+        "test",
+        "--skip-selfcheck",
+        "--endpoint",
+        &endpoint,
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    let bases = desk.root.path().join("store/agent-base-stores");
+    let mut folders = vec![bases];
+    let mut graphs = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.ends_with("graph.db") {
+                graphs.push(std::fs::read(path).unwrap());
+            }
+        }
+    }
+    let note = b"store_cow.embedding_deferred.v1:";
+    assert_eq!(graphs.len(), 1, "{stderr}");
+    assert!(graphs[0].windows(note.len()).any(|bytes| bytes == note));
+}

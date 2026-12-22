@@ -2882,6 +2882,79 @@ fn degraded_overlay_retains_exact_background_failure() {
 }
 
 #[test]
+fn only_a_search_by_meaning_starts_the_embedding_daemon() {
+    let asks = |args: &[&str]| {
+        searches_by_meaning(&args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>())
+    };
+    assert!(asks(&["search", "reads the settings"]));
+    assert!(asks(&["plus", "settings"]));
+    assert!(asks(&["bash-smart", "--", "greppy search 'a b' | head -3"]));
+    assert!(!asks(&["search-symbol", "settings"]));
+    assert!(!asks(&["bash-smart", "--", "cargo", "test", "search"]));
+    assert!(!asks(&["read", "search"]));
+    assert!(!asks(&[]));
+}
+
+/// A run that changed nothing has no definitions of its own. That must not
+/// count as "everything is embedded" while its Base has no meanings yet:
+/// the whole repository would stay without semantic search.
+#[test]
+fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
+    let root = test_tempdir("overlay-base-without-meanings");
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("lib.rs"), "pub fn run() {}\n").unwrap();
+    let base_path = root.join("base.db");
+    {
+        let mut base = greppy_store::Store::open(&base_path).unwrap();
+        greppy_indexer::index_with_options(
+            &mut base,
+            &source,
+            "fixture",
+            &greppy_indexer::IndexOptions::default(),
+        )
+        .unwrap();
+    }
+    let mut run = greppy_store::Store::open_overlay(
+        &base_path,
+        &root.join("run.db"),
+        &greppy_store::VisibilityIndex::default(),
+    )
+    .unwrap();
+    // This model does not exist, so nothing can be embedded here.
+    let cfg = EmbeddingModelConfig {
+        model_id: "test".into(),
+        source: EmbeddingModelSource::Gguf {
+            gguf: root.join("missing.gguf"),
+            tokenizer: root.join("missing.json"),
+        },
+        max_length: None,
+        device: greppy_embed_native::DevicePreference::Cpu,
+    };
+    let outcome = crate::indexing::index_embeddings_into_temp_store_scoped(
+        &mut run,
+        &source,
+        "fixture",
+        &cfg,
+        2,
+        None,
+        &[],
+    );
+    assert!(!matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))));
+    let stamps: i64 = run
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM main.schema_meta WHERE key = ?1",
+            [embedding_complete_key("fixture")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamps, 0);
+    drop(run);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn global_root_parses_before_and_after_subcommand() {
     // RV-006: `--root` is a global flag, accepted on either side of
     // the subcommand. Both spellings must land in `cli.root`.

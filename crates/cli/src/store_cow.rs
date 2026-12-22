@@ -1767,6 +1767,7 @@ pub(crate) fn prepare_auto_linked_worktree_overlay(
                         },
                         shared_data_root,
                         embedding_args,
+                        false,
                         progress_path,
                         None,
                         None,
@@ -2222,6 +2223,7 @@ pub(crate) fn prepare_base_store(
     workspace: &greppy_agent::workspace::AgentWorkspace,
     shared_data_root: &Path,
     embedding_args: crate::EmbeddingCliArgs<'_>,
+    defer_embeddings: bool,
     deadline: Option<std::time::Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<PreparedBase> {
@@ -2242,6 +2244,7 @@ pub(crate) fn prepare_base_store(
         },
         shared_data_root,
         embedding_args,
+        defer_embeddings,
         None,
         deadline,
         cancel,
@@ -2259,6 +2262,7 @@ fn prepare_base_store_paths(
     source: BaseSourcePaths<'_>,
     shared_data_root: &Path,
     embedding_args: crate::EmbeddingCliArgs<'_>,
+    defer_embeddings: bool,
     progress_path: Option<&Path>,
     deadline: Option<std::time::Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -2269,7 +2273,6 @@ fn prepare_base_store_paths(
         worktree_path,
         base_commit,
     } = source;
-    let structural_first_use = std::env::var_os(crate::ENV_STRUCTURAL_FIRST_USE).is_some();
     let identity = base_identity_parts(repo_root, base_commit)?;
     let identity_hash = identity
         .hash()
@@ -2333,7 +2336,7 @@ fn prepare_base_store_paths(
         .join("graph.db");
     let seeded_summary_cache =
         seed_previous_indexer_base(shared_data_root, &identity, worktree_path, &staged_graph)?;
-    let defer_base_embeddings = structural_first_use || crate::index_builds_graph_only();
+    let defer_base_embeddings = defer_embeddings || crate::index_builds_graph_only();
     if seeded_summary_cache.is_some() {
         report_base_phase(progress_path, "migrating_base_graph");
     }
@@ -5381,6 +5384,7 @@ mod tests {
                 device: None,
                 no_gpu: false,
             },
+            false,
             None,
             None,
         )

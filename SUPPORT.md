@@ -2,19 +2,22 @@
 
 ## Release targets
 
-The `v0.4.1` release gate covers:
+The release gate covers:
 
 | Platform | Inference backend | Daemon transport | Web tool | Portable CoW |
 |---|---|---|---|---|
 | macOS Apple Silicon | Metal | Unix-domain socket | yes (beta) | optional FSKit |
 | Linux x86_64 | NVIDIA CUDA | Unix-domain socket | yes (beta) | optional FUSE3 |
+| Linux x86_64, one static file | CPU | Unix-domain socket | yes (beta) | optional FUSE3 |
 | Windows x86_64 (debug source build) | CPU (debug only) | named pipe with user ACL | not shipped | private WinFsp fork |
 
-Windows CUDA, macOS Intel, and Linux ARM64 are not release-gated for `v0.4.1`.
-Production inference requires Metal on macOS Apple Silicon or CUDA on Linux
-x86_64. Automatic selection refuses inference when a suitable GPU is unavailable;
-it never silently switches to CPU. CPU execution is reserved for debug and test
-usage. An explicitly selected unavailable backend fails with its diagnostic.
+Windows CUDA, macOS Intel, and Linux ARM64 are not release-gated. The macOS and
+CUDA packages run inference on the GPU; when a suitable one is unavailable they
+refuse it and never silently switch to the CPU. The static Linux file and the
+CPU packages are built for machines without a graphics card. They need no
+library, Git, browser or font on the machine and are tested on one core with
+4 GB of memory, on Ubuntu 24.04, Debian 12 and AlmaLinux 9. An explicitly
+selected unavailable backend fails with its diagnostic.
 FSKit is optional acceleration, not a prerequisite for ordinary Greppy use.
 
 The Windows package is released only after Microsoft Hardware Dev Center has

@@ -121,7 +121,7 @@ impl CpuEmbeddingModel {
 
     pub fn from_gguf(model: &GgufModel) -> Result<Self> {
         let cfg = GgufConfig::from_model(model)?;
-        let embed_tokens = QuantMatrix::from_model(model, "token_embd.weight")?;
+        let embed_tokens = QuantMatrix::from_model_for_rows(model, "token_embd.weight")?;
         let rotary = RotaryEmbeddings::new(&cfg);
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for layer_idx in 0..cfg.num_hidden_layers {
@@ -510,10 +510,13 @@ impl Attention {
         prefix: &str,
     ) -> Result<Self> {
         Ok(Self {
-            q_proj: QuantMatrix::from_model(model, &format!("{prefix}.attn_q.weight"))?,
-            k_proj: QuantMatrix::from_model(model, &format!("{prefix}.attn_k.weight"))?,
-            v_proj: QuantMatrix::from_model(model, &format!("{prefix}.attn_v.weight"))?,
-            o_proj: QuantMatrix::from_model(model, &format!("{prefix}.attn_output.weight"))?,
+            q_proj: QuantMatrix::from_model_for_batches(model, &format!("{prefix}.attn_q.weight"))?,
+            k_proj: QuantMatrix::from_model_for_batches(model, &format!("{prefix}.attn_k.weight"))?,
+            v_proj: QuantMatrix::from_model_for_batches(model, &format!("{prefix}.attn_v.weight"))?,
+            o_proj: QuantMatrix::from_model_for_batches(
+                model,
+                &format!("{prefix}.attn_output.weight"),
+            )?,
             q_norm: RmsNorm::from_model(
                 model,
                 &format!("{prefix}.attn_q_norm.weight"),
@@ -612,9 +615,12 @@ impl Attention {
 
 impl Mlp {
     fn from_model(model: &GgufModel, cfg: &GgufConfig, prefix: &str) -> Result<Self> {
-        let gate_proj = QuantMatrix::from_model(model, &format!("{prefix}.ffn_gate.weight"))?;
-        let up_proj = QuantMatrix::from_model(model, &format!("{prefix}.ffn_up.weight"))?;
-        let down_proj = QuantMatrix::from_model(model, &format!("{prefix}.ffn_down.weight"))?;
+        let gate_proj =
+            QuantMatrix::from_model_for_batches(model, &format!("{prefix}.ffn_gate.weight"))?;
+        let up_proj =
+            QuantMatrix::from_model_for_batches(model, &format!("{prefix}.ffn_up.weight"))?;
+        let down_proj =
+            QuantMatrix::from_model_for_batches(model, &format!("{prefix}.ffn_down.weight"))?;
         if gate_proj.rows() != cfg.intermediate_size
             || up_proj.rows() != cfg.intermediate_size
             || down_proj.cols() != cfg.intermediate_size
@@ -736,8 +742,8 @@ impl RmsNorm {
 
 impl SentenceTransformerHead {
     fn from_model(model: &GgufModel) -> Result<Self> {
-        let dense2 = QuantMatrix::from_model(model, "dense_2.weight")?;
-        let dense3 = QuantMatrix::from_model(model, "dense_3.weight")?;
+        let dense2 = QuantMatrix::from_model_for_batches(model, "dense_2.weight")?;
+        let dense3 = QuantMatrix::from_model_for_batches(model, "dense_3.weight")?;
         if dense2.rows() != DENSE2_DIM || dense2.cols() != EMBEDDING_DIM {
             return Err(Error::InvalidGguf("dense_2.weight shape mismatch".into()));
         }

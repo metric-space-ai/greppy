@@ -48,6 +48,11 @@ type AttachHold = Box<dyn Send>;
 type PrepareAttachFd = fn(&mut Command, &[String]) -> io::Result<AttachHold>;
 pub static PREPARE_ATTACH_FD: OnceLock<PrepareAttachFd> = OnceLock::new();
 
+/// Told the arguments of every greppy call before it starts. A confined call
+/// can use the shared daemons of this machine but not start them; the parent
+/// starts what the call is going to need.
+pub static BEFORE_GREPPY_CALL: OnceLock<fn(&[String])> = OnceLock::new();
+
 /// Raw namespace input for this agent's browser owner. Retain this path for
 /// later CLI lifecycle operations: its text is part of the endpoint identity.
 pub fn agent_runtime_dir(run_id: &str) -> PathBuf {
@@ -465,6 +470,9 @@ impl GreppyEnv {
             // quiet so that text cannot land on stderr and then in the log.
             cmd.env("GREPPY_LOG", "error");
             cmd.env("RUST_LOG", "error");
+        }
+        if let Some(before) = BEFORE_GREPPY_CALL.get() {
+            before(&args);
         }
         // Register attach pre_exec AFTER sandbox::apply so callbacks run
         // sandbox first, then child-local dup2 onto FD 4.

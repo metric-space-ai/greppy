@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -297,7 +298,7 @@ impl TensorView<'_> {
 }
 
 pub struct GgufModel {
-    _mmap: Mmap,
+    _mmap: Arc<Mmap>,
     metadata: HashMap<String, Value>,
     tensors: HashMap<String, TensorInfo>,
     tensor_data_offset: usize,
@@ -408,7 +409,7 @@ impl GgufModel {
         }
 
         let model = Self {
-            _mmap: mmap,
+            _mmap: Arc::new(mmap),
             metadata,
             tensors,
             tensor_data_offset,
@@ -471,6 +472,14 @@ impl GgufModel {
             shape: &info.shape,
             raw_bytes: self.tensor_bytes(name, info)?,
         })
+    }
+
+    /// The file and where in it the tensor's bytes are, for a caller that reads
+    /// them where they lie after this model is gone.
+    pub(crate) fn mapped_tensor(&self, name: &str) -> Result<(Arc<Mmap>, std::ops::Range<usize>)> {
+        let bytes = self.tensor(name)?.raw_bytes;
+        let start = bytes.as_ptr() as usize - self._mmap.as_ptr() as usize;
+        Ok((self._mmap.clone(), start..start + bytes.len()))
     }
 
     pub fn tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {

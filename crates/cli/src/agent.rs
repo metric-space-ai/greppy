@@ -1101,6 +1101,10 @@ fn run_agent(
         );
     }
 
+    // A graphics card embeds a repository in moments and the run waits for it.
+    // A processor takes minutes to hours: there the run starts with the graph,
+    // and the meanings follow while the model is answering.
+    let embeds_later = (!interactive).then(crate::embeds_on_processor).flatten();
     let prepared_base = if args.private_store {
         crate::store_cow::configure_private_environment("explicit --private-store");
         if !interactive {
@@ -1129,6 +1133,7 @@ fn run_agent(
                 device: None,
                 no_gpu: false,
             },
+            embeds_later.is_some(),
             deadline,
             None,
         ) {
@@ -1197,6 +1202,12 @@ fn run_agent(
     if let Some(screen) = bootstrap.as_mut() {
         screen.advance(2, "Starting background services");
     }
+    // The graph belongs to the run, the models and embeddings to everybody:
+    // a run used to unpack 260 MB of its own and embed the repository again.
+    std::env::set_var(
+        greppy_core::cache::ENV_SHARED_INFERENCE_ROOT,
+        greppy_core::cache::shared_inference_root(),
+    );
     std::env::set_var("GREPPY_STORE_DIR", &agent_data);
     if let Some(prepared) = &prepared_base {
         crate::store_cow::configure_overlay_environment(prepared, workspace.base_commit());
@@ -1205,7 +1216,7 @@ fn run_agent(
     // Headless runs still prewarm synchronously. Interactive runs launch and
     // monitor the same index job only after the full TUI is visible.
     if !interactive {
-        ensure_semantic_index(workspace.worktree_path(), args.json);
+        ensure_semantic_index(workspace.worktree_path(), args.json, embeds_later.is_none());
     }
     if bootstrap
         .as_ref()
@@ -1353,6 +1364,13 @@ fn run_agent(
             }
         }
     }
+
+    // Not before the self-check, which wants an index at rest. The job ends
+    // with the run: it works for as long as somebody asks for it.
+    let _embedding_job = embeds_later
+        .and_then(|cfg| crate::spawn_agent_background_embed(workspace.worktree_path(), &cfg));
+
+    let _ = greppy_agent::greppy_env::BEFORE_GREPPY_CALL.set(crate::start_embed_daemon_for);
 
     let prompt_mode = if serve {
         BuiltinPromptMode::Serve
@@ -3463,8 +3481,9 @@ fn writable_roots_for(
 /// `<current_exe> index` (incremental) with credential scrub and no sandbox,
 /// then re-checks doctor. Failure warns with the consequence and continues —
 /// the agent can still work via name/text search while embeddings catch up.
-fn ensure_semantic_index(worktree_path: &Path, json_mode: bool) {
-    if doctor_reports_embedding_complete(worktree_path) {
+/// Without `with_embeddings` they are the task of a later job.
+fn ensure_semantic_index(worktree_path: &Path, json_mode: bool, with_embeddings: bool) {
+    if with_embeddings && doctor_reports_embedding_complete(worktree_path) {
         return;
     }
 
@@ -3504,7 +3523,7 @@ fn ensure_semantic_index(worktree_path: &Path, json_mode: bool) {
 
     match status {
         Ok(status) if status.success() => {
-            if !doctor_reports_embedding_complete(worktree_path) {
+            if with_embeddings && !doctor_reports_embedding_complete(worktree_path) {
                 eprintln!(
                     "greppy -p: index finished but doctor reports not complete — continuing; \
                      semantic search may report building until the index finishes"

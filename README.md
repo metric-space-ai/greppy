@@ -238,7 +238,7 @@ serde commit — evidence in
 | Semantic embeddings | background on cache misses; exact model/prompt/content hits are reused user-wide: cold serde **~15 s with CUDA** (RTX A4500), **~1 min with Metal on an Apple M5**, ~1.5 min on the 3-core virtual M1 CI runner, ~24 min (M-series CPU), ~63 min (4-core Linux CPU) |
 | Warm query, CUDA | `brief` 0.1 s · `search` 0.2 s |
 | Warm query, Metal | `brief` 0.6–0.7 s · `search` 1.0–1.5 s (M5 / CI runner) |
-| Warm query, CPU only | `brief` 3.6–7 s · `search` 6–16 s |
+| Warm query, CPU only | `search` ~1 s on one virtual server core (AMD EPYC 7763), without descriptions by the summary model |
 | Per-repo store | ~32 MB; extracted model cache 814 MB, 10 GiB quota with GC |
 
 **2. Add the prompt to your agent.** That's the whole integration — no MCP
@@ -611,7 +611,7 @@ repetitions per model: MiniMax-M3, GLM-5.2, Qwen3.6-27B, Kimi-K3).
   create another inference daemon or model-owner lock. `GREPPY_RUNTIME_DIR`
   remains an explicit whole-runtime override for isolated test harnesses and
   must not be set separately for each production agent.
-- **One native Rust binary.** Both model files and tokenizers are baked into every binary; tree-sitter parsers and SQLite are compiled in. Production artifacts use Metal on Apple Silicon or CUDA on Linux x86_64. Automatic inference refuses an unavailable GPU; CPU execution is reserved for debug and test usage.
+- **One native Rust binary.** Both model files and tokenizers are baked into every binary; tree-sitter parsers and SQLite are compiled in. The packages use Metal on Apple Silicon or CUDA on Linux x86_64 and refuse an unavailable GPU; the static Linux file runs on the CPU.
 
 ## What the graph cannot see
 
@@ -775,9 +775,9 @@ diagnostics for subsequent releases. Pin the tag for production.
   Go, C++, C#, Kotlin, Swift, and Ruby — fixture grids and real-repository tests
   guarantee complete caller/callee/usage/impact relations; other languages
   extract the same relations without that formal guarantee.
-- **0.4.1 package targets:** macOS Apple Silicon with Metal and Linux x86_64
-  with NVIDIA CUDA. Windows x86_64 remains a debug source-build CLI target;
-  no Windows package, Web Runtime, or portable CoW workspace ships in 0.4.1.
+- **Package targets:** macOS Apple Silicon with Metal, Linux x86_64 with NVIDIA
+  CUDA, and one static file for any Linux x86_64 without a graphics card. Windows x86_64 remains a debug source-build CLI target;
+  no Windows package, Web Runtime, or portable CoW workspace ships.
 - **Known boundaries:** reflection, runtime dependency injection, generated
   code, macros, and dynamic dispatch can hide relationships from any static
   graph. Freshness checks fail closed rather than knowingly returning stale

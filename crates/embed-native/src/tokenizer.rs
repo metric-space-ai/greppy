@@ -6,10 +6,8 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use tokenizers::{
-    PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationDirection,
-    TruncationParams,
-};
+use rayon::prelude::*;
+use tokenizers::{PostProcessor, Tokenizer, TruncationDirection};
 
 use crate::{gguf::GgufModel, Error, Result};
 
@@ -107,22 +105,26 @@ impl TokenizedBatch {
 
 #[derive(Debug, Clone)]
 pub struct PromptTokenizer {
+    /// Without padding and truncation, which only a batch of prompts needs: a
+    /// second copy with them took as much memory as the vocabulary.
     tokenizer: Tokenizer,
-    raw_tokenizer: Tokenizer,
     config: TokenizerConfig,
 }
 
 impl PromptTokenizer {
     pub fn from_file(path: impl AsRef<Path>, config: TokenizerConfig) -> Result<Self> {
+        if config.max_length == 0 {
+            return Err(Error::Tokenizer(
+                "max tokenizer length must be non-zero".into(),
+            ));
+        }
         let mut tokenizer =
             Tokenizer::from_file(path).map_err(|e| Error::Tokenizer(e.to_string()))?;
-        let raw_tokenizer = tokenizer.clone();
-        configure_tokenizer(&mut tokenizer, config)?;
-        Ok(Self {
-            tokenizer,
-            raw_tokenizer,
-            config,
-        })
+        tokenizer
+            .with_padding(None)
+            .with_truncation(None)
+            .map_err(|e| Error::Tokenizer(e.to_string()))?;
+        Ok(Self { tokenizer, config })
     }
 
     pub fn from_plan_path() -> Result<Self> {
@@ -136,7 +138,7 @@ impl PromptTokenizer {
 
     /// Encode a single prompt exactly as text, without padding or truncation.
     pub fn encode_ids(&self, text: &str) -> Result<Vec<u32>> {
-        self.raw_tokenizer
+        self.tokenizer
             .encode(text, true)
             .map(|enc| enc.get_ids().to_vec())
             .map_err(|e| Error::Tokenizer(e.to_string()))
@@ -146,7 +148,7 @@ impl PromptTokenizer {
     /// a standalone prompt; per-line BOS/EOS would put two foreign tokens into
     /// every line span the head pools over.
     pub fn encode_fragment_ids(&self, text: &str) -> Result<Vec<u32>> {
-        self.raw_tokenizer
+        self.tokenizer
             .encode(text, false)
             .map(|enc| enc.get_ids().to_vec())
             .map_err(|e| Error::Tokenizer(e.to_string()))
@@ -182,29 +184,43 @@ impl PromptTokenizer {
             .iter()
             .map(|prompt| prompt.as_ref())
             .collect::<Vec<_>>();
-        let encodings = self
-            .tokenizer
-            .encode_batch(prompt_refs, true)
-            .map_err(|e| Error::Tokenizer(e.to_string()))?;
-        let seq_len = encodings
-            .first()
-            .ok_or_else(|| Error::Tokenizer("tokenizer returned empty batch".into()))?
-            .len();
-        let mut token_ids = Vec::with_capacity(encodings.len());
-        let mut attention_mask = Vec::with_capacity(encodings.len());
-        for enc in encodings {
-            if enc.len() != seq_len {
-                return Err(Error::Tokenizer(
-                    "tokenizer padding failed to produce a rectangular batch".into(),
-                ));
-            }
-            token_ids.push(enc.get_ids().to_vec());
-            attention_mask.push(enc.get_attention_mask().to_vec());
+        let mut token_ids = prompt_refs
+            .into_par_iter()
+            .map(|prompt| self.encode_truncated(prompt))
+            .collect::<Result<Vec<_>>>()?;
+        let seq_len = token_ids.iter().map(Vec::len).max().unwrap_or(0);
+        let mut attention_mask = Vec::with_capacity(token_ids.len());
+        for ids in &mut token_ids {
+            let mut mask = vec![1; ids.len()];
+            mask.resize(seq_len, 0);
+            attention_mask.push(mask);
+            ids.resize(seq_len, self.config.pad_token_id);
         }
         Ok(TokenizedBatch {
             token_ids,
             attention_mask,
         })
+    }
+
+    /// The first tokens of a prompt, so many that the special tokens around them
+    /// still fit into the maximal length.
+    fn encode_truncated(&self, prompt: &str) -> Result<Vec<u32>> {
+        let failed = |e: tokenizers::Error| Error::Tokenizer(e.to_string());
+        let special = self
+            .tokenizer
+            .get_post_processor()
+            .map_or(0, |processor| processor.added_tokens(false));
+        let mut encoding = self.tokenizer.encode(prompt, false).map_err(failed)?;
+        encoding.truncate(
+            self.config.max_length.saturating_sub(special),
+            0,
+            TruncationDirection::Right,
+        );
+        let encoding = self
+            .tokenizer
+            .post_process(encoding, None, true)
+            .map_err(failed)?;
+        Ok(encoding.get_ids().to_vec())
     }
 
     fn truncate_prompt<'a>(&self, prompt: &'a str) -> Cow<'a, str> {
@@ -218,28 +234,4 @@ impl PromptTokenizer {
         }
         Cow::Owned(prompt[..end].to_string())
     }
-}
-
-fn configure_tokenizer(tokenizer: &mut Tokenizer, config: TokenizerConfig) -> Result<()> {
-    if config.max_length == 0 {
-        return Err(Error::Tokenizer(
-            "max tokenizer length must be non-zero".into(),
-        ));
-    }
-    tokenizer
-        .with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            direction: PaddingDirection::Right,
-            pad_id: config.pad_token_id,
-            pad_type_id: 0,
-            pad_token: "<pad>".into(),
-            ..Default::default()
-        }))
-        .with_truncation(Some(TruncationParams {
-            max_length: config.max_length,
-            direction: TruncationDirection::Right,
-            ..Default::default()
-        }))
-        .map_err(|e| Error::Tokenizer(e.to_string()))?;
-    Ok(())
 }
