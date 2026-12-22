@@ -1474,6 +1474,7 @@ dependencies = [
  "greppy-git",
  "greppy-workspace-core",
  "landlock",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["rt", "time", "net", "macros"] }
 # sandbox-exec / Seatbelt, which needs no extra crate).
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

@@ -18,7 +18,7 @@
 //!   minimal `pre_exec` hook, and passes the raw FD numbers in the launcher
 //!   JSON. The launcher never re-resolves pathnames: it builds
 //!   `PathBeneath` rules directly from the inherited FDs, applies Landlock
-//!   (ABI ≥ V3 write floor, including `Truncate`), then `exec`s the real
+//!   (all writes including truncation), then `exec`s the real
 //!   command. If the kernel cannot fully enforce the requested rights,
 //!   [`SandboxError::Unsupported`] is returned so the CLI can warn once and
 //!   continue unsandboxed.
@@ -164,7 +164,7 @@ pub enum SandboxMode {
 /// Failures while building or installing a sandbox.
 #[derive(Debug)]
 pub enum SandboxError {
-    /// Kernel/OS cannot enforce (Linux without Landlock ABI ≥ V3; non-macOS/non-Linux).
+    /// Kernel/OS cannot enforce (Linux without Landlock ABI ≥ V2; non-macOS/non-Linux).
     /// The CLI warns once and continues unsandboxed.
     Unsupported,
     /// Seatbelt profile rejected by `sandbox-exec`, or profile build failed.
@@ -301,7 +301,9 @@ fn run_landlock_launcher_inner(argv: &[OsString]) -> Result<(), String> {
         Some(n) => Some(adopt_inherited_fd(n)?),
         None => None,
     };
-    landlock_restrict_fds(&root_fds, dev_null_fd.as_ref()).map_err(|e| e.to_string())?;
+    landlock_abi()
+        .and_then(|abi| landlock_restrict_fds(abi, &root_fds, dev_null_fd.as_ref()))
+        .map_err(|e| e.to_string())?;
 
     let real_bin = PathBuf::from(&argv[4]);
     let real_args: Vec<&OsStr> = argv[5..].iter().map(OsString::as_os_str).collect();
@@ -810,11 +812,111 @@ struct LandlockFdSpec {
     dev_null_fd: Option<i32>,
 }
 
-/// Minimum Landlock ABI we require: V3 mediates `truncate` / `ftruncate` /
-/// `creat` / `O_TRUNC`. Lower ABIs would report successful confinement while
-/// still allowing outside-file truncation.
+/// The write rules this kernel can enforce, or `Unsupported`.
+///
+/// V3 (Linux 6.2) also mediates truncation. V2 (Linux 5.19, Debian 12 has 6.1)
+/// does everything else, and [`deny_unmediated_truncation`] closes the gap. An
+/// older kernel would forbid renames between directories, which breaks builds.
 #[cfg(target_os = "linux")]
-const LANDLOCK_ABI_FLOOR: landlock::ABI = landlock::ABI::V3;
+fn landlock_abi() -> Result<landlock::ABI, SandboxError> {
+    match landlock_build_ruleset_empty(landlock::ABI::V3) {
+        Ok(_) => Ok(landlock::ABI::V3),
+        Err(SandboxError::Unsupported) if seccomp_available() => {
+            landlock_build_ruleset_empty(landlock::ABI::V2).map(|_| landlock::ABI::V2)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn seccomp_available() -> bool {
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+        // SAFETY: reads one number about this process.
+        && unsafe { libc::prctl(libc::PR_GET_SECCOMP) } >= 0
+}
+
+/// Refuse the calls that empty a file without opening it for writing: Landlock
+/// before V3 does not see them. Everything that opens for writing is refused by
+/// Landlock itself. Two ways that a filter cannot look into, `openat2` and
+/// io_uring, are reported as absent; programs then use the ordinary calls.
+///
+/// Holds for this thread and what it executes, and needs `no_new_privs`, which
+/// `restrict_self` has set.
+#[cfg(target_os = "linux")]
+fn deny_unmediated_truncation() -> Result<(), SandboxError> {
+    const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
+    const AND: u16 = (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K) as u16;
+    const EQUAL: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    const AT_LEAST: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
+    const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
+    const REFUSE: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
+    const ABSENT: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    #[cfg(target_arch = "x86_64")]
+    const NATIVE: u32 = 0xc000_003e;
+    #[cfg(not(target_arch = "x86_64"))]
+    const NATIVE: u32 = 0xc000_00b7;
+    let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let give = |value| step(RETURN, 0, 0, value);
+
+    // `struct seccomp_data`: number at 0, architecture at 4, arguments from 16.
+    let mut filter = vec![
+        step(LOAD, 0, 0, 4),
+        step(EQUAL, 1, 0, NATIVE),
+        give(REFUSE),
+        step(LOAD, 0, 0, 0),
+        // The x32 numbers of x86-64 would be a second name for every call.
+        step(AT_LEAST, 0, 1, 0x4000_0000),
+        give(ABSENT),
+    ];
+    for (call, answer) in [
+        (libc::SYS_truncate, REFUSE),
+        (libc::SYS_openat2, ABSENT),
+        (libc::SYS_io_uring_setup, ABSENT),
+    ] {
+        filter.extend([step(EQUAL, 0, 1, call as u32), give(answer)]);
+    }
+    // Opened for reading, or for neither, and yet emptied.
+    let access = (libc::O_TRUNC | libc::O_ACCMODE) as u32;
+    let opens = [
+        #[cfg(target_arch = "x86_64")]
+        (libc::SYS_open, 1u32),
+        (libc::SYS_openat, 2),
+        (libc::SYS_open_by_handle_at, 2),
+    ];
+    for (call, flags) in opens {
+        filter.extend([
+            step(EQUAL, 0, 6, call as u32),
+            step(LOAD, 0, 0, 16 + 8 * flags),
+            step(AND, 0, 0, access),
+            step(EQUAL, 1, 0, (libc::O_TRUNC | libc::O_RDONLY) as u32),
+            step(EQUAL, 0, 1, access),
+            give(REFUSE),
+            give(libc::SECCOMP_RET_ALLOW),
+        ]);
+    }
+    filter.push(give(libc::SECCOMP_RET_ALLOW));
+
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: `program` and the filter it points to outlive the call.
+    let installed = unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+            &program as *const libc::sock_fprog,
+        )
+    };
+    if installed == 0 {
+        Ok(())
+    } else {
+        Err(SandboxError::Landlock(format!(
+            "truncation filter: {}",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
 
 /// Linux open(2) flags used by the trusted parent. Declared locally so we do
 /// not need a direct `libc` crate dep (values stable on x86_64 / aarch64 /
@@ -878,10 +980,10 @@ fn apply_linux(
 #[cfg(target_os = "linux")]
 fn preflight_linux(_roots: &[PathBuf]) -> Result<(), SandboxError> {
     // Build a ruleset with no path rules under HardRequirement. This is enough
-    // to detect "kernel missing Landlock / below V3 write floor" without
+    // to detect "kernel missing Landlock / below the write floor" without
     // opening pathnames. Path opens happen only in PreparedRoots::new (once
     // per run, during resolve_enforce_spec / from_prepared_roots).
-    landlock_build_ruleset_empty().map(|_| ())
+    landlock_abi().map(|_| ())
 }
 
 /// Open every prepared root with `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`.
@@ -1167,10 +1269,12 @@ fn adopt_inherited_fds(raws: &[i32]) -> Result<Vec<std::os::fd::OwnedFd>, String
 /// Build a Landlock ruleset with no path rules — used only for preflight
 /// capability probing in the parent.
 #[cfg(target_os = "linux")]
-fn landlock_build_ruleset_empty() -> Result<landlock::RulesetCreated, SandboxError> {
+fn landlock_build_ruleset_empty(
+    abi: landlock::ABI,
+) -> Result<landlock::RulesetCreated, SandboxError> {
     use landlock::{AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr};
 
-    let write = AccessFs::from_write(LANDLOCK_ABI_FLOOR);
+    let write = AccessFs::from_write(abi);
     let created = match Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(write)
@@ -1191,6 +1295,7 @@ fn landlock_build_ruleset_empty() -> Result<landlock::RulesetCreated, SandboxErr
 /// landlock crate never opens anything on its own.
 #[cfg(target_os = "linux")]
 fn landlock_build_ruleset_from_fds(
+    abi: landlock::ABI,
     root_fds: &[std::os::fd::OwnedFd],
     dev_null_fd: Option<&std::os::fd::OwnedFd>,
 ) -> Result<landlock::RulesetCreated, SandboxError> {
@@ -1198,7 +1303,7 @@ fn landlock_build_ruleset_from_fds(
         AccessFs, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr, RulesetCreatedAttr,
     };
 
-    let write = AccessFs::from_write(LANDLOCK_ABI_FLOOR);
+    let write = AccessFs::from_write(abi);
 
     let created = match Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
@@ -1227,7 +1332,7 @@ fn landlock_build_ruleset_from_fds(
     // Narrow device-node allowance (never all of /dev). Only the write rights
     // applicable to a non-directory file — WriteFile + Truncate.
     if let Some(null_fd) = dev_null_fd {
-        let dev_write = AccessFs::WriteFile | AccessFs::Truncate;
+        let dev_write = (AccessFs::WriteFile | AccessFs::Truncate) & write;
         let owned = null_fd
             .try_clone()
             .map_err(|e| SandboxError::Landlock(format!("clone /dev/null fd: {e}")))?;
@@ -1309,16 +1414,18 @@ mod libc_errno {
 
 #[cfg(target_os = "linux")]
 fn landlock_restrict_fds(
+    abi: landlock::ABI,
     root_fds: &[std::os::fd::OwnedFd],
     dev_null_fd: Option<&std::os::fd::OwnedFd>,
 ) -> Result<(), SandboxError> {
     use landlock::RulesetStatus;
 
-    let ruleset = landlock_build_ruleset_from_fds(root_fds, dev_null_fd)?;
+    let ruleset = landlock_build_ruleset_from_fds(abi, root_fds, dev_null_fd)?;
     let status = ruleset
         .restrict_self()
         .map_err(|e| SandboxError::Landlock(format!("restrict_self: {e}")))?;
     match status.ruleset {
+        RulesetStatus::FullyEnforced if abi < landlock::ABI::V3 => deny_unmediated_truncation(),
         RulesetStatus::FullyEnforced => Ok(()),
         RulesetStatus::PartiallyEnforced => Err(SandboxError::Unsupported),
         RulesetStatus::NotEnforced => Err(SandboxError::Unsupported),
@@ -1999,7 +2106,7 @@ mod tests {
 
     /// Linux-only: empty-FD ruleset construction (preflight) must not panic and
     /// must return Unsupported (not Landlock error) when the kernel lacks the
-    /// V3 write floor.
+    /// write floor.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_ruleset_construction_or_unsupported() {
@@ -2007,11 +2114,74 @@ mod tests {
         let roots = prepare_writable_roots(std::slice::from_ref(&root)).unwrap();
         match preflight_linux(&roots) {
             Ok(()) => {
-                let _ = landlock_build_ruleset_empty().unwrap();
+                let _ = landlock_abi().unwrap();
             }
             Err(SandboxError::Unsupported) => {}
             Err(e) => panic!("unexpected: {e}"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What Debian 12 (Linux 6.1) gets: the V2 rules and the truncation filter.
+    /// Both hold for one thread, so this test confines only its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_older_rules_leave_no_way_to_empty_a_foreign_file() {
+        if landlock_build_ruleset_empty(landlock::ABI::V2).is_err() || !seccomp_available() {
+            return;
+        }
+        let root = unique("v2");
+        let (inside, outside) = (root.join("inside"), root.join("outside"));
+        for folder in [&inside, &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("file"), "content").unwrap();
+        }
+        let roots = [std::fs::File::open(&inside).unwrap().into()];
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    landlock_restrict_fds(landlock::ABI::V2, &roots, None).unwrap();
+                    let foreign =
+                        std::ffi::CString::new(outside.join("file").to_string_lossy().into_owned())
+                            .unwrap();
+                    let refused = |result: i64, by: i32| {
+                        assert_eq!(result, -1);
+                        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(by));
+                    };
+                    let path = foreign.as_ptr();
+                    // SAFETY: plain system calls with a valid path.
+                    unsafe {
+                        refused(libc::truncate(path, 0) as i64, libc::EACCES);
+                        for mode in [libc::O_RDONLY, libc::O_WRONLY, libc::O_RDWR, 3] {
+                            let flags = mode | libc::O_TRUNC;
+                            refused(libc::open(path, flags) as i64, libc::EACCES);
+                            refused(
+                                libc::syscall(libc::SYS_openat, libc::AT_FDCWD, path, flags),
+                                libc::EACCES,
+                            );
+                        }
+                        refused(
+                            libc::syscall(libc::SYS_openat2, libc::AT_FDCWD, path, path, 24),
+                            libc::ENOSYS,
+                        );
+                        refused(
+                            libc::syscall(libc::SYS_io_uring_setup, 1, path),
+                            libc::ENOSYS,
+                        );
+                    }
+                    assert!(std::fs::write(outside.join("new"), "x").is_err());
+                    // Reading everywhere and working inside go on as before.
+                    assert_eq!(
+                        std::fs::read_to_string(outside.join("file")).unwrap(),
+                        "content"
+                    );
+                    std::fs::write(inside.join("file"), "x").unwrap();
+                    std::fs::create_dir(inside.join("sub")).unwrap();
+                    std::fs::rename(inside.join("file"), inside.join("sub/file")).unwrap();
+                })
+                .join()
+                .unwrap();
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
