@@ -262,6 +262,8 @@ fn rpc_in_live_session(
 
 /// Above this a page is a file to work with, not a text to turn pages in.
 const PAGED_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Above this the export stays named beside the next page.
+const EXPORT_NAMED_ABOVE: usize = 64 * 1024;
 
 /// A long page comes shortened, with the whole text saved beside it. A reader
 /// turns its pages like those of any other long answer, so put the whole text
@@ -301,9 +303,11 @@ pub(super) fn with_whole_text(
             .as_mut()
             .and_then(|result| result.get_mut("source")),
     ) {
+        if text.len() <= EXPORT_NAMED_ABOVE {
+            source["text_truncated"] = json!(false);
+            source["full_text"] = json!("inline");
+        }
         source["text"] = json!(text);
-        source["text_truncated"] = json!(false);
-        source["full_text"] = json!("inline");
     }
     response
 }

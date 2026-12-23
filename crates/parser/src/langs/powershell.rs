@@ -69,7 +69,7 @@ const CALLS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "powershell",
-        extensions: &["ps1", "psm1"],
+        extensions: &["ps1", "psm1", "psd1"],
         filenames: &[],
         grammar: || tree_sitter_powershell::LANGUAGE.into(),
         spec: &POWERSHELL_SPEC,

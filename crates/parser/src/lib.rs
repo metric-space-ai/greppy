@@ -24,7 +24,9 @@ pub mod language;
 pub mod provider;
 pub mod query;
 pub mod receivers;
+pub(crate) mod references;
 pub mod registry;
+pub mod script;
 pub mod spec;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
@@ -47,6 +49,17 @@ pub fn extraction_revision(language: Language) -> &'static str {
         Language::Cpp => "greppy-extractor-cpp-v4",
         Language::Rust => "greppy-extractor-rust-v3",
         _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
+        // Calls name the function they stand in, and more file names belong to
+        // these. Data formats have neither.
+        Language::Bash | Language::R => "greppy-extractor-registry-v2",
+        Language::Registered(d)
+            if ![
+                "css", "graphql", "json", "latex", "markdown", "prisma", "protobuf", "toml", "yaml",
+            ]
+            .contains(&d.name) =>
+        {
+            "greppy-extractor-registry-v2"
+        }
         _ => LEGACY_EXTRACTION_REVISION,
     }
 }
@@ -61,13 +74,14 @@ pub fn extraction_revision_matches(path: &std::path::Path, revision: &str) -> bo
 /// A freshness TTL proof must not survive a change in extraction compatibility.
 pub fn extraction_revision_policy_key() -> String {
     format!(
-        "default={};c={};cpp={};rust={};js_ts={};receivers={}",
+        "default={};c={};cpp={};rust={};js_ts={};receivers={};registry={}",
         LEGACY_EXTRACTION_REVISION,
         extraction_revision(Language::C),
         extraction_revision(Language::Cpp),
         extraction_revision(Language::Rust),
         extraction_revision(Language::JavaScript),
-        extraction_revision(Language::Python)
+        extraction_revision(Language::Python),
+        extraction_revision(Language::Bash)
     )
 }
 
@@ -97,6 +111,13 @@ fn parse_impl(language: Language, source: &[u8], validation: bool) -> Result<Tre
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| greppy_core::Error::Parse("tree-sitter parse returned None".into()))?;
+    if matches!(language, Language::Cpp) {
+        if let Some(view) = cpp_module_view(source) {
+            return parser.parse(&view, None).ok_or_else(|| {
+                greppy_core::Error::Parse("tree-sitter parse returned None".into())
+            });
+        }
+    }
     if matches!(language, Language::Kotlin) {
         return Ok(parse_kotlin_one_liners(&mut parser, source, tree));
     }
@@ -175,6 +196,49 @@ fn parse_impl(language: Language, source: &[u8], validation: bool) -> Result<Tre
             }
         }
     }
+}
+
+/// The C++ grammar knows no modules: `import fmt;` declares a variable `fmt`,
+/// and an exported function ends in an error. Give it blanks in place of the
+/// lines that name modules and of the word `export`, which moves nothing.
+fn cpp_module_view(source: &[u8]) -> Option<Vec<u8>> {
+    let word = |text: &[u8], word: &[u8]| -> Option<usize> {
+        let rest = text.strip_prefix(word)?;
+        let ends = rest
+            .first()
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
+        ends.then_some(word.len())
+    };
+    let blanks = |text: &[u8]| text.iter().take_while(|b| b" \t".contains(b)).count();
+    let mut view = None;
+    let mut start = 0;
+    for line in source.split_inclusive(|byte| *byte == b'\n') {
+        let mut at = blanks(line);
+        let mut hidden = at..at;
+        if let Some(length) = word(&line[at..], b"export") {
+            hidden.end = at + length;
+            at = hidden.end + blanks(&line[hidden.end..]);
+        }
+        let named = word(&line[at..], b"module").or_else(|| word(&line[at..], b"import"));
+        if let Some(length) = named {
+            // `module;`, `module a.b:c;`, `import <map>;`, never `import = 1;`.
+            let rest = &line[at + length..];
+            let end = rest.iter().position(|byte| *byte == b';');
+            if let Some(end) = end.filter(|end| {
+                rest[..*end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b" \t._:<>\"/-+".contains(byte))
+            }) {
+                hidden.end = at + length + end + 1;
+            }
+        }
+        if !hidden.is_empty() {
+            let view = view.get_or_insert_with(|| source.to_vec());
+            view[start + hidden.start..start + hidden.end].fill(b' ');
+        }
+        start += line.len();
+    }
+    view
 }
 
 /// The Kotlin grammar wants a line break or `;` after the last member of a

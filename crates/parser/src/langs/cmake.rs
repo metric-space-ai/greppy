@@ -100,7 +100,7 @@ inventory::submit! {
     LangDef {
         name: "cmake",
         extensions: &["cmake"],
-        filenames: &[],
+        filenames: &["CMakeLists.txt"],
         grammar: || tree_sitter_cmake::LANGUAGE.into(),
         spec: &CMAKE_SPEC,
         def_query: DEFINITIONS,

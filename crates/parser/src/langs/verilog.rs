@@ -13,7 +13,7 @@
 //!
 //!   * `module_ansi_header` / `module_nonansi_header` — the header of a
 //!     `module … endmodule`, carrying the module identifier on its `name:`
-//!     field (a `simple_identifier`). Captured as a `Module` def.  → `Module`
+//!     field (a `simple_identifier`). Captured as a `Class` def, as code places it like an object.  → `Class`
 //!   * `function_body_declaration` — the body of a `function … endfunction`,
 //!     carrying the function identifier on its `name:` field.        → `Function`
 //!   * `task_body_declaration` — the body of a `task … endtask`, likewise.
@@ -47,7 +47,7 @@ use crate::registry::LangDef;
 use crate::spec::{CallSpec, DefRule, DocStyle, ImportStrategy, LangSpec, NameStrategy};
 
 /// Definitions:
-///  * `module_ansi_header` / `module_nonansi_header` → `Module` (never owned).
+///  * `module_ansi_header` / `module_nonansi_header` → `Class` (never owned).
 ///  * `function_body_declaration` / `task_body_declaration` → `Function`
 ///    (Verilog subprograms are free; module ownership is not modelled, so
 ///    `owner_kinds` is empty and these use `DefRule::func`, keeping them
@@ -58,8 +58,8 @@ use crate::spec::{CallSpec, DefRule, DocStyle, ImportStrategy, LangSpec, NameStr
 static VERILOG_SPEC: LangSpec = LangSpec {
     name: NameStrategy::Capture,
     defs: &[
-        DefRule::ty("module_ansi_header", "Module"),
-        DefRule::ty("module_nonansi_header", "Module"),
+        DefRule::ty("module_ansi_header", "Class"),
+        DefRule::ty("module_nonansi_header", "Class"),
         DefRule::func("function_body_declaration"),
         DefRule::func("task_body_declaration"),
     ],
@@ -100,7 +100,7 @@ const CALLS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "verilog",
-        extensions: &["v", "sv"],
+        extensions: &["v", "sv", "vh", "svh"],
         filenames: &[],
         grammar: || tree_sitter_systemverilog::LANGUAGE.into(),
         spec: &VERILOG_SPEC,

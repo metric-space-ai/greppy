@@ -94,6 +94,10 @@ impl LangDef {
             {
                 return Some(d);
             }
+            // `Dockerfile.dev`: the part after the dot says what it is for.
+            if fname.starts_with("Dockerfile.") {
+                return Self::all().find(|d| d.name == "dockerfile");
+            }
         }
         let ext = path.extension().and_then(|s| s.to_str())?;
         Self::all().find(|d| d.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))

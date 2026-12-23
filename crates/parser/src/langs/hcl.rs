@@ -82,7 +82,7 @@ const CALLS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "hcl",
-        extensions: &["hcl", "tf"],
+        extensions: &["hcl", "tf", "tfvars"],
         filenames: &[],
         grammar: || tree_sitter_hcl::LANGUAGE.into(),
         spec: &HCL_SPEC,

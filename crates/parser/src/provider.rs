@@ -368,27 +368,8 @@ pub fn manifest_for_language(language: Language) -> ProviderManifest {
 
 fn language_selectors(language: Language) -> (Vec<String>, Vec<String>) {
     let exts: &[&str] = match language {
-        Language::Rust => &["rs"],
-        Language::Python => &["py"],
-        Language::JavaScript => &["js", "jsx", "mjs", "cjs"],
-        Language::TypeScript { tsx: false } => &["ts"],
-        Language::TypeScript { tsx: true } => &["tsx"],
-        Language::Go => &["go"],
-        Language::Ruby => &["rb"],
-        Language::Java => &["java"],
-        Language::C => &["c", "h"],
-        Language::Cpp => &["cpp", "cc", "cxx", "hpp", "hh"],
-        Language::CSharp => &["cs"],
-        Language::Php => &["php"],
-        Language::Bash => &["sh", "bash"],
-        Language::Lua => &["lua"],
-        Language::Kotlin => &["kt", "kts"],
-        Language::Scala => &["scala", "sc"],
-        Language::Swift => &["swift"],
-        Language::Zig => &["zig"],
-        Language::R => &["r", "R"],
         Language::Registered(d) => d.extensions,
-        Language::Unsupported(_) => &[],
+        other => crate::language::extensions_of(other),
     };
     let filenames: &[&str] = match language {
         Language::Registered(d) => d.filenames,

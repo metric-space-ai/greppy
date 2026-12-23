@@ -270,6 +270,7 @@ pub fn index_with_options_and_progress(
     progress(IndexBuildProgress::new("discovering_files", 0, 0));
     let step = std::time::Instant::now();
     let abs_root = greppy_discover::detect_repo_root(root)?;
+    greppy_parser::script::set_root(&abs_root);
     let indexer_version = indexer_version_for_options(options);
     let prior_state = store.list_private_file_states(project_name)?;
     greppy_core::profile::step("index: read prior file states", step);
@@ -1704,8 +1705,8 @@ const DEF_LABELS: [&str; 11] = [
 /// Function/Method/Class/Interface plus Variable/Field. We take the union
 /// of the resolvable def labels and the member labels so an identifier
 /// reference can land on a value (`Variable`/`Field`) as well as a type
-/// or callable.
-const USAGE_LABELS: [&str; 11] = [
+/// or callable, and what build files, SQL and Terraform define.
+const USAGE_LABELS: [&str; 15] = [
     "Function",
     "Method",
     "Class",
@@ -1717,6 +1718,10 @@ const USAGE_LABELS: [&str; 11] = [
     "TypeAlias",
     "Variable",
     "Field",
+    "Target",
+    "Table",
+    "View",
+    "Block",
 ];
 
 /// Every name-based resolve obeys the resolver's uniqueness rule: a hit
@@ -5275,7 +5280,7 @@ fn resolution_language_family(path: &str) -> &'static str {
             return *family;
         }
         let family = match greppy_parser::language_for_path(Path::new(path)) {
-            Language::JavaScript | Language::TypeScript { .. } => "javascript",
+            language if language.is_js_family() => "javascript",
             Language::C | Language::Cpp => "c",
             other => other.name(),
         };
@@ -6272,10 +6277,7 @@ impl GraphIndex {
         path: &str,
         imported_items: Option<&serde_json::Value>,
     ) -> Option<i64> {
-        if matches!(
-            greppy_parser::language_for_path(Path::new(file)),
-            Language::JavaScript | Language::TypeScript { .. }
-        ) && path.starts_with('.')
+        if greppy_parser::language_for_path(Path::new(file)).is_js_family() && path.starts_with('.')
         {
             return self.resolve_relative_js_import(file, name, path);
         }
@@ -6900,10 +6902,7 @@ impl GraphIndex {
                 }
             }
         }
-        if matches!(
-            greppy_parser::language_for_path(Path::new(file)),
-            Language::JavaScript | Language::TypeScript { .. }
-        ) {
+        if greppy_parser::language_for_path(Path::new(file)).is_js_family() {
             let name = edge
                 .properties
                 .get("original_name")
@@ -7746,7 +7745,9 @@ impl GraphIndex {
             if let [target] = in_module.as_slice() {
                 return MemberCall::method(*target);
             }
-            if module == "std" && resolution_language_family(file) == "c" {
+            if (module == "std" && resolution_language_family(file) == "c")
+                || file.ends_with(".erl")
+            {
                 return MemberCall::Outside;
             }
             if !functions.is_empty() {

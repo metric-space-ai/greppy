@@ -66,10 +66,91 @@ impl ExtractionResult {
 }
 
 /// Run all extraction passes for `language` over `source`.
-///
-/// Currently implements Rust only; other languages return an explicit
-/// `Error::NotImplemented`.
 pub fn extract(
+    language: Language,
+    source: &[u8],
+    file_path: &str,
+) -> greppy_core::Result<ExtractionResult> {
+    let mut result = extract_language(language, source, file_path)?;
+    if crate::references::covers(language.name()) {
+        let tree = crate::parse(language, source)?;
+        crate::references::add(
+            language.name(),
+            source,
+            tree.root_node(),
+            file_path,
+            &mut result,
+        );
+    }
+    if matches!(language, Language::Registered(_) | Language::R) {
+        name_users(&mut result, file_path);
+    }
+    Ok(result)
+}
+
+/// Several passes note every call and use as one of the file. Who calls is the
+/// definition around that line; the file remains the answer only outside of
+/// every definition.
+fn name_users(result: &mut ExtractionResult, file_path: &str) {
+    let file = format!("{file_path}::__file__");
+    if !result
+        .edges
+        .iter()
+        .any(|edge| edge.source_qualified_name == file)
+    {
+        return;
+    }
+    let holds_code = |label: &str| {
+        !matches!(
+            label,
+            "File" | "Variable" | "Field" | "Property" | "Parameter" | "EnumMember" | "Import"
+        )
+    };
+    let mut definitions: Vec<_> = result
+        .nodes
+        .iter()
+        .filter(|node| holds_code(&node.label))
+        .collect();
+    // The innermost comes last and stays.
+    definitions.sort_by_key(|node| std::cmp::Reverse(node.end_line - node.start_line));
+    let mut around = std::collections::HashMap::new();
+    for definition in definitions {
+        for line in definition.start_line..=definition.end_line {
+            around.insert(line, definition);
+        }
+    }
+    let named_here: std::collections::HashSet<_> = result
+        .nodes
+        .iter()
+        .map(|node| (node.start_line, node.name.as_str()))
+        .collect();
+    let (mut placed, mut names) = (Vec::new(), std::collections::HashSet::new());
+    for (at, edge) in result.edges.iter().enumerate() {
+        if edge.source_qualified_name != file || !matches!(&*edge.edge_type, "CALLS" | "USAGE") {
+            continue;
+        }
+        // The name in `function f()` is no use of `f`.
+        if edge.edge_type == "USAGE"
+            && edge.properties["ref_name"]
+                .as_str()
+                .is_some_and(|name| named_here.contains(&(edge.line, name)))
+        {
+            names.insert(at);
+        } else if let Some(definition) = around.get(&edge.line) {
+            placed.push((at, definition.qualified_name.clone()));
+        }
+    }
+    for (at, definition) in placed {
+        result.edges[at].source_qualified_name = definition;
+    }
+    let mut at = 0;
+    result.edges.retain(|_| {
+        at += 1;
+        !names.contains(&(at - 1))
+    });
+}
+
+fn extract_language(
     language: Language,
     source: &[u8],
     file_path: &str,
@@ -94,6 +175,9 @@ pub fn extract(
         Language::Zig => extract_zig(source, file_path),
         Language::R => extract_r(source, file_path),
         Language::Registered(d) => {
+            if language.holds_script() {
+                return extract_component(language, d, source, file_path);
+            }
             // Elixir's tree-sitter grammar models every `def`/`defp`/`defmodule`
             // as a generic `call` node, so the uniform spec template cannot express
             // a richer taxonomy (defmodule → Class, def/defp/defmacro → Function, and a
@@ -201,9 +285,8 @@ pub fn extract(
             // `class_interface`/`class_implementation` → "Class" (collapsed by
             // qname), `protocol_declaration` → "Interface",
             // `method_definition` (inside `@implementation`) → "Method" +
-            // DEFINES_METHOD, free `function_definition` emits NO node (no
-            // Function/Field/Variable for objc), a `message_expression`
-            // selector → CALLS, and every reference identifier → USAGE.
+            // DEFINES_METHOD, free `function_definition` → "Function", a
+            // `message_expression` selector or called function → CALLS, and every reference identifier → USAGE.
             if d.name == "objc" {
                 return extract_objc(language, d, source, file_path);
             }
@@ -3526,6 +3609,41 @@ fn push_trait_bounds(
 /// variants — the node kinds and conventions are identical; the TypeScript
 /// query set merely adds interface/type/enum definitions, which the shared
 /// definition loop handles by node kind.
+/// Vue and Svelte: the markup by their own grammar, the `<script>` parts as the
+/// JavaScript or TypeScript they are, and the names the markup uses of them.
+fn extract_component(
+    language: Language,
+    d: &'static crate::registry::LangDef,
+    source: &[u8],
+    file_path: &str,
+) -> greppy_core::Result<ExtractionResult> {
+    let queries = d
+        .compiled_queries()
+        .map_err(|e| greppy_core::Error::Parse(format!("compile {} queries: {e}", d.name)))?;
+    let mut result = crate::spec::spec_extract(language, d.spec, queries, source, file_path)?;
+    let Some(script) = crate::script::component_script(source) else {
+        return Ok(result);
+    };
+    let code = extract_js_ts(script.language, &script.code, file_path)?;
+    let names: std::collections::HashSet<_> =
+        code.nodes.iter().map(|node| node.name.clone()).collect();
+    result.extend(code);
+    let mut seen = std::collections::HashSet::new();
+    for (line, name) in script.names_in_markup(source) {
+        if names.contains(name) && seen.insert((line, name)) {
+            result.edges.push(ExtractedEdge {
+                edge_type: "USAGE".into(),
+                source_qualified_name: format!("{file_path}::__file__"),
+                target_qualified_name: format!("{file_path}::__ref__::{name}"),
+                file_path: file_path.to_string(),
+                line,
+                properties: serde_json::json!({ "ref_name": name }),
+            });
+        }
+    }
+    Ok(result)
+}
+
 fn extract_js_ts(
     language: Language,
     source: &[u8],
@@ -13234,13 +13352,8 @@ fn erlang_imports_pass(
     }
 }
 
-/// CALLS + THROWS pass. For every `call` node the callee is the text of its
-/// FIRST child (the `expr:` atom). We emit a CALLS edge (and an identical THROWS
-/// edge) whose target is the same-file `{file}::Function::{callee}` qname and —
-/// crucially — WITHOUT a `callee_name` property, so the indexer resolves ONLY
-/// the direct same-file qname match and never the cross-file name fallback
-/// (remote `mod:fun(...)` calls are not linked). Source = the enclosing
-/// `function_clause` qname. The store upsert dedups by (source, target, type).
+/// CALLS pass. A name alone is a function of this file or of the language;
+/// `lists:map(F, L)` is one of the module `lists` and of nothing else.
 fn erlang_calls_pass(
     source: &[u8],
     root: Node<'_>,
@@ -13250,23 +13363,24 @@ fn erlang_calls_pass(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "call" {
-            if let Some(callee) = erlang_callee_name(source, node) {
-                if !callee.is_empty() && !erlang_is_keyword(callee) {
+            if let Some((module, callee)) = erlang_callee(source, node) {
+                if !erlang_is_keyword(callee) {
                     if let Some(src_qn) = erlang_enclosing_func_qname(source, node, file_path) {
-                        let target = format!("{file_path}::Function::{callee}");
-                        // CALLS and THROWS are the same resolvable set for
-                        // Erlang ({call}).
-                        for edge_type in ["CALLS", "THROWS"] {
-                            result.edges.push(ExtractedEdge {
-                                edge_type: edge_type.into(),
-                                source_qualified_name: src_qn.clone(),
-                                target_qualified_name: target.clone(),
-                                file_path: file_path.to_string(),
-                                line: node.start_position().row as u32 + 1,
-                                // No `callee_name`: same-file direct target only.
-                                properties: serde_json::json!({}),
-                            });
-                        }
+                        let module = module.unwrap_or_else(|| {
+                            let file = file_path.rsplit('/').next().unwrap_or(file_path);
+                            file.split('.').next().unwrap_or(file)
+                        });
+                        result.edges.push(ExtractedEdge {
+                            edge_type: "CALLS".into(),
+                            source_qualified_name: src_qn,
+                            target_qualified_name: format!("{file_path}::__callee__::{callee}"),
+                            file_path: file_path.to_string(),
+                            line: node.start_position().row as u32 + 1,
+                            properties: serde_json::json!({
+                                "callee_name": callee,
+                                "member": { "module": module },
+                            }),
+                        });
                     }
                 }
             }
@@ -13278,22 +13392,20 @@ fn erlang_calls_pass(
     }
 }
 
-/// The callee NAME of an Erlang `call` node: the text of its first child, which
-/// is the `expr:` atom (`log`, `system_time`, ...). Returns `None` when the call
-/// has no children or the first child is not an atom-like name.
-fn erlang_callee_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    // The `expr:` field of a `call` is an `atom` for a resolvable local callee
-    // (`helper(X)`). A remote `mod:fun(X)` has `expr: (remote …)` and is left
-    // unresolved here so it cannot false-link a same-named local.
-    let expr = node.child_by_field_name("expr")?;
-    if expr.kind() != "atom" {
-        return None;
-    }
-    let text = node_text(source, expr);
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
+/// The module, where one is written, and the name of the function an Erlang
+/// `call` calls. `None` for a computed one such as `F(X)` or `Mod:run(X)`.
+fn erlang_callee<'a>(source: &'a [u8], node: Node<'_>) -> Option<(Option<&'a str>, &'a str)> {
+    let atom = |node: Node<'_>| (node.kind() == "atom").then(|| node_text(source, node));
+    let name = atom(node.child_by_field_name("expr")?)?;
+    let Some(remote) = node.parent().filter(|parent| parent.kind() == "remote") else {
+        return Some((None, name));
+    };
+    let module = remote
+        .child_by_field_name("module")?
+        .child_by_field_name("module")?;
+    match atom(module) {
+        Some(module) => Some((Some(module), name)),
+        None => (node_text(source, module) == "?MODULE").then_some((None, name)),
     }
 }
 
@@ -16882,12 +16994,7 @@ fn is_clojure_keyword(name: &str) -> bool {
 //       `signature` that exposes a bound `name` in a value position, which the
 //       PureScript `signature` does not — zero Variables here).
 //
-//   CALLS: **zero**. PureScript's call node is `exp_apply`, whose head is an
-//     `exp_name` wrapper (not a bare `identifier`/`variable`/`constructor`/
-//     `value_path`). Since PureScript is not in the FP callee branch, the
-//     callee lookup finds no `function:`/`name:`/`method:` field and no
-//     `identifier` first child, so no FP callee is reached and the
-//     generic fallback fails → NULL for every `exp_apply`. No CALLS are emitted.
+//   CALLS and USAGE: see `crate::references`.
 //
 //   IMPORTS: one edge per top-level `import` declaration, keyed by the LAST
 //     segment of the imported module path (the `module:` field, so
@@ -16896,12 +17003,6 @@ fn is_clojure_keyword(name: &str) -> bool {
 //     `IMPORTABLE_LABELS`; unresolved segments (`Prelude`, `Geometry`, …) are
 //     dropped. On the fixture this yields: `Data.Shape`
 //     (imported ×4) → Class `Shape`, `Data.Color` (×2) → Class `Color`.
-//
-//   USAGE: **zero**. The reference-node predicate for PureScript hits only the
-//     common `identifier`/`simple_identifier`/`type_identifier` kinds (there is
-//     no PureScript arm), which the tree-sitter-purescript grammar never uses
-//     for references (`variable` / `qualified_variable` / `constructor` / …).
-//     No USAGE edges are emitted.
 //
 // The Module/File/Folder/Project structural nodes and the File→DEFINES /
 // CONTAINS edges are added by the indexer's shared structural pass.
@@ -17294,6 +17395,19 @@ fn objc_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut E
                     });
                 }
             }
+            "function_definition" => {
+                if let Some((name, _)) = c_cpp_function_name(source, node) {
+                    result.nodes.push(ExtractedNode {
+                        label: "Function".into(),
+                        name: name.to_string(),
+                        qualified_name: format!("{file_path}::Function::{name}"),
+                        file_path: file_path.to_string(),
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: node.end_position().row as u32 + 1,
+                        properties: serde_json::json!({}),
+                    });
+                }
+            }
             "class_interface" | "class_implementation" => {
                 if let Some(name) = objc_first_identifier(source, node) {
                     let qname = format!("{file_path}::Class::{name}");
@@ -17386,14 +17500,22 @@ fn objc_calls_pass(
 ) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "message_expression" {
-            if let Some(sel) = node.child_by_field_name("method") {
+        let called = match node.kind() {
+            "message_expression" => node.child_by_field_name("method").map(|n| (n, "Method")),
+            "call_expression" => node
+                .child_by_field_name("function")
+                .filter(|n| n.kind() == "identifier")
+                .map(|n| (n, "Function")),
+            _ => None,
+        };
+        if let Some((sel, kind)) = called {
+            {
                 let callee = node_text(source, sel);
                 if !callee.is_empty() && !OBJC_KEYWORDS.contains(&callee) {
                     result.edges.push(ExtractedEdge {
                         edge_type: "CALLS".into(),
                         source_qualified_name: file_module_qname.to_string(),
-                        target_qualified_name: format!("{file_path}::Method::{callee}"),
+                        target_qualified_name: format!("{file_path}::{kind}::{callee}"),
                         file_path: file_path.to_string(),
                         line: node.start_position().row as u32 + 1,
                         properties: serde_json::json!({
@@ -25110,7 +25232,7 @@ contract C {
         // `@interface`/`@implementation` for the same class collapse to ONE
         // Class node (via `UNIQUE(qualified_name)`); `@protocol` → Interface; only
         // `@implementation`-body `method_definition`s become Method nodes (+
-        // DEFINES_METHOD); a free C `function_definition` emits NO node.
+        // DEFINES_METHOD); a free C `function_definition` → Function.
         let src = r#"
 #import <Foundation/Foundation.h>
 
@@ -25144,9 +25266,7 @@ double helper(double v) { return v; }
         assert!(has("Interface", "Drawable"));
         // impl-body methods → Method; the class-name identifier is NOT a def.
         assert!(has("Method", "area") && has("Method", "describe"));
-        // free C function → NO node (C emits zero Function for objc).
-        assert!(!r.nodes.iter().any(|n| n.name == "helper"));
-        assert!(!r.nodes.iter().any(|n| n.label == "Function"));
+        assert!(has("Function", "helper"));
         // no Field/Variable nodes for objc properties/ivars.
         assert!(!r
             .nodes
@@ -25180,9 +25300,46 @@ double helper(double v) { return v; }
         let r2 = objc(src2, "Circle.m");
         assert!(r2.edges.iter().any(|e| e.edge_type == "IMPORTS"
             && e.properties.get("imported_name").and_then(|v| v.as_str()) == Some("Shape.m")));
-        // A bare reference identifier (the same-file method name) → USAGE.
-        assert!(r2.edges.iter().any(|e| e.edge_type == "USAGE"
-            && e.properties.get("ref_name").and_then(|v| v.as_str()) == Some("area")));
+        // The name in a definition is no use of it.
+        assert!(!r2
+            .edges
+            .iter()
+            .any(|e| e.edge_type == "USAGE" && e.properties["ref_name"] == "area"));
+        // The caller is the method around the call.
+        assert!(r
+            .edges
+            .iter()
+            .any(|e| e.edge_type == "CALLS" && e.source_qualified_name == "Shape.m::Shape::twice"));
+    }
+
+    #[test]
+    fn erlang_calls_carry_the_module_they_go_to() {
+        let source = "-module(b).\ngo(L, M) -> a:half(1), half(2), ?MODULE:half(3), M:half(4).\n";
+        let language = crate::language::language_for_path(std::path::Path::new("src/b.erl"));
+        let result = extract(language, source.as_bytes(), "src/b.erl").unwrap();
+        let mut modules: Vec<_> = result
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == "CALLS")
+            .map(|edge| edge.properties["member"]["module"].as_str().unwrap())
+            .collect();
+        modules.sort_unstable();
+        assert_eq!(modules, ["a", "b", "b"]);
+    }
+
+    #[test]
+    fn objc_functions_call_and_are_called() {
+        let r = objc(
+            "int half(int a) { return a / 2; }\nint quarter(int a) { return half(half(a)); }\n",
+            "math.m",
+        );
+        assert!(r
+            .nodes
+            .iter()
+            .any(|n| n.label == "Function" && n.qualified_name == "math.m::Function::half"));
+        assert!(r.edges.iter().any(|e| e.edge_type == "CALLS"
+            && e.source_qualified_name == "math.m::Function::quarter"
+            && e.target_qualified_name == "math.m::Function::half"));
     }
 
     #[test]
@@ -26788,12 +26945,8 @@ greet <- function(name) {
             Some("a greeter")
         );
         let edges = calls_edges(&r);
-        // Every R call is sourced from the file node — the enclosing-function
-        // resolver never recovers an R function name (it reads the anonymous
-        // `function` keyword, not the assigned symbol), so both module-scope and
-        // in-function calls fall back to the file module (`greet.r::__file__`).
         assert!(
-            edges.contains(&("greet.r::__file__".into(), "helper".into())),
+            edges.contains(&("greet.r::Function::greet".into(), "helper".into())),
             "{edges:?}"
         );
         // `library` must not be counted as a call.
@@ -26812,8 +26965,8 @@ greet <- function(name) {
     fn r_top_level_variables_and_usages() {
         // A top-level assignment whose RHS is NOT a function is a `Variable`;
         // one whose RHS IS a function is a `Function`. Bare identifier
-        // references (outside a call) emit `USAGE` edges sourced from the file
-        // module; identifiers inside a call are suppressed (they are the CALLS
+        // references (outside a call) emit `USAGE` edges sourced from the
+        // function around them; identifiers inside a call are suppressed (they are the CALLS
         // edge or its arguments).
         const SRC: &str = r#"
 threshold <- 10
@@ -26837,7 +26990,6 @@ scale <- function(x) {
             "{:?}",
             r.nodes
         );
-        // USAGE edges are all sourced from the file module node.
         let usages: Vec<(String, String)> = r
             .edges
             .iter()
@@ -26854,8 +27006,10 @@ scale <- function(x) {
             })
             .collect();
         assert!(
-            usages.iter().all(|(src, _)| src == "vars.r::__file__"),
-            "all R usages source from the file module: {usages:?}"
+            usages
+                .iter()
+                .all(|(src, _)| src == "vars.r::Function::scale"),
+            "the assignment itself is no use: {usages:?}"
         );
         // The in-function reference `threshold` emits a usage.
         assert!(usages.iter().any(|(_, n)| n == "threshold"), "{usages:?}");

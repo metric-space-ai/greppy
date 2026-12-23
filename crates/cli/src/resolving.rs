@@ -642,6 +642,12 @@ pub(crate) fn display_context_def_name(store: &greppy_store::Store, def: &Contex
 /// **same** project identity (RV-006 closes the subdir/exit-73 gap;
 /// RV-011 closes the index/search project-name mismatch).
 pub(crate) fn resolve_root(root: Option<&str>) -> Result<std::path::PathBuf> {
+    let root = find_root(root)?;
+    greppy_parser::script::set_root(&root);
+    Ok(root)
+}
+
+fn find_root(root: Option<&str>) -> Result<std::path::PathBuf> {
     if let Some(r) = root {
         // Defect D9: `--root` used to be taken verbatim, so a relative
         // (`--root .`) or non-canonical (`/tmp/...` vs `/private/tmp/...`

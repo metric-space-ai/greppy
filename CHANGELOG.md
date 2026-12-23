@@ -45,6 +45,22 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `fill @12 Turck GmbH :: click @14`.
 - An empty answer with the type of a file, as consent pages send before they lead
   on, is not reported as a download, and the click waits for the next page.
+- Files that no command found before are now in the index: scripts without an
+  extension by their first line (`#!/usr/bin/env python3`), `Dockerfile`,
+  `CMakeLists.txt`, `Rakefile`, `Gemfile`, `Jenkinsfile`, and the extensions
+  `.pyi`, `.mts`, `.cts`, `.hxx`, `.inl`, `.tpp`, `.zsh`, `.bats`, `.rake`,
+  `.sbt`, `.bzl`, `.phtml` and others. Extensions count in any case.
+- Vue and Svelte components: the functions in their `<script>` are found, with
+  their callers, and so is their use in the markup.
+- `who-calls` names the function around a call in Clojure, Crystal, D, F#,
+  Julia, Objective-C, PureScript, R, Racket and Scheme, where it named the file
+  or nothing. Erlang calls reach other modules, Objective-C knows plain
+  functions and `.mm` files.
+- Makefile targets, SQL tables and views, Verilog modules and Terraform blocks
+  name who uses them. A Terraform resource is found by its own name; all of them
+  were called `resource`.
+- C++ modules (`.cppm`, `.ixx`): exported functions and types are found, and
+  `import fmt;` is no longer a variable.
 - `web read` shows a long page to its end: every part names the command for the
   next one. It used to stop after 4,096 characters without a word about the
   rest. Parts of a long answer now end with a whole line.

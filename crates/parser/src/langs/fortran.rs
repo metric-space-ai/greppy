@@ -85,7 +85,7 @@ const CALLS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "fortran",
-        extensions: &["f90", "f95", "f"],
+        extensions: &["f90", "f95", "f", "f03", "f08", "f77", "for"],
         filenames: &[],
         grammar: || tree_sitter_fortran::LANGUAGE.into(),
         spec: &FORTRAN_SPEC,

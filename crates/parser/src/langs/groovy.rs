@@ -72,8 +72,8 @@ const IMPORTS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "groovy",
-        extensions: &["groovy", "gradle"],
-        filenames: &[],
+        extensions: &["groovy", "gradle", "gvy"],
+        filenames: &["Jenkinsfile"],
         grammar: || tree_sitter_groovy::LANGUAGE.into(),
         spec: &GROOVY_SPEC,
         def_query: DEFINITIONS,
