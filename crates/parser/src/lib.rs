@@ -68,9 +68,7 @@ pub fn extraction_revision(language: Language) -> &'static str {
         Language::Bash | Language::Lua | Language::R | Language::Zig => {
             "greppy-extractor-registry-v2"
         }
-        Language::Registered(d) if d.name != "json" => {
-            "greppy-extractor-registry-v2"
-        }
+        Language::Registered(d) if d.name != "json" => "greppy-extractor-registry-v2",
         _ => LEGACY_EXTRACTION_REVISION,
     }
 }
