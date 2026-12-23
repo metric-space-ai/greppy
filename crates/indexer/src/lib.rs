@@ -109,6 +109,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod embedding;
+mod globals;
 mod modules;
 mod named;
 mod rust_types;
@@ -5161,6 +5162,20 @@ impl MemberCall {
     }
 }
 
+/// What Python, Ruby and PHP call for a method that a class does not have.
+const ANY_NAME_METHODS: [&str; 4] = [
+    "__getattr__",
+    "__getattribute__",
+    "method_missing",
+    "__call",
+];
+
+/// `both|1`: the second result of `both`.
+fn numbered(function: &str) -> (&str, usize) {
+    let (name, index) = function.split_once('|').unwrap_or((function, ""));
+    (name, index.parse().unwrap_or(0))
+}
+
 /// `Builder` of `Request.Builder`.
 fn simple_type_name(name: &str) -> &str {
     let name = name.rsplit('.').next().unwrap_or(name);
@@ -8109,6 +8124,7 @@ impl GraphIndex {
         // The receiver's type and the file whose names it is written in, and
         // whether it is certainly nothing of this project.
         let mut start = None;
+        let mut used = 0;
         let mut foreign = false;
         let field = text("in").and_then(|owner| {
             let name = text("module").filter(|_| text("as").is_none())?;
@@ -8159,10 +8175,21 @@ impl GraphIndex {
             if !functions.is_empty() {
                 return MemberCall::ByName;
             }
+            start = self.value_named(file, local);
             // Every name in a Python or Go file is bound there or imported.
-            if (file.ends_with(".py") || file.ends_with(".go"))
+            if start.is_none()
+                && (file.ends_with(".py") || file.ends_with(".go"))
                 && !self.module_stems.contains(module)
+                && !self.is_imported_value(file, local)
             {
+                return MemberCall::Outside;
+            }
+        } else if let Some(value) = text("value") {
+            let first = member.get("path").and_then(|path| path.get(0)?.as_str());
+            let (ty, is_step_used) = self.value_and_step(file, value, first);
+            start = ty;
+            used = usize::from(is_step_used);
+            if start.is_none() && self.is_foreign_module(file, value) {
                 return MemberCall::Outside;
             }
         } else if let Some(owner) = text("of") {
@@ -8176,12 +8203,17 @@ impl GraphIndex {
                 return target.map_or(MemberCall::Outside, MemberCall::method);
             }
             start = Some((owner.to_string(), file.to_string()));
+            // `Registry.run()` of a value with a capital letter.
+            if self.types_named(owner, file).is_empty() {
+                start = self.value_named(file, owner).or(start);
+            }
         } else if let Some(function) = text("fn") {
             // `shapes.build`
-            let (module, function) = match function.split_once('.') {
+            let (module, function) = match function.rsplit_once('.') {
                 Some((module, function)) => (Some(module), function),
                 None => (None, function),
             };
+            let (function, index) = numbered(function);
             // These give what they are given.
             let passes_on = matches!(
                 function,
@@ -8203,7 +8235,7 @@ impl GraphIndex {
                     self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
                         .unique_id()
                 })
-                .and_then(|id| self.result_of(id));
+                .and_then(|id| self.result_at(id, index));
             foreign &= start.is_none();
         } else if let Some(name) = text("fixture") {
             start = self.fixture(file, name).and_then(|id| self.result_of(id));
@@ -8218,6 +8250,7 @@ impl GraphIndex {
             .and_then(|path| path.as_array())
             .into_iter()
             .flatten()
+            .skip(used)
             .filter_map(|step| step.as_str());
         let mut owner = start;
         for step in steps {
@@ -8233,6 +8266,7 @@ impl GraphIndex {
             owner = next;
         }
         let mut free = false;
+        let mut hands_on = false;
         if let Some((owner, file)) = &owner {
             if let Some((target, overrides)) = self.method_with_overrides(owner, name, file) {
                 return MemberCall::Method { target, overrides };
@@ -8270,9 +8304,15 @@ impl GraphIndex {
             if declared && (1..=MAX_POSSIBLE).contains(&unproven.len()) {
                 return MemberCall::Possible(unproven.iter().map(|node| node.id).collect());
             }
+            // One that answers to every name hands the call on to another.
+            let answers = |hook| self.method_of(owner, hook, file).is_some();
+            if declared && ANY_NAME_METHODS.into_iter().any(answers) {
+                hands_on = true;
+            }
             // No class above has it either: the value is of another type.
             let mistaken = declared && !free && self.is_all_known(owner, file);
             if !mistaken
+                && !hands_on
                 && (declared || is_container_type(owner) || self.is_from_outside(file, owner))
             {
                 return MemberCall::Outside;
@@ -8301,7 +8341,7 @@ impl GraphIndex {
                 node.file_path == file || imported.is_some_and(|ids| ids.contains(&node.id))
             });
         }
-        let unknown = owner.is_none() && !foreign;
+        let unknown = (owner.is_none() || hands_on) && !foreign;
         let telling = here || is_telling_name(name);
         match candidates.as_slice() {
             [] => MemberCall::Outside,
@@ -8340,11 +8380,30 @@ impl GraphIndex {
 
     /// The type that a function gives, and the file where its name stands.
     fn result_of(&self, id: i64) -> Option<(String, String)> {
+        self.result_at(id, 0)
+    }
+
+    /// The result `index` of a Go function that gives several: `Box|error`.
+    fn result_at(&self, id: i64, index: usize) -> Option<(String, String)> {
+        let results = self.result_types.get(&id)?;
+        let result = results.split('|').nth(index).filter(|ty| !ty.is_empty())?;
+        match result.starts_with('=') {
+            true => None,
+            false => self.type_by_way(id, result),
+        }
+    }
+
+    /// The type of a global value: `=Box`.
+    fn type_of_value(&self, id: i64) -> Option<(String, String)> {
+        self.type_by_way(id, self.result_types.get(&id)?.strip_prefix('=')?)
+    }
+
+    /// The type that `way` in the definition `id` leads to.
+    fn type_by_way(&self, id: i64, way: &str) -> Option<(String, String)> {
         const MOST: usize = 3;
-        let result = self.result_types.get(&id)?;
         let file = &self.by_id.get(&id)?.file_path;
-        if !result.contains(['>', '@', '(']) {
-            return Some((result.clone(), file.clone()));
+        if !way.contains(['>', '@', '(', '*']) {
+            return Some((way.to_string(), file.clone()));
         }
         // `make()>first`: two of them may lead to each other.
         let depth = RESULT_DEPTH.get();
@@ -8352,10 +8411,16 @@ impl GraphIndex {
             return None;
         }
         RESULT_DEPTH.set(depth + 1);
-        let mut steps = result.split('>');
+        let mut steps = way.split('>').peekable();
         let start = steps.next().unwrap_or("");
         let mut ty = if let Some(name) = start.strip_prefix('@') {
             self.fixture(file, name).and_then(|id| self.result_of(id))
+        } else if let Some(name) = start.strip_prefix('*') {
+            let (ty, is_step_used) = self.value_and_step(file, name, steps.peek().copied());
+            if is_step_used {
+                steps.next();
+            }
+            ty
         } else if let Some(function) = start.strip_suffix("()") {
             self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, id)
                 .unique_id()
@@ -8696,8 +8761,9 @@ impl GraphIndex {
             return Some((path, ty.file_path.clone()));
         }
         if let Some(method) = step.strip_suffix("()") {
+            let (method, index) = numbered(method);
             let id = self.method_of(owner, method, file)?;
-            let (result, there) = self.result_of(id)?;
+            let (result, there) = self.result_at(id, index)?;
             return Some(match result == "Self" {
                 true => (owner.to_string(), file.to_string()),
                 false => (result, there),

@@ -942,3 +942,234 @@ fn a_library_is_followed_from_its_package_to_the_chain_on_a_value() {
         );
     }
 }
+
+#[test]
+fn a_value_of_another_file_has_the_methods_of_its_type() {
+    // `export const reg = new Box()` there, `reg.run()` here.
+    let cases: [Case; 25] = [
+        (
+            "Box.Run",
+            &[
+                ("a.go", "package a\ntype Box struct{}\nfunc (b *Box) Run() {}\ntype Other struct{}\nfunc (b *Other) Run() {}\nvar Reg = &Box{}\nvar Made = NewBox()\nvar Said *Box\nfunc NewBox() *Box { return nil }\n"),
+                ("b.go", "package a\nfunc use() {\n\tReg.Run()\n\tMade.Run()\n\tSaid.Run()\n}\n"),
+            ],
+            "b.go:3 b.go:4 b.go:5",
+        ),
+        // The next constant has the type of the one above.
+        (
+            "Kind.Run",
+            &[
+                ("a.go", "package a\ntype Kind int\nfunc (k Kind) Run() {}\ntype Other struct{}\nfunc (b *Other) Run() {}\nconst (\n\tOne Kind = 1 << iota\n\tTwo\n\tThree\n)\nfunc here() {\n\tOne.Run()\n\tTwo.Run()\n\tk := One | Two\n\tk.Run()\n}\n"),
+                ("b.go", "package a\nfunc use() {\n\tOne.Run()\n\tTwo.Run()\n\tk := One | Two\n\tk.Run()\n\tk = k & One\n}\n"),
+            ],
+            "b.go:3 b.go:4 b.go:6",
+        ),
+        (
+            "Box.Run",
+            &[
+                ("go.mod", "module ex.am/p\n"),
+                ("reg/a.go", "package reg\ntype Box struct{}\nfunc (b *Box) Run() {}\ntype Other struct{}\nfunc (b *Other) Run() {}\nvar Reg = &Box{}\nconst Name = 1\nfunc Both() (Other, *Box, error) { return Other{}, nil, nil }\n"),
+                ("b.go", "package a\nimport \"ex.am/p/reg\"\nfunc use() {\n\treg.Reg.Run()\n\t_, b, err := reg.Both()\n\tb.Run()\n\tx := reg.Reg\n\tx.Run()\n}\n"),
+            ],
+            "b.go:4 b.go:6 b.go:8",
+        ),
+        // The second of three results.
+        (
+            "Box.Run",
+            &[
+                ("a.go", "package a\ntype Box struct{}\nfunc (b *Box) Run() {}\ntype Other struct{}\nfunc (b *Other) Run() {}\nfunc Both() (Other, *Box, error) { return Other{}, nil, nil }\n"),
+                ("b.go", "package a\nfunc use() {\n\t_, b, _ := Both()\n\tb.Run()\n\to, _, _ := Both()\n\to.Run()\n}\n"),
+            ],
+            "b.go:4",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.ts", "export class Box { run() {} }\nexport class Other { run() {} }\nexport const reg = new Box();\nexport const said: Box = make();\nexport let made = make();\nfunction make(): Box { return new Box(); }\n"),
+                ("b.ts", "import { reg, said, made } from './a';\nimport * as all from './a';\nfunction use() {\n  reg.run();\n  said.run();\n  made.run();\n  all.reg.run();\n}\n"),
+            ],
+            "b.ts:4 b.ts:5 b.ts:6 b.ts:7",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.js", "class Box { run() {} }\nclass Other { run() {} }\nconst reg = new Box();\nmodule.exports = { reg };\n"),
+                ("b.js", "const { reg } = require('./a');\nconst a = require('./a');\nfunction use() {\n  reg.run();\n  a.reg.run();\n}\n"),
+            ],
+            "b.js:4 b.js:5",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.py", "class Box:\n    def run(self): pass\nclass Other:\n    def run(self): pass\nreg = Box()\nsaid: Box = make()\n"),
+                ("b.py", "from a import reg, said\nimport a\ndef use():\n    reg.run()\n    said.run()\n    a.reg.run()\n"),
+            ],
+            "b.py:4 b.py:5 b.py:6",
+        ),
+        (
+            "Box.join",
+            &[
+                ("a.py", "class Box:\n    def join(self): pass\n    def pop(self): pass\n"),
+                ("b.py", "import os, sys\ndef use(x):\n    os.path.join('a')\n    sys.modules.pop('b')\n"),
+            ],
+            "",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.kt", "class Box { fun run() {} }\nclass Other { fun run() {} }\nval reg = Box()\nval said: Box = make()\nfun make(): Box = Box()\n"),
+                ("b.kt", "fun use() {\n  reg.run()\n  said.run()\n}\n"),
+            ],
+            "b.kt:2 b.kt:3",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.swift", "class Box { func run() {} }\nclass Other { func run() {} }\nlet reg = Box()\nlet said: Box = make()\n"),
+                ("b.swift", "func use() {\n  reg.run()\n  said.run()\n}\n"),
+            ],
+            "b.swift:2 b.swift:3",
+        ),
+        (
+            "Box::run",
+            &[
+                ("a.hpp", "struct Box { void run(); };\nstruct Other { void run(); };\nextern Box reg;\n"),
+                ("a.cpp", "#include \"a.hpp\"\nvoid Box::run() {}\nvoid Other::run() {}\nBox reg;\n"),
+                ("b.cpp", "#include \"a.hpp\"\nvoid use() {\n  reg.run();\n}\n"),
+            ],
+            "b.cpp:3",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.dart", "class Box { void run() {} }\nclass Other { void run() {} }\nfinal reg = Box();\nBox said = make();\n"),
+                ("b.dart", "import 'a.dart';\nvoid use() {\n  reg.run();\n  said.run();\n}\n"),
+            ],
+            "b.dart:3 b.dart:4",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.rb", "class Box\n  def run; end\nend\nclass Other\n  def run; end\nend\nREG = Box.new\n"),
+                ("b.rb", "require_relative 'a'\ndef use\n  REG.run\nend\n"),
+            ],
+            "b.rb:3",
+        ),
+        (
+            "Box.Run",
+            &[
+                ("a.cs", "class Box { public void Run() {} }\nclass Other { public void Run() {} }\nstatic class All { public static Box Reg = new Box(); public static readonly Box Two = Make(); }\n"),
+                ("b.cs", "class Use {\n  void Go() {\n    All.Reg.Run();\n    All.Two.Run();\n  }\n}\n"),
+            ],
+            "b.cs:3 b.cs:4",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.java", "class Box { void run() {} }\nclass Other { void run() {} }\nclass All { static final Box REG = new Box(); }\n"),
+                ("b.java", "import static x.All.REG;\nclass Use {\n  void go() {\n    All.REG.run();\n    REG.run();\n  }\n}\n"),
+            ],
+            "b.java:4 b.java:5",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.scala", "class Box { def run() = 1 }\nclass Other { def run() = 1 }\nobject All { val reg = new Box; val said: Box = make }\n"),
+                ("b.scala", "class Use {\n  def go() = {\n    All.reg.run()\n    All.said.run()\n  }\n}\n"),
+            ],
+            "b.scala:3 b.scala:4",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.php", "<?php\nclass Box { function run() {} }\nclass Other { function run() {} }\nclass All { public static Box $reg; const X = 1; public static function get(): Box {} }\n"),
+                ("b.php", "<?php\nfunction go() {\n  All::$reg->run();\n  All::get()->run();\n}\n"),
+            ],
+            "b.php:3 b.php:4",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.zig", "pub const Box = struct { pub fn run(_: *Box) void {} };\npub const Other = struct { pub fn run(_: *Other) void {} };\npub var reg = Box{};\npub var said: Box = undefined;\n"),
+                ("b.zig", "const a = @import(\"a.zig\");\nfn use() void {\n    a.reg.run();\n    a.said.run();\n}\n"),
+            ],
+            "b.zig:3 b.zig:4",
+        ),
+        // `import k.m`
+        (
+            "Box.run",
+            &[
+                ("k/__init__.py", ""),
+                ("k/m.py", "class Box:\n    def run(self): pass\nclass Other:\n    def run(self): pass\nreg = Box()\ndef run(): pass\n"),
+                ("b.py", "import k.m\ndef use():\n    k.m.reg.run()\n    k.m.Box().run()\n"),
+            ],
+            "b.py:3 b.py:4",
+        ),
+        (
+            "Box",
+            &[
+                ("k/__init__.py", ""),
+                ("k/m.py", "class Box:\n    def run(self): pass\n"),
+                ("b.py", "import k.m\ndef use():\n    k.m.Box()\n"),
+            ],
+            "b.py:3",
+        ),
+        // A class that hands every name on says nothing.
+        (
+            "Real.open_it",
+            &[
+                ("a.py", "class Real:\n    def open_it(self): pass\nclass Proxy:\n    def __init__(self, x): self.x = x\n    def __getattr__(self, name): return getattr(self.x, name)\nreg = Proxy(1)\n"),
+                ("b.py", "from a import reg\ndef use():\n    reg.open_it()\n"),
+            ],
+            "b.py:3",
+        ),
+        // A function that is called where it is written.
+        (
+            "Box.Run",
+            &[
+                ("a.go", "package a\ntype Box struct{}\nfunc (b *Box) Run() {}\ntype Other struct{}\nfunc (b *Other) Run() {}\nvar Reg = func() *Box {\n\treturn nil\n}()\n"),
+                ("b.go", "package a\nfunc use() {\n\tReg.Run()\n}\n"),
+            ],
+            "b.go:3",
+        ),
+        // `Box box (size);` is a value, not a function.
+        (
+            "Box::run",
+            &[
+                ("b.cpp", "struct Box { Box(int); void run() {} };\nstruct Other { void run(); };\nvoid use(int size) {\n  Box box (size);\n  box.run();\n}\n"),
+            ],
+            "b.cpp:5",
+        ),
+        // A global that the file does not include, a field it does not import.
+        (
+            "Box::run",
+            &[
+                ("a.cpp", "struct Box { void run() {} };\nstruct Other { void run(); };\nBox reg;\n"),
+                ("b.cpp", "void use() {\n  reg.run();\n}\n"),
+            ],
+            "",
+        ),
+        (
+            "Box.run",
+            &[
+                ("a.java", "class Box { void run() {} }\nclass Other { void run() {} }\nclass All { static Box reg; }\n"),
+                ("b.java", "class Use {\n  void go() {\n    reg.run();\n  }\n}\n"),
+            ],
+            "",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        let files = files
+            .iter()
+            .map(|(file, text)| ((*file).into(), (*text).into()));
+        let users = Project::new(files).users(name);
+        let certain = users.split(|line| line.starts_with("possible")).next();
+        let certain: Vec<String> = certain
+            .unwrap_or_default()
+            .iter()
+            .filter(|line| line.starts_with("b."))
+            .cloned()
+            .collect();
+        assert_eq!(places(&certain), expected, "{users:?}");
+    }
+}

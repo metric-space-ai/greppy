@@ -55,6 +55,8 @@ pub struct ExtractionResult {
     pub edges: Vec<ExtractedEdge>,
     /// What the names that the file imports stand for.
     pub imports: crate::imports::Imports,
+    /// The types of the global values, `=Box`, until their nodes are there.
+    pub(crate) globals: std::collections::HashMap<String, String>,
 }
 
 impl ExtractionResult {
@@ -67,6 +69,7 @@ impl ExtractionResult {
         self.edges.extend(other.edges);
         self.imports.imports.extend(other.imports.imports);
         self.imports.exports.extend(other.imports.exports);
+        self.globals.extend(other.globals);
     }
 }
 
@@ -107,12 +110,27 @@ pub fn extract(
     // `typedef struct Point Point`.
     let own_names = matches!(language, Language::Registered(_) | Language::R);
     name_users(&mut result, language, file_path, own_names);
+    type_globals(&mut result);
     crate::scopes::separate(language.name(), source, file_path, &mut result);
     if result.imports.is_empty() {
         result.imports = crate::visible::of(language.name(), source);
     }
     crate::forget_tree();
     Ok(result)
+}
+
+/// `const reg = new Box()`: `=Box`, for the files that use `reg`.
+fn type_globals(result: &mut ExtractionResult) {
+    let globals = std::mem::take(&mut result.globals);
+    for node in &mut result.nodes {
+        let is_global = node.label == "Variable"
+            && node.qualified_name.matches("::").count() == 2
+            && node.properties.is_object()
+            && node.properties.get("returns").is_none();
+        if let Some(ty) = globals.get(&node.name).filter(|_| is_global) {
+            node.properties["returns"] = serde_json::json!(ty);
+        }
+    }
 }
 
 /// Whether the definitions of a file are worth their memory, which is 30 to 90
@@ -15445,7 +15463,9 @@ fn dart_emit_top_level_variables(
     while let Some(node) = stack.pop() {
         if matches!(
             node.kind(),
-            "initialized_variable_definition" | "static_final_declaration"
+            "initialized_variable_definition"
+                | "initialized_identifier"
+                | "static_final_declaration"
         ) {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(source, name_node);

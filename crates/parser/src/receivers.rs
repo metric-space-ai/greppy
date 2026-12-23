@@ -126,6 +126,8 @@ enum From {
     Element,
     /// The value of an entry: `v` in `for k, v in shapes.items()`.
     Entry,
+    /// One of the results of a Go call: `b` in `a, b := both()` is 1.
+    Result(usize),
 }
 
 struct Binding<'t> {
@@ -179,6 +181,8 @@ struct Returns<'t> {
     owner: Option<String>,
     row: usize,
     ty: Option<Node<'t>>,
+    /// The types of several results in Go.
+    several: Vec<Node<'t>>,
     /// Without a written type: what its `return` statements give.
     made: Vec<(Node<'t>, usize)>,
     /// `const make = Box.create;`: calling this gives it.
@@ -258,6 +262,8 @@ enum Start {
     Function(String),
     /// What a pytest fixture of this name gives.
     Fixture(String),
+    /// A value that another file declares.
+    Value(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -871,17 +877,18 @@ impl<'t> Pass<'t, '_> {
                 _ => None,
             });
         // Go: the first of several results.
-        let ty = match ty.filter(|ty| ty.kind() == "parameter_list") {
-            Some(several) => {
-                let first = several.named_child(0);
-                match first.and_then(|first| first.child_by_field_name("type")) {
-                    Some(ty) => Some(ty),
-                    None => return,
-                }
-            }
+        let several = ty.filter(|ty| ty.kind() == "parameter_list");
+        let several = several.map_or_else(Vec::new, result_types);
+        let ty = match several.first() {
+            Some(first) => Some(*first),
+            None if ty.is_some_and(|ty| ty.kind() == "parameter_list") => return,
             None => ty,
         };
+        let before = self.returns.len();
         self.add_result(node, text, owner, row, ty, inner);
+        if let Some(added) = self.returns.get_mut(before) {
+            added.several = several;
+        }
     }
 
     fn add_result(
@@ -919,6 +926,7 @@ impl<'t> Pass<'t, '_> {
             owner,
             row,
             ty,
+            several: Vec::new(),
             made,
             called: None,
             scope,
@@ -1015,6 +1023,7 @@ impl<'t> Pass<'t, '_> {
             ty: None,
             made: Vec::new(),
             called: Some(value),
+            several: Vec::new(),
             scope,
         });
     }
@@ -1214,6 +1223,11 @@ impl<'t> Pass<'t, '_> {
                 if !self.lang.block_scoped() {
                     self.declare(scope, &name, declared, from);
                 }
+            }
+            // Ruby's `REGISTRY = Box.new`; `Box = Struct.new(:a)` is a type.
+            "constant" if !self.text(left).contains(char::is_lowercase) => {
+                let name = self.text(left).to_string();
+                self.declare(scope, &name, declared, from);
             }
             "instance_variable" | "class_variable" => {
                 if let Some(owner) = self.this_scope(scope) {
@@ -1522,21 +1536,34 @@ impl<'t> Pass<'t, '_> {
                 let (left, right) = (named(left), named(right));
                 for (index, name) in left.iter().enumerate() {
                     let found = right.get(index).filter(|_| left.len() == right.len());
-                    let first = right.first().filter(|_| index == 0 && right.len() == 1);
+                    let first = right.first().filter(|_| right.len() == 1);
+                    let first = first.map(|call| (*call, outer, From::Result(index)));
                     let name = text(self, *name);
                     if node.kind() == "short_var_declaration" {
-                        self.declare(outer, &name, None, value(found.or(first).copied()));
+                        self.declare(outer, &name, None, value(found.copied()).or(first));
                     }
                 }
             }
             "var_spec" | "const_spec" => {
+                // `Two` after `One Kind = iota` is of the same type.
+                let mut said = node;
+                while said.kind() == "const_spec" && said.child_by_field_name("value").is_none() {
+                    match said.prev_named_sibling() {
+                        Some(before) => said = before,
+                        None => break,
+                    }
+                }
+                let field = |name: &str| said.child_by_field_name(name);
                 let values = field("value").map(named).unwrap_or_default();
                 let mut cursor = node.walk();
                 let names: Vec<_> = node.children_by_field_name("name", &mut cursor).collect();
                 for (index, name) in names.iter().enumerate() {
                     let found = values.get(index).filter(|_| names.len() == values.len());
+                    let first = values.first().filter(|_| values.len() == 1);
+                    let first = first.map(|call| (*call, outer, From::Result(index)));
                     let name = text(self, *name);
-                    self.declare(outer, &name, field("type"), value(found.copied()));
+                    let found = value(found.copied()).or(first);
+                    self.declare(outer, &name, field("type"), found);
                 }
             }
             "range_clause" => {
@@ -1598,7 +1625,9 @@ impl<'t> Pass<'t, '_> {
                     self.declare(outer, &name, field("type"), None);
                 }
             }
-            "initialized_variable_definition" | "initialized_identifier" => {
+            "initialized_variable_definition"
+            | "initialized_identifier"
+            | "static_final_declaration" => {
                 let Some(name) = field("name") else { return };
                 let mut holder = node;
                 let mut declared = None;
@@ -1761,7 +1790,8 @@ impl<'t> Pass<'t, '_> {
             let name = loop {
                 match declarator.kind() {
                     "identifier" | "field_identifier" => break Some(declarator),
-                    "function_declarator" | "structured_binding_declarator" => break None,
+                    "function_declarator" if !is_object(declarator) => break None,
+                    "structured_binding_declarator" => break None,
                     // `Box few[2][3]` holds arrays.
                     "array_declarator" if array => break None,
                     "array_declarator" => array = true,
@@ -2228,8 +2258,10 @@ impl<'t> Pass<'t, '_> {
             if is_null(value.kind()) || self.text(*value) == "null" || self.text(*value) == "nil" {
                 continue;
             }
-            let of = self.infer(*value, *scope, depth + 1)?;
-            let of = self.taken(of, *from)?;
+            let of = match from {
+                From::Result(index) => self.result_at(*value, *scope, *index, depth + 1)?,
+                _ => self.taken(self.infer(*value, *scope, depth + 1)?, *from)?,
+            };
             match &found {
                 Some(before) if *before != of => return None,
                 _ => found = Some(of),
@@ -2247,7 +2279,7 @@ impl<'t> Pass<'t, '_> {
     /// The value itself or an element of it.
     fn taken(&self, of: Of, from: From) -> Option<Of> {
         match from {
-            From::Value => Some(Of { named: false, ..of }),
+            From::Value | From::Result(_) => Some(Of { named: false, ..of }),
             From::Element => {
                 let ty = of.known()?;
                 if ty.is_map() {
@@ -2271,6 +2303,8 @@ impl<'t> Pass<'t, '_> {
     }
 
     fn step(&self, of: Of, name: String, depth: usize) -> Option<Of> {
+        // PHP's `All::$reg`
+        let name = name.trim_start_matches('$').to_string();
         if let Some(ty) = of.known().filter(|ty| ty.is_map() && ty.arg.is_some()) {
             match name.trim_end_matches("()") {
                 "values" | "Values" => {
@@ -2351,6 +2385,36 @@ impl<'t> Pass<'t, '_> {
     }
 
     /// What a function of this file is declared to return.
+    /// The result `index` of a Go call, or the value itself: `b, ok := x.(Box)`.
+    fn result_at(&self, call: Node<'t>, scope: usize, index: usize, depth: usize) -> Option<Of> {
+        if index == 0 {
+            return self.taken(self.infer(call, scope, depth)?, From::Value);
+        }
+        let (callee, receiver) = self.callee(call)?;
+        let name = self.text(callee);
+        let owner = match receiver {
+            Receiver::None => Some(String::new()),
+            _ => {
+                let of = self.receiver_type(receiver, scope, depth + 1);
+                of.and_then(|of| Some(of.known()?.name.clone()))
+            }
+        };
+        let here = owner.and_then(|owner| self.returns_of.get(&(owner, name.to_string())));
+        if let Some(here) = here {
+            let here = &self.returns[*here];
+            return self
+                .type_of(*here.several.get(index)?, here.scope)
+                .map(Of::ty);
+        }
+        let mut of = self.infer_call(call, scope, depth)?;
+        match (of.path.last_mut(), &mut of.start) {
+            (Some(step), _) => *step = format!("{}|{index}()", step.strip_suffix("()")?),
+            (None, Start::Function(function)) => *function = format!("{function}|{index}"),
+            _ => return None,
+        }
+        Some(of)
+    }
+
     fn returned(&self, index: usize, receiver: Option<&Ty>, depth: usize) -> Option<Of> {
         let returns = &self.returns[index];
         let of = match returns.ty {
@@ -2415,6 +2479,11 @@ impl<'t> Pass<'t, '_> {
         let field = |name: &str| node.child_by_field_name(name);
         let kind = node.kind();
         match kind {
+            // `a.b` after `import a.b`
+            "attribute" if self.aliases.contains_key(self.text(node)) => Some(Of {
+                start: Start::Value(self.text(node).to_string()),
+                ..Of::ty(Ty::plain(""))
+            }),
             "identifier"
             | "simple_identifier"
             | "variable_name"
@@ -2429,12 +2498,19 @@ impl<'t> Pass<'t, '_> {
                 if self.lang == Lang::Ruby && name.starts_with(char::is_lowercase) {
                     return self.ruby_call(name, scope, depth);
                 }
-                let name = self.real_name(name);
-                (name.starts_with(char::is_uppercase) || self.types.contains_key(name)).then(|| {
-                    Of {
+                let is_type = |name: &str| {
+                    name.starts_with(char::is_uppercase) || self.types.contains_key(name)
+                };
+                let real = self.real_name(name);
+                Some(match is_type(real) {
+                    true => Of {
                         named: true,
-                        ..Of::ty(Ty::plain(name))
-                    }
+                        ..Of::ty(Ty::plain(real))
+                    },
+                    false => Of {
+                        start: Start::Value(name.to_string()),
+                        ..Of::ty(Ty::plain(""))
+                    },
                 })
             }
             "instance_variable" | "class_variable" => {
@@ -2450,6 +2526,19 @@ impl<'t> Pass<'t, '_> {
             }
             "dereference_expression" | "catch_expression" => {
                 self.infer(node.named_child(0)?, scope, depth + 1)
+            }
+            // `One | Two`, `kind & 3`
+            "binary_expression" if self.lang == Lang::Go => {
+                let operator = self.text(field("operator")?);
+                let is_value = !matches!(
+                    operator,
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+                );
+                let sides = [field("left"), field("right")].into_iter().flatten();
+                let mut sides = sides
+                    .filter(|_| is_value)
+                    .filter_map(|side| self.infer(side, scope, depth + 1));
+                sides.find(|of| of.known().is_none_or(|ty| ty.name != "{}"))
             }
             "binary_expression" if self.lang == Lang::Zig => {
                 let is_else = node
@@ -2734,6 +2823,21 @@ impl<'t> Pass<'t, '_> {
     }
 
     fn infer_call(&self, node: Node<'t>, scope: usize, depth: usize) -> Option<Of> {
+        // Go's `func() *Box { … }()`
+        if self.lang == Lang::Go {
+            let mut function = node.child_by_field_name("function")?;
+            while function.kind() == "parenthesized_expression" {
+                function = function.named_child(0)?;
+            }
+            if function.kind() == "func_literal" {
+                let ty = function.child_by_field_name("result")?;
+                let ty = match ty.kind() {
+                    "parameter_list" => *result_types(ty).first()?,
+                    _ => ty,
+                };
+                return self.type_of(ty, scope).map(Of::ty);
+            }
+        }
         let (callee, receiver) = self.callee(node)?;
         // `std::make_unique<Shape>()`, `static_cast<Shape *>(p)`.
         if self.lang == Lang::Cpp {
@@ -2813,7 +2917,9 @@ impl<'t> Pass<'t, '_> {
         }
         // `shapes.NewShape()` of an imported module is a function there.
         if let Receiver::Value { node: object, .. } = receiver {
-            if matches!(object.kind(), "identifier" | "namespace_identifier")
+            let dotted =
+                object.kind() == "attribute" && self.aliases.contains_key(self.text(object));
+            if (dotted || matches!(object.kind(), "identifier" | "namespace_identifier"))
                 && self.lookup(self.text(object), scope).is_none()
                 && !self.text(object).starts_with(char::is_uppercase)
                 && !self.types.contains_key(self.text(object))
@@ -3187,9 +3293,20 @@ impl<'t> Pass<'t, '_> {
                 Of::ty(Ty::plain(nearest?.clone()))
             }
             Receiver::Value { node, .. } => {
+                // `z.ZodCatch.create()`: a class of an imported module.
+                let class = self.access(node).filter(|(object, name)| {
+                    self.text(*name).starts_with(char::is_uppercase)
+                        && matches!(object, Receiver::Value { node, .. }
+                            if plain_name(*node).id() == node.id()
+                                && node.named_child_count() == 0
+                                && self.lookup(self.text(*node), call.scope).is_none())
+                });
+                let class = class.filter(|_| self.lang != Lang::Go);
+                // `reg.run()` may be a function of the module `reg` as well.
+                let is_global = |of: &Of| matches!(of.start, Start::Value(_));
                 match self.receiver_type(call.receiver, call.scope, 0) {
-                    Some(of) => of,
-                    None => {
+                    Some(of) if !is_global(&of) || (class.is_none() && !of.path.is_empty()) => of,
+                    _ => {
                         let module = matches!(
                             node.kind(),
                             "identifier"
@@ -3197,14 +3314,6 @@ impl<'t> Pass<'t, '_> {
                                 | "constant"
                                 | "namespace_identifier"
                         ) && self.lookup(self.text(node), call.scope).is_none();
-                        // `z.ZodCatch.create()`: a class of an imported module.
-                        let class = self.access(node).filter(|(object, name)| {
-                            self.text(*name).starts_with(char::is_uppercase)
-                                && matches!(object, Receiver::Value { node, .. }
-                                    if plain_name(*node).id() == node.id()
-                                        && node.named_child_count() == 0
-                                        && self.lookup(self.text(*node), call.scope).is_none())
-                        });
                         if let Some((_, name)) = class {
                             return Some(json!({ "of": self.text(name), "static": true }));
                         }
@@ -3250,6 +3359,7 @@ impl<'t> Pass<'t, '_> {
             Start::Type(ty) => member.insert("of".into(), json!(ty.name)),
             Start::Function(name) => member.insert("fn".into(), json!(name)),
             Start::Fixture(name) => member.insert("fixture".into(), json!(name)),
+            Start::Value(name) => member.insert("value".into(), json!(name)),
         };
         if !of.path.is_empty() {
             member.insert("path".into(), json!(of.path));
@@ -3303,12 +3413,25 @@ impl<'t> Pass<'t, '_> {
                 Some(ty) => self.type_of(ty, found.scope).map(Of::ty),
                 None => self.made(index, 0),
             };
-            let Some(result) = of.and_then(written) else {
+            let mut result = of.and_then(written).unwrap_or_default();
+            // `Box|error`
+            for ty in found.several.iter().skip(1) {
+                let ty = self.type_of(*ty, found.scope).map(Of::ty);
+                result.push('|');
+                result.push_str(&ty.and_then(written).unwrap_or_default());
+            }
+            if result.trim_matches('|').is_empty() {
                 continue;
-            };
+            }
             if found.owner.as_deref() != Some("") {
                 let lines = returns.entry(found.name.as_str()).or_default();
                 lines.push((found.row + 1, result));
+            }
+        }
+        for (name, value) in &self.scopes[0].names {
+            let of = self.binding_type(value, 0).filter(|of| !of.named);
+            if let Some(ty) = of.and_then(written) {
+                result.globals.insert(name.clone(), format!("={ty}"));
             }
         }
         let mut extends: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
@@ -3373,6 +3496,35 @@ impl<'t> Pass<'t, '_> {
     }
 }
 
+/// Whether `Box buffer (size);` in the body of a function makes a `Box`, which
+/// the grammar takes for the declaration of a function.
+fn is_object(declarator: Node<'_>) -> bool {
+    let body = declarator.up().and_then(|declaration| declaration.up());
+    let given = declarator.child_by_field_name("parameters").map(named);
+    let given = given.filter(|given| !given.is_empty()).unwrap_or_default();
+    let is_name = |given: &Node<'_>| {
+        let ty = given.child_by_field_name("type");
+        given.named_child_count() == 1 && ty.is_some_and(|ty| ty.kind() == "type_identifier")
+    };
+    body.is_some_and(|body| body.kind() == "compound_statement")
+        && !given.is_empty()
+        && given.iter().all(is_name)
+}
+
+/// The types in `(a, b Box, err error)`, one for each result.
+fn result_types(list: Node<'_>) -> Vec<Node<'_>> {
+    let mut found = Vec::new();
+    for part in named(list) {
+        if let Some(ty) = part.child_by_field_name("type") {
+            let names = part
+                .children_by_field_name("name", &mut part.walk())
+                .count();
+            found.extend(std::iter::repeat_n(ty, names.max(1)));
+        }
+    }
+    found
+}
+
 /// A result as a definition says it: `Box`, or for one that another file knows
 /// the way to it: `App>client()`, `make()>first`, `@app>client()`.
 fn written(of: Of) -> Option<String> {
@@ -3381,6 +3533,7 @@ fn written(of: Of) -> Option<String> {
         Start::Type(ty) => ty.name,
         Start::Function(name) => format!("{name}()"),
         Start::Fixture(name) => format!("@{name}"),
+        Start::Value(name) => format!("*{name}"),
     };
     let mut result = start;
     for step in of.path {

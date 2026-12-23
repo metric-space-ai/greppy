@@ -64,6 +64,14 @@ impl Visible {
         rows.next().map_or(name, |row| &row[2])
     }
 
+    /// `import static p.Box.half`, `import static p.Box.*`, `using static P.Box`
+    pub(super) fn imports_member(&self, file: &str, owner: &str, name: &str) -> bool {
+        self.rows(file).iter().any(|[local, module, _]| {
+            let last = module.rsplit(['.', '\\', ' ']).next();
+            (local == name || local == "*") && last == Some(owner)
+        })
+    }
+
     /// The folder of a Go package of this project.
     fn go_folder<'a>(&self, path: &'a str) -> Option<&'a str> {
         let rest = path.strip_prefix(self.go_module.as_deref()?)?;
@@ -98,7 +106,7 @@ impl Visible {
     }
 }
 
-fn is_c(file: &str) -> bool {
+pub(super) fn is_c(file: &str) -> bool {
     matches!(
         resolution_language_family(file),
         "c" | "objc" | "cuda" | "glsl"
@@ -391,6 +399,22 @@ impl GraphIndex {
 
     /// The candidates in files that `file` includes.
     fn reached<'a>(&self, file: &str, candidates: &[&'a NodeLite]) -> Vec<&'a NodeLite> {
+        self.with_included(file, |files| {
+            let reached = candidates.iter();
+            let reached = reached.filter(|node| files.contains(&node.file_path));
+            reached.copied().collect()
+        })
+    }
+
+    /// Whether `file` includes `source`, or `a.hpp` for `a.cpp`.
+    pub(super) fn includes_header_of(&self, file: &str, source: &str) -> bool {
+        let stem = without_extension(source);
+        self.with_included(file, |files| {
+            files.contains(source) || files.iter().any(|one| without_extension(one) == stem)
+        })
+    }
+
+    fn with_included<T>(&self, file: &str, ask: impl FnOnce(&HashSet<String>) -> T) -> T {
         thread_local! {
             // The edges come file by file.
             static LAST: RefCell<(String, HashSet<String>)> = RefCell::default();
@@ -400,9 +424,7 @@ impl GraphIndex {
             if last.0 != file {
                 *last = (file.to_string(), self.visible.included(file));
             }
-            let reached = candidates.iter();
-            let reached = reached.filter(|node| last.1.contains(&node.file_path));
-            reached.copied().collect()
+            ask(&last.1)
         })
     }
 }

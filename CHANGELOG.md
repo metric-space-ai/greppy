@@ -12,6 +12,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   caller of the one `ping` it means and no longer a possible one of all. In
   greppy's own source 9,133 calls and uses have a certain target now, and 2,083
   possible ones that were wrong are gone.
+- A value of another file has the methods of its type: `reg.run()` is a caller
+  of `Box.run` where `reg` is an imported constant, a package variable or a
+  static field, in all languages with classes. In Python such calls were
+  missing. Calls of the standard library, such as `os.path.join`, are no
+  longer possible callers of a `join` in the project.
+- Go: the second and third result of a function have their types, constants
+  that follow `iota` have theirs, and so has `One | Two`.
 
 ### Browser
 

@@ -662,6 +662,32 @@ impl GraphIndex {
 }
 
 impl GraphIndex {
+    /// The value that `file` imports as `name`: `Some(None)` for one of the
+    /// project that has no definition, or is a module.
+    pub(super) fn imported_value(&self, file: &str, name: &str) -> Option<Option<i64>> {
+        let [_, module, there] = self.modules.row(file, name)?;
+        if there.is_empty() {
+            return self.module_file(file, module).map(|_| None);
+        }
+        let from = self.module_file(file, module)?;
+        Some(self.exported(&from, there, &["Variable"], 0, &mut HashSet::new()))
+    }
+
+    /// Whether `file` imports `name` from outside of the project.
+    pub(super) fn is_foreign_module(&self, file: &str, name: &str) -> bool {
+        self.modules
+            .row(file, name)
+            .is_some_and(|[_, module, there]| {
+                let first = module.split('.').next().unwrap_or(module);
+                let whole = format!("{module}.{there}");
+                family(file) == Some(Family::Python)
+                    && !module.starts_with('.')
+                    && [first, module, &whole]
+                        .iter()
+                        .all(|module| self.module_file(file, module).is_none())
+            })
+    }
+
     /// The module that `file` exports as `name`: `export * as api from "./api"`,
     /// or `import * as api from "./api"; export { api }`, also further on.
     fn module_exported(&self, file: &str, name: &str) -> Option<String> {
