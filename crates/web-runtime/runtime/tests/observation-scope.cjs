@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../src/observation-scope.js'), 'utf8');
 const context = vm.createContext({});
-vm.runInContext(source, context);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '../../../web-client/src/deep-dom.js'), 'utf8') + source, context);
 
 function fixture() {
   const document = {};

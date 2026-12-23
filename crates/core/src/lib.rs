@@ -43,6 +43,11 @@
 ///   v10 -> v11: CALLS for nine more languages, Rust calls into inline `mod`
 ///   blocks, workspace-crate / language-scoped / alias call resolution; their
 ///   new node and edge properties exist only after full re-extraction.
+///
+/// A bump removes the whole graph first, and with it every embedding. What only
+/// some languages extract anew belongs into
+/// `greppy_parser::extraction_revision`: that keeps the unchanged definitions
+/// and their embeddings.
 pub const INDEXER_VERSION_BASE: &str = "greppy-indexer-v11";
 
 /// The version an index records: [`INDEXER_VERSION_BASE`], and the discovery

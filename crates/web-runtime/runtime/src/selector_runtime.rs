@@ -12,6 +12,7 @@ pub(crate) fn observed_ref_condition_source(source: &str, selector: &serde_json:
 }
 
 pub(crate) const SELECTOR_RUNTIME: &str = concat!(
+    include_str!("../../../web-client/src/deep-dom.js"),
     include_str!("native-label-text.js"),
     r#"
 function greppyAccessibleName(el) {
@@ -33,6 +34,15 @@ function greppyRoleOf(el) {
   if (tag === 'input' || tag === 'textarea') return 'textbox';
   return tag;
 }
+// What takes the keys meant for `el`: the field of a label or wrapper, the
+// button around a caption, or the element itself.
+function greppyFocusable(el) {
+  if (el.tabIndex >= 0) return el;
+  if (el.tagName === 'LABEL' && el.control) return el.control;
+  for (let up = greppyAbove(el); up; up = greppyAbove(up)) if (up.tabIndex >= 0) return up;
+  const inside = greppyDeepAll(el, 'input:not([type=hidden]),textarea,select,button,a[href],[contenteditable]');
+  return inside.length === 1 ? inside[0] : el;
+}
 function greppyIsDisplayed(el) {
   var n = el;
   while (n && n.nodeType === 1) {
@@ -40,7 +50,7 @@ function greppyIsDisplayed(el) {
     if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse")) {
       return false;
     }
-    n = n.parentElement;
+    n = greppyAbove(n);
   }
   var rect = el.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0;
@@ -60,12 +70,16 @@ function greppyQueryAll(root, sel) {
   try {
     var ctx = root === document ? document : root;
     var nodes = css ? Array.from(ctx.querySelectorAll(css)) : [];
+    if (css && !nodes.length && greppyHasTrees(ctx)) nodes = greppyDeepAll(ctx, css);
     if (visible === null) return nodes;
     return nodes.filter(function (el) {
       var shown = greppyIsDisplayed(el);
       return visible ? shown : !shown;
     });
-  } catch (error) { return []; }
+  } catch (error) {
+    if (error.name === 'SyntaxError') throw new Error('INVALID_SELECTOR: this is no CSS selector: ' + sel);
+    return [];
+  }
 }
 function greppyCandidates(root) {
   return greppyQueryAll(root === document ? document : root, '*');
@@ -105,17 +119,53 @@ function greppyResolveIn(root, selector) {
     const nested = match.querySelector("input, textarea, select, button");
     return nested ? [nested] : [];
   }
+  if (String(selector.type).indexOf('frame') === 0) return greppyResolveFrame(root, selector);
   const pool = greppyCandidates(root);
+  const plain = greppyResolveAmong(pool, selector);
+  if (plain.length || !greppyHasTrees(root)) return plain;
+  return greppyResolveAmong(greppyDeepAll(root, '*'), selector);
+}
+// Of nested elements with the same text a person means the innermost, or the
+// button, link or label around it.
+function greppyInnermost(nodes) {
+  const all = new Set(nodes);
+  const outer = new Set();
+  for (const node of nodes) {
+    for (let up = greppyAbove(node); up; up = greppyAbove(up)) if (all.has(up)) outer.add(up);
+  }
+  const chosen = nodes.filter((node) => !outer.has(node)).map((node) => {
+    for (let up = node; up && all.has(up); up = greppyAbove(up)) {
+      if (up.matches('a[href],button,summary,label,option,[role="button"],[role="link"],[role="option"],[role="tab"],[role="menuitem"],[onclick]')) return up;
+    }
+    return node;
+  });
+  return Array.from(new Set(chosen));
+}
+// innerText lays the page out; textContent rules nearly every element out first.
+function greppyWithText(pool, wanted) {
+  const squash = (text) => String(text || '').replace(/\s+/g, '').toLowerCase();
+  const key = squash(wanted);
+  const shows = (el) => ((el.innerText || el.textContent || '') + '').trim() === wanted;
+  const likely = pool.filter((el) => squash(el.textContent).indexOf(key) >= 0).filter(shows);
+  return likely.length ? likely : pool.filter(shows);
+}
+function greppyResolveAmong(pool, selector) {
   if (selector.type === 'role') {
     return pool.filter((el) => {
       if (greppyRoleOf(el) !== selector.role) return false;
       if (selector.name == null) return true;
+      if (selector.nameFlags != null) return new RegExp(selector.name, selector.nameFlags).test(greppyAccessibleName(el));
       return greppyAccessibleName(el) === selector.name;
     });
   }
+  if (selector.type === 'text' && selector.flags != null) {
+    const wanted = new RegExp(selector.value, selector.flags);
+    const says = (el) => !el.closest('head,script,style,template,noscript')
+      && wanted.test(String(el.textContent || '').replace(/\s+/g, ' ').trim());
+    return greppyInnermost(pool.filter(says));
+  }
   if (selector.type === 'text') {
-    const wanted = selector.value;
-    return pool.filter((el) => ((el.innerText || el.textContent || '') + '').trim() === wanted);
+    return greppyInnermost(greppyWithText(pool, selector.value));
   }
   if (selector.type === 'placeholder') {
     return pool.filter((el) => (el.getAttribute('placeholder') || '') === selector.name);
@@ -133,6 +183,9 @@ function greppyResolveIn(root, selector) {
   if (selector.type === 'filter') {
     return pool;
   }
+  return [];
+}
+function greppyResolveFrame(root, selector) {
   if (selector.type === 'framecss' || selector.type === 'frametext' || selector.type === 'framerole') {
     const framesAll = greppyQueryAll(root === document ? document : root, selector.frame || 'iframe');
     let frames = framesAll;
@@ -174,7 +227,7 @@ function greppyObservedRefMatches(selector, nodes) {
   return !!(registry && registry.snapshot === selector.snapshot &&
     document.documentElement && document.documentElement.getAttribute('data-greppy-ref-snapshot') === selector.snapshot &&
     nodes.length === 1 && registry.matches(nodes[0], selector.observed_ref) &&
-    nodes[0].ownerDocument === document && nodes[0].isConnected);
+    greppyOnPage(document, nodes[0]) && nodes[0].isConnected);
 }
 function greppyResolveNodes(selector) {
   if (selector.type === 'filter') {
@@ -211,6 +264,14 @@ function greppyResolveNodes(selector) {
     return el ? [el] : [];
   }
   return nodes;
+}
+// For what needs exactly one element: pages carry a second, hidden copy of
+// their buttons for other window sizes, and only the shown one can be meant.
+function greppyResolveOne(selector) {
+  const nodes = greppyResolveNodes(selector);
+  if (nodes.length < 2) return nodes;
+  const shown = nodes.filter(greppyIsDisplayed);
+  return shown.length === 1 ? shown : nodes;
 }
 "#
 );

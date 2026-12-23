@@ -1,17 +1,18 @@
 //! Connect-time HTTP/HTTPS proxy that dials only policy-pinned SocketAddrs.
 
 use crate::policy::{allowed_connect_addrs, decide_host_literal, SharedProfile, UrlDecision};
+use crate::proxy_tunnel::Tunnels;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const HEADER_LIMIT: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const PER_PROXY_CONNECTION_LIMIT: usize = 32;
+const PER_PROXY_CONNECTION_LIMIT: usize = 64;
 const GLOBAL_CONNECTION_LIMIT: usize = 128;
 static GLOBAL_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -32,6 +33,25 @@ impl ConnectionPermit {
             local: Arc::clone(local),
         })
     }
+}
+
+/// A slot for one more connection. When all are taken, the tunnel unused
+/// longest makes room; a page with many hosts used to lose the later ones.
+fn permit_for(local: &Arc<AtomicUsize>, tunnels: &Tunnels) -> Option<ConnectionPermit> {
+    if let Some(permit) = ConnectionPermit::acquire(local) {
+        return Some(permit);
+    }
+    if !tunnels.end_a_spare_one() {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+        if let Some(permit) = ConnectionPermit::acquire(local) {
+            return Some(permit);
+        }
+    }
+    None
 }
 
 impl Drop for ConnectionPermit {
@@ -93,6 +113,16 @@ pub struct PolicyProxy {
     _profile: SharedProfile,
     transferred: Arc<AtomicU64>,
     active_connections: Arc<AtomicUsize>,
+    tunnels: Arc<Tunnels>,
+}
+
+/// The listener and its tunnels belong to one browser context and end with it.
+impl Drop for PolicyProxy {
+    fn drop(&mut self) {
+        self.tunnels.close();
+        // The accept thread waits for a connection; this one lets it look.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1));
+    }
 }
 
 impl PolicyProxy {
@@ -111,6 +141,8 @@ impl PolicyProxy {
         let active_connections = Arc::new(AtomicUsize::new(0));
         let thread_transferred = Arc::clone(&transferred);
         let thread_active_connections = Arc::clone(&active_connections);
+        let tunnels = Arc::new(Tunnels::default());
+        let thread_tunnels = Arc::clone(&tunnels);
         thread::Builder::new()
             .name("greppy-policy-proxy".into())
             .spawn(move || {
@@ -120,6 +152,7 @@ impl PolicyProxy {
                     resolve,
                     thread_transferred,
                     thread_active_connections,
+                    thread_tunnels,
                 )
             })?;
         Ok(Self {
@@ -127,6 +160,7 @@ impl PolicyProxy {
             _profile: profile,
             transferred,
             active_connections,
+            tunnels,
         })
     }
 
@@ -180,10 +214,18 @@ fn accept_loop(
     resolve: ConnectResolve,
     transferred: Arc<AtomicU64>,
     active_connections: Arc<AtomicUsize>,
+    tunnels: Arc<Tunnels>,
 ) {
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let Some(permit) = ConnectionPermit::acquire(&active_connections) else {
+        if tunnels.is_closed() {
+            return;
+        }
+        let Ok(mut stream) = stream else {
+            // Out of descriptors, for one: do not spin until some are free.
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        let Some(permit) = permit_for(&active_connections, &tunnels) else {
             // Reject before allocating an OS thread. A hostile page can open
             // arbitrary subresource/WebSocket connections, so queueing here
             // merely turns memory pressure into unbounded latency.
@@ -195,11 +237,12 @@ fn accept_loop(
         let profile = profile.clone();
         let resolve = Arc::clone(&resolve);
         let transferred = Arc::clone(&transferred);
+        let tunnels = Arc::clone(&tunnels);
         let _ = thread::Builder::new()
             .name("greppy-policy-proxy-conn".into())
             .spawn(move || {
                 let _permit = permit;
-                let _ = handle_client(stream, profile, resolve, transferred);
+                let _ = handle_client(stream, profile, resolve, transferred, &tunnels);
             });
     }
 }
@@ -209,6 +252,7 @@ fn handle_client(
     profile: SharedProfile,
     resolve: ConnectResolve,
     transferred: Arc<AtomicU64>,
+    tunnels: &Tunnels,
 ) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
@@ -225,7 +269,7 @@ fn handle_client(
         let method = parts.next().unwrap_or("").to_ascii_uppercase();
         let target = parts.next().unwrap_or("").to_owned();
         if method == "CONNECT" {
-            return handle_connect(client, profile, resolve, &target, &transferred);
+            return handle_connect(client, profile, resolve, &target, &transferred, tunnels);
         }
         let keep =
             handle_forward(&mut client, &profile, &resolve, &head, rest, &target, &transferred)?;
@@ -240,14 +284,15 @@ fn handle_connect(
     profile: SharedProfile,
     resolve: ConnectResolve,
     target: &str,
-    transferred: &Arc<AtomicU64>,
+    transferred: &AtomicU64,
+    tunnels: &Tunnels,
 ) -> io::Result<()> {
     if crate::supervisor::phase_trace_enabled() { if crate::supervisor::phase_trace_enabled() { eprintln!("web-runtime: policy-proxy CONNECT target={target}"); } }
     let (host, port) = split_host_port(target, 80);
     match connect_allowed(profile.get(), &host, port, &resolve) {
         Ok(server) => {
             client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-            splice(client, server, Arc::clone(transferred))
+            tunnels.relay(client, server, transferred)
         }
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             client.write_all(
@@ -322,9 +367,156 @@ fn handle_forward(
             left -= n;
         }
     }
-    let _ = server.shutdown(std::net::Shutdown::Write);
-    copy_counted(&mut server, client, transferred).map(|_| ())?;
-    Ok(!connection_close(head))
+    // The sending side stays open. A server that sees it close takes the reader
+    // for gone: Go cancels the request, nginx the one to the server behind it.
+    forward_response(&mut server, client, head, transferred)
+}
+
+/// How the end of a response body shows.
+enum BodyEnd {
+    Length(u64),
+    Chunked,
+    Closed,
+}
+
+/// How long a server is listened to after the last chunk of a body.
+const AFTER_LAST_CHUNK: Duration = Duration::from_secs(1);
+
+/// Hands the response on and says whether the client connection can take the
+/// next request, for which the end of the body has to be known.
+fn forward_response(
+    server: &mut TcpStream,
+    client: &mut TcpStream,
+    request: &str,
+    transferred: &AtomicU64,
+) -> io::Result<bool> {
+    let mut seen = Vec::new();
+    loop {
+        let Some(end) = read_response_head(server, &mut seen)? else {
+            // No HTTP that is known here: as it is, to its end.
+            client.write_all(&seen)?;
+            transferred.fetch_add(seen.len() as u64, Ordering::Relaxed);
+            copy_counted(server, client, transferred)?;
+            return Ok(false);
+        };
+        let status = response_status(&seen[..end]);
+        if (100..200).contains(&status) && status != 101 {
+            client.write_all(&seen[..end])?;
+            seen.drain(..end);
+            continue;
+        }
+        let body = body_end(request, status, &seen[..end]);
+        let keep = matches!(body, BodyEnd::Length(_)) && !connection_close(request);
+        let head = if status == 101 {
+            seen[..end].to_vec()
+        } else {
+            with_connection(&seen[..end], keep)
+        };
+        client.write_all(&head)?;
+        transferred.fetch_add(head.len() as u64, Ordering::Relaxed);
+        let rest = seen.split_off(end);
+        match body {
+            BodyEnd::Length(length) => {
+                let mut body = rest.as_slice().chain(server).take(length);
+                let copied = copy_counted(&mut body, client, transferred)?;
+                return Ok(keep && copied == length);
+            }
+            BodyEnd::Chunked => copy_chunked(rest, server, client, transferred)?,
+            BodyEnd::Closed => {
+                copy_counted(&mut rest.as_slice().chain(server), client, transferred)?;
+            }
+        }
+        return Ok(false);
+    }
+}
+
+/// Reads until `seen` holds a whole head and returns where it ends.
+fn read_response_head(server: &mut TcpStream, seen: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut chunk = [0_u8; 4096];
+    let mut from = 0;
+    loop {
+        if let Some(at) = seen[from..].windows(4).position(|part| part == b"\r\n\r\n") {
+            return Ok(Some(from + at + 4));
+        }
+        from = seen.len().saturating_sub(3);
+        if seen.len() >= HEADER_LIMIT {
+            return Ok(None);
+        }
+        match server.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => seen.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn response_status(head: &[u8]) -> u16 {
+    let line = String::from_utf8_lossy(&head[..head.len().min(64)]).into_owned();
+    line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
+}
+
+fn body_end(request: &str, status: u16, head: &[u8]) -> BodyEnd {
+    if request.starts_with("HEAD ") || status == 204 || status == 304 {
+        return BodyEnd::Length(0);
+    }
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let mut fields = head.split("\r\n").filter_map(|line| line.split_once(':'));
+    let mut length = None;
+    if fields.any(|(name, value)| {
+        if name == "content-length" && length.is_none() {
+            length = value.trim().parse().ok();
+        }
+        name == "transfer-encoding" && value.contains("chunked")
+    }) {
+        return BodyEnd::Chunked;
+    }
+    length.map_or(BodyEnd::Closed, BodyEnd::Length)
+}
+
+/// The head with what this proxy, not the server, does with the connection.
+fn with_connection(head: &[u8], keep: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len() + 24);
+    for line in head[..head.len() - 2].split_inclusive(|byte| *byte == b'\n') {
+        let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
+        if !name.eq_ignore_ascii_case(b"connection") && !name.eq_ignore_ascii_case(b"keep-alive") {
+            out.extend_from_slice(line);
+        }
+    }
+    if !keep {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// A server that keeps its side open after the last chunk is not waited for.
+fn copy_chunked(
+    seen: Vec<u8>,
+    server: &mut TcpStream,
+    client: &mut TcpStream,
+    transferred: &AtomicU64,
+) -> io::Result<()> {
+    const LAST: &[u8] = b"0\r\n\r\n";
+    let usual = server.read_timeout()?;
+    let mut tail = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    let mut data = seen;
+    loop {
+        client.write_all(&data)?;
+        transferred.fetch_add(data.len() as u64, Ordering::Relaxed);
+        tail.extend_from_slice(&data[data.len().saturating_sub(LAST.len())..]);
+        tail.drain(..tail.len().saturating_sub(LAST.len()));
+        let is_last = tail == LAST;
+        server.set_read_timeout(if is_last { Some(AFTER_LAST_CHUNK) } else { usual })?;
+        data = match server.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => chunk[..n].to_vec(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Vec::new(),
+            Err(_) if is_last => return Ok(()),
+            Err(error) => return Err(error),
+        };
+    }
 }
 
 fn connection_close(head: &str) -> bool {
@@ -409,16 +601,25 @@ fn rewrite_request_line(head: &str, path: &str) -> String {
     let mut out = format!("{method} {path} {version}\r\n");
     for line in lines.take_while(|line| !line.is_empty()) {
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") {
+        if lower.starts_with("proxy-connection:") || is_plain_connection(&lower) {
             continue;
         }
         out.push_str(line);
         out.push_str("\r\n");
     }
+    if !head.to_ascii_lowercase().contains("\r\nupgrade:") {
+        out.push_str("Connection: close\r\n");
+    }
     // One empty line ends the headers. Copying split()'s trailing empty
     // entries inserted another CRLF before every forwarded request body.
     out.push_str("\r\n");
     out
+}
+
+/// Every request has a connection to the server of its own.
+fn is_plain_connection(line: &str) -> bool {
+    line.starts_with("keep-alive:")
+        || line.starts_with("connection:") && !line.contains("upgrade")
 }
 
 fn remaining_body_length(head: &str) -> usize {
@@ -463,38 +664,6 @@ fn read_headers(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
         io::ErrorKind::InvalidData,
         "proxy request headers truncated",
     ))
-}
-
-fn splice(mut a: TcpStream, mut b: TcpStream, transferred: Arc<AtomicU64>) -> io::Result<()> {
-    let _ = a.set_nodelay(true);
-    let _ = b.set_nodelay(true);
-    let mut a_read = a.try_clone()?;
-    let mut b_write = b.try_clone()?;
-    let up_counter = Arc::clone(&transferred);
-    let up = thread::spawn(move || {
-        let result = copy_counted(&mut a_read, &mut b_write, &up_counter);
-        if result.is_err() {
-            // Wake the other copy before joining it: a reset must not leave
-            // the peer waiting for bytes on a connection that already failed.
-            let _ = a_read.shutdown(std::net::Shutdown::Both);
-            let _ = b_write.shutdown(std::net::Shutdown::Both);
-        } else {
-            // Forward EOF without discarding a response still coming back.
-            let _ = b_write.shutdown(std::net::Shutdown::Write);
-        }
-        result
-    });
-    let down = copy_counted(&mut b, &mut a, &transferred);
-    if down.is_err() {
-        let _ = a.shutdown(std::net::Shutdown::Both);
-        let _ = b.shutdown(std::net::Shutdown::Both);
-    } else {
-        let _ = a.shutdown(std::net::Shutdown::Write);
-    }
-    let up = up
-        .join()
-        .map_err(|_| io::Error::other("proxy upload worker panicked"))?;
-    down.and(up).map(|_| ())
 }
 
 #[cfg(test)]
@@ -896,6 +1065,59 @@ mod tests {
         assert_eq!(status, 403, "{text}");
     }
 
+    /// Go and nginx stop working on a request when its sender closes.
+    #[test]
+    fn a_server_sees_the_reader_until_it_has_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = [0_u8; 2048];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                if matches!(stream.read(&mut [0_u8; 1]), Ok(0)) {
+                    continue;
+                }
+                let answer = if request.contains("/chunks") {
+                    // It keeps the connection, whatever it was asked for.
+                    "Transfer-Encoding: chunked\r\n\r\n5\r\nready\r\n0\r\n\r\n"
+                } else if request.contains("/closed") {
+                    "\r\nready"
+                } else {
+                    "Content-Length: 5\r\nConnection: close\r\n\r\nready"
+                };
+                assert!(request.contains("Connection: close"), "{request}");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                let _ = stream.write_all(answer.as_bytes());
+                if request.contains("/chunks") {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                    let _ = stream.read(&mut [0_u8; 1]);
+                }
+            }
+        });
+        let proxy = PolicyProxy::spawn(SharedProfile::new(NetworkProfile::Project)).unwrap();
+        let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+        for _ in 0..2 {
+            let get = format!("GET http://{address}/length HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            stream.write_all(get.as_bytes()).unwrap();
+            let (status, answer) = read_one_http_response(&mut stream);
+            assert_eq!(status, 200, "{answer}");
+            assert!(answer.ends_with("ready") && !answer.contains("close"), "{answer}");
+        }
+        for path in ["chunks", "closed"] {
+            let started = std::time::Instant::now();
+            let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+            let get = format!("GET http://{address}/{path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            stream.write_all(get.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.contains("ready") && answer.contains("Connection: close"), "{answer}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
     #[test]
     fn proxy_repins_keep_alive_http_and_denies_rebind() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -972,6 +1194,63 @@ mod tests {
         assert_eq!(proxy.active_connections(), 0);
     }
 
+    /// Answers CONNECT requests of the tests below and keeps each open.
+    fn patient_origin() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let kept: Vec<_> = listener.incoming().collect();
+            drop(kept);
+        });
+        addr
+    }
+
+    fn open_tunnel(proxy: &PolicyProxy, origin: SocketAddr) -> (String, TcpStream) {
+        let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut answer = [0_u8; 12];
+        stream.read_exact(&mut answer).unwrap();
+        (String::from_utf8_lossy(&answer).into_owned(), stream)
+    }
+
+    #[test]
+    fn a_closed_context_leaves_neither_listener_nor_tunnel_behind() {
+        let origin = patient_origin();
+        let proxy = PolicyProxy::spawn(SharedProfile::new(NetworkProfile::Project)).unwrap();
+        let (answer, mut tunnel) = open_tunnel(&proxy, origin);
+        assert_eq!(answer, "HTTP/1.1 200");
+        let active = Arc::clone(&proxy.active_connections);
+        let addr = proxy.addr();
+        drop(proxy);
+
+        // The rest of the greeting, then the end instead of a wait.
+        tunnel.read_to_end(&mut Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active.load(Ordering::Acquire) != 0 || TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "the closed proxy still listens");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn unused_tunnels_make_room_for_a_new_host() {
+        let origin = patient_origin();
+        let proxy = PolicyProxy::spawn(SharedProfile::new(NetworkProfile::Project)).unwrap();
+        let kept: Vec<_> = (0..PER_PROXY_CONNECTION_LIMIT)
+            .map(|_| open_tunnel(&proxy, origin))
+            .collect();
+        assert!(kept.iter().all(|(answer, _)| answer == "HTTP/1.1 200"));
+        thread::sleep(Duration::from_millis(1200));
+        let (answer, _tunnel) = open_tunnel(&proxy, origin);
+        assert_eq!(answer, "HTTP/1.1 200");
+        assert!(proxy.active_connections() <= PER_PROXY_CONNECTION_LIMIT);
+    }
+
     fn connected_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -988,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn splice_reset_wakes_the_other_direction_before_join() {
+    fn relay_reset_wakes_the_other_direction_before_join() {
         use std::os::fd::AsRawFd;
 
         let (mut client, proxy_client) = connected_pair();
@@ -998,7 +1277,7 @@ mod tests {
             .unwrap();
         let (done, completed) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
-            let result = splice(proxy_client, proxy_server, Arc::new(AtomicU64::new(0)));
+            let result = Tunnels::default().relay(proxy_client, proxy_server, &AtomicU64::new(0));
             let _ = done.send(result);
         });
 
@@ -1026,17 +1305,17 @@ mod tests {
         // Unblock and join the worker even if this assertion would fail on
         // a regression, so the test never leaves a blocked proxy behind.
         let _ = client.shutdown(std::net::Shutdown::Both);
-        worker.join().expect("splice worker");
-        let result = result.expect("splice must finish promptly after reset");
+        worker.join().expect("relay worker");
+        let result = result.expect("relay must finish promptly after reset");
         assert!(result.is_err(), "reset must remain an error: {result:?}");
     }
 
     #[test]
-    fn splice_client_half_close_preserves_complete_server_reply() {
+    fn relay_client_half_close_preserves_complete_server_reply() {
         let (mut client, proxy_client) = connected_pair();
         let (proxy_server, mut origin) = connected_pair();
         let worker = thread::spawn(move || {
-            splice(proxy_client, proxy_server, Arc::new(AtomicU64::new(0)))
+            Tunnels::default().relay(proxy_client, proxy_server, &AtomicU64::new(0))
         });
 
         client.write_all(b"request").unwrap();
@@ -1049,6 +1328,6 @@ mod tests {
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).unwrap();
         assert_eq!(reply, b"complete reply");
-        worker.join().expect("splice worker").expect("clean splice");
+        worker.join().expect("relay worker").expect("clean relay");
     }
 }

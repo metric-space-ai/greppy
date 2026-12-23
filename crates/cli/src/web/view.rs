@@ -4,6 +4,9 @@
 #[path = "view_scope.rs"]
 mod scope_projection;
 
+#[path = "view_state.rs"]
+mod page_state_view;
+
 #[path = "view_workflow.rs"]
 mod workflow_projection;
 
@@ -18,8 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) const BUDGET: usize = 8192;
 pub(super) const MIN_BUDGET: usize = 600;
+const LINE_SLACK: usize = 400;
 const TTL: u64 = 24 * 60 * 60;
 const PREFIX: &str = "view1:";
+const ID_LEN: usize = 16;
 const OPEN: &str = "UNTRUSTED_PAGE_CONTENT\n";
 const CLOSE: &str = "\nEND_UNTRUSTED_PAGE_CONTENT\n";
 
@@ -201,12 +206,13 @@ fn document_text(operation: &str, result: &Value) -> Option<String> {
             if let Some(status) = source.get("http_status").filter(|v| !v.is_null()) {
                 out.push_str(&format!("http_status: {status}\n"));
             }
-            for key in ["reason", "partial_reason"] {
-                if let Some(value) = field(source, key) {
-                    out.push_str(&format!("incomplete, {key}: {}\n", quote(&value)));
-                }
+            // The kind ("content_cpu") is for programs; the sentence says it.
+            if let Some(why) = field(source, "partial_reason").or_else(|| field(source, "reason")) {
+                out.push_str(&format!("incomplete: {}\n", quote(&why)));
             }
-            if text.trim().is_empty() {
+            if is_bot_check(source.get("http_status"), source.get("title")) {
+                out.push_str(BOT_CHECK);
+            } else if text.trim().is_empty() {
                 out.push_str("no text: the page loaded but shows none; it is empty, drawn as pictures, or the site does not serve this browser; use another address or source\n");
             }
             let mut blank = true;
@@ -239,6 +245,19 @@ fn document_text(operation: &str, result: &Value) -> Option<String> {
         _ => return None,
     }
     Some(out)
+}
+
+const BOT_CHECK: &str = "not the page: the site is checking for bots first, and greppy answers no such check; it sometimes ends by itself, so try once more in a few seconds, then use another source\n";
+
+/// The interstitial a protection service answers with instead of the page.
+fn is_bot_check(status: Option<&Value>, title: Option<&Value>) -> bool {
+    matches!(status.and_then(Value::as_u64), Some(403 | 429 | 503))
+        && title.and_then(Value::as_str).is_some_and(|title| {
+            let title = title.trim();
+            ["Just a moment", "Attention Required!", "DDoS-Guard"]
+                .iter()
+                .any(|known| title.starts_with(known))
+        })
 }
 
 /// Page text on its own line: it can neither move the terminal's cursor nor
@@ -333,11 +352,9 @@ fn repeated_links(actions: &[Value]) -> Vec<bool> {
     let label = |control: &Value| -> String {
         ["name", "text"]
             .iter()
-            .filter_map(|key| control[*key].as_str())
-            .map(str::trim)
+            .map(|key| page_state_view::squeezed(&control[*key]))
             .find(|text| !text.is_empty())
-            .unwrap_or("")
-            .to_owned()
+            .unwrap_or_default()
     };
     let address = |control: &Value| -> Option<String> {
         let stateless = ["checked", "selected", "expanded", "disabled"]
@@ -490,14 +507,39 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
     } else {
         "returned — task outcome not verified\n".into()
     };
-    header.push_str(&format!("operation={}\n", quote(operation)));
-    if let Some(s) = &scope.session {
-        header.push_str(&format!("session={}\n", quote(s)));
+    // The caller knows what it asked for; a failure names it for the report.
+    let failed = error.is_some() || payload.get("status").and_then(Value::as_str) == Some("error");
+    if failed {
+        header.push_str(&format!("operation={}\n", quote(operation)));
     }
-    if let Some(t) = &scope.tab {
-        header.push_str(&format!("tab={}\n", quote(t)));
+    // Commands work on the current session and tab by themselves. Their names
+    // matter where a page is opened, where a tab changed and after a failure;
+    // on every single answer they only cost tokens.
+    let names = failed
+        || receipt.get("new_tab").is_some()
+        || !matches!(
+            operation,
+            "web.observe"
+                | "web.click"
+                | "web.fill"
+                | "web.type"
+                | "web.press"
+                | "web.select"
+                | "web.check"
+                | "web.uncheck"
+                | "web.hover"
+                | "web.scroll"
+                | "web.wait"
+                | "web.assert"
+                | "web.read"
+                | "web.search"
+        );
+    for (name, value) in [("session", &scope.session), ("tab", &scope.tab)] {
+        if let Some(value) = value.as_ref().filter(|_| names) {
+            header.push_str(&format!("{name}={}\n", quote(value)));
+        }
     }
-    if let Some(id) = string(payload, "request_id") {
+    if let Some(id) = string(payload, "request_id").filter(|_| failed) {
         header.push_str(&format!("request={}\n", quote(&id)));
     }
     if let Some(recovery) = artifact_recovery(receipt, &scope) {
@@ -518,12 +560,25 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
             if error.is_none() && fields.get("ok") == Some(&Value::Bool(true)) {
                 fields.remove("ok");
             }
+            // The header and the page below name these already.
+            fields.retain(|key, value| match key.as_str() {
+                "session_id" => value.as_str() != scope.session.as_deref(),
+                "tab_id" => value.as_str() != scope.tab.as_deref(),
+                "untrusted_content_boundary" => value != "UNTRUSTED_PAGE_CONTENT",
+                "url" => Some(&*value) != result.get("url"),
+                _ => true,
+            });
             let label = if error.is_some() {
                 "partial_result"
             } else {
                 "receipt"
             };
-            body.push_str(&format!("{label}: {}\n", Value::Object(fields)));
+            if !fields.is_empty() {
+                body.push_str(&format!("{label}: {}\n", Value::Object(fields)));
+            }
+            if is_bot_check(receipt.get("status"), result.get("title")) {
+                body.push_str(BOT_CHECK);
+            }
         }
         if let Some(obj) = page_state.and_then(Value::as_object) {
             for (key, value) in obj {
@@ -541,7 +596,9 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
             body.push_str(&format!("next: {}\n", quote(&next)));
         }
         for key in ["retryable", "operation_id"] {
-            if let Some(v) = e.get(key) {
+            // The header names the request already.
+            let repeated = key == "operation_id" && e.get(key) == payload.get("request_id");
+            if let Some(v) = e.get(key).filter(|_| !repeated) {
                 body.push_str(&format!("{key}: {v}\n"));
             }
         }
@@ -570,34 +627,20 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
             body.push_str("Current page state — observation, not proof of the intended outcome:\n");
         }
     }
-    if error.is_none() && observed.is_some() && !held {
-        body.push_str("Current page state — observation, not proof of the intended outcome:\n");
-    }
     // Errors with a valid follow-up snapshot use exactly the same state view
     // as successful actions. Keep the typed failure above; never replay an
     // action, infer success, or duplicate the snapshot in partial-result JSON.
     if error.is_none() || observed.is_some() {
-        if let Some(actions) = result.get("actionables").and_then(Value::as_array) {
-            let actionable_v2 = result.get("actionable_schema").and_then(Value::as_str)
-                == Some("greppy.web.actionable.v2");
+        if page_state_view::known(result) {
+            body.push_str(&page_state_view::render(result));
+        } else if let Some(actions) = result.get("actionables").and_then(Value::as_array) {
             for key in ["title", "url"] {
                 if let Some(value) = result.get(key).filter(|v| !v.is_null()) {
                     body.push_str(&format!("{key}: {value}\n"));
                 }
             }
-            let repeated = if actionable_v2 {
-                repeated_links(actions)
-            } else {
-                vec![false; actions.len()]
-            };
-            body.push_str(&format!("controls: {} returned", actions.len()));
-            match repeated.iter().filter(|again| **again).count() {
-                0 => body.push('\n'),
-                left_out => body.push_str(&format!(
-                    "; {left_out} repeated or unnamed links to an address listed here left out\n"
-                )),
-            }
-            for (a, _) in actions.iter().zip(&repeated).filter(|(_, again)| !**again) {
+            body.push_str(&format!("controls: {} returned\n", actions.len()));
+            for a in actions {
                 if !a.is_object() {
                     body.push_str(&format!("unrecognized control record: {a}\n"));
                     continue;
@@ -614,8 +657,7 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                     .unwrap_or_else(|| "null".into());
                 body.push_str(&format!("{reference} {kind}"));
                 if a.get("role").is_some_and(|v| !v.is_null()) && a.get("tag") != a.get("role") {
-                    let plain_link = actionable_v2 && is_link(a);
-                    if let Some(tag) = a.get("tag").filter(|_| !plain_link) {
+                    if let Some(tag) = a.get("tag") {
                         body.push_str(&format!(" tag={tag}"));
                     }
                 }
@@ -623,35 +665,22 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                     "name", "text", "value", "type", "checked", "selected", "disabled", "expanded",
                     "invalid", "href",
                 ] {
-                    if key == "text"
-                        && (a.get("text") == a.get("name")
-                            || (actionable_v2 && a.get("text") == Some(&json!(""))))
-                    {
+                    if key == "text" && a.get("text") == a.get("name") {
                         continue;
                     }
                     if let Some(value) = a.get(key).filter(|v| !v.is_null()) {
-                        if actionable_v2 && v2_presentation_default(key, value) {
-                            continue;
-                        }
                         body.push_str(&format!(" {key}={value}"));
                     }
                 }
                 // Preserve newly introduced state fields without requiring a formatter release.
                 if let Some(obj) = a.as_object() {
                     for (key, value) in obj {
-                        if actionable_v2 && key == "select_choices" {
-                            if let Some(compact) = compact_select_choices(value) {
-                                body.push_str(&format!(" {}={compact}", quote(key)));
-                                continue;
-                            }
-                        }
                         let shown_elsewhere = [
                             "ref", "role", "tag", "name", "text", "value", "type", "checked",
                             "selected", "disabled", "expanded", "invalid", "href",
                         ]
                         .contains(&key.as_str());
-                        let v2_default = actionable_v2 && v2_presentation_default(key, value);
-                        if !(shown_elsewhere || v2_default) {
+                        if !shown_elsewhere {
                             body.push_str(&format!(" {}={value}", quote(key)));
                         }
                     }
@@ -676,11 +705,6 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                     .contains(&key.as_str())
                         && !value.is_null()
                         && value != &json!([])
-                        && !(actionable_v2
-                            && (key == "actionable_schema"
-                                || (key == "ref_count"
-                                    && value.as_u64() == Some(actions.len() as u64))
-                                || (key == "refs_truncated" && value == &Value::Bool(false))))
                     {
                         body.push_str(&format!("{}: {value}\n", quote(key)));
                     }
@@ -776,7 +800,8 @@ pub(super) fn archive_chain(records: &Value, scope: Scope, dir: &Path) -> Result
 
 fn save(dir: &Path, snapshot: &Snapshot) -> Result<String, String> {
     let bytes = serde_json::to_vec(snapshot).map_err(|e| e.to_string())?;
-    let id = digest(&bytes);
+    // Short enough to be written again; `resume` compares it with the content.
+    let id = digest(&bytes)[..ID_LEN].to_owned();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -817,10 +842,12 @@ fn page(
     if offset > snapshot.body.len() || !snapshot.body.is_char_boundary(offset) {
         return Err("snapshot cursor is outside a UTF-8 boundary".into());
     }
-    let prefix = format!(
-        "{}snapshot page — archived content, no browser action\n{OPEN}",
-        snapshot.header
-    );
+    let archived = if offset == 0 {
+        ""
+    } else {
+        "snapshot page — archived content, no browser action\n"
+    };
+    let prefix = format!("{}{archived}{OPEN}", snapshot.header);
     // Reserve the exact worst-case footer, including UTF-8 byte accounting.
     let longest_cursor = format!("{PREFIX}{id}:{}", snapshot.body.len());
     let session = snapshot
@@ -844,6 +871,14 @@ fn page(
     }
     if end == offset && offset < snapshot.body.len() {
         return Err("web view budget cannot hold the next character".into());
+    }
+    // End with a whole line where one ends close by.
+    if end < snapshot.body.len() {
+        if let Some(line) = snapshot.body[offset..end].rfind('\n') {
+            if end - offset - line <= LINE_SLACK {
+                end = offset + line + 1;
+            }
+        }
     }
     let next = (end < snapshot.body.len()).then(|| format!("{PREFIX}{id}:{end}"));
     let mut output = format!("{prefix}{}{CLOSE}", &snapshot.body[offset..end]);
@@ -922,7 +957,7 @@ pub(super) fn resume(
         .strip_prefix(PREFIX)
         .ok_or("unsupported web view cursor")?;
     let (id, raw_offset) = tail.split_once(':').ok_or("invalid web view cursor")?;
-    if id.len() != 64
+    if id.len() != ID_LEN
         || !id
             .bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
@@ -933,7 +968,7 @@ pub(super) fn resume(
     let bytes = fs::read(dir.join(format!("{id}.json"))).map_err(|_| {
         "snapshot unavailable; it may have expired or been removed; observe again for current state"
     })?;
-    if digest(&bytes) != id {
+    if !digest(&bytes).starts_with(id) {
         return Err("snapshot digest mismatch; refusing changed content".into());
     }
     let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "invalid snapshot data")?;
@@ -1168,7 +1203,6 @@ mod tests {
         assert!(
             out.starts_with("returned; page observed — snapshot, not a verified task outcome\n")
         );
-        assert!(out.contains("not proof of the intended outcome"));
         assert!(!out.starts_with("FAILED"));
         assert!(!out.contains("expectation held"));
         assert!(out.contains("\"@1\" \"checkbox\""));
@@ -1178,7 +1212,8 @@ mod tests {
             !out.contains("\"ok\":true"),
             "dispatch ok must not look like a verified effect: {out}"
         );
-        assert!(out.contains("session=\"session-a\""));
+        // An action on the open page leaves session and tab as they were.
+        assert!(!out.contains("session="), "{out}");
         assert!(out.contains("page_state \"revision\": 42"));
         assert!(
             !out.contains("\"snapshot\":"),
@@ -1260,20 +1295,20 @@ mod tests {
             "selected=false",
             "expanded=false",
             "invalid=true",
-            "\"future_state\"=false",
-            "\"value_redacted\"=true",
-            "\"name_truncated\"=true",
-            "\"selected_options\"=[{\"label\":\"EU\",\"value\":\"EU\"}]",
+            " future_state=false",
+            " value_redacted=true",
+            " name_truncated=true",
+            " selected_options=[{\"label\":\"EU\",\"value\":\"EU\"}]",
         ] {
             assert!(out.contains(expected), "missing {expected}: {out}");
         }
         for omitted in [
             "disabled=false",
             "invalid=false",
-            "\"name_source\"",
-            "\"selected_options\"=null",
-            "\"value_redacted\"=false",
-            "\"name_truncated\"=false",
+            "name_source",
+            " selected_options=null",
+            " value_redacted=false",
+            " name_truncated=false",
             "\"ref_count\"",
             "\"refs_truncated\": false",
             "\"actionable_schema\"",
@@ -1389,10 +1424,11 @@ mod tests {
             "text=\"on\"",
             "value=\"2\" invalid=true",
             "not a verified task outcome",
-            "session=\"session-a\"",
-            "tab=\"tab-a\"",
         ] {
             assert!(output.contains(expected), "missing {expected}");
+        }
+        for repeated in ["session=", "tab="] {
+            assert!(!output.contains(repeated), "repeated {repeated}");
         }
         assert!(!output.contains("checked=true"));
         assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
@@ -1433,10 +1469,6 @@ mod tests {
                 out.starts_with(
                     "returned; page observed — snapshot, not a verified task outcome\n"
                 ),
-                "{operation}: {out}"
-            );
-            assert!(
-                out.contains("not proof of the intended outcome"),
                 "{operation}: {out}"
             );
             assert!(out.contains("http://localhost:7770/"), "{operation}: {out}");
@@ -1594,8 +1626,8 @@ mod tests {
         let out = render(&payload, Scope::default(), tmp.path()).unwrap();
         assert!(out.starts_with("FAILED — \"STALE_REF\" (exit 34)"));
         assert_eq!(out.matches("controls: 6 returned").count(), 1);
-        assert_eq!(out.matches("\"@1401\"").count(), 1);
-        assert_eq!(out.matches("\"select_choices\"=").count(), 2);
+        assert_eq!(out.matches("@1401 ").count(), 1);
+        assert_eq!(out.matches(" select_choices=").count(), 2);
         for expected in [
             "checked=true",
             "\"value\":\"ascending\"",
@@ -1609,7 +1641,7 @@ mod tests {
             "retryable: false",
             "page_state \"revision\": 3",
             "does not imply rollback",
-            "operation_id:",
+            "request=\"stale-sort\"",
             "session=\"session-a\"",
             "tab=\"tab-a\"",
             OPEN,
@@ -1876,6 +1908,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_check_is_not_taken_for_the_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shown = |status: u64, title: &str| {
+            let read = json!({"operation":"web.read", "status":"ok", "result":{"source":{
+                "title":title, "http_status":status, "text":"Performing security verification"}}});
+            let mut opened = observed("Performing security verification");
+            opened["result"]["title"] = json!(title);
+            opened["result"] = json!({"status":status, "page_state":{
+                "schema":"greppy.web.page-state.v1", "status":"available",
+                "snapshot":opened["result"].take()}});
+            opened["operation"] = json!("web.goto");
+            [read, opened].map(|payload| {
+                render(&payload, scope(), tmp.path())
+                    .unwrap()
+                    .contains("not the page: the site is checking for bots")
+            })
+        };
+        assert_eq!(shown(403, "Just a moment..."), [true, true]);
+        assert_eq!(shown(200, "Just a moment..."), [false, false]);
+        assert_eq!(shown(403, "Members only"), [false, false]);
+    }
+
+    #[test]
     fn a_page_without_text_says_so() {
         let tmp = tempfile::tempdir().unwrap();
         let mut read = json!({"operation":"web.read", "status":"ok", "result":{
@@ -1934,10 +1989,10 @@ mod tests {
             ("@6", true),
             ("@7", true),
         ] {
-            assert_eq!(out.contains(&format!("\"{reference}\" ")), listed, "{out}");
+            assert_eq!(out.contains(&format!("{reference} link")), listed, "{out}");
         }
         assert!(
-            out.contains("\"@2\" \"link\" name=\"Trade mark\" href=\"https://a.test/1\"\n"),
+            out.contains("@2 link \"Trade mark\" https://a.test/1\n"),
             "{out}"
         );
         // An unknown schema is shown as it came.
@@ -1947,6 +2002,72 @@ mod tests {
             out.contains("controls: 7 returned\n") && out.contains("\"@3\""),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_page_full_of_links_shows_its_text_in_the_first_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut payload = observed(&"Revenue 3.33 billion euros.\n\n\n".repeat(200));
+        payload["result"]["url"] = json!("https://a.test/wiki/Festo");
+        payload["result"]["actionable_schema"] = json!("greppy.web.actionable.v2");
+        let mut actions: Vec<Value> = (1..=180)
+            .map(|n| {
+                json!({"ref":format!("@{n}"), "role":"link", "tag":"a", "text":"",
+                "name":format!("Entry {n}"), "name_source":"title",
+                "href":format!("https://a.test/wiki/Gr%C3%BCndung_{n}?q=a%20b")})
+            })
+            .collect();
+        actions.push(
+            json!({"ref":"@181", "role":"link", "tag":"a", "name":"\u{f0eb}",
+            "text":"\u{f0eb}", "href":"https://a.test/wiki/Gr%C3%BCndung_1?q=a%20b"}),
+        );
+        actions.push(
+            json!({"ref":"@182", "role":"searchbox", "tag":"input", "type":"search",
+            "name":"Search", "text":"", "value":""}),
+        );
+        payload["result"]["links"] = json!([{"href":actions[0]["href"], "text":"Entry 1"}]);
+        payload["result"]["actionables"] = json!(actions);
+
+        let first = render(&payload, scope(), tmp.path()).unwrap();
+        assert!(first.len() <= BUDGET);
+        for expected in [
+            "@182 searchbox \"Search\" value=\"\"\n",
+            "@1 link \"Entry 1\" /wiki/Gründung_1?q=a%20b\n",
+            "Revenue 3.33 billion euros.\\nRevenue",
+            "addresses without a host are on https://a.test\n",
+            "1 repeated or unnamed links",
+        ] {
+            assert!(first.contains(expected), "missing {expected}: {first}");
+        }
+        assert!(
+            !first.contains("\"links\"") && !first.contains("name_source"),
+            "{first}"
+        );
+
+        // Every other control is in the pages that follow.
+        let mut all = first.clone();
+        let mut page = first;
+        while let Some(at) = page.find("view1:") {
+            let cursor = page[at..].split('\'').next().unwrap().to_owned();
+            page = resume(&cursor, scope().session.as_deref(), tmp.path(), false).unwrap();
+            all.push_str(&page);
+        }
+        assert!(all.contains("Entry 180"), "{all}");
+    }
+
+    #[test]
+    fn a_cut_text_says_where_the_whole_one_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (length, cut) in [(7999, false), (8000, true)] {
+            let mut payload = observed(&"a".repeat(length));
+            payload["result"]["actionable_schema"] = json!("greppy.web.actionable.v2");
+            let mut all = render(&payload, scope(), tmp.path()).unwrap();
+            if let Some(at) = all.find("view1:") {
+                let cursor = all[at..].split('\'').next().unwrap().to_owned();
+                all = resume(&cursor, scope().session.as_deref(), tmp.path(), false).unwrap();
+            }
+            assert_eq!(all.contains("all of it: greppy web read"), cut, "{length}");
+        }
     }
 
     #[test]

@@ -90,13 +90,16 @@ static GDSCRIPT_SPEC: LangSpec = LangSpec {
 /// that node as `@name`; the engine derives the def node as its parent
 /// (`function_definition` / `class_definition` / `class_name_statement` /
 /// `const_statement` / `variable_statement` / `signal_statement`) and keys the
-/// matching `DefRule` on that parent's kind.
+/// matching `DefRule` on that parent's kind. A `var` within a function is no
+/// member of the script.
 const DEFINITIONS: &str = r#"
     (function_definition  name: (name) @name) @def
     (class_definition     name: (name) @name) @def
     (class_name_statement name: (name) @name) @def
-    (const_statement      name: (name) @name) @def
-    (variable_statement   name: (name) @name) @def
+    (source     (const_statement    name: (name) @name) @def)
+    (class_body (const_statement    name: (name) @name) @def)
+    (source     (variable_statement name: (name) @name) @def)
+    (class_body (variable_statement name: (name) @name) @def)
     (signal_statement     name: (name) @name) @def
 "#;
 

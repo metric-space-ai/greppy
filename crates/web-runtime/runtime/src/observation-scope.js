@@ -10,7 +10,7 @@ function greppyObservationScope(document, query, resolved, visible, rootLimit) {
   }
   const unique = new Set();
   for (const node of resolved) {
-    if (!node || node.nodeType !== 1 || node.ownerDocument !== document) {
+    if (!node || node.nodeType !== 1 || !greppyOnPage(document, node)) {
       throw new Error('observation query must select elements in the current document');
     }
     unique.add(node);
@@ -20,14 +20,14 @@ function greppyObservationScope(document, query, resolved, visible, rootLimit) {
   // A matched ancestor already contains a descendant match. Deduplicate before
   // the root limit, so nested matches neither repeat text nor consume the cap.
   const outermost = visibleMatches.filter(function(node) {
-    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+    for (let parent = greppyAbove(node); parent; parent = greppyAbove(parent)) {
       if (matches.has(parent)) return false;
     }
     return true;
   });
   const roots = outermost.slice(0, rootLimit);
   const includes = function(node) {
-    return roots.some(function(root) { return root === node || root.contains(node); });
+    return roots.some(function(root) { return greppyHolds(root, node); });
   };
   return {
     roots: roots,

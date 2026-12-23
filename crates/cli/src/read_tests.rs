@@ -21,10 +21,10 @@ fn bounded_file_span_skips_unselected_encoding_and_preserves_crlf() {
 
 #[test]
 fn bounded_file_span_rejects_selected_encoding_and_reports_actual_eof() {
-    let mut reader = std::io::Cursor::new(b"alpha\n\xff\n");
+    let mut reader = std::io::Cursor::new(b"alpha\n\xff\0\n");
     let error = read_bounded_file_range(&mut reader, "1:2", "dump").unwrap_err();
     assert!(error.to_string().contains("requested lines 1:2"));
-    assert!(error.to_string().contains("UTF-8"));
+    assert!(format!("{error:?}").contains("binary"), "{error:?}");
     let mut reader = std::io::Cursor::new(b"alpha\nbeta");
     let (text, start, end) = read_bounded_file_range(&mut reader, "1:3", "dump").unwrap();
     assert_eq!(text, "alpha\nbeta");
@@ -32,7 +32,7 @@ fn bounded_file_span_rejects_selected_encoding_and_reports_actual_eof() {
     let mut reader = std::io::Cursor::new(b"alpha\nbeta");
     let error = read_bounded_file_range(&mut reader, "3:4", "dump").unwrap_err();
     assert!(error.to_string().contains("file has 2 lines"));
-    for raw in ["0:1", "3:1", "1", "a:2"] {
+    for raw in ["0:1", "3:1", "a:2", "0", "", "-1", "3-1"] {
         let mut reader = std::io::Cursor::new(b"alpha\n");
         assert!(read_bounded_file_range(&mut reader, raw, "dump").is_err());
         assert_eq!(

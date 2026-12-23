@@ -154,7 +154,7 @@ fn cpp_ambiguous_field_or_payload_owner_is_not_guessed() {
         "struct AmbiguousPipeline { OtherJob job_; };\nstruct DuplicateJob { void begin(); };\n",
     )
     .unwrap();
-    std::fs::write(repo.join("caller.cpp"), format!("{CALLER}\nvoid AmbiguousPipeline::ambiguous() {{ job_.begin(); }}\nvoid PayloadPipeline::ambiguous_payload() {{ job_.begin(); }}\n")).unwrap();
+    std::fs::write(repo.join("caller.cpp"), format!("{CALLER}\nvoid AmbiguousPipeline::ambiguous() {{ job_.begin(); }}\nvoid PayloadPipeline::ambiguous_payload() {{ job_.begin(); }}\n#include \"duplicates.hpp\"\n")).unwrap();
     std::fs::write(
         repo.join("duplicate.cpp"),
         "#include \"jobs.hpp\"\nvoid DuplicateJob::begin() {}\n",
@@ -182,6 +182,26 @@ fn cpp_ambiguous_field_or_payload_owner_is_not_guessed() {
         0,
         "ambiguous payload owner was guessed: {value}"
     );
+}
+
+#[test]
+fn an_include_says_which_of_two_types_is_meant() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (repo, store) = fixture(scratch.path());
+    std::fs::write(repo.join("two.hpp"), "struct Two { OtherJob job_; };\n").unwrap();
+    std::fs::write(
+        repo.join("one.hpp"),
+        "#include \"jobs.hpp\"\nstruct Two { PrimaryJob job_; void go(); };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("go.cpp"),
+        "#include \"one.hpp\"\nvoid Two::go() { job_.begin(); }\n",
+    )
+    .unwrap();
+    let callers = |name: &str| run(&repo, &store, &["who-calls", name]).1;
+    assert!(callers("PrimaryJob::begin").contains("go.cpp:2"));
+    assert!(!callers("OtherJob::begin").contains("go.cpp"));
 }
 
 fn run_overlay(
@@ -343,6 +363,8 @@ fn warm_case(use_base: bool) {
         "package control\nfunc Retained() int { return 3 }\n",
     )
     .unwrap();
+    // The one kind of file whose extraction never changed.
+    std::fs::write(repo.join("control.json"), "{\"retained\": 3}\n").unwrap();
     git(&repo, &["add", "."]);
     git(
         &repo,
@@ -404,7 +426,7 @@ fn warm_case(use_base: bool) {
     let control_state: String = seeded
         .conn()
         .query_row(
-            "SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.go'",
+            "SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.json'",
             [],
             |r| r.get(0),
         )
@@ -430,7 +452,7 @@ fn warm_case(use_base: bool) {
             new_nodes, old_nodes,
             "revision-only refresh discarded unchanged source-definition IDs"
         );
-        assert_eq!(refreshed.conn().query_row("SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.go'", [], |r| r.get::<_,String>(0)).unwrap(), control_state, "unaffected language was re-extracted");
+        assert_eq!(refreshed.conn().query_row("SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.json'", [], |r| r.get::<_,String>(0)).unwrap(), control_state, "unaffected language was re-extracted");
         assert!(
             cache_pass(&mut refreshed, &repo).is_empty(),
             "unchanged source reached fixture embedding backend"
@@ -491,7 +513,13 @@ fn warm_case(use_base: bool) {
             .unwrap();
         assert_eq!(
             paths,
-            vec!["caller.cpp", "jobs.hpp", "other.cpp", "primary.cpp"],
+            vec![
+                "caller.cpp",
+                "control.go",
+                "jobs.hpp",
+                "other.cpp",
+                "primary.cpp"
+            ],
             "Base repair copied an unaffected language or missed stale C++ extraction"
         );
         drop(conn);

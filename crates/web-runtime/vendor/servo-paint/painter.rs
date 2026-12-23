@@ -839,8 +839,18 @@ impl Painter {
         pipeline_exit_source: PipelineExitSource,
     ) {
         debug!("Paint got pipeline exited: {webview_id:?} {pipeline_id:?}",);
-        if let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) {
-            webview_renderer.pipeline_exited(pipeline_id, pipeline_exit_source);
+        let is_gone = self
+            .webview_renderers
+            .get_mut(&webview_id)
+            .is_none_or(|webview_renderer| {
+                webview_renderer.pipeline_exited(pipeline_id, pipeline_exit_source)
+            });
+        if is_gone {
+            // WebRender keeps the display list of a pipeline until it is told to
+            // drop it, 12 MB for a long page. This does not rebuild the scene.
+            let mut transaction = Transaction::new();
+            transaction.remove_pipeline(pipeline_id.into());
+            self.send_transaction(transaction);
         }
         self.lcp_calculator
             .remove_lcp_candidates_for_pipeline(&pipeline_id.into());

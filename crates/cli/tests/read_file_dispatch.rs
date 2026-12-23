@@ -538,11 +538,11 @@ fn large_sparse_file_prefix_is_bounded_and_independent_of_invalid_tail() {
 fn invalid_selected_or_whole_file_text_is_never_reported_missing() {
     let (repo, store) = fresh_workspace("invalid-file-text");
     let path = repo.join("dump.txt");
-    std::fs::write(&path, b"alpha\n\xff\n").unwrap();
+    std::fs::write(&path, b"alpha\n\xff\0\n").unwrap();
     let (code, out, err) = run(&repo, &store, &["read-file", "dump.txt", "--lines", "1:2"]);
     assert_eq!(code, 1);
     assert!(
-        out.contains("requested lines 1:2") && out.contains("UTF-8"),
+        out.contains("requested lines 1:2") && out.contains("dump.txt"),
         "{out} {err}"
     );
     assert!(!out.contains("no such file") && !err.contains("no such file"));
@@ -556,7 +556,7 @@ fn invalid_selected_or_whole_file_text_is_never_reported_missing() {
 #[test]
 fn invalid_selected_text_does_not_hide_later_file_spans() {
     let (repo, store) = fresh_workspace("invalid-first-file");
-    std::fs::write(repo.join("invalid.txt"), b"alpha\n\xff\n").unwrap();
+    std::fs::write(repo.join("invalid.txt"), b"alpha\n\xff\0\n").unwrap();
     std::fs::write(repo.join("valid.txt"), b"beta\r\ngamma\nignored\n").unwrap();
     let (code, out, err) = run(
         &repo,
@@ -1476,20 +1476,22 @@ fn read_file_default_sparse_preview_does_not_validate_or_allocate_unseen_tail() 
 }
 
 #[test]
-fn read_file_default_rejects_invalid_utf8_inside_observed_prefix() {
+fn read_file_default_rejects_a_binary_and_keeps_every_byte_at_the_end() {
     let (repo, store) = fresh_workspace("byte-budget-invalid-prefix");
     let mut bytes = vec![b'x'; 100_000];
     bytes[12] = 0xff;
+    bytes[13] = 0;
     std::fs::write(repo.join("invalid.txt"), bytes).unwrap();
     let (code, out, err) = run(&repo, &store, &["read-file", "invalid.txt"]);
     assert_eq!(code, 1, "{out}\n{err}");
     assert!(out.contains("cannot read file invalid.txt"));
     assert!(!out.contains("truncated at"));
-    // EOF is not a truncation boundary: an incomplete final character is invalid.
-    std::fs::write(repo.join("invalid.txt"), b"abc\xe2\x82").unwrap();
+    // EOF is not a truncation boundary: what looks like the start of a character
+    // there is shown, not dropped.
+    std::fs::write(repo.join("invalid.txt"), b"abc\xe2\xa3").unwrap();
     let (code, out, err) = run(&repo, &store, &["read-file", "invalid.txt"]);
-    assert_eq!(code, 1, "{out}\n{err}");
-    assert!(out.contains("cannot read file invalid.txt"));
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("1\tabc\u{e2}\u{a3}"), "{out}");
     std::fs::remove_dir_all(repo.parent().unwrap()).unwrap();
 }
 

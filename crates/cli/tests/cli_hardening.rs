@@ -341,7 +341,7 @@ fn browser_extra_url_is_refused_without_path_recovery_recursion() {
 }
 
 #[test]
-fn malformed_browser_chain_is_not_recovered_as_system_grep() {
+fn a_browser_chain_without_do_runs_as_a_chain_and_never_as_system_grep() {
     let (repo, store, _scratch) = make_repo("web-malformed-chain", "marker");
     let (code, out, err) = run(
         &[
@@ -350,19 +350,16 @@ fn malformed_browser_chain_is_not_recovered_as_system_grep() {
         &repo,
         &store,
     );
-    assert_eq!(code, 64, "{out}\n{err}");
-    assert!(out.contains("only after `web do`"), "{out}");
-    assert!(out.contains("No browser action was run"), "{out}");
-    assert!(out.contains("do not repeat"), "{out}");
+    // Its first step reached the browser code, which has no session here, and
+    // the chain ended there.
+    assert_eq!(code, 30, "{out}\n{err}");
+    assert!(out.contains("NO_SESSION"), "{out}");
+    assert!(out.contains("\"steps_total\":2"), "{out}");
     for output in [&out, &err] {
         assert!(!output.contains("ignoring"), "{output}");
         assert!(!output.contains("grep:"), "{output}");
         assert!(!output.contains("No such file or directory"), "{output}");
     }
-    assert!(
-        !store.exists(),
-        "syntax refusal must not create an index store"
-    );
 }
 
 #[test]

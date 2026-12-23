@@ -101,8 +101,11 @@ pub enum ActCommand {
         #[command(flatten)]
         opts: TargetOpts,
     },
-    /// Scroll to TARGET or by N pixels. Exactly one of --to / --by.
+    /// Scroll to TARGET, by N pixels, or up, down, to the top or bottom.
     Scroll {
+        /// An element, a number of pixels, or up, down, top, bottom.
+        #[arg(allow_negative_numbers = true, conflicts_with_all = ["to", "by"])]
+        target: Option<String>,
         #[arg(long = "to")]
         to: Option<String>,
         #[arg(long = "by")]
@@ -117,6 +120,29 @@ pub enum ActCommand {
         #[command(flatten)]
         opts: TargetOpts,
     },
+}
+
+/// The element to scroll to, or the pixels to scroll by.
+pub(super) fn scroll_meaning(
+    target: Option<String>,
+    to: Option<String>,
+    by: Option<i64>,
+) -> (Option<String>, Option<i64>) {
+    // About one screen; the page stops at its ends by itself.
+    let words = [
+        ("down", 600),
+        ("up", -600),
+        ("bottom", 1_000_000),
+        ("top", -1_000_000),
+    ];
+    let Some(target) = target else {
+        return (to, by);
+    };
+    let word = words.iter().find(|(word, _)| *word == target);
+    match word.map(|(_, by)| *by).or_else(|| target.parse().ok()) {
+        Some(by) => (None, Some(by)),
+        None => (Some(target), None),
+    }
 }
 
 pub(super) fn requests_json(command: &ActCommand) -> bool {
@@ -212,7 +238,12 @@ pub(super) fn dispatch(command: ActCommand, root: Option<&str>) -> Result<i32> {
         ActCommand::Hover { target, opts } => {
             locator_rpc(root, opts, "web.hover", &target, json!({}))
         }
-        ActCommand::Scroll { to, by, opts } => match (to, by) {
+        ActCommand::Scroll {
+            target,
+            to,
+            by,
+            opts,
+        } => match scroll_meaning(target, to, by) {
             (Some(target), None) => locator_rpc(root, opts, "web.scroll", &target, json!({})),
             (None, Some(delta)) => {
                 let session = match resolve_session(root, opts.session) {
@@ -227,7 +258,7 @@ pub(super) fn dispatch(command: ActCommand, root: Option<&str>) -> Result<i32> {
             }
             _ => emit_error(
                 opts.json,
-                invalid("web scroll requires exactly one of --to or --by"),
+                invalid("web scroll needs one target: an element, a number of pixels, up, down, top or bottom"),
             ),
         },
         ActCommand::Upload {
@@ -395,4 +426,18 @@ pub(super) fn stage_uploads(paths: &[String]) -> std::result::Result<Vec<String>
         staged.push(target.display().to_string());
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::scroll_meaning;
+
+    #[test]
+    fn scroll_takes_a_word_a_number_or_an_element() {
+        let of = |target: &str| scroll_meaning(Some(target.into()), None, None);
+        assert_eq!(of("down"), (None, Some(600)));
+        assert_eq!(of("-250"), (None, Some(-250)));
+        assert_eq!(of("text=Prices"), (Some("text=Prices".into()), None));
+        assert_eq!(scroll_meaning(None, None, Some(5)), (None, Some(5)));
+    }
 }

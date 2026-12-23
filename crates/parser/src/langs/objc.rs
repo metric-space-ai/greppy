@@ -27,8 +27,8 @@
 //!   * `message_expression`                       → `CALLS` (selector callee)
 //!   * every reference identifier                 → `USAGE`
 //!   * `preproc_include` (`#import` / `#include`) → `IMPORTS`
-//!   * free `function_definition`                 → NO node (C emits zero
-//!                                                  Function/Field/Variable)
+//!   * free `function_definition`                 → `Function`
+//!   * `call_expression`                          → `CALLS`
 
 use crate::registry::LangDef;
 use crate::spec::{CallSpec, DefRule, DocStyle, ImportStrategy, LangSpec, NameStrategy};
@@ -77,7 +77,7 @@ const IMPORTS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "objc",
-        extensions: &["m"],
+        extensions: &["m", "mm"],
         filenames: &[],
         grammar: || tree_sitter_objc::LANGUAGE.into(),
         spec: &OBJC_SPEC,

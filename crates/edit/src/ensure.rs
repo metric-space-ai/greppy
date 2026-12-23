@@ -302,7 +302,7 @@ pub fn ensure_import(
     ) {
         return Ok(certificate);
     }
-    let language = greppy_parser::language_for_path(file);
+    let language = greppy_parser::language_of(file, &snapshot.content);
     let Some(line) = import_line(language, module, name) else {
         return Ok(single_refusal_certificate(
             workspace_root,
@@ -391,7 +391,8 @@ pub fn remove_if_present(
             ))
         }
         Some((file, range)) => {
-            let language = greppy_parser::language_for_path(&file);
+            let source = Snapshot::read(&file)?.content;
+            let language = greppy_parser::language_of(&file, &source);
             crate::verbs::delete_span(workspace_root, &file, range, Some(language), options)
         }
     }
@@ -410,7 +411,7 @@ pub fn ensure_annotation(
     if let Some(certificate) = planned_precondition_refusal(workspace_root, &snapshot, options) {
         return Ok(certificate);
     }
-    let language = greppy_parser::language_for_path(file);
+    let language = greppy_parser::language_of(file, &snapshot.content);
     if def_range.0 >= def_range.1 || def_range.1 > snapshot.content.len() {
         return Ok(single_refusal_certificate(
             workspace_root,
@@ -569,7 +570,7 @@ pub fn ensure_method(
     if let Some(certificate) = planned_precondition_refusal(workspace_root, &snapshot, options) {
         return Ok(certificate);
     }
-    let language = greppy_parser::language_for_path(file);
+    let language = greppy_parser::language_of(file, &snapshot.content);
     let Some((found, insert_at)) =
         method_state_and_insertion(language, &snapshot.content, class_range, method_name)
     else {
@@ -637,7 +638,7 @@ pub fn ensure_argument(
     ) {
         return Ok(certificate);
     }
-    let language = greppy_parser::language_for_path(file);
+    let language = greppy_parser::language_of(file, &snapshot.content);
     if def_range.0 >= def_range.1 || def_range.1 > snapshot.content.len() {
         return Ok(single_refusal_certificate(
             workspace_root,

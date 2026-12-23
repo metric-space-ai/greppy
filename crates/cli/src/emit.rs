@@ -449,7 +449,7 @@ fn print_landed_span(record: &super::EditRecord, root_path: &std::path::Path) {
     let [file] = record.files.as_slice() else {
         return;
     };
-    let Ok(content) = std::fs::read_to_string(root_path.join(file)) else {
+    let Ok(content) = source_text::read(&root_path.join(file)) else {
         return;
     };
     let lines: Vec<&str> = content.lines().collect();

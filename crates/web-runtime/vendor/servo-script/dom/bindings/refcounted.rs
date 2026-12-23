@@ -80,6 +80,9 @@ impl TrustedReference {
 /// only created from existing `Rc<Promise>` values.
 pub struct TrustedPromise {
     dom_object: *const Promise,
+    /// Tells the owner thread whether this value was dropped unused, as the
+    /// tasks of a closed page are.
+    held: Arc<()>,
     owner_thread: *const libc::c_void,
 }
 
@@ -93,8 +96,10 @@ impl TrustedPromise {
         LIVE_REFERENCES.with(|r| {
             let live_references = &*r.borrow();
             let ptr = &raw const *promise;
-            live_references.addref_promise(promise);
+            let held = Arc::new(());
+            live_references.addref_promise(promise, Arc::downgrade(&held));
             TrustedPromise {
+                held,
                 dom_object: ptr,
                 owner_thread: (live_references) as *const _ as *const libc::c_void,
             }
@@ -119,9 +124,11 @@ impl TrustedPromise {
                 Occupied(mut entry) => {
                     let promise = {
                         let promises = entry.get_mut();
-                        promises
-                            .pop()
-                            .expect("rooted promise list unexpectedly empty")
+                        let own = promises
+                            .iter()
+                            .position(|(held, _)| held.as_ptr() == Arc::as_ptr(&self.held))
+                            .expect("rooted promise list unexpectedly empty");
+                        promises.swap_remove(own).1
                     };
                     if entry.get().is_empty() {
                         entry.remove();
@@ -233,7 +240,7 @@ impl<T: DomObject> Clone for Trusted<T> {
 pub(crate) struct LiveDOMReferences {
     // keyed on pointer to Rust DOM object
     reflectable_table: RefCell<FxHashMap<*const libc::c_void, Weak<TrustedReference>>>,
-    promise_table: RefCell<FxHashMap<*const Promise, Vec<Rc<Promise>>>>,
+    promise_table: RefCell<FxHashMap<*const Promise, Vec<(Weak<()>, Rc<Promise>)>>>,
 }
 
 impl LiveDOMReferences {
@@ -245,9 +252,12 @@ impl LiveDOMReferences {
         });
     }
 
-    fn addref_promise(&self, promise: Rc<Promise>) {
+    fn addref_promise(&self, promise: Rc<Promise>, held: Weak<()>) {
         let mut table = self.promise_table.borrow_mut();
-        table.entry(&*promise).or_default().push(promise)
+        table
+            .entry(&*promise)
+            .or_default()
+            .push((held, promise))
     }
 
     /// ptr must be a pointer to a type that implements DOMObject.
@@ -279,6 +289,22 @@ impl LiveDOMReferences {
             },
         }
     }
+}
+
+/// Let go of every promise whose [`TrustedPromise`] was dropped without
+/// rooting it. Nobody can settle such a promise any more.
+pub(crate) fn forget_dropped_promises() {
+    let dropped: Vec<_> = LIVE_REFERENCES.with(|r| {
+        let live_references = r.borrow();
+        let mut table = live_references.promise_table.borrow_mut();
+        let mut dropped = Vec::new();
+        table.retain(|_, promises| {
+            dropped.extend(promises.extract_if(.., |(held, _)| held.strong_count() == 0));
+            !promises.is_empty()
+        });
+        dropped
+    });
+    drop(dropped);
 }
 
 /// Remove null entries from the live references table

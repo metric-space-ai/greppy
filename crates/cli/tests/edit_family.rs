@@ -1567,40 +1567,83 @@ fn write_accepts_borrow_of_raw_identifier_and_still_rejects_broken_rust() {
 }
 
 #[test]
-fn patch_creation_refusal_explains_recovery_and_preserves_transaction() {
+fn patch_creates_and_deletes_files_with_the_rest_or_not_at_all() {
     let fixture = Fixture::new("patch-create");
-    std::fs::write(fixture.repo.join("existing.txt"), "before\n").unwrap();
-    let creation = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+new\n";
-    let mixed = format!(
-        "--- a/existing.txt\n+++ b/existing.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n{creation}"
+    let (existing, new) = (
+        fixture.repo.join("existing.txt"),
+        fixture.repo.join("sub/new.txt"),
     );
-    for diff in [creation, mixed.as_str()] {
-        for args in [vec!["patch", "--dry-run"], vec!["patch"]] {
-            let output = fixture.run_with_stdin(&args, diff.as_bytes());
-            let text = combined(&output);
-            assert_eq!(output.status.code(), Some(20), "{text}");
-            assert!(text.contains("patch only edits existing files"), "{text}");
-            assert!(text.contains("greppy write"), "{text}");
-            assert!(text.contains("separate transaction"), "{text}");
-            assert!(text.contains("nothing written"), "{text}");
-            assert!(!fixture.repo.join("new.txt").exists());
-            assert_file(&fixture.repo.join("existing.txt"), "before\n");
-        }
-    }
+    let gone = fixture.repo.join("alt größe.txt");
+    std::fs::write(&existing, "before\n").unwrap();
+    std::fs::write(&gone, "one\ntwo\n").unwrap();
+    let edit = "diff --git a/existing.txt b/existing.txt\nindex 1111111..2222222 100644\n--- a/existing.txt\n+++ b/existing.txt\n@@ -1 +1 @@\n-before\n+after\n";
+    let create = "diff --git a/sub/new.txt b/sub/new.txt\nnew file mode 100644\nindex 0000000..3333333\n--- /dev/null\n+++ b/sub/new.txt\n@@ -0,0 +1,2 @@\n+new\n+text\n\\ No newline at end of file\n";
+    let name = "alt gr\\303\\266\\303\\237e.txt";
+    let delete = |lines: &str| {
+        format!("diff --git \"a/{name}\" \"b/{name}\"\ndeleted file mode 100644\nindex 4444444..0000000\n--- \"a/{name}\"\n+++ /dev/null\n@@ -1,2 +0,0 @@\n{lines}")
+    };
+    let untouched = || {
+        assert_file(&existing, "before\n");
+        assert_file(&gone, "one\ntwo\n");
+        assert!(!new.exists());
+    };
+    // The deletion does not list the whole file: nothing of the patch is written.
+    let partial = format!("{edit}{create}{}", delete("-one\n"));
+    let refused = fixture.run_with_stdin(&["patch"], partial.as_bytes());
+    let text = combined(&refused);
+    assert_eq!(refused.status.code(), Some(13), "{text}");
+    assert!(text.contains("nothing written"), "{text}");
+    untouched();
+
+    let whole = format!("```diff\n{edit}{create}{}```\n", delete("-one\n-two\n"));
+    let preview = fixture.run_with_stdin(&["patch", "--dry-run"], whole.as_bytes());
+    assert!(preview.status.success(), "{}", combined(&preview));
+    untouched();
+    let applied = fixture.run_with_stdin(&["patch"], whole.as_bytes());
+    assert!(applied.status.success(), "{}", combined(&applied));
+    assert_file(&existing, "after\n");
+    assert_file(&new, "new\ntext");
+    assert!(!gone.exists());
+
+    // A file that is there is not overwritten by one that is to be new.
+    let again = fixture.run_with_stdin(&["patch"], create.as_bytes());
+    assert_eq!(again.status.code(), Some(20), "{}", combined(&again));
+    assert_file(&new, "new\ntext");
+
+    let undone = fixture.run(&["undo"]);
+    assert!(undone.status.success(), "{}", combined(&undone));
+    untouched();
 }
 
 #[test]
-fn patch_deletion_and_contextless_edit_remain_explicit_refusals() {
+fn patch_keeps_latin_1_and_rename_names_a_clash() {
+    let fixture = Fixture::new("patch-latin");
+    let path = fixture.repo.join("old.c");
+    std::fs::write(
+        &path,
+        b"int f(void)\n{\n  puts(\"\xfcber\");\n  return 1;\n}\n",
+    )
+    .unwrap();
+    let diff = "--- a/old.c\t2020-01-01\n+++ b/old.c 2020-01-02 10:00:00\n@@ -3,2 +3,2 @@\n   puts(\"über\");\n-  return 1;\n+  return 2; /* ö */\n";
+    let applied = fixture.run_with_stdin(&["patch"], diff.as_bytes());
+    assert!(applied.status.success(), "{}", combined(&applied));
+    let expected = b"int f(void)\n{\n  puts(\"\xfcber\");\n  return 2; /* \xf6 */\n}\n";
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+    std::fs::write(
+        fixture.repo.join("m.py"),
+        "def a():\n    pass\n\n\ndef b():\n    a()\n",
+    )
+    .unwrap();
+    let renamed = fixture.run(&["rename", "a", "b"]);
+    let text = combined(&renamed);
+    assert!(text.contains("`b` was already defined at m.py:5"), "{text}");
+}
+
+#[test]
+fn patch_contextless_edit_remains_an_explicit_refusal() {
     let fixture = Fixture::new("patch-delete");
     std::fs::write(fixture.repo.join("existing.txt"), "before\n").unwrap();
-    let deletion = "--- a/existing.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-before\n";
-    let output = fixture.run_with_stdin(&["patch"], deletion.as_bytes());
-    let text = combined(&output);
-    assert_eq!(output.status.code(), Some(20), "{text}");
-    assert!(text.contains("file deletion is not supported"), "{text}");
-    assert!(text.contains("nothing written"), "{text}");
-    assert_file(&fixture.repo.join("existing.txt"), "before\n");
-
     let insertion = "--- a/existing.txt\n+++ b/existing.txt\n@@ -0,0 +1,1 @@\n+new\n";
     let output = fixture.run_with_stdin(&["patch"], insertion.as_bytes());
     let text = combined(&output);
@@ -1635,14 +1678,13 @@ fn cpp_header_patch_accepts_valid_member_and_refuses_malformed_edit_atomically()
 }
 
 #[test]
-fn patch_help_discloses_existing_file_only_contract() {
+fn patch_help_says_what_it_takes() {
     let fixture = Fixture::new("patch-help");
     let output = fixture.run(&["patch", "--help"]);
     let text = combined(&output);
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("existing files"), "{text}");
-    assert!(text.contains("greppy write"), "{text}");
-    assert!(text.contains("separate transaction"), "{text}");
+    assert!(text.contains("creates or deletes that file"), "{text}");
+    assert!(text.contains("are refused"), "{text}");
 }
 
 #[test]
@@ -2835,4 +2877,124 @@ fn body_replace_receipt_shows_only_changed_lines() {
     assert_eq!(value["span"], "1:40", "{value}");
     assert_eq!(value["changed_span"], "20:21", "{value}");
     assert_file(&file, &expected);
+}
+
+#[test]
+fn a_component_is_edited_as_the_script_and_markup_it_is() {
+    let fixture = Fixture::new("component");
+    let component = fixture.repo.join("Cart.vue");
+    let source = "<template>\n  <p @click=\"save\" :class=\"{ total: total(1) }\">{{ t('total') + total(2) }}</p>\n\
+                  </template>\n<script setup lang=\"ts\">\nimport { load } from \"./api\"\n\
+                  function total(a: number) {\n  return a\n}\nfunction save() {\n  total(3)\n  load()\n}\n\
+                  </script>\n<style>\np { total: 1 }\n</style>\n";
+    std::fs::write(&component, source).unwrap();
+    let api = fixture.repo.join("api.ts");
+    std::fs::write(&api, "export function load() {\n  return 1\n}\n").unwrap();
+
+    let renamed = fixture.run(&["rename", "total", "sum"]);
+    assert!(renamed.status.success(), "{}", combined(&renamed));
+    let mut expected = source.replace("total(", "sum(");
+    assert_file(&component, &expected);
+
+    let renamed = fixture.run(&["rename", "load", "fetchAll"]);
+    assert!(renamed.status.success(), "{}", combined(&renamed));
+    expected = expected.replace("load", "fetchAll");
+    assert_file(&component, &expected);
+    assert_file(&api, "export function fetchAll() {\n  return 1\n}\n");
+
+    let broken = fixture.run(&["replace", "Cart.vue::save", "function save() {\n  sum(3\n}"]);
+    assert!(!broken.status.success(), "{}", combined(&broken));
+    assert!(
+        combined(&broken).contains("syntax"),
+        "{}",
+        combined(&broken)
+    );
+    assert_file(&component, &expected);
+}
+
+#[test]
+fn a_script_without_an_extension_is_addressed_by_its_file() {
+    let fixture = Fixture::new("extensionless");
+    let source = "#!/usr/bin/env python3\ndef work(a):\n    return a\n";
+    for file in ["tool", "other"] {
+        std::fs::write(fixture.repo.join(file), source).unwrap();
+    }
+    let renamed = fixture.run(&["rename", "tool::work", "job"]);
+    assert!(renamed.status.success(), "{}", combined(&renamed));
+    assert_file(&fixture.repo.join("tool"), &source.replace("work", "job"));
+    assert_file(&fixture.repo.join("other"), source);
+}
+
+#[test]
+fn one_of_several_functions_of_a_name_is_renamed_with_its_uses() {
+    let fixture = Fixture::new("same-name");
+    let write = |file: &str, source: &str| {
+        let path = fixture.repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    };
+    let work = "def work(a):\n    return a\n\n\ndef twice():\n    return work(2)\n";
+    for file in ["a.py", "b.py", "pkg/a.py"] {
+        write(file, work);
+    }
+    write("pkg/__init__.py", "");
+    write("one.py", "from a import work\n\nwork(1)\n");
+    write(
+        "both.py",
+        "import b\nfrom a import work\n\nb.work(2)\nwork(3)\n",
+    );
+    write("other.py", "from pkg.a import work\n\nwork(1)\n");
+    let load = "export function load() {\n  return 1\n}\n";
+    write("api.ts", load);
+    write("ui/api.ts", load);
+    write("index.ts", "export { load } from \"./api\"\n");
+    write(
+        "use.ts",
+        "import { load } from \"./index\"\nexport function save() {\n  start({ load })\n  load()\n}\n",
+    );
+    write(
+        "ui/use.ts",
+        "import { load } from \"./api\"\nexport function show() {\n  load()\n}\n",
+    );
+
+    let renamed = fixture.run(&["rename", "a.py::work", "job"]);
+    assert!(renamed.status.success(), "{}", combined(&renamed));
+    let read = |file: &str| std::fs::read_to_string(fixture.repo.join(file)).unwrap();
+    assert_eq!(read("a.py"), work.replace("work", "job"));
+    assert_eq!(read("one.py"), "from a import job\n\njob(1)\n");
+    assert_eq!(
+        read("both.py"),
+        "import b\nfrom a import job\n\nb.work(2)\njob(3)\n"
+    );
+    for file in ["b.py", "pkg/a.py"] {
+        assert_eq!(read(file), work, "{file}");
+    }
+    assert_eq!(read("other.py"), "from pkg.a import work\n\nwork(1)\n");
+
+    let renamed = fixture.run(&["rename", "api.ts::load", "fetchAll"]);
+    assert!(renamed.status.success(), "{}", combined(&renamed));
+    assert_eq!(read("api.ts"), load.replace("load", "fetchAll"));
+    assert_eq!(read("index.ts"), "export { fetchAll } from \"./api\"\n");
+    // `start` still reads `load` from the object that it is given.
+    assert_eq!(
+        read("use.ts"),
+        "import { fetchAll } from \"./index\"\nexport function save() {\n  start({ load: fetchAll })\n  fetchAll()\n}\n"
+    );
+    assert_eq!(read("ui/api.ts"), load);
+    assert!(read("ui/use.ts").contains("  load()\n"));
+}
+
+#[test]
+fn a_key_follows_the_function_when_its_readers_do() {
+    let fixture = Fixture::new("shorthand-key");
+    let source = "function load() {\n  return 1\n}\nfunction start(options) {\n  return options.load()\n}\nstart({ load })\n";
+    std::fs::write(fixture.repo.join("a.js"), source).unwrap();
+    let renamed = fixture.run(&["rename", "load", "fetchAll"]);
+    assert!(renamed.status.success(), "{}", combined(&renamed));
+    let after = std::fs::read_to_string(fixture.repo.join("a.js")).unwrap();
+    let same = source.replace("load", "fetchAll");
+    let kept = source
+        .replace("function load", "function fetchAll")
+        .replace("{ load }", "{ load: fetchAll }");
+    assert!(after == same || after == kept, "{after}");
 }

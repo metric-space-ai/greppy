@@ -410,6 +410,11 @@ fn split_steps(steps: &[String]) -> Vec<Vec<String>> {
                 *step = quoted_words(whole);
             }
         }
+        // `:: greppy web observe`: the program's own name in front of a step.
+        let named = usize::from(step[0] == "greppy");
+        if step.len() > named + 1 && step[named] == "web" {
+            step.drain(..=named);
+        }
     }
     out
 }
@@ -510,7 +515,12 @@ fn run_chain_mode(
 
     let mut commands = Vec::new();
     for (index, step) in parsed.iter().enumerate() {
-        match StepParser::try_parse_from(step) {
+        let read = StepParser::try_parse_from(step).or_else(|error| {
+            super::plain::joined_text(step)
+                .and_then(|meant| StepParser::try_parse_from(meant).ok())
+                .ok_or(error)
+        });
+        match read {
             Ok(parsed) => commands.push(parsed.command),
             Err(error) => {
                 let first = error.to_string();
@@ -661,6 +671,18 @@ mod tests {
                 vec!["wait", "--timeout", "1000", "text=Two words"],
                 vec!["fill", "@1", "Hans Turck"],
             ]
+        );
+    }
+
+    #[test]
+    fn a_step_may_repeat_the_program_name() {
+        let steps = [
+            "open", "URL", "::", "greppy", "web", "observe", "::", "web", "back",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            split_steps(&steps),
+            [vec!["open", "URL"], vec!["observe"], vec!["back"]]
         );
     }
 

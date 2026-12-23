@@ -97,42 +97,45 @@ fn insert_node_in_tx(tx: &rusqlite::Connection, n: &NewNode) -> Result<i64> {
     }
 
     let props_str = serde_json::to_string(&n.properties)?;
-    let id: i64 = tx
-        .prepare_cached(
-            "INSERT INTO main.nodes (project, label, name, qualified_name, file_path, start_line, end_line, properties)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(project, qualified_name) DO UPDATE SET
-               label = excluded.label,
-               name = excluded.name,
-               file_path = excluded.file_path,
-               start_line = excluded.start_line,
-               end_line = excluded.end_line,
-               properties = excluded.properties
-             RETURNING id",
+    // Neither an upsert nor RETURNING: both make SQLite open a savepoint per
+    // statement, and with every savepoint FTS5 writes its postings out.
+    let row = params![
+        n.project,
+        n.label,
+        n.name,
+        n.qualified_name,
+        n.file_path,
+        n.start_line,
+        n.end_line,
+        props_str,
+    ];
+    let id = if let Some((id, ..)) = prior {
+        tx.prepare_cached(
+            "UPDATE main.nodes SET label = ?2, name = ?3, file_path = ?5,
+               start_line = ?6, end_line = ?7, properties = ?8
+             WHERE project = ?1 AND qualified_name = ?4",
         )?
-        .query_row(
-            params![
-                n.project,
-                n.label,
-                n.name,
-                n.qualified_name,
-                n.file_path,
-                n.start_line,
-                n.end_line,
-                props_str,
-            ],
-            |row| row.get(0),
-        )
+        .execute(row)
         .map_err(Error::Sqlite)?;
+        id
+    } else {
+        tx.prepare_cached(
+            "INSERT INTO main.nodes (project, label, name, qualified_name, file_path, start_line, end_line, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(row)
+        .map_err(Error::Sqlite)?;
+        tx.last_insert_rowid()
+    };
 
     // Insert the fresh posting with the REAL (camel_split) token values,
     // captured once so the matching delete in `delete_node` /
     // `delete_nodes_for_file` can reproduce them exactly.
     let (name_col, qname_col) = fts_tokens(&n.name, &n.qualified_name);
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO main.nodes_fts(rowid, name, qualified_name, label, file_path) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, name_col, qname_col, n.label, n.file_path],
-    )
+    )?
+    .execute(params![id, name_col, qname_col, n.label, n.file_path])
     .map_err(Error::Sqlite)?;
     Ok(id)
 }

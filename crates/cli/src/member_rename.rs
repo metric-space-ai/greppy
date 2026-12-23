@@ -1,0 +1,852 @@
+//! What a renaming touches. For a method in the languages with classes: its
+//! declarations in the type, its bases and its subclasses, and the calls that
+//! the graph resolved to one of those. For a function or a type: its definition
+//! and the uses that the graph resolved to it. A definition of the same name
+//! elsewhere stays, and what the source leaves open is reported, not guessed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+use greppy_core::Result;
+use greppy_edit::verbs::{
+    key_sites, own_export_sites, rename_definition_sites, rename_identifier_sites,
+};
+use greppy_parser::{SyntaxNode, SyntaxTree};
+use greppy_store::{Node, Store};
+
+use crate::{line_range_to_bytes, overloads, EditRefusal, EditResult};
+
+const LIMIT: usize = 100_000;
+const TYPES: [&str; 7] = [
+    "Class",
+    "Interface",
+    "Struct",
+    "Enum",
+    "Trait",
+    "Object",
+    "Type",
+];
+/// How many places a note lists by line.
+const MAX_LISTED: usize = 12;
+
+#[derive(Default)]
+pub(crate) struct MemberRename {
+    pub scopes: BTreeMap<String, Vec<(usize, usize)>>,
+    /// Places that may mean the method and keep the old name.
+    pub notes: Vec<String>,
+}
+
+type Line = (String, usize);
+
+/// The plan for `selected`, or `None` if it is not a method of a language
+/// whose calls the graph resolves by the type of their receiver.
+pub(crate) fn plan(
+    store: &Store,
+    root: &Path,
+    selected: &[Node],
+    name: &str,
+    symbol: &str,
+) -> Result<Option<EditResult<MemberRename>>> {
+    let supported = |path: &str| {
+        let language = greppy_parser::language_for_path(Path::new(path));
+        greppy_parser::receivers::supports(language)
+    };
+    let Some(owner) = selected.first().and_then(full_owner_of) else {
+        return Ok(None);
+    };
+    if !selected.iter().all(|def| {
+        def.label == "Method" && supported(&def.file_path) && full_owner_of(def) == Some(owner)
+    }) {
+        return Ok(None);
+    }
+    let project = &selected[0].project;
+    let methods = store
+        .list_nodes_by_name(project, name, LIMIT)?
+        .into_iter()
+        .filter(|node| matches!(node.label.as_str(), "Method" | "Function"))
+        .collect::<Vec<_>>();
+    let family = match family(store, project, selected, owner, &methods)? {
+        Ok(family) => family,
+        Err(several) => {
+            return Ok(Some(Err(EditRefusal::new(
+                "ambiguous_symbol",
+                format!(
+                    "`{symbol}` belongs to a hierarchy with `{several}`, and the project has several types of that name — nothing written"
+                ),
+                12,
+            ))))
+        }
+    };
+
+    let (mut plan, mut possible) = match places(store, root, &methods, &family, name, symbol)? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(Err(refusal))),
+    };
+    possible.extend(unseen_members(store, root, selected, &plan, name)?);
+    plan.note(name, "receiver type not proven", &possible);
+    Ok(Some(Ok(plan)))
+}
+
+/// Places in files that stay as they are where a member of the name is used but
+/// the parser saw no call, as with `item.total` in Scala.
+fn unseen_members(
+    store: &Store,
+    root: &Path,
+    selected: &[Node],
+    plan: &MemberRename,
+    name: &str,
+) -> Result<Vec<Line>> {
+    let project = &selected[0].project;
+    let language = language_family(&selected[0].file_path);
+    let mut found = Vec::new();
+    for state in store.list_file_states(project)? {
+        let path = state.rel_path.as_str();
+        if plan.scopes.contains_key(path) || language_family(path) != language {
+            continue;
+        }
+        let Ok(source) = std::fs::read(root.join(path)) else {
+            continue;
+        };
+        let member = |start: usize| is_member(path, &source, start);
+        if !source
+            .windows(name.len())
+            .enumerate()
+            .any(|(at, word)| word == name.as_bytes() && member(at))
+        {
+            continue;
+        }
+        let sites = rename_identifier_sites(Path::new(path), &source, &[(0, usize::MAX)], name);
+        let mut lines = sites
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(start, _)| member(*start))
+            .map(|(start, _)| line_at(&source, start))
+            .collect::<BTreeSet<_>>();
+        if lines.is_empty() {
+            continue;
+        }
+        for edge in store.list_raw_edges_for_file(project, path)? {
+            let named = ["callee_name", "ref_name", "imported_name"]
+                .iter()
+                .any(|key| {
+                    let value = edge.properties.get(*key).and_then(|value| value.as_str());
+                    value.is_some_and(|value| value.ends_with(name))
+                });
+            if named {
+                lines_of(&edge.properties).for_each(|line| {
+                    lines.remove(&line);
+                });
+            }
+        }
+        found.extend(lines.into_iter().map(|line| (path.to_string(), line)));
+    }
+    Ok(found)
+}
+
+/// The addresses of `selected`, if they are definitions that have nothing but
+/// their name in common.
+pub(crate) fn unrelated(store: &Store, selected: &[Node]) -> Result<Option<Vec<String>>> {
+    // A type and its `impl`, constructor or namespace stand at one place, and
+    // so do the overloads of a function.
+    let place = |def: &Node| {
+        let mut path = overloads::owners(&def.qualified_name, &def.file_path, &def.label)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if path.last() == Some(&def.name) {
+            path.pop();
+        }
+        (def.file_path.clone(), path)
+    };
+    let mut places = BTreeMap::new();
+    for def in selected.iter().filter(|def| def.label != "Impl") {
+        places.entry(place(def)).or_insert(def);
+    }
+    if places.len() < 2 {
+        return Ok(None);
+    }
+    let first = &selected[0];
+    if let Some(owner) = full_owner_of(first) {
+        if selected.iter().all(|def| def.label == "Method") {
+            let related = family(store, &first.project, &selected[..1], owner, selected)?;
+            if related.is_ok_and(|ids| selected.iter().all(|def| ids.contains(&def.id))) {
+                return Ok(None);
+            }
+        }
+    }
+    let names = places.values().map(|def| def.qualified_name.clone());
+    Ok(Some(names.collect()))
+}
+
+/// The plan for the function or type `selected`, or `None` if it is a method or
+/// the project has no other definition of that name; with `alone` then too.
+pub(crate) fn plan_free(
+    store: &Store,
+    root: &Path,
+    selected: &[Node],
+    name: &str,
+    symbol: &str,
+    alone: bool,
+) -> Result<Option<EditResult<MemberRename>>> {
+    use greppy_parser::Language;
+    let Some(first) = selected.first() else {
+        return Ok(None);
+    };
+    let (file, language) = (&first.file_path, language_family(&first.file_path));
+    let exact = |path: &str| {
+        !matches!(
+            greppy_parser::language_for_path(Path::new(path)),
+            Language::Rust | Language::C | Language::Cpp
+        )
+    };
+    if !exact(file)
+        || !selected.iter().all(|def| {
+            &def.file_path == file && (def.label != "Method" || owner_of(def) == Some(name))
+        })
+    {
+        return Ok(None);
+    }
+    let definitions = store
+        .list_nodes_by_name(&first.project, name, LIMIT)?
+        .into_iter()
+        .filter(|node| {
+            matches!(
+                node.label.as_str(),
+                "Function" | "Method" | "Variable" | "Field" | "Target" | "Table" | "View"
+            ) || TYPES.contains(&node.label.as_str())
+        })
+        .filter(|node| language_family(&node.file_path) == language)
+        .collect::<Vec<_>>();
+    // One definition can have several nodes: a class and its constructor.
+    let scope = |node: &Node| node.qualified_name.rsplit("::").nth(1).map(str::to_owned);
+    let place = scope(first);
+    let same = definitions
+        .iter()
+        .filter(|node| {
+            &node.file_path == file
+                && (owner_of(node) == Some(name)
+                    || node.start_line == first.start_line
+                    || (scope(node) == place && node.label == first.label))
+        })
+        .map(|node| node.id)
+        .chain(selected.iter().map(|def| def.id))
+        .collect::<HashSet<_>>();
+    if !alone && definitions.iter().all(|node| same.contains(&node.id)) {
+        return Ok(None);
+    }
+    let (mut plan, mut possible) = match places(store, root, &definitions, &same, name, symbol)? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(Err(refusal))),
+    };
+    // `export { Card };` names the `Card` of this file, if it has only one.
+    let here = |def: &&Node| &def.file_path == file && !same.contains(&def.id);
+    if !definitions.iter().any(|def| here(&def)) {
+        let source = std::fs::read(root.join(file)).unwrap_or_default();
+        for site in own_export_sites(Path::new(file), &source, name) {
+            possible.remove(&(file.clone(), line_at(&source, site.0)));
+            plan.scopes.entry(file.clone()).or_default().push(site);
+        }
+    }
+    // A use in another file that the graph could not resolve.
+    let mut defined = definitions
+        .iter()
+        .map(|node| node.file_path.as_str())
+        .collect::<HashSet<_>>();
+    defined.extend(plan.scopes.keys().map(String::as_str));
+    let mut open = Vec::new();
+    for state in store.list_file_states(&first.project)? {
+        let path = state.rel_path.as_str();
+        if defined.contains(path) || language_family(path) != language {
+            continue;
+        }
+        let Ok(source) = std::fs::read(root.join(path)) else {
+            continue;
+        };
+        if !source
+            .windows(name.len())
+            .any(|word| word == name.as_bytes())
+        {
+            continue;
+        }
+        let sites = rename_identifier_sites(Path::new(path), &source, &[(0, usize::MAX)], name);
+        for (start, _) in sites.unwrap_or_default() {
+            open.push((path.to_string(), line_at(&source, start)));
+        }
+    }
+    let resolved = resolved_lines(store, &definitions)?;
+    possible.extend(open.into_iter().filter(|line| !resolved.contains(line)));
+    plan.note(name, "not proven to be this one", &possible);
+    Ok(Some(Ok(plan)))
+}
+
+/// The plan for the Rust function, method or type `selected`, if the graph knows
+/// for every place in the project that has its name whether it is meant. `Err`
+/// has the places that it does not know.
+pub(crate) fn plan_rust(
+    store: &Store,
+    root: &Path,
+    selected: &[Node],
+    name: &str,
+    symbol: &str,
+) -> Result<Option<std::result::Result<MemberRename, BTreeSet<Line>>>> {
+    let Some(first) = selected.first() else {
+        return Ok(None);
+    };
+    let is_rust = |path: &str| path.ends_with(".rs");
+    let known = |node: &Node| {
+        TYPES.contains(&node.label.as_str())
+            || matches!(node.label.as_str(), "Function" | "Method" | "Impl")
+    };
+    if !is_rust(&first.file_path)
+        || !selected
+            .iter()
+            .all(|def| def.file_path == first.file_path && known(def))
+    {
+        return Ok(None);
+    }
+    let definitions = store
+        .list_nodes_by_name(&first.project, name, LIMIT)?
+        .into_iter()
+        .filter(|node| is_rust(&node.file_path) && known(node))
+        .collect::<Vec<_>>();
+    if first.label == "Method" {
+        // A trait has its methods in many types, and some traits are not here.
+        let of_trait = |def: &Node| def.properties.get("rust_trait_impl").is_some();
+        let owner = full_owner_of(first);
+        let traits = store.list_nodes_by_name(&first.project, owner.unwrap_or(""), LIMIT)?;
+        if selected.iter().any(of_trait)
+            || traits
+                .iter()
+                .any(|ty| matches!(ty.label.as_str(), "Interface" | "Trait"))
+        {
+            return Ok(None);
+        }
+    }
+    let ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
+    // A use that nobody can say the place of.
+    for id in &ids {
+        let uses = store.incoming_edges(*id, None, LIMIT)?;
+        if uses.iter().any(|edge| {
+            matches!(edge.edge_type.as_str(), "CALLS" | "USAGE" | "USES")
+                && lines_of(&edge.properties).next().is_none()
+        }) {
+            return Ok(None);
+        }
+    }
+    let Ok((plan, possible)) = places(store, root, &definitions, &ids, name, symbol)? else {
+        return Ok(None);
+    };
+    let mut open = possible;
+    let others = definitions
+        .iter()
+        .filter(|def| !ids.contains(&def.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let others = resolved_lines(store, &others)?;
+    // From the disk: a file that came after the index has uses, too.
+    let Ok(files) = greppy_discover::walk(root) else {
+        return Ok(None);
+    };
+    for entry in &files {
+        let path = entry.rel_path.as_str();
+        if !is_rust(path) {
+            continue;
+        }
+        let Ok(source) = std::fs::read(root.join(path)) else {
+            return Ok(None);
+        };
+        if !source
+            .windows(name.len())
+            .any(|word| word == name.as_bytes())
+        {
+            continue;
+        }
+        let (file, all) = (Path::new(path), (0, usize::MAX));
+        let (Some(sites), Some(defined)) = (
+            rename_identifier_sites(file, &source, &[all], name),
+            rename_definition_sites(file, &source, all, name),
+        ) else {
+            return Ok(None);
+        };
+        let planned = plan.scopes.get(path).map(Vec::as_slice).unwrap_or(&[]);
+        let fields = key_sites(file, &source, &sites);
+        let tree = greppy_parser::parse(greppy_parser::Language::Rust, &source).ok();
+        let mut on_line: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for site in sites {
+            let line = line_at(&source, site.0);
+            // A field or a constant of the name is a definition of its own.
+            let another = defined.contains(&site) || fields.contains(&site);
+            if planned.contains(&site) {
+                on_line.entry(line).or_default().push(site);
+                if first.label == "Function"
+                    && !defined.contains(&site)
+                    && tree
+                        .as_ref()
+                        .is_none_or(|tree| rebound(tree, &source, site, name))
+                {
+                    open.insert((path.to_string(), line));
+                }
+            } else if !another && !others.contains(&(path.to_string(), line)) {
+                open.insert((path.to_string(), line));
+            }
+        }
+        on_line.retain(|_, sites| sites.len() > 1);
+        for (line, sites) in on_line {
+            if !alike(store, &first.project, path, &source, line, &sites, name)? {
+                open.insert((path.to_string(), line));
+            }
+        }
+    }
+    Ok(Some(if open.is_empty() { Ok(plan) } else { Err(open) }))
+}
+
+/// Whether the Rust name at `site` may be a variable: a pattern around it has
+/// the name, or a block takes in all of some module.
+fn rebound(tree: &SyntaxTree, source: &[u8], site: (usize, usize), name: &str) -> bool {
+    let has = |node: Option<SyntaxNode>, wanted: &dyn Fn(SyntaxNode) -> bool| {
+        let mut stack = node.into_iter().collect::<Vec<_>>();
+        while let Some(node) = stack.pop() {
+            if wanted(node) {
+                return true;
+            }
+            stack.extend((0..node.named_child_count()).filter_map(|at| node.named_child(at)));
+        }
+        false
+    };
+    let binds = |pattern: Option<SyntaxNode>| {
+        has(pattern, &|node| {
+            node.kind() == "identifier"
+                && source.get(node.byte_range()) == Some(name.as_bytes())
+                && node
+                    .parent()
+                    .is_none_or(|of| of.kind() != "scoped_identifier")
+        })
+    };
+    let mut below = tree.root_node().descendant_for_byte_range(site.0, site.1);
+    while let Some(node) = below {
+        let bound = match node.kind() {
+            "closure_expression" => binds(node.child_by_field_name("parameters")),
+            "function_item" => {
+                let parameters = node.child_by_field_name("parameters");
+                parameters.is_some_and(|parameters| {
+                    (0..parameters.named_child_count())
+                        .filter_map(|at| parameters.named_child(at))
+                        .any(|parameter| binds(parameter.child_by_field_name("pattern")))
+                })
+            }
+            "for_expression" | "match_arm" => binds(node.child_by_field_name("pattern")),
+            "if_expression" | "while_expression" => {
+                has(node.child_by_field_name("condition"), &|part| {
+                    part.kind() == "let_condition" && binds(part.child_by_field_name("pattern"))
+                })
+            }
+            "let_declaration" => node
+                .child_by_field_name("pattern")
+                .filter(|pattern| pattern.byte_range().contains(&site.0))
+                .is_some_and(|pattern| binds(Some(pattern))),
+            "block" => (0..node.named_child_count())
+                .filter_map(|at| node.named_child(at))
+                .any(|part| match part.kind() {
+                    "let_declaration" => {
+                        part.end_byte() <= site.0 && binds(part.child_by_field_name("pattern"))
+                    }
+                    "use_declaration" => has(Some(part), &|part| part.kind() == "use_wildcard"),
+                    _ => false,
+                }),
+            _ => false,
+        };
+        if bound {
+            return true;
+        }
+        below = node.parent();
+    }
+    false
+}
+
+/// Whether the uses that share a line are written alike or have receivers of
+/// one type: the graph has a line for each of its uses, not a column.
+fn alike(
+    store: &Store,
+    project: &str,
+    path: &str,
+    source: &[u8],
+    line: usize,
+    sites: &[(usize, usize)],
+    name: &str,
+) -> Result<bool> {
+    let part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.');
+    let before = sites.iter().map(|(start, _)| {
+        let from = source[..*start].iter().rposition(|byte| !part(*byte));
+        &source[from.map_or(0, |at| at + 1)..*start]
+    });
+    let before = before.collect::<BTreeSet<_>>();
+    if before.len() == 1 && before.iter().all(|path| !path.ends_with(b".")) {
+        return Ok(true);
+    }
+    let calls = store.list_raw_edges_for_file(project, path)?;
+    let owners = calls
+        .iter()
+        .filter(|call| {
+            let called = call.properties.get("callee_name").and_then(|v| v.as_str());
+            called == Some(name) && lines_of(&call.properties).any(|l| l == line)
+        })
+        .map(|call| call.properties.get("receiver_owner"))
+        .collect::<Vec<_>>();
+    Ok(owners.len() == sites.len()
+        && owners[0].is_some()
+        && owners.iter().all(|owner| owner == &owners[0]))
+}
+
+/// The lines of all uses that the graph resolved to one of `definitions`.
+fn resolved_lines(store: &Store, definitions: &[Node]) -> Result<HashSet<Line>> {
+    let mut lines = HashSet::new();
+    for definition in definitions {
+        for edge in store.incoming_edges(definition.id, None, LIMIT)? {
+            if edge.edge_type == "POSSIBLE_CALLS" {
+                continue;
+            }
+            if let Some(source) = store.get_node(edge.source_id)? {
+                lines.extend(lines_of(&edge.properties).map(|l| (source.file_path.clone(), l)));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// The bytes of a line, and of the rest of a Rust `use` that starts on it.
+fn line_or_use(path: &str, source: &[u8], line: usize) -> (usize, usize) {
+    let (start, end) = line_range_to_bytes(source, line, line);
+    let text = String::from_utf8_lossy(&source[start..end]);
+    let mut words = text.trim_start().split([' ', '(']);
+    let statement = path.ends_with(".rs")
+        && match words.next() {
+            Some("use") => true,
+            Some("pub") => words.any(|word| word == "use"),
+            _ => false,
+        };
+    if !statement || text.contains(';') {
+        return (start, end);
+    }
+    let rest = source[end..].iter().position(|byte| *byte == b';');
+    (start, rest.map_or(end, |at| end + at))
+}
+
+/// Whether the name at `start` is that of a member: `item.total`. In PHP and C
+/// an arrow leads to it, elsewhere to the type of a result.
+fn is_member(path: &str, source: &[u8], start: usize) -> bool {
+    let before = source[..start].trim_ascii_end();
+    before.ends_with(b".")
+        || (before.ends_with(b"->")
+            && matches!(&*language_family(path), "php" | "c" | "cpp" | "objc"))
+}
+
+fn line_at(source: &[u8], byte: usize) -> usize {
+    1 + source[..byte].iter().filter(|byte| **byte == b'\n').count()
+}
+
+impl MemberRename {
+    fn note(&mut self, name: &str, why: &str, places: &BTreeSet<Line>) {
+        if places.is_empty() {
+            return;
+        }
+        self.notes
+            .push(format!("still `{name}`, {why}: {}", listed(places)));
+    }
+}
+
+/// The first places, and how many more there are.
+pub(crate) fn listed(places: &BTreeSet<Line>) -> String {
+    let listed = places
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match places.len().saturating_sub(MAX_LISTED) {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
+    }
+}
+
+/// The definitions in `family`, the uses resolved to them, and the lines that
+/// may name them and stay.
+#[allow(clippy::type_complexity)]
+fn places(
+    store: &Store,
+    root: &Path,
+    methods: &[Node],
+    family: &HashSet<i64>,
+    name: &str,
+    symbol: &str,
+) -> Result<EditResult<(MemberRename, BTreeSet<Line>)>> {
+    // Lines that name one of the methods, and lines that name another one.
+    let mut meant: BTreeSet<Line> = BTreeSet::new();
+    let mut possible: BTreeSet<Line> = BTreeSet::new();
+    let mut other: HashSet<Line> = HashSet::new();
+    for method in methods {
+        let in_family = family.contains(&method.id);
+        for edge in store.incoming_edges(method.id, None, LIMIT)? {
+            let target = match edge.edge_type.as_str() {
+                "CALLS" | "USAGE" | "USES" | "TYPE_REF" | "IMPORTS" if in_family => &mut meant,
+                "POSSIBLE_CALLS" if in_family => &mut possible,
+                "CALLS" | "USAGE" | "USES" | "TYPE_REF" | "IMPORTS" => {
+                    let Some(source) = store.get_node(edge.source_id)? else {
+                        continue;
+                    };
+                    other.extend(lines_of(&edge.properties).map(|l| (source.file_path.clone(), l)));
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(source) = store.get_node(edge.source_id)? else {
+                continue;
+            };
+            target.extend(lines_of(&edge.properties).map(|l| (source.file_path.clone(), l)));
+        }
+    }
+
+    // `Item(total=1)` names the field.
+    let of_data = methods
+        .iter()
+        .any(|def| family.contains(&def.id) && matches!(def.label.as_str(), "Variable" | "Field"));
+    let is_free = !methods
+        .iter()
+        .any(|def| family.contains(&def.id) && def.label == "Method");
+    let mut plan = MemberRename::default();
+    let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut content = |path: &str| -> Option<Vec<u8>> {
+        if !contents.contains_key(path) {
+            contents.insert(path.to_string(), std::fs::read(root.join(path)).ok()?);
+        }
+        contents.get(path).cloned()
+    };
+    let unreadable = |path: &str| {
+        EditRefusal::new(
+            "unresolved_reference",
+            format!("cannot read or parse {path} to rename `{symbol}` — nothing written"),
+            12,
+        )
+    };
+    for method in methods {
+        let (path, start) = (&method.file_path, method.start_line.max(1) as usize);
+        if !family.contains(&method.id) {
+            continue;
+        }
+        let Some(source) = content(path) else {
+            return Ok(Err(unreadable(path)));
+        };
+        let file = Path::new(path);
+        let span = line_range_to_bytes(&source, start, method.end_line.max(1) as usize);
+        let site = rename_definition_sites(file, &source, span, name)
+            .and_then(|sites| sites.first().copied())
+            .or_else(|| {
+                let line = line_range_to_bytes(&source, start, start);
+                rename_identifier_sites(file, &source, &[line], name)?
+                    .first()
+                    .copied()
+            });
+        let Some(site) = site else {
+            return Ok(Err(unreadable(path)));
+        };
+        plan.scopes.entry(path.clone()).or_default().push(site);
+    }
+    for (path, line) in &meant {
+        let Some(source) = content(path) else {
+            return Ok(Err(unreadable(path)));
+        };
+        let file = Path::new(path);
+        let range = line_or_use(path, &source, *line);
+        let (Some(mut sites), Some(definitions)) = (
+            rename_identifier_sites(file, &source, &[range], name),
+            rename_definition_sites(file, &source, range, name),
+        ) else {
+            return Ok(Err(unreadable(path)));
+        };
+        sites.retain(|site| !definitions.contains(site));
+        if sites.len() > 1 && !of_data {
+            let keys = key_sites(file, &source, &sites);
+            if keys.len() < sites.len() {
+                sites.retain(|site| !keys.contains(site));
+            }
+            // `run(task.run)`: the bare name is the one that the file knows.
+            let bare = |site: &(usize, usize)| !is_member(path, &source, site.0);
+            if is_free && sites.iter().any(bare) {
+                sites.retain(bare);
+            }
+        }
+        let here = (path.clone(), *line);
+        if sites.len() > 1 && (other.contains(&here) || possible.contains(&here)) {
+            return Ok(Err(EditRefusal::new(
+                "ambiguous_reference",
+                format!(
+                    "{path}:{line} calls `{name}` of several types, `{symbol}` among them; put the calls on lines of their own — nothing written"
+                ),
+                12,
+            )));
+        }
+        // The line may have an alias of it.
+        if !sites.is_empty() {
+            plan.scopes.entry(path.clone()).or_default().extend(sites);
+        }
+    }
+
+    // What else has the old name in the files that change.
+    let mut left = BTreeSet::new();
+    for (path, spans) in &plan.scopes {
+        let Some(source) = content(path) else {
+            continue;
+        };
+        let file = Path::new(path);
+        let all = [(0, usize::MAX)];
+        let definitions = rename_definition_sites(file, &source, all[0], name).unwrap_or_default();
+        let sites = rename_identifier_sites(file, &source, &all, name).unwrap_or_default();
+        let keys = if of_data {
+            Vec::new()
+        } else {
+            key_sites(file, &source, &sites)
+        };
+        for site in sites {
+            let here = (path.clone(), line_at(&source, site.0));
+            let stays = [spans, &definitions, &keys]
+                .iter()
+                .all(|known| !known.contains(&site));
+            if stays && !other.contains(&here) {
+                left.insert(here);
+            }
+        }
+    }
+    possible.retain(|line| !meant.contains(line));
+    possible.extend(left);
+    Ok(Ok((plan, possible)))
+}
+
+pub(crate) fn lines_of(properties: &serde_json::Value) -> impl Iterator<Item = usize> + '_ {
+    let several = properties.get("lines").and_then(|lines| lines.as_array());
+    let one = properties.get("line").filter(|_| several.is_none());
+    several
+        .into_iter()
+        .flatten()
+        .chain(one)
+        .filter_map(|line| line.as_u64())
+        .map(|line| line as usize)
+}
+
+/// `Shape` of `a.ts::Shape::area`.
+fn owner_of(node: &Node) -> Option<&str> {
+    let mut segments = node.qualified_name.rsplit("::");
+    segments.next()?;
+    Some(simple(segments.next()?))
+}
+
+/// The type of `node` as [`owner_of`] has it, but in full where the project has
+/// several of that name: `Author.Meta`.
+fn full_owner_of(node: &Node) -> Option<&str> {
+    node.qualified_name.rsplit("::").nth(1)
+}
+
+fn simple(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// The methods that must keep one name: those of the selected type, of the
+/// bases that declare it, and of everything that extends one of them. `Err`
+/// names a type in between that the project declares more than once.
+fn family(
+    store: &Store,
+    project: &str,
+    selected: &[Node],
+    owner: &str,
+    methods: &[Node],
+) -> Result<std::result::Result<HashSet<i64>, String>> {
+    let mut declared: HashMap<String, usize> = HashMap::new();
+    let mut bases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut subtypes: HashMap<String, Vec<String>> = HashMap::new();
+    let files = selected
+        .iter()
+        .map(|def| def.file_path.as_str())
+        .collect::<HashSet<_>>();
+    let family = |path: &str| language_family(path);
+    let language = family(&selected[0].file_path);
+    let mut types = Vec::new();
+    for label in TYPES {
+        let of_label = store.list_nodes_by_label(project, label, LIMIT)?;
+        types.extend(of_label.into_iter().filter_map(|ty| {
+            let rest = ty.qualified_name.strip_prefix(&*ty.file_path)?;
+            let label = rest.strip_prefix("::")?.strip_prefix(&*ty.label);
+            let name = label.and_then(|name| name.strip_prefix("::"));
+            let path = name.unwrap_or(&rest[2..]).replace("::", ".");
+            (family(&ty.file_path) == language).then_some((path, ty))
+        }));
+    }
+    for (name, _) in &types {
+        *declared.entry(name.clone()).or_default() += 1;
+    }
+    let owner_of = |node: &Node| {
+        let owner = full_owner_of(node)?;
+        let known = declared.contains_key(owner);
+        Some(if known { owner } else { simple(owner) }.to_string())
+    };
+    let owner = &*owner_of(&selected[0]).unwrap_or_else(|| owner.to_string());
+    for (name, ty) in &types {
+        // Of several types with the selected name only the one that is
+        // meant counts.
+        if name == owner && !files.contains(ty.file_path.as_str()) {
+            continue;
+        }
+        let own = ty.properties.get("bases").and_then(|b| b.as_array());
+        for base in own.into_iter().flatten().filter_map(|base| base.as_str()) {
+            let known = declared.contains_key(base);
+            let base = if known { base } else { simple(base) }.to_string();
+            bases.entry(name.clone()).or_default().push(base.clone());
+            subtypes.entry(base).or_default().push(name.clone());
+        }
+    }
+    let declares = |ty: &str| {
+        methods
+            .iter()
+            .any(|method| owner_of(method).as_deref() == Some(ty))
+    };
+    let reach = |from: Vec<String>, next: &HashMap<String, Vec<String>>| {
+        let mut seen = from.iter().cloned().collect::<HashSet<_>>();
+        let mut stack = from;
+        while let Some(ty) = stack.pop() {
+            for other in next.get(&ty).into_iter().flatten() {
+                if seen.insert(other.clone()) {
+                    stack.push(other.clone());
+                }
+            }
+        }
+        seen
+    };
+    let mut roots = reach(vec![owner.to_string()], &bases);
+    roots.retain(|ty| ty == owner || declares(ty));
+    let types = reach(roots.into_iter().collect(), &subtypes);
+    let mut ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
+    let unique_owner = declared.get(owner).copied().unwrap_or(0) < 2;
+    for method in methods {
+        let Some(ty) = owner_of(method).filter(|ty| types.contains(ty)) else {
+            continue;
+        };
+        if family(&method.file_path) != language {
+            continue;
+        }
+        if ty == owner {
+            if unique_owner || files.contains(method.file_path.as_str()) {
+                ids.insert(method.id);
+            }
+        } else if declared.get(&ty).copied().unwrap_or(0) > 1 {
+            return Ok(Err(ty));
+        } else {
+            ids.insert(method.id);
+        }
+    }
+    Ok(Ok(ids))
+}
+
+/// JavaScript and TypeScript call each other; other languages do not.
+fn language_family(path: &str) -> String {
+    match greppy_parser::language_for_path(Path::new(path)) {
+        language if language.is_js_family() => "javascript".into(),
+        language => language.name().to_string(),
+    }
+}

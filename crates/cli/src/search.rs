@@ -284,8 +284,41 @@ fn search_symbol_name_contains(node: &greppy_store::Node, query: &str) -> bool {
     // not only the bare method name stored in `name`. Case-insensitive, like
     // symbol resolution: `price` finds `Parse_Price` and `parsePrice`.
     let query = query.to_ascii_lowercase();
-    node.name.to_ascii_lowercase().contains(&query)
-        || (query.contains("::") && nav_short_name(node).to_ascii_lowercase().contains(&query))
+    if node.name.to_ascii_lowercase().contains(&query) {
+        return true;
+    }
+    if !search_names_owner(&query) {
+        return false;
+    }
+    let shown = nav_short_name(node).to_ascii_lowercase();
+    if shown.contains(&query) {
+        return true;
+    }
+    // `src/shop.py::Cart.total`
+    let (file, name) = query
+        .split_once("::")
+        .filter(|(file, _)| file.contains(['/', '.']))
+        .map_or((None, &*query), |(file, name)| (Some(file), name));
+    if let Some(file) = file {
+        let path = node.file_path.to_ascii_lowercase();
+        let inside = path.strip_suffix(file.trim_start_matches("./"));
+        if inside.is_some_and(|before| before.is_empty() || before.ends_with('/')) {
+            return !name.is_empty() && shown.contains(&search_owner_path(name));
+        }
+    }
+    shown.contains(&search_owner_path(&query))
+}
+
+/// Whether the query has something before the name, as in `Cart.total`,
+/// `Cart::total`, `Cart#total` and Lua's `Cart:total`.
+fn search_names_owner(query: &str) -> bool {
+    query.contains(['.', ':', '#'])
+}
+
+/// The query in the way that names are printed: `cart::total`.
+fn search_owner_path(query: &str) -> String {
+    let parts = query.split(['.', ':', '#']).filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join("::")
 }
 
 fn search_symbol_no_match_status(
@@ -429,7 +462,7 @@ fn search_definition_start_line(content: &str, stored_start: i64) -> i64 {
 }
 
 fn search_print_node_source(root_path: &std::path::Path, node: &greppy_store::Node) {
-    let start_line = std::fs::read_to_string(root_path.join(&node.file_path))
+    let start_line = source_text::read(&root_path.join(&node.file_path))
         .ok()
         .map(|content| search_definition_start_line(&content, node.start_line))
         .unwrap_or(node.start_line);
@@ -597,7 +630,7 @@ pub(crate) fn dispatch_search_symbols(
         return Ok(1);
     }
 
-    let scoped_prefixes = if kind.is_none() && !q.contains("::") {
+    let scoped_prefixes = if kind.is_none() && !search_names_owner(q) {
         search_scoped_prefixes(&path_filters)
     } else {
         None
@@ -899,10 +932,12 @@ fn live_search_pattern_source(
         context: format!("read definition source {}", path.display()),
         source,
     })?;
-    let start_line = std::str::from_utf8(&content)
-        .ok()
-        .map(|content| search_definition_start_line(content, node.start_line))
-        .unwrap_or(node.start_line);
+    let start_line = match std::str::from_utf8(&content) {
+        Ok(content) => search_definition_start_line(content, node.start_line),
+        Err(_) => {
+            search_definition_start_line(&source_text::decode(content.clone()), node.start_line)
+        }
+    };
     // Live extraction supplies an exact inclusive end, including one-line definitions.
     let end_line = node.end_line;
     let source = String::from_utf8_lossy(&content);
@@ -935,7 +970,7 @@ fn search_pattern_definition_entry(
         span.byte_start,
         span.byte_end,
     )?;
-    let language = greppy_edit::language_for_path(std::path::Path::new(&node.file_path));
+    let language = greppy_parser::language_of(node.file_path.as_ref(), &span.content);
     handle.signature_fingerprint = greppy_edit::verbs::signature_fingerprint(
         language,
         &span.content,
@@ -991,7 +1026,7 @@ fn search_pattern_case_insensitive_hits(
     let mut completed = 0;
     for chunk in paths.chunks(128) {
         let mut command = std::process::Command::new("grep");
-        command.args(["-H", "-n", "-I", "-i"]);
+        command.args(["-H", "-n", "-i"]);
         command.arg(if fixed { "-F" } else { "-E" });
         command
             .arg("--")
@@ -1007,11 +1042,8 @@ fn search_pattern_case_insensitive_hits(
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        hits.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(parse_grep_code_hit),
-        );
+        let flags = if fixed { "-HnaiF" } else { "-HnaiE" };
+        hits.extend(grep_code_hits(root_path, output, [flags, "--", query]));
         completed += chunk.len();
         if let Some(progress) = progress {
             progress.completed(completed);
@@ -1414,7 +1446,7 @@ pub(crate) fn dispatch_search_code(
     paths: &[String],
     root: Option<&str>,
 ) -> Result<i32> {
-    let fixed = mode.fixed;
+    let mut mode = mode;
     let q = query.unwrap_or("").trim();
     if q.is_empty() {
         return Err(Error::Invalid(
@@ -1432,14 +1464,27 @@ pub(crate) fn dispatch_search_code(
     let status = "live-fallback";
     let local_progress =
         query_progress::LocalQueryProgress::start("search-pattern", "discovering_files", "files");
-    let mut all_hits = live_grep_code_hits_pattern_scoped(
-        q,
-        &root_path,
-        fixed,
-        mode.ignore_case,
-        &path_filters,
-        Some(&local_progress),
-    )?;
+    let scan = |fixed| {
+        live_grep_code_hits_pattern_scoped(
+            q,
+            &root_path,
+            fixed,
+            mode.ignore_case,
+            &path_filters,
+            Some(&local_progress),
+        )
+    };
+    let mut all_hits = match scan(mode.fixed) {
+        // `func (` is no regular expression, but it is text.
+        Err(Error::Invalid(_)) if !mode.fixed && regex::Regex::new(q).is_err() => {
+            let hits = scan(true)?;
+            eprintln!("note: `{q}` is not a valid regular expression; searched for it as text");
+            mode.fixed = true;
+            hits
+        }
+        hits => hits?,
+    };
+    let fixed = mode.fixed;
     // The path filter shapes the hit set BEFORE any count is taken — a count
     // from before the filter is a false number (the --kind discipline).
     all_hits.retain(|hit| {

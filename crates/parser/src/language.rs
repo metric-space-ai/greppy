@@ -124,6 +124,16 @@ impl Language {
         }
     }
 
+    /// Markup with JavaScript or TypeScript in its `<script>` parts.
+    pub fn holds_script(self) -> bool {
+        matches!(self, Language::Registered(d) if matches!(d.name, "vue" | "svelte"))
+    }
+
+    /// The definitions of these files know each other by the same imports.
+    pub fn is_js_family(self) -> bool {
+        matches!(self, Language::JavaScript | Language::TypeScript { .. }) || self.holds_script()
+    }
+
     pub fn is_supported(self) -> bool {
         if matches!(self, Language::Registered(_)) {
             return true;
@@ -187,32 +197,80 @@ pub fn language_for_path(path: &Path) -> Language {
     if let Some(d) = crate::registry::LangDef::for_path(path) {
         return Language::Registered(d);
     }
-    match path.extension().and_then(|s| s.to_str()) {
-        Some("rs") => Language::Rust,
-        Some("py") => Language::Python,
-        Some("js") | Some("jsx") | Some("mjs") | Some("cjs") => Language::JavaScript,
-        Some("ts") => Language::TypeScript { tsx: false },
-        Some("tsx") => Language::TypeScript { tsx: true },
-        Some("go") => Language::Go,
-        Some("rb") => Language::Ruby,
-        Some("java") => Language::Java,
-        // `.h` is ambiguous between C and C++; default to C (acceptable).
-        Some("c") | Some("h") => Language::C,
-        Some("cpp") | Some("cc") | Some("cxx") | Some("hpp") | Some("hh") => Language::Cpp,
-        Some("cs") => Language::CSharp,
-        Some("php") => Language::Php,
-        Some("sh") | Some("bash") => Language::Bash,
-        Some("lua") => Language::Lua,
-        Some("kt") | Some("kts") => Language::Kotlin,
-        Some("scala") | Some("sc") => Language::Scala,
-        Some("swift") => Language::Swift,
-        Some("zig") => Language::Zig,
-        Some("r") | Some("R") => Language::R,
-        Some(ext) => {
-            Language::Unsupported(Box::leak(format!("file extension .{ext}").into_boxed_str()))
-        }
-        None => Language::Unsupported("no file extension"),
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if let Some(language) = language_for_name(name) {
+        return language;
     }
+    let Some(extension) = path.extension().and_then(|s| s.to_str()) else {
+        return crate::script::language_of(path)
+            .unwrap_or(Language::Unsupported("no file extension"));
+    };
+    // By convention a capital C is C++; elsewhere case says nothing.
+    if matches!(extension, "C" | "H") {
+        return Language::Cpp;
+    }
+    let extension = extension.to_ascii_lowercase();
+    EXTENSIONS
+        .iter()
+        .find(|(_, extensions)| extensions.contains(&extension.as_str()))
+        .map(|(language, _)| *language)
+        .unwrap_or_else(|| {
+            Language::Unsupported(Box::leak(
+                format!("file extension .{extension}").into_boxed_str(),
+            ))
+        })
+}
+
+/// The extensions of the languages that are not in the registry, in lower case.
+const EXTENSIONS: &[(Language, &[&str])] = &[
+    (Language::Rust, &["rs"]),
+    (Language::Python, &["py", "pyi", "pyw", "bzl", "star"]),
+    (Language::JavaScript, &["js", "jsx", "mjs", "cjs", "es6"]),
+    (Language::TypeScript { tsx: false }, &["ts", "mts", "cts"]),
+    (Language::TypeScript { tsx: true }, &["tsx"]),
+    (Language::Go, &["go"]),
+    (Language::Ruby, &["rb", "rake", "gemspec", "ru"]),
+    (Language::Java, &["java"]),
+    // `.h` is ambiguous between C and C++; default to C (acceptable).
+    (Language::C, &["c", "h"]),
+    (
+        Language::Cpp,
+        &[
+            "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", // sources and headers
+            "inl", "ipp", "tpp", "txx", "tcc", // templates kept beside a header
+            "cppm", "ccm", "cxxm", "c++m", "ixx", "mpp", // modules
+            "ino",
+        ],
+    ),
+    (Language::CSharp, &["cs", "csx"]),
+    (Language::Php, &["php", "phtml"]),
+    (Language::Bash, &["sh", "bash", "zsh", "ksh", "bats"]),
+    (Language::Lua, &["lua"]),
+    (Language::Kotlin, &["kt", "kts"]),
+    (Language::Scala, &["scala", "sc", "sbt"]),
+    (Language::Swift, &["swift"]),
+    (Language::Zig, &["zig"]),
+    (Language::R, &["r"]),
+];
+
+/// The extensions a language outside the registry is known by.
+pub(crate) fn extensions_of(language: Language) -> &'static [&'static str] {
+    EXTENSIONS
+        .iter()
+        .find(|(known, _)| *known == language)
+        .map_or(&[], |(_, extensions)| extensions)
+}
+
+/// Files that are known by their name alone.
+fn language_for_name(name: &str) -> Option<Language> {
+    Some(match name {
+        "Rakefile" | "Gemfile" | "Guardfile" | "Capfile" | "Vagrantfile" | "Podfile"
+        | "Fastfile" | "Brewfile" | "Dangerfile" => Language::Ruby,
+        "SConstruct" | "SConscript" | "wscript" => Language::Python,
+        ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" | ".zshrc" | ".zshenv"
+        | ".zprofile" | "PKGBUILD" | "APKBUILD" => Language::Bash,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -289,6 +347,32 @@ mod tests {
             let l = language_for_path(Path::new(p));
             assert_eq!(l, Language::C, "for {p}");
             assert!(l.is_supported());
+        }
+    }
+
+    /// One of these missing means a file that no command finds.
+    #[test]
+    fn usual_spellings_belong_to_their_language() {
+        for (language, paths) in [
+            ("python", "a.pyi A.PY defs.bzl SConstruct"),
+            ("typescript", "a.mts a.cts"),
+            ("cpp", "a.hxx a.inl a.tpp a.ixx a.cppm a.C a.CPP a.h++"),
+            ("ruby", "Rakefile x/Gemfile a.rake a.gemspec config.ru"),
+            ("bash", "a.zsh .bashrc t.bats"),
+            ("scala", "build.sbt"),
+            ("dockerfile", "Dockerfile x/Dockerfile.dev Containerfile"),
+            ("cmake", "CMakeLists.txt"),
+            ("groovy", "Jenkinsfile"),
+            ("fortran", "a.F90 a.f08"),
+            ("make", "Makefile"),
+        ] {
+            for path in paths.split(' ') {
+                assert_eq!(
+                    language_for_path(Path::new(path)).name(),
+                    language,
+                    "{path}"
+                );
+            }
         }
     }
 

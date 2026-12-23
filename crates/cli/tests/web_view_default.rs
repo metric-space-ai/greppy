@@ -81,7 +81,8 @@ fn default_human_web_view_bounds_large_reply_and_continues_losslessly() {
         shown.starts_with("returned — task outcome not verified\n"),
         "{shown}"
     );
-    assert!(shown.contains("operation=\"web.script.show\"\n"), "{shown}");
+    // The caller knows which command it ran; repeating it only costs tokens.
+    assert!(!shown.contains("operation="), "{shown}");
     assert!(shown.contains("UNTRUSTED_PAGE_CONTENT\n"), "{shown}");
     assert!(shown.contains("END_UNTRUSTED_PAGE_CONTENT\n"), "{shown}");
     assert!(

@@ -13,6 +13,7 @@ greppy-store = { path = "../store" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tree-sitter = { workspace = true }
+foldhash = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-python = { workspace = true }
 tree-sitter-javascript = { workspace = true }

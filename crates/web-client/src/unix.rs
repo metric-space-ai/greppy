@@ -284,6 +284,88 @@ pub fn connect_timeout(socket: impl AsRef<Path>, timeout: Duration) -> io::Resul
     Ok(stream)
 }
 
+/// How the runtime turns a request away while one runs and one waits.
+pub const INBOX_FULL: &str = "runtime request inbox is full";
+
+/// The runtime never began this request, so sending it again repeats nothing.
+pub fn turned_away(response: &Response) -> bool {
+    response
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "resource_limit" && &*error.message == INBOX_FULL)
+}
+
+/// How long ago the agent asked for this command, where it says so. Of the
+/// commands in one answer of a model, it has seen the result of none.
+fn asked_before(named: Option<&str>, now_ms: u128) -> Duration {
+    let asked = named.and_then(|text| text.trim().parse::<u128>().ok());
+    let before = asked.map_or(0, |asked| now_ms.saturating_sub(asked));
+    // A clock that was set must not make a request older than any session.
+    Duration::from_millis(before.min(3_600_000) as u64)
+}
+
+/// `asked_before` for the first request of this process, and nothing for the
+/// others: those follow from what it has seen itself.
+fn asked_before_this_process() -> Duration {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let mut before = Duration::ZERO;
+    TOLD.call_once(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let named = std::env::var("GREPPY_ASKED_MS").ok();
+        before = asked_before(named.as_deref(), now.map_or(0, |time| time.as_millis()));
+    });
+    before
+}
+
+thread_local! {
+    /// When the command now running first asked whether the runtime is there.
+    static ASKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since when the caller waits for this. A command asks for the status before
+/// its request, and that question already waits behind a page being loaded.
+fn asked_at(operation: &str, now: Instant) -> Instant {
+    ASKED.with(|asked| {
+        let since = asked.take().unwrap_or(now);
+        if operation == "web.status" {
+            asked.set(Some(since));
+        }
+        since
+    })
+}
+
+/// `request`, but waits its turn: agents and shells send several commands at
+/// once, and the runtime holds only one besides the running one. After
+/// `timeout` without a turn the refusal itself is the answer.
+pub fn request_in_turn(
+    socket: &Path,
+    message: &Request,
+    timeout: Duration,
+) -> Result<Response, UnixClientError> {
+    let started = Instant::now();
+    let now = started
+        .checked_sub(asked_before_this_process())
+        .unwrap_or(started);
+    let asked = asked_at(&message.operation, now);
+    let mut pause = Duration::from_millis(10);
+    let mut message = message.clone();
+    loop {
+        // Who asks after an answer has seen it, who only waited has not.
+        if let Some(payload) = message.payload.as_object_mut() {
+            payload.insert(
+                "waited_ms".into(),
+                (asked.elapsed().as_millis() as u64).into(),
+            );
+        }
+        let response = request(socket, &message, timeout)?;
+        if !turned_away(&response) || started.elapsed() + pause >= timeout {
+            return Ok(response);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(160));
+    }
+}
+
 /// One absolute deadline covers connect, frame write, and frame read.
 pub fn request(
     socket: impl AsRef<Path>,
@@ -327,6 +409,26 @@ mod tests {
     use serde_json::json;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
+
+    #[test]
+    fn an_agent_says_when_it_asked() {
+        assert_eq!(asked_before(Some("1000"), 1900), Duration::from_millis(900));
+        assert_eq!(asked_before(None, 1900), Duration::ZERO);
+        assert_eq!(asked_before(Some("soon"), 1900), Duration::ZERO);
+        assert_eq!(asked_before(Some("2000"), 1900), Duration::ZERO);
+    }
+
+    /// The question for the status waits behind a page being loaded. A request
+    /// sent after it has waited as long, and the one after that has not.
+    #[test]
+    fn a_command_waits_from_its_question_for_the_status_on() {
+        let begun = Instant::now();
+        let later = |ms: u64| begun + Duration::from_millis(ms);
+        assert_eq!(asked_at("web.status", begun), begun);
+        assert_eq!(asked_at("web.status", later(5)), begun);
+        assert_eq!(asked_at("web.goto", later(900)), begun);
+        assert_eq!(asked_at("web.click", later(950)), later(950));
+    }
 
     #[test]
     fn eagain_is_mapped_to_timed_out() {

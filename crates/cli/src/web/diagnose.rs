@@ -26,6 +26,7 @@ pub enum DiagnoseCommand {
     /// Network requests the page issued.
     ///
     ///   greppy web network
+    ///   greppy web network api/search           addresses with these words
     ///   greppy web network 'status>=400'
     ///   greppy web network --failed
     Network {
@@ -213,6 +214,31 @@ fn trace_stop(
     }
 }
 
+/// `api/search` is part of an address; a condition has an operator.
+fn record_query(query: &str) -> String {
+    let word = query.trim();
+    if word.contains(|c: char| c.is_whitespace() || "=<>~!".contains(c)) {
+        return query.to_owned();
+    }
+    format!("url~/{}/", regex::escape(word).replace('/', "\\/"))
+}
+
+#[cfg(test)]
+#[test]
+fn a_word_is_looked_for_in_the_addresses() {
+    use greppy_web_client::record_query::{matches, parse};
+    let record = json!({ "url": "https://a.example/api/search?q=1", "status": 200 });
+    for (query, holds) in [
+        ("api/search", true),
+        ("a.example", true),
+        ("aXexample", false),
+    ] {
+        let predicates = parse(&record_query(query)).unwrap();
+        assert_eq!(matches(&record, &predicates), holds, "{query}");
+    }
+    assert_eq!(record_query("status>=400"), "status>=400");
+}
+
 fn network_records(
     root: Option<&str>,
     json_out: bool,
@@ -230,7 +256,7 @@ fn network_records(
         .expect("network payload is an object");
     // An empty query filters nothing, exactly like none.
     if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
-        object.insert("query".into(), json!(query));
+        object.insert("query".into(), json!(record_query(&query)));
     }
     if failed {
         object.insert("filter".into(), json!("failed"));

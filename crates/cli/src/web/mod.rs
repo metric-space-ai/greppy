@@ -11,6 +11,7 @@ mod common;
 mod diagnose;
 mod expect;
 mod nav;
+pub(crate) mod plain;
 mod results;
 mod runtimes;
 mod see;

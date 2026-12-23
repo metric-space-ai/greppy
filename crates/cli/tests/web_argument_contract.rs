@@ -31,6 +31,7 @@ fn web_parse_errors_never_rewrite_or_dispatch_another_operation() {
             "--json",
         ],
         vec!["web", "runtime", "stop", "unexpected-owner", "--json"],
+        vec!["web", "tab", "switch"],
     ];
     for (index, args) in cases.iter().enumerate() {
         // A private namespace and deliberately absent runtime also keep the
@@ -75,6 +76,9 @@ fn web_parse_errors_never_rewrite_or_dispatch_another_operation() {
             "{stdout}"
         );
         assert!(stdout.contains("Usage: greppy web"), "{stdout}");
+        if args[1] == "tab" {
+            assert!(stdout.contains("not provided: <TAB>"), "{stdout}");
+        }
         assert!(
             !stdout.contains("ignoring") && !stdout.contains("using it as"),
             "{stdout}"

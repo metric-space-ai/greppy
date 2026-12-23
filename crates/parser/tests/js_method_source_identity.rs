@@ -89,7 +89,7 @@ function factory() { return { [makeKey()]() { body(); } }; }
             .collect();
         assert_eq!(
             keys,
-            std::collections::BTreeSet::from(["keys.ts::__file__", "keys.ts::Function::factory"]),
+            std::collections::BTreeSet::from(["keys.ts::Class::Top", "keys.ts::Function::factory"]),
             "{language:?}"
         );
         let bodies: std::collections::BTreeSet<_> = result

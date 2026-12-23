@@ -95,7 +95,9 @@ fn summarize_source_via_daemon_with_timeout(
         report_daemon_failure(cfg, "daemon endpoint unavailable");
         return RequestOutcome::Failed;
     };
-    match request_brief(&endpoint, model_key, path, source, timeout) {
+    // One GPU fault ends the daemon that had it; a new one answers instead.
+    let mut gpu_faults = 0;
+    match request_brief(&endpoint, model_key, path, source, timeout, &mut gpu_faults) {
         RequestOutcome::Response(summary) => return RequestOutcome::Response(summary),
         RequestOutcome::DaemonBusy => {
             report_daemon_failure(cfg, "shared daemon busy at request deadline");
@@ -112,7 +114,7 @@ fn summarize_source_via_daemon_with_timeout(
         inference_daemon::spawn_once(&endpoint, || spawn_daemon(cfg, &endpoint, false));
     for delay in inference_daemon::retry_delays() {
         std::thread::sleep(delay);
-        match request_brief(&endpoint, model_key, path, source, timeout) {
+        match request_brief(&endpoint, model_key, path, source, timeout, &mut gpu_faults) {
             RequestOutcome::Response(summary) => return RequestOutcome::Response(summary),
             RequestOutcome::DaemonBusy => {
                 report_daemon_failure(cfg, "shared daemon busy at request deadline");
@@ -193,6 +195,7 @@ fn request_brief(
     path: &str,
     source: &str,
     timeout: Duration,
+    gpu_faults: &mut u32,
 ) -> RequestOutcome<Vec<String>> {
     let request = serde_json::json!({
         "pv": greppy_qwen35_native::PROMPT_VERSION,
@@ -225,7 +228,13 @@ fn request_brief(
         },
     ) {
         RequestOutcome::Response(response) => {
-            if response.get("error").is_some() {
+            if let Some(error) = response.get("error") {
+                if error.as_str().is_some_and(inference_daemon::gpu_unusable) {
+                    *gpu_faults += 1;
+                    if *gpu_faults == 1 {
+                        return RequestOutcome::NoDaemon;
+                    }
+                }
                 return RequestOutcome::Failed;
             }
             let Some(values) = response.get("s").and_then(serde_json::Value::as_array) else {

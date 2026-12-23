@@ -169,7 +169,11 @@ pub enum Command {
     /// edge type (CALLS, USES, TYPE_REF, IMPORTS); the default is CALLS.
     /// `--depth` caps the BFS hop count.
     Trace {
-        #[arg(long)]
+        /// The symbol to start from.
+        #[arg(value_name = "SYMBOL")]
+        start: Option<String>,
+        /// The same, as an option.
+        #[arg(long, conflicts_with = "start")]
         symbol: Option<String>,
         /// outgoing (what S calls) | incoming (who calls S).
         #[arg(long, default_value = "outgoing")]
@@ -525,11 +529,10 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Apply a unified diff to existing files as one transaction.
+    /// Apply a unified diff to all its files as one transaction.
     ///
-    /// File creation and deletion are not supported. To create a file, use
-    /// `greppy write PATH` with content on stdin; it is a separate transaction,
-    /// not atomic with edits in a patch.
+    /// A diff from or to `/dev/null` creates or deletes that file. Modes, renames
+    /// and binary data are refused.
     #[command(after_help = EDIT_VERIFY_HELP)]
     Patch {
         #[arg(value_name = "DIFF", allow_hyphen_values = true)]
@@ -563,6 +566,9 @@ pub enum Command {
         /// Release to install, e.g. v0.4.3 (default: the latest release).
         #[arg(long, value_name = "TAG")]
         version: Option<String>,
+        /// Only say whether there is a newer release.
+        #[arg(long)]
+        check: bool,
     },
     /// End-to-end health check for the active workspace index.
     Doctor {

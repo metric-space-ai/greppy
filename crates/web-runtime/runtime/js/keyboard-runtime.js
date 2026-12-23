@@ -124,47 +124,6 @@ function greppyHasLayout(ch) {
   return greppyLookupKey(ch) !== null && (ch.length === 1 || ch === "Enter" || ch === "\n" || ch === "\r");
 }
 
-function greppyStamp(event, props) {
-  var names = Object.keys(props);
-  for (var i = 0; i < names.length; i++) {
-    (function (name, value) {
-      if (value === undefined) return;
-      try {
-        if (event[name] !== value) {
-          Object.defineProperty(event, name, {
-            configurable: true,
-            get: function () { return value; },
-          });
-        }
-      } catch (_err) {}
-    })(names[i], props[names[i]]);
-  }
-}
-
-function greppyMakeInputEvent(type, cancelable, inputType, data) {
-  var event = null;
-  var inits = [
-    { bubbles: true, cancelable: cancelable, inputType: inputType, data: data },
-    { bubbles: true, cancelable: cancelable, data: data },
-    { bubbles: true, cancelable: cancelable },
-  ];
-  if (typeof InputEvent === "function") {
-    for (var i = 0; i < inits.length && !event; i++) {
-      try {
-        event = new InputEvent(type, inits[i]);
-      } catch (_err) {}
-    }
-  }
-  if (!event) {
-    event = new Event(type, { bubbles: true, cancelable: cancelable });
-  }
-  var stamp = { cancelable: cancelable };
-  if (inputType != null) stamp.inputType = inputType;
-  if (data !== undefined) stamp.data = data;
-  greppyStamp(event, stamp);
-  return event;
-}
-
 function greppyKeyEvent(el, type, desc, extra) {
   extra = extra || {};
   var state = greppyKbState();
@@ -212,58 +171,68 @@ function greppyInput(el, inputType, data) {
   el.dispatchEvent(greppyMakeInputEvent("input", false, inputType, data));
 }
 
+var GREPPY_NO_TEXT = /^(button|submit|reset|image|file|checkbox|radio|color|range|hidden)$/;
+
+function greppyInputType(el) {
+  return greppyTag(el) === "input" ? String(el.type || "text").toLowerCase() : "";
+}
+
 function greppyEditable(el) {
-  return el && ("value" in el || el.isContentEditable);
+  if (greppyRichEditor(el)) return true;
+  var tag = greppyTag(el);
+  if (tag !== "textarea" && (tag !== "input" || GREPPY_NO_TEXT.test(greppyInputType(el)))) return false;
+  return !el.readOnly && !el.disabled;
+}
+
+// A number or date field shows "" for text that is no value yet, such as "-"
+// or "2026-". What was typed so far is kept here until it is one.
+function greppyTyped(el) {
+  var draft = greppyKbState().draft;
+  var value = String(el.value || "");
+  return draft && draft.el === el && draft.shown === value ? draft.text : value;
+}
+
+function greppyWrite(el, text, caret) {
+  greppySetValue(el, text);
+  var shown = String(el.value || "");
+  greppyKbState().draft = shown === text ? null : { el: el, text: text, shown: shown };
+  try {
+    el.setSelectionRange(caret, caret);
+  } catch (_err) {}
+}
+
+function greppySelection(el, length) {
+  var start = typeof el.selectionStart === "number" ? el.selectionStart : length;
+  var end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
+  return { start: start, end: end };
 }
 
 function greppyInsertChars(el, text) {
-  if (!el || !("value" in el)) {
-    if (el && el.isContentEditable) {
-      el.textContent = String(el.textContent || "") + text;
-    }
+  var editor = greppyRichEditor(el);
+  if (editor) {
+    editor.textContent = String(editor.textContent || "") + text;
     return;
   }
-  var value = String(el.value || "");
-  var start = typeof el.selectionStart === "number" ? el.selectionStart : value.length;
-  var end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
-  el.value = value.slice(0, start) + text + value.slice(end);
-  var pos = start + text.length;
-  try {
-    el.setSelectionRange(pos, pos);
-  } catch (_err) {}
+  var value = greppyTyped(el);
+  var at = greppySelection(el, value.length);
+  var room = el.maxLength >= 0 ? el.maxLength - (value.length - (at.end - at.start)) : text.length;
+  text = text.slice(0, Math.max(0, room));
+  greppyWrite(el, value.slice(0, at.start) + text + value.slice(at.end), at.start + text.length);
 }
 
-function greppyDeleteBackward(el) {
-  if (!el || !("value" in el)) return;
-  var value = String(el.value || "");
-  var start = typeof el.selectionStart === "number" ? el.selectionStart : value.length;
-  var end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
-  if (start !== end) {
-    el.value = value.slice(0, start) + value.slice(end);
-  } else if (start > 0) {
-    el.value = value.slice(0, start - 1) + value.slice(start);
-    start -= 1;
-  } else {
+function greppyDelete(el, forward) {
+  var editor = greppyRichEditor(el);
+  if (editor) {
+    if (!forward) editor.textContent = String(editor.textContent || "").slice(0, -1);
     return;
   }
-  try {
-    el.setSelectionRange(start, start);
-  } catch (_err) {}
-}
-
-function greppyDeleteForward(el) {
-  if (!el || !("value" in el)) return;
-  var value = String(el.value || "");
-  var start = typeof el.selectionStart === "number" ? el.selectionStart : value.length;
-  var end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
-  if (start !== end) {
-    el.value = value.slice(0, start) + value.slice(end);
-  } else {
-    el.value = value.slice(0, start) + value.slice(start + 1);
+  var value = greppyTyped(el);
+  var at = greppySelection(el, value.length);
+  if (at.start === at.end) {
+    if (forward) at.end = Math.min(value.length, at.end + 1);
+    else at.start = Math.max(0, at.start - 1);
   }
-  try {
-    el.setSelectionRange(start, start);
-  } catch (_err) {}
+  greppyWrite(el, value.slice(0, at.start) + value.slice(at.end), at.start);
 }
 
 function greppyMoveCaret(el, delta) {
@@ -289,11 +258,17 @@ function greppyCommitInsert(el, text, inputType) {
   return true;
 }
 
+// What Enter in a field does: it presses the default button of the form.
 function greppyImplicitSubmit(el) {
-  if (!el) return;
-  var form = el.form;
-  if (!form && el.closest) form = el.closest("form");
+  var form = el && (el.form || (el.closest && el.closest("form")));
   if (!form) return;
+  var fields = form.elements || [];
+  for (var i = 0; i < fields.length; i++) {
+    if (String(fields[i].type || "").toLowerCase() === "submit") {
+      if (!fields[i].disabled) fields[i].click();
+      return;
+    }
+  }
   if (typeof form.requestSubmit === "function") {
     try { form.requestSubmit(); return; } catch (_err) {}
   }
@@ -302,31 +277,89 @@ function greppyImplicitSubmit(el) {
   }
 }
 
+// Whether `key` on the focused element is a click: "Enter" acts on keydown,
+// the space bar on keyup.
+function greppyClicksWith(el, key) {
+  var tag = greppyTag(el);
+  var type = greppyInputType(el);
+  if (tag === "button" || tag === "summary" || /^(button|submit|reset|image|file|color)$/.test(type)) return true;
+  if (key === "Enter") return (tag === "a" || tag === "area") && el.hasAttribute("href");
+  return type === "checkbox" || type === "radio";
+}
+
+function greppyMoveFocus(el, back) {
+  var all = Array.prototype.filter.call(
+    document.querySelectorAll("a[href],button,input,select,textarea,summary,iframe,[tabindex],[contenteditable]"),
+    function (node) {
+      return node.tabIndex >= 0 && !node.disabled && node.type !== "hidden"
+        && node.getClientRects().length > 0 && getComputedStyle(node).visibility !== "hidden";
+    }
+  );
+  // Positive numbers come first, in their order; the rest as in the document.
+  all = all.map(function (node, index) { return { node: node, rank: node.tabIndex || Infinity, index: index }; })
+    .sort(function (a, b) { return a.rank === b.rank ? a.index - b.index : a.rank - b.rank; })
+    .map(function (entry) { return entry.node; });
+  if (!all.length) return;
+  var at = all.indexOf(el);
+  var next = at < 0 ? (back ? all.length - 1 : 0) : (at + (back ? all.length - 1 : 1)) % all.length;
+  all[next].focus();
+  if (typeof all[next].select === "function") {
+    try { all[next].select(); } catch (_err) {}
+  }
+}
+
+function greppyScroll(key) {
+  var page = Math.max(40, window.innerHeight * 0.9);
+  var by = { ArrowDown: 40, ArrowUp: -40, PageDown: page, " ": page, PageUp: -page, End: 1e9, Home: -1e9 }[key];
+  if (by) window.scrollBy(0, by);
+}
+
 function greppyDefaultAction(el, desc) {
-  if (desc.inputType === "deleteContentBackward") {
-    if (!greppyBeforeInput(el, "deleteContentBackward", null)) return;
-    greppyDeleteBackward(el);
-    greppyInput(el, "deleteContentBackward", null);
+  var mods = greppyKbState().mods;
+  var command = mods.Control || mods.Alt || mods.Meta;
+  var editable = greppyEditable(el);
+  if (desc.inputType === "deleteContentBackward" || desc.inputType === "deleteContentForward") {
+    if (!editable || !greppyBeforeInput(el, desc.inputType, null)) return;
+    greppyDelete(el, desc.inputType === "deleteContentForward");
+    greppyInput(el, desc.inputType, null);
     return;
   }
-  if (desc.inputType === "deleteContentForward") {
-    if (!greppyBeforeInput(el, "deleteContentForward", null)) return;
-    greppyDeleteForward(el);
-    greppyInput(el, "deleteContentForward", null);
+  if (desc.key === "Tab" && !command) {
+    greppyMoveFocus(el, mods.Shift);
     return;
   }
-  if (desc.inputType === "insertLineBreak") {
-    var isTextArea = el && String(el.tagName || "").toLowerCase() === "textarea";
+  if (desc.key === "Enter") {
+    // Script-dispatched keys have no default action, so it is done here.
+    if (greppyClicksWith(el, "Enter")) {
+      el.click();
+      return;
+    }
+    if (!editable) {
+      if (greppyInputType(el)) greppyImplicitSubmit(el);
+      return;
+    }
     if (!greppyBeforeInput(el, "insertLineBreak", null)) return;
-    if (isTextArea) {
+    if (greppyTag(el) === "textarea" || greppyRichEditor(el)) {
       if (!greppyTextInput(el, "\n")) return;
       greppyInsertChars(el, "\n");
       greppyInput(el, "insertLineBreak", null);
       return;
     }
-    // Script-dispatched Enter has no default action. Implicit form
-    // submission is the one agents actually need (finding 038).
     greppyImplicitSubmit(el);
+    return;
+  }
+  if ((mods.Control || mods.Meta) && desc.key.toLowerCase() === "a") {
+    var editor = greppyRichEditor(el);
+    try {
+      if (typeof el.select === "function") el.select();
+      else window.getSelection().selectAllChildren(editor || document.body);
+    } catch (_err) {}
+    return;
+  }
+  if (!editable) {
+    if (!command && !(desc.key === " " && greppyClicksWith(el, " ")) && greppyTag(el) !== "select" && !greppyInputType(el)) {
+      greppyScroll(desc.key);
+    }
     return;
   }
   if (desc.key === "ArrowLeft") {
@@ -337,20 +370,16 @@ function greppyDefaultAction(el, desc) {
     greppyMoveCaret(el, 1);
     return;
   }
-  if (desc.key === "Home" && el && typeof el.selectionStart === "number") {
+  if (desc.key === "Home" && typeof el.selectionStart === "number") {
     try { el.setSelectionRange(0, 0); } catch (_err) {}
     return;
   }
-  if (desc.key === "End" && el && typeof el.selectionStart === "number") {
+  if (desc.key === "End" && typeof el.selectionStart === "number") {
     var n = String(el.value || "").length;
     try { el.setSelectionRange(n, n); } catch (_err) {}
     return;
   }
-  if (desc.text && greppyEditable(el)) {
-    var mods = greppyKbState().mods;
-    if (mods.Control || mods.Alt || mods.Meta) return;
-    greppyCommitInsert(el, desc.text, "insertText");
-  }
+  if (desc.text && !command) greppyCommitInsert(el, desc.text, "insertText");
 }
 
 function greppySplitChord(key) {
@@ -382,6 +411,7 @@ function greppyDown(el, name) {
   if (!greppyKeyEvent(el, "keydown", desc, { repeat: repeat })) {
     return desc;
   }
+  if (desc.key === " ") state.space = el;
   if (desc.text || desc.inputType === "insertLineBreak") {
     var kp = Object.assign({}, desc, { keyCode: desc.text ? desc.text.charCodeAt(0) : desc.keyCode });
     if (desc.key === "Enter") kp.keyCode = 13;
@@ -403,7 +433,10 @@ function greppyUp(el, name) {
     state.mods[desc.key] = false;
   }
   delete state.pressed[desc.code];
-  greppyKeyEvent(el, "keyup", desc, {});
+  if (greppyKeyEvent(el, "keyup", desc, {}) && desc.key === " " && state.space === el && greppyClicksWith(el, " ")) {
+    el.click();
+  }
+  if (desc.key === " ") state.space = null;
   return desc;
 }
 
@@ -412,11 +445,12 @@ function greppyPress(el, chord) {
   var key = tokens[tokens.length - 1];
   for (var i = 0; i < tokens.length - 1; i++) greppyDown(el, tokens[i]);
   greppyDown(el, key);
-  greppyUp(el, key);
+  greppyUp(greppyActive(), key);
   for (var j = tokens.length - 2; j >= 0; j--) greppyUp(el, tokens[j]);
 }
 
 function greppyInsertText(el, text) {
+  if (!greppyEditable(el)) return;
   greppyCommitInsert(el, String(text), "insertText");
 }
 
@@ -424,6 +458,8 @@ function greppyType(el, text) {
   var chars = String(text);
   for (var i = 0; i < chars.length; i++) {
     var ch = chars.charAt(i);
+    // Fields for a code move on to the next one by themselves.
+    if (i > 0 && greppyActive() !== document.body) el = greppyActive();
     if (greppyLookupKey(ch) && ch.length === 1) {
       greppyPress(el, ch);
     } else {
@@ -433,5 +469,15 @@ function greppyType(el, text) {
 }
 
 function greppyActive() {
-  return document.activeElement || document.body;
+  // Focus inside a component or frame shows on its host first.
+  var el = document.activeElement;
+  for (var depth = 0; el && depth < 16; depth++) {
+    var inside = el.shadowRoot;
+    if (!inside && el.tagName === "IFRAME") {
+      try { inside = el.contentDocument; } catch (_err) {}
+    }
+    if (!inside || !inside.activeElement || inside.activeElement === inside.body) break;
+    el = inside.activeElement;
+  }
+  return el || document.body;
 }

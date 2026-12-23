@@ -283,46 +283,87 @@ fn subcommand_flag_candidates(argv: &[std::ffi::OsString], subcommand: &str) -> 
 /// "not found" without silently falling back to a bare-name guess that
 /// would ignore the owner the agent supplied.
 pub(crate) fn resolve_qualified_ids(
+    store: &greppy_store::Store,
     rows: &[greppy_search::graph::SearchGraphRow],
     symbol: &str,
-) -> Option<Vec<i64>> {
-    let (owner, member) = split_qualified(symbol)?;
-    // Compare on the last segment of the query owner so both the natural
-    // `Owner.method` and a fully-qualified `pkg.Owner.method` match.
-    let owner_tail = owner
-        .rsplit("::")
-        .next()
-        .and_then(|s| s.rsplit('.').next())
-        .unwrap_or(owner);
-    let owned = |primary: bool| -> Vec<i64> {
-        rows.iter()
-            .filter(|r| {
-                (if primary {
-                    is_primary_label(&r.label)
-                } else {
-                    is_addressable_definition_label(&r.label)
-                }) && (r.name.eq_ignore_ascii_case(symbol)
-                    || (r.name.eq_ignore_ascii_case(member)
-                        && qname_owner_segment(&r.qualified_name)
-                            .is_some_and(|owner| owner.eq_ignore_ascii_case(owner_tail))))
-            })
-            .map(|r| r.id)
-            .collect()
+) -> Result<Option<Vec<i64>>> {
+    let Some((owner, member)) = split_qualified(symbol) else {
+        return Ok(None);
+    };
+    let owned = |primary: bool| -> Result<Vec<i64>> {
+        let labelled = rows.iter().filter(|r| {
+            if primary {
+                is_primary_label(&r.label)
+            } else {
+                is_addressable_definition_label(&r.label)
+            }
+        });
+        let (whole, rest): (Vec<_>, Vec<_>) =
+            labelled.partition(|r| r.name.eq_ignore_ascii_case(symbol));
+        let members: Vec<_> = rest
+            .into_iter()
+            .filter(|r| r.name.eq_ignore_ascii_case(member))
+            .collect();
+        let members = overloads::standing_in(store, &members, owner)?;
+        Ok(whole.into_iter().chain(members).map(|r| r.id).collect())
     };
     // `Foo::name` is the method when `Foo` has both a field and a getter of
     // that name; `SourceState::next_page` is the field when nothing else is.
-    let mut ids = owned(true);
+    let mut ids = owned(true)?;
     if ids.is_empty() {
-        ids = owned(false);
+        ids = owned(false)?;
     }
     ids.sort_unstable();
     ids.dedup();
-    Some(ids)
+    Ok(Some(ids))
+}
+
+/// Definitions whose own name has dots, as the address of a Terraform block:
+/// `aws_vpc.main`, `aws_ami.base` for `data.aws_ami.base`, and
+/// `resource::aws_vpc.main` as it is printed.
+fn named_with_dots(store: &greppy_store::Store, symbol: &str) -> Result<Vec<i64>> {
+    let (kind, address) = symbol.split_once("::").unwrap_or(("", symbol));
+    let last = address.rsplit('.').next().unwrap_or(address);
+    let rows = greppy_search::search_graph(
+        store,
+        &greppy_search::GraphQuery::any()
+            .with_name_contains(format!(".{last}"))
+            .with_limit(10_000),
+    )?;
+    let ends_with = |text: &str, before: &str, end: &str| {
+        text.strip_suffix(end)
+            .is_some_and(|start| start.is_empty() || start.ends_with(before))
+    };
+    let mut ids: Vec<i64> = rows
+        .iter()
+        .filter(|row| is_other_definition_label(&row.label) || row.label == "Variable")
+        .filter(|row| {
+            if kind.is_empty() {
+                ends_with(&row.name, ".", symbol)
+            } else {
+                ends_with(&row.qualified_name, "::", symbol)
+            }
+        })
+        .map(|row| row.id)
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// The order of definitions of one name, as the indexer has it: the first in
+/// its file, whichever was read last.
+fn place_of(row: &greppy_search::graph::SearchGraphRow) -> (u8, &str, i64, &str) {
+    (
+        label_rank(&row.label),
+        &row.file_path,
+        row.start_line,
+        &row.qualified_name,
+    )
 }
 
 /// Resolve a `--symbol`/positional symbol argument to a node id within
 /// the open store. Ranks candidates by [`label_rank`] (preferring
-/// type/def-like labels), breaking ties deterministically by node id, so
+/// type/def-like labels), breaking ties by where they stand, so
 /// a shared name resolves to the real definition rather than an `Impl`,
 /// `EnumVariant`, or `Call` site. Falls back to an exact
 /// `qualified_name` match. When `symbol` is `None` the first node in the
@@ -332,18 +373,31 @@ pub(crate) fn resolve_symbol_id(
     store: &greppy_store::Store,
     symbol: Option<&str>,
 ) -> Result<Option<i64>> {
-    if symbol.is_some_and(|query| split_path_qualified(query).is_some()) {
+    let is_whole = |query: &str| {
+        split_path_qualified(query).is_some() || overloads::split_number(query).is_some()
+    };
+    if symbol.is_some_and(is_whole) {
         // Reuse the same file-qualified selector contract as read/callees.
         // Treating the file as an owner made impact/path reject valid targets.
         let mut candidates = Vec::new();
-        for id in resolve_symbol_nodes(store, symbol)? {
+        for id in resolve_exact_symbol_nodes(store, symbol)? {
             if let Some(node) = store.get_node(id)? {
                 candidates.push(node);
             }
         }
         return Ok(candidates
             .into_iter()
-            .min_by_key(|node| (label_rank(&node.label), node.id))
+            .min_by(|a, b| {
+                let of = |node: &greppy_store::Node| -> (u8, String, i64, String) {
+                    (
+                        label_rank(&node.label),
+                        node.file_path.clone(),
+                        node.start_line,
+                        node.qualified_name.clone(),
+                    )
+                };
+                of(a).cmp(&of(b))
+            })
             .map(|node| node.id));
     }
     // Push the name filter into SQL. The old form loaded the first 10k
@@ -355,32 +409,28 @@ pub(crate) fn resolve_symbol_id(
         // Qualified query (`Owner.method` / `Owner::method`): resolve within
         // the owner-matched set only. `trace`/`impact`/`path` need a single
         // start node, so among the owner-matched candidates we pick the
-        // best-ranked (then lowest id) — the same deterministic discipline
+        // best-ranked (then the first in its file) — the same deterministic discipline
         // as the bare-name path, but confined to the nodes the owner
         // actually disambiguates to. An empty owner match yields `None`
         // (not found) instead of falling back to a bare-name guess that
         // ignores the owner the agent supplied.
         Some(s) if split_qualified(s).is_some() => {
-            resolve_qualified_ids(&rows, s).and_then(|ids| {
-                rows.iter()
-                    .filter(|r| ids.contains(&r.id))
-                    .min_by(|a, b| {
-                        label_rank(&a.label)
-                            .cmp(&label_rank(&b.label))
-                            .then(a.id.cmp(&b.id))
-                    })
-                    .map(|r| r.id)
-            })
+            let ids = resolve_qualified_ids(store, &rows, s)?.unwrap_or_default();
+            let best = rows
+                .iter()
+                .filter(|r| ids.contains(&r.id))
+                .min_by_key(|row| place_of(row))
+                .map(|r| r.id);
+            match best {
+                Some(id) => Some(id),
+                None => named_with_dots(store, s)?.first().copied(),
+            }
         }
         Some(s) => {
             let best = rows
                 .iter()
                 .filter(|r| bare_symbol_name_matches(&r.name, s))
-                .min_by(|a, b| {
-                    label_rank(&a.label)
-                        .cmp(&label_rank(&b.label))
-                        .then(a.id.cmp(&b.id))
-                })
+                .min_by_key(|row| place_of(row))
                 .map(|r| r.id);
             if best.is_some() {
                 best
@@ -411,24 +461,20 @@ pub(crate) fn split_path_qualified(query: &str) -> Option<(&str, &str)> {
     let head = &query[..idx];
     // `tg.Client::Method` (Go package), `pkg.mod::f` and `Owner.Inner::m` are
     // qualified names, not files: a bare head only counts as a file when its
-    // extension is a source-file extension.
+    // name is that of a source file.
     let looks_like_path = head.contains('/')
+        || greppy_parser::language_for_path(std::path::Path::new(head)).is_supported()
         || std::path::Path::new(head)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(is_source_file_extension);
+            .is_some_and(is_text_file_extension);
     looks_like_path.then(|| (head, &query[idx + 2..]))
 }
 
-fn is_source_file_extension(extension: &str) -> bool {
+/// Files that agents name and no grammar reads.
+fn is_text_file_extension(extension: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "rs", "py", "pyi", "go", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "java",
-        "kt", "kts", "scala", "rb", "php", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "cs",
-        "fs", "swift", "m", "mm", "lua", "sh", "bash", "zsh", "ex", "exs", "erl", "hs", "ml",
-        "mli", "zig", "dart", "vue", "svelte", "sql", "proto", "toml", "yaml", "yml", "json",
-        "jsonc", "md", "r", "jl", "clj", "groovy", "gradle", "pl", "pm", "nim", "v", "sol", "bzl",
-        "bazel", "nix", "tf", "hcl", "css", "scss", "html", "xml", "graphql", "gql", "astro",
-        "elm", "gleam", "cr", "d", "f90", "ini", "cfg",
+        "astro", "bazel", "cfg", "html", "ini", "jsonc", "nim", "pl", "pm", "scss", "v", "xml",
     ];
     EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
 }
@@ -441,11 +487,27 @@ fn is_source_file_extension(extension: &str) -> bool {
 /// same-named value. Exact qualified names and file-qualified queries are
 /// already narrowed, so accepting these two resolver definition labels there
 /// preserves emitted forms without broadening bare or owner/member resolution.
-fn is_addressable_definition_label(label: &str) -> bool {
+pub(crate) fn is_addressable_definition_label(label: &str) -> bool {
     is_primary_label(label) || matches!(label, "Variable" | "Field")
 }
 
+/// Whatever else a language defines: a table, a message, a rule, a macro.
+fn is_other_definition_label(label: &str) -> bool {
+    !is_addressable_definition_label(label)
+        && !matches!(label, "Call" | "Import" | "File" | "Folder" | "Project")
+}
+
+/// The nodes that `symbol` names, with all overloads of a function.
 pub(crate) fn resolve_symbol_nodes(
+    store: &greppy_store::Store,
+    symbol: Option<&str>,
+) -> Result<Vec<i64>> {
+    overloads::with_overloads(store, resolve_exact_symbol_nodes(store, symbol)?)
+}
+
+/// The nodes that `symbol` names: of overloads that are named in full only
+/// that one.
+pub(crate) fn resolve_exact_symbol_nodes(
     store: &greppy_store::Store,
     symbol: Option<&str>,
 ) -> Result<Vec<i64>> {
@@ -453,26 +515,55 @@ pub(crate) fn resolve_symbol_nodes(
         // No symbol: mirror resolve_symbol_id's "first node" behaviour.
         return Ok(resolve_symbol_id(store, None)?.into_iter().collect());
     };
+    // Lua writes `M:walk` for a method of the table `M`.
+    if let Some((table, name)) = s.split_once(':') {
+        let is_name = |text: &str| {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            !text.is_empty() && text.chars().all(word) && !text.starts_with(char::is_numeric)
+        };
+        if is_name(table) && is_name(name) {
+            return resolve_exact_symbol_nodes(store, Some(&format!("{table}.{name}")));
+        }
+    }
     // Exact qualified names are the lossless locator emitted by search and
     // navigation commands. Resolve that spelling before simplifying a
     // path-qualified query to its leaf name: providers may expose an
     // enclosing/synthetic node whose qualified name is stable even when its
     // short leaf is not independently addressable.
     if s.contains("::") {
-        let mut exact = greppy_search::search_graph(
+        let rows = greppy_search::search_graph(
             store,
             &greppy_search::GraphQuery::any()
                 .with_qualified_name(s)
                 .with_limit(10_000),
-        )?
-        .into_iter()
-        .filter(|row| is_addressable_definition_label(&row.label))
-        .map(|row| row.id)
-        .collect::<Vec<_>>();
+        )?;
+        let labelled = |is_meant: fn(&str) -> bool| {
+            let rows = rows.iter().filter(|row| is_meant(&row.label));
+            rows.map(|row| row.id).collect::<Vec<_>>()
+        };
+        let mut exact = labelled(is_addressable_definition_label);
+        if exact.is_empty() {
+            exact = labelled(is_other_definition_label);
+        }
         exact.sort_unstable();
         exact.dedup();
         if !exact.is_empty() {
             return Ok(exact);
+        }
+    }
+    // `over#2` is the second `over`.
+    if let Some((name, number)) = overloads::split_number(s) {
+        let mut numbered = Vec::new();
+        let all = resolve_exact_symbol_nodes(store, Some(name))?;
+        for id in overloads::with_overloads(store, all)? {
+            if let Some(node) = store.get_node(id)? {
+                if node.qualified_name.ends_with(number) {
+                    numbered.push(id);
+                }
+            }
+        }
+        if !numbered.is_empty() {
+            return Ok(numbered);
         }
     }
     // Path-qualified query (`path::name`, `path::Kind::name`, `path::Owner::name`
@@ -486,34 +577,44 @@ pub(crate) fn resolve_symbol_nodes(
             .next()
             .and_then(|x| x.rsplit('.').next())
             .unwrap_or(spec);
-        let middle = split_qualified(spec).map(|(owner, _)| {
-            owner
-                .rsplit("::")
-                .next()
-                .and_then(|o| o.rsplit('.').next())
-                .unwrap_or(owner)
-        });
-        let rows = symbol_candidate_rows(store, Some(name))?;
-        let in_path: Vec<&greppy_search::graph::SearchGraphRow> = rows
-            .iter()
-            .filter(|r| {
-                r.name.eq_ignore_ascii_case(name)
-                    && is_addressable_definition_label(&r.label)
-                    && indexed_path_matches_query(&r.file_path, path)
-            })
-            .collect();
+        let middle = split_qualified(spec).map(|(owner, _)| owner);
+        let mut rows = symbol_candidate_rows(store, Some(name))?;
+        // `main.tf::var.region`: the name itself has a dot.
+        let whole = |row: &greppy_search::graph::SearchGraphRow| {
+            row.name.eq_ignore_ascii_case(spec) && indexed_path_matches_query(&row.file_path, path)
+        };
+        if name != spec && rows.iter().any(whole) {
+            rows.retain(whole);
+        }
+        let labelled = |is_meant: fn(&str) -> bool| {
+            rows.iter()
+                .filter(|r| {
+                    bare_symbol_name_matches(&r.name, name)
+                        && is_meant(&r.label)
+                        && indexed_path_matches_query(&r.file_path, path)
+                })
+                .collect::<Vec<&greppy_search::graph::SearchGraphRow>>()
+        };
+        let mut in_path = labelled(is_addressable_definition_label);
+        if in_path.is_empty() {
+            in_path = labelled(is_other_definition_label);
+        }
+        // `a.py` is that file, also when there is a `pkg/a.py`.
+        let whole = path.strip_prefix("./").unwrap_or(path);
+        if in_path.iter().any(|r| r.file_path == whole) {
+            in_path.retain(|r| r.file_path == whole);
+        }
         // If a middle segment was given (Kind label or owner), prefer the
         // subset it disambiguates to; otherwise take all name+path matches.
         let mut ids: Vec<i64> = match middle {
             Some(m) => {
-                let narrowed: Vec<i64> = in_path
+                let mut narrowed: Vec<i64> = in_path
                     .iter()
-                    .filter(|r| {
-                        qname_owner_segment(&r.qualified_name) == Some(m)
-                            || r.label.eq_ignore_ascii_case(m)
-                    })
+                    .filter(|r| r.label.eq_ignore_ascii_case(m))
                     .map(|r| r.id)
                     .collect();
+                let standing = overloads::standing_in(store, &in_path, m)?;
+                narrowed.extend(standing.into_iter().map(|r| r.id));
                 if narrowed.is_empty() {
                     in_path.iter().map(|r| r.id).collect()
                 } else {
@@ -540,8 +641,12 @@ pub(crate) fn resolve_symbol_nodes(
     // than one file (aggregated downstream, same as a bare name) — never a
     // guess. An empty owner match returns an empty set so the caller
     // reports "not found" rather than ignoring the owner and guessing.
-    if let Some(ids) = resolve_qualified_ids(&rows, s) {
-        return Ok(ids);
+    if let Some(ids) = resolve_qualified_ids(store, &rows, s)? {
+        return Ok(if ids.is_empty() {
+            named_with_dots(store, s)?
+        } else {
+            ids
+        });
     }
     let mut ids: Vec<i64> = rows
         .iter()
@@ -553,7 +658,18 @@ pub(crate) fn resolve_symbol_nodes(
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        // No primary-labelled node — fall back to the single best match
+        // Constants, fields, tables, blocks: all of them, never one at random.
+        ids = rows
+            .iter()
+            .filter(|r| bare_symbol_name_matches(&r.name, s))
+            .filter(|r| {
+                is_addressable_definition_label(&r.label) || is_other_definition_label(&r.label)
+            })
+            .map(|r| r.id)
+            .collect();
+    }
+    if ids.is_empty() && overloads::split_number(s).is_none() {
+        // No definition — fall back to the single best match
         // (e.g. a name that only exists as a Call/Import pseudo-node).
         if let Some(id) = resolve_symbol_id(store, Some(s))? {
             ids.push(id);
@@ -642,6 +758,12 @@ pub(crate) fn display_context_def_name(store: &greppy_store::Store, def: &Contex
 /// **same** project identity (RV-006 closes the subdir/exit-73 gap;
 /// RV-011 closes the index/search project-name mismatch).
 pub(crate) fn resolve_root(root: Option<&str>) -> Result<std::path::PathBuf> {
+    let root = find_root(root)?;
+    greppy_parser::script::set_root(&root);
+    Ok(root)
+}
+
+fn find_root(root: Option<&str>) -> Result<std::path::PathBuf> {
     if let Some(r) = root {
         // Defect D9: `--root` used to be taken verbatim, so a relative
         // (`--root .`) or non-canonical (`/tmp/...` vs `/private/tmp/...`
@@ -710,6 +832,18 @@ pub(crate) fn file_operand_path(file_base: &std::path::Path, file: &str) -> std:
     } else {
         file_base.join(supplied)
     }
+}
+
+/// The arguments clap lists below "required arguments were not provided".
+pub(crate) fn missing_arguments(clap_message: &str) -> Vec<&str> {
+    if !clap_message.contains("required arguments were not provided") {
+        return Vec::new();
+    }
+    clap_message
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('<') || line.starts_with("--"))
+        .collect()
 }
 
 /// The flag clap rejected, e.g. `--regex` from `unexpected argument '--regex' found`.

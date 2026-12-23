@@ -18,6 +18,7 @@ greppy-store = { path = "../store" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 rayon = { workspace = true }
+foldhash = { workspace = true }
 serde_json = { workspace = true }
 toml_edit = { workspace = true }
 rusqlite = { workspace = true }

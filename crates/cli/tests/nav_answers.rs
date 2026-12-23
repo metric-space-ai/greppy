@@ -77,14 +77,20 @@ fn an_async_fn_returning_a_static_str_is_not_a_static() {
 }
 
 #[test]
-fn trace_without_symbol_flag_is_an_error() {
+fn trace_takes_its_start_with_and_without_the_flag() {
     let (repo, store) = indexed("trace");
     let (code, out, err) = run(&["trace", "src/node.rs::dispatch"], &repo, &store);
-    assert_eq!(code, 64, "stderr={err}\nstdout={out}");
+    assert_eq!(code, 0, "stderr={err}\nstdout={out}");
     assert!(
-        out.contains("--symbol") && !out.contains("ignoring"),
-        "must refuse and name --symbol; got:\n{out}"
+        out.contains("dispatch") && out.contains("(start)"),
+        "must start at the named symbol; got:\n{out}"
     );
+    let flag = run(
+        &["trace", "--symbol", "src/node.rs::dispatch"],
+        &repo,
+        &store,
+    );
+    assert_eq!(flag.1, out);
     let (code, out, err) = run(&["trace"], &repo, &store);
     assert_eq!(code, 64, "stderr={err}\nstdout={out}");
 }

@@ -18,7 +18,15 @@ pub use observation_scope::{guard_scoped_observation, observation_scope_roots};
 pub const SELECT_CHOICES_JS: &str = include_str!("select-choices.js");
 
 /// Shared DOM query grammar for reading verbs and bounded observations.
-pub const NODE_QUERY_RESOLVER_JS: &str = include_str!("node-query-resolver.js");
+pub const NODE_QUERY_RESOLVER_JS: &str = concat!(
+    "(function() {\n",
+    include_str!("deep-dom.js"),
+    "return ",
+    include_str!("node-query-resolver.js"),
+    "})()"
+);
+/// Shadow trees and same-origin frames as part of the page.
+pub const DEEP_DOM_JS: &str = include_str!("deep-dom.js");
 /// Shared DOM description for native ref inspection and CLI query inspection.
 pub const DESCRIBE_NODE_JS: &str = concat!(
     "(function() {\n",
@@ -38,6 +46,7 @@ pub use protocol::{
 mod unix;
 #[cfg(unix)]
 pub use unix::{
-    connect_timeout as unix_connect_timeout, request as unix_request, serve_connection,
-    UnixClientError,
+    connect_timeout as unix_connect_timeout, request as unix_request,
+    request_in_turn as unix_request_in_turn, serve_connection, turned_away, UnixClientError,
+    INBOX_FULL,
 };

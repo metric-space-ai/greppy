@@ -1,0 +1,255 @@
+//! `rename` changes every use of what is meant, however the language writes it,
+//! and nothing that only has the same name. What it cannot tell it reports.
+
+use std::path::Path;
+use std::process::Command;
+
+fn greppy(root: &Path, store: &Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_greppy"))
+        .args(args)
+        .current_dir(root)
+        .env("GREPPY_STORE_DIR", store)
+        .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+/// Renames `symbol`. In `files` the places that must change stand in `‹›`.
+/// Returns what the command says.
+fn rename(symbol: &str, files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, store) = (dir.path().join("repo"), dir.path().join("store"));
+    for (path, text) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text.replace(['‹', '›'], "")).unwrap();
+    }
+    std::fs::create_dir_all(&store).unwrap();
+    let init = Command::new("git").args(["init", "-q"]).arg(&root).status();
+    assert!(init.unwrap().success());
+    greppy(&root, &store, &["index", "."]);
+    let (_, said) = greppy(&root, &store, &["rename", symbol, "Renamed"]);
+    for (path, text) in files {
+        let mut expected = String::new();
+        for (index, part) in text.split(['‹', '›']).enumerate() {
+            expected.push_str(if index % 2 == 1 { "Renamed" } else { part });
+        }
+        let found = std::fs::read_to_string(root.join(path)).unwrap();
+        assert_eq!(found, expected, "{path} after {symbol}: {said}");
+    }
+    said
+}
+
+#[test]
+fn a_component_in_markup_and_a_type_with_arguments() {
+    rename(
+        "a.tsx::Card",
+        &[
+            ("a.tsx", "export function ‹Card›(p: any) { return <b/>; }\n"),
+            ("z.tsx", "export function Card(p: any) { return <i/>; }\n"),
+            (
+                "use.tsx",
+                "import { ‹Card› } from './a';\nexport function Page() {\n  return <div><‹Card› x={1}/>\n  <‹Card›>hi</‹Card›></div>;\n}\n",
+            ),
+        ],
+    );
+    // Exported at the end of the file, as itself and under another name.
+    rename(
+        "a.tsx::Card",
+        &[
+            (
+                "a.tsx",
+                "function ‹Card›() { return <b/>; }\nexport { ‹Card› };\n",
+            ),
+            (
+                "z.tsx",
+                "function Card() { return <i/>; }\nexport { Card };\n",
+            ),
+            (
+                "use.tsx",
+                "import { ‹Card› } from './a';\nexport const P = () => <‹Card›/>;\n",
+            ),
+        ],
+    );
+    rename(
+        "a.ts::_void",
+        &[
+            (
+                "a.ts",
+                "function ‹_void›() {}\nexport { ‹_void› as void };\n",
+            ),
+            ("z.ts", "function _void() {}\nexport { _void as void };\n"),
+        ],
+    );
+    rename(
+        "a.ts::Box",
+        &[
+            ("a.ts", "export class ‹Box›<T> { v?: T }\n"),
+            ("z.ts", "export class Box<T> { w?: T }\n"),
+            (
+                "use.ts",
+                "import { ‹Box› } from './a';\nimport * as a from './a';\nexport function f(b: ‹Box›<string>): ‹Box›<number> { return new ‹Box›<number>(); }\nexport let q: a.‹Box›<string>;\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn members_in_csharp_and_php_and_constants_in_ruby() {
+    rename(
+        "A.cs::A::Total",
+        &[
+            ("A.cs", "namespace N { public class A { public int ‹Total›() { return 1; } } }\n"),
+            ("B.cs", "namespace N { public class B { public int Total() { return 2; } } }\n"),
+            (
+                "U.cs",
+                "namespace N {\n class U {\n  int M(A a, B b) {\n   var x = a.‹Total›();\n   var y = a?.‹Total›();\n   return b.Total();\n  }\n }\n}\n",
+            ),
+        ],
+    );
+    rename(
+        "A.cs::Item",
+        &[
+            ("A.cs", "namespace N { public class ‹Item› { public static int K = 1; } }\n"),
+            ("B.cs", "namespace P { public class Item { } }\n"),
+            (
+                "U.cs",
+                "namespace N {\n class U {\n  N.‹Item› one;\n  ‹Item› two = new ‹Item›();\n  int k = ‹Item›.K;\n }\n}\n",
+            ),
+        ],
+    );
+    rename(
+        "A.php::A::total",
+        &[
+            ("A.php", "<?php\nclass A { public $total; public function ‹total›() { return $this->total; } }\n"),
+            ("B.php", "<?php\nclass B { public function total() { return 2; } }\n"),
+            (
+                "U.php",
+                "<?php\nfunction u(A $a, B $b) {\n  $total = $a->‹total›();\n  $a?->‹total›();\n  return $b->total();\n}\n",
+            ),
+        ],
+    );
+    rename(
+        "a.rb::Item",
+        &[
+            ("a.rb", "module M\n  class ‹Item›\n  end\nend\n"),
+            ("b.rb", "module P\n  class Item\n  end\nend\n"),
+            (
+                "u.rb",
+                "require_relative 'a'\nx = M::‹Item›.new\ny = P::Item.new\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_key_with_the_name_of_its_value_stays() {
+    rename(
+        "a.py::run",
+        &[
+            ("a.py", "def ‹run›(x=1):\n    pass\n"),
+            ("b.py", "def run(x=1):\n    pass\n"),
+            (
+                "u.py",
+                "import a\nfrom a import ‹run› as go\nimport b\na.‹run›(x=2)\ngo()\nb.run()\nd = dict(run=a.‹run›)\n",
+            ),
+        ],
+    );
+    rename(
+        "a.js::run",
+        &[
+            ("a.js", "export function ‹run›() {}\n"),
+            ("b.js", "export function run() {}\n"),
+            (
+                "u.js",
+                "import { ‹run› } from './a';\nexport const t = { run: ‹run› };\n‹run›(t.run);\n",
+            ),
+        ],
+    );
+    rename(
+        "src/a.rs::run",
+        &[
+            ("Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("src/a.rs", "pub fn ‹run›() {}\n"),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub struct Task {\n    pub run: fn(),\n}\npub fn t() -> Task {\n    Task { run: a::‹run› }\n}\npub fn u(t: Task) {\n    (t.run)()\n}\n",
+            ),
+        ],
+    );
+}
+
+const MANIFEST: (&str, &str) = (
+    "Cargo.toml",
+    "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+);
+
+#[test]
+fn a_rust_name_on_every_line_that_the_graph_knows() {
+    rename(
+        "src/a.rs::Item",
+        &[
+            MANIFEST,
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod u;\npub use a::‹Item›;\n"),
+            (
+                "src/a.rs",
+                "pub struct ‹Item› { pub n: u8 }\nimpl ‹Item› {\n    pub fn new() -> ‹Item› { ‹Item› { n: 1 } }\n}\n",
+            ),
+            ("src/b.rs", "pub struct Item;\n"),
+            (
+                "src/u.rs",
+                "use crate::{\n    a,\n    a::‹Item›,\n    b,\n};\npub fn f(i: ‹Item›,\n    _: b::Item,\n) -> ‹Item› {\n    let ‹Item› { n } = i;\n    crate::a::‹Item› { n }\n}\n",
+            ),
+        ],
+    );
+    // Calls from a module of tests, and two of them on a line.
+    rename(
+        "src/lib.rs::half",
+        &[
+            MANIFEST,
+            (
+                "src/lib.rs",
+                "pub fn ‹half›(n: u8) -> u8 { n / 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() {\n        assert_eq!(‹half›(4), 2);\n        assert_eq!(‹half›(4), ‹half›(5));\n    }\n}\n",
+            ),
+        ],
+    );
+    rename(
+        "src/lib.rs::Pair::sum",
+        &[
+            MANIFEST,
+            (
+                "src/lib.rs",
+                "pub struct Pair(u8);\nimpl Pair {\n    pub fn ‹sum›(&self) -> u8 { self.0 }\n}\npub fn same(a: &Pair, b: &Pair) -> bool { a.‹sum›() == b.‹sum›() }\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_rust_name_of_unknown_meaning_is_named_and_nothing_written() {
+    let source = "pub struct Pair(u8);\nimpl Pair {\n    pub fn sum(&self) -> u8 { self.0 }\n}\npub fn f(a: &Pair) -> u8 { a.sum() }\npub fn g() { ext::make().lock().sum(); }\n";
+    let said = rename("src/lib.rs::Pair::sum", &[MANIFEST, ("src/lib.rs", source)]);
+    assert!(said.contains("src/lib.rs:6"), "{said}");
+    assert!(said.contains("nothing written"), "{said}");
+}
+
+#[test]
+fn a_member_that_the_parser_saw_no_call_of_is_reported() {
+    let said = rename(
+        "A.scala::Item::total",
+        &[
+            ("A.scala", "package a\nclass Item { def ‹total›: Int = 1 }\n"),
+            ("B.scala", "package b\nclass Other { def total: Int = 2 }\n"),
+            (
+                "U.scala",
+                "package c\nimport a.Item\nobject U {\n  def f(i: Item): Int = {\n    i.total\n  }\n}\n",
+            ),
+        ],
+    );
+    assert!(said.contains("U.scala:5"), "{said}");
+}

@@ -27,7 +27,7 @@ pub(crate) fn read_source_line(
     if line == 0 {
         return None;
     }
-    let text = std::fs::read_to_string(root.join(file_path)).ok()?;
+    let text = source_text::read(&root.join(file_path)).ok()?;
     let raw = text.lines().nth(line as usize - 1)?.trim();
     if raw.is_empty() {
         return None;
@@ -98,7 +98,7 @@ pub(crate) fn read_span_with_meta(
         return None;
     }
     let abs = root.join(file_path);
-    let content = std::fs::read_to_string(&abs).ok()?;
+    let content = source_text::read(&abs).ok()?;
     let all: Vec<&str> = content.lines().collect();
     // Convert to 0-based indices into the line vector.
     let start_idx = (start_line - 1) as usize;
@@ -147,8 +147,8 @@ pub(crate) fn read_span_with_meta(
 const READ_FILE_PAGE_LINES: usize = 400;
 const READ_FILE_PAGE_BYTES: usize = 64 * 1024;
 
-// Probe only one byte beyond the preview budget. UTF-8 errors inside the
-// shown prefix are errors; an incomplete character at its edge is omitted.
+// Probe only one byte beyond the preview budget. An incomplete character at
+// the edge of the shown prefix is omitted.
 // The unobserved tail is neither allocated nor validated.
 fn read_file_preview(path: &std::path::Path) -> std::io::Result<(String, Option<u64>)> {
     use std::io::Read;
@@ -161,13 +161,13 @@ fn read_file_preview(path: &std::path::Path) -> std::io::Result<(String, Option<
     if truncated {
         bytes.truncate(READ_FILE_PAGE_BYTES);
     }
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text.to_owned(),
-        Err(error) if truncated && error.error_len().is_none() => {
-            String::from_utf8(bytes[..error.valid_up_to()].to_vec()).expect("validated prefix")
-        }
-        Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-    };
+    let last = bytes.utf8_chunks().last();
+    let cut = last.map_or(0, |chunk| chunk.invalid().len());
+    let edge = std::str::from_utf8(&bytes[bytes.len() - cut..]);
+    if truncated && cut > 0 && edge.is_err_and(|error| error.error_len().is_none()) {
+        bytes.truncate(bytes.len() - cut);
+    }
+    let text = source_text::decode_text(bytes)?;
     Ok((text, truncated.then_some(size)))
 }
 const READ_PACK_TTL_SECS: u64 = 365 * 24 * 60 * 60;
@@ -205,12 +205,54 @@ fn read_line_slice(content: &str, start_line: usize, end_line: usize) -> &str {
     &content[start..end]
 }
 
+/// `#[test]`, `@Override`, `@app.route("/")` and nothing after them:
+/// `@Test void a() {}` is a definition, and `@implementation Box` holds some.
+fn only_attributes(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    // Elixir writes documentation and types as attributes.
+    let documents = ["@doc ", "@spec ", "@impl ", "@deprecated ", "@since "];
+    if documents.iter().any(|start| rest.starts_with(start)) {
+        return true;
+    }
+    while !rest.is_empty() {
+        if let Some(name) = rest.strip_prefix('@') {
+            let end = name
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':' | '$'))
+                .unwrap_or(name.len());
+            // Objective-C.
+            if end == 0 || matches!(&name[..end], "end" | "optional" | "required") {
+                return false;
+            }
+            rest = &name[end..];
+        } else if rest.starts_with("#[") {
+            rest = &rest[1..];
+        } else if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, after)| after);
+        } else {
+            return false;
+        }
+        if rest.starts_with(['(', '[']) {
+            let mut depth = 0;
+            let end = rest.char_indices().find(|(_, c)| {
+                depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
+                depth == 0
+            });
+            let Some((end, _)) = end else {
+                return false;
+            };
+            rest = &rest[end + 1..];
+        }
+        rest = rest.trim_start();
+    }
+    true
+}
+
 fn read_attribute_group_start(lines: &[&str], end: usize) -> Option<usize> {
     if end == 0 {
         return None;
     }
     let immediate = lines[end - 1].trim();
-    if immediate.starts_with("#[") || immediate.starts_with("@") {
+    if (immediate.starts_with("#[") || immediate.starts_with('@')) && only_attributes(immediate) {
         return Some(end - 1);
     }
     if !(immediate.ends_with(']') || immediate.ends_with(')')) {
@@ -226,7 +268,7 @@ fn read_attribute_group_start(lines: &[&str], end: usize) -> Option<usize> {
         square += trimmed.matches(']').count() as i32 - trimmed.matches('[').count() as i32;
         paren += trimmed.matches(')').count() as i32 - trimmed.matches('(').count() as i32;
         if (trimmed.starts_with("#[") || trimmed.starts_with('@')) && square <= 0 && paren <= 0 {
-            return Some(index);
+            return only_attributes(&lines[index..end].join("\n")).then_some(index);
         }
     }
     None
@@ -262,15 +304,18 @@ fn read_definition(
     node: greppy_store::Node,
 ) -> Result<Option<DefinitionRead>> {
     let absolute = root_path.join(&node.file_path);
-    let content = match std::fs::read_to_string(&absolute) {
-        Ok(content) => content,
-        Err(_) => return Ok(None),
+    let Ok(bytes) = std::fs::read(&absolute) else {
+        return Ok(None);
+    };
+    let digest = read_sha256(&bytes);
+    let Ok(content) = source_text::decode_text(bytes) else {
+        return Ok(None);
     };
     // The freshness gate precedes I/O. Bind the bytes we actually return to
     // this graph snapshot as well, so an edit after that gate cannot pair
     // fresh source with an old node span.
     let indexed = store.get_file_state(&node.project, &node.file_path)?;
-    if indexed.is_none_or(|state| state.sha256 != read_sha256(content.as_bytes())) {
+    if indexed.is_none_or(|state| state.sha256 != digest) {
         return Err(Error::Workspace(format!(
             "read: source for {} no longer matches the indexed definition {}; no stale span emitted. Run `greppy index .` or wait for the active refresh, then retry; `greppy read-file` reads current bytes without indexed spans",
             node.file_path, node.qualified_name
@@ -337,7 +382,45 @@ fn read_real_nodes(store: &greppy_store::Store, ids: &[i64]) -> Result<Vec<grepp
         // new content or resolver interpretation.
         nodes.push(node);
     }
+    // `over` is the function and not the file `over.cpp` besides.
+    let is_file = |node: &greppy_store::Node| {
+        is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+    };
+    if !nodes.iter().all(is_file) {
+        nodes.retain(|node| !is_file(node));
+    }
+    let parts = overloads::parts_of_types(&nodes);
+    nodes.retain(|node| !parts.contains(&node.id));
     Ok(nodes)
+}
+
+/// `symbols` with the overloads of each one by one, as long as they are short
+/// enough to be read at once.
+fn read_all_overloads(
+    store: &greppy_store::Store,
+    symbols: &[String],
+    filters: &QueryPathFilters,
+) -> Result<Vec<String>> {
+    const LINES: i64 = 200;
+    let mut all = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        let mut nodes = Vec::new();
+        if overloads::split_number(symbol).is_none() {
+            nodes = read_real_nodes(store, &resolve_symbol_nodes(store, Some(symbol))?)?;
+            nodes.retain(|node| filters.matches(&node.file_path));
+            nodes.sort_by_key(|node| node.start_line);
+        }
+        let lines: i64 = nodes
+            .iter()
+            .map(|node| node.end_line - node.start_line + 1)
+            .sum();
+        if overloads::are_overloads(&nodes) && lines <= LINES {
+            all.extend(nodes.into_iter().map(|node| node.qualified_name));
+        } else {
+            all.push(symbol.clone());
+        }
+    }
+    Ok(all)
 }
 
 fn read_is_ambiguous(nodes: &[greppy_store::Node]) -> bool {
@@ -375,6 +458,14 @@ fn read_full_handle(
     start_line: usize,
     end_line: usize,
 ) -> Result<String> {
+    // A file that is not UTF-8 is shown decoded; the handle names its bytes.
+    let raw = std::fs::read(root_path.join(file_path)).unwrap_or_default();
+    let is_decoded = std::str::from_utf8(&raw).is_err();
+    let content = if is_decoded && source_text::decode(raw.clone()).as_bytes() == content {
+        &raw
+    } else {
+        content
+    };
     let (byte_start, byte_end) = line_range_to_bytes(content, start_line, end_line);
     Ok(greppy_edit::EditHandle::for_range(
         root_path,
@@ -836,7 +927,7 @@ pub(crate) fn dispatch_read(
         }
         if let (None, Some(n), [subject]) = (head, tail, subjects) {
             if let Some((_, canonical)) = read_resolve_file(&file_base, &canonical_root, subject) {
-                if let Ok(text) = std::fs::read_to_string(&canonical) {
+                if let Ok(text) = source_text::read(&canonical) {
                     let total = text.lines().count().max(1);
                     let range = format!("{}:{total}", total.saturating_sub(n.max(1)) + 1);
                     return dispatch_read_line_range(
@@ -860,7 +951,7 @@ pub(crate) fn dispatch_read(
                 if let Some((_, canonical)) =
                     read_resolve_file(&file_base, &canonical_root, subject)
                 {
-                    if let Ok(text) = std::fs::read_to_string(&canonical) {
+                    if let Ok(text) = source_text::read(&canonical) {
                         let total = text.lines().count();
                         if (1..=READ_SMALL_FILE_LINES).contains(&total) {
                             let range = format!("1:{total}");
@@ -897,7 +988,7 @@ pub(crate) fn dispatch_read(
             if let Some((shown, canonical)) =
                 read_resolve_file(&file_base, &canonical_root, subject)
             {
-                let content = std::fs::read_to_string(&canonical).ok();
+                let content = source_text::read(&canonical).ok();
                 if let Some(outline) = content
                     .as_deref()
                     .and_then(|text| read_file_outline(&root_path, &shown, text, true))
@@ -1092,9 +1183,10 @@ pub(crate) fn dispatch_read_symbols(
     }
 
     if json && symbols.len() > 1 {
+        let symbols = read_all_overloads(&store, symbols, &path_filters)?;
         let mut hits = Vec::with_capacity(symbols.len());
-        for query in symbols {
-            let ids = resolve_symbol_nodes(&store, Some(query))?;
+        for query in &symbols {
+            let ids = resolve_exact_symbol_nodes(&store, Some(query))?;
             let mut nodes = read_real_nodes(&store, &ids)?;
             nodes.retain(|node| path_filters.matches(&node.file_path));
             let Some(node) = nodes.first().cloned() else {
@@ -1155,7 +1247,7 @@ pub(crate) fn dispatch_read_symbols(
 
     if json {
         let query = symbols.first().map(String::as_str).unwrap_or("");
-        let ids = resolve_symbol_nodes(&store, Some(query))?;
+        let ids = resolve_exact_symbol_nodes(&store, Some(query))?;
         let mut nodes = read_real_nodes(&store, &ids)?;
         nodes.retain(|node| path_filters.matches(&node.file_path));
         if nodes.is_empty() {
@@ -1257,9 +1349,9 @@ pub(crate) fn dispatch_read_symbols(
     let mut printed = false;
     let mut previous_ended_with_newline = true;
     let mut shown: Vec<(i64, String)> = Vec::new();
-    for query in symbols {
+    for query in &read_all_overloads(&store, symbols, &path_filters)? {
         read_begin_group(&mut printed, &mut previous_ended_with_newline);
-        let resolved_ids = resolve_symbol_nodes(&store, Some(query))?;
+        let resolved_ids = resolve_exact_symbol_nodes(&store, Some(query))?;
         let mut ids = Vec::with_capacity(resolved_ids.len());
         for id in resolved_ids {
             let Some(node) = store.get_node(id)? else {
@@ -1484,7 +1576,7 @@ fn read_render_smart_source(
     definition_root: bool,
     depth: usize,
 ) -> Result<String> {
-    let language = greppy_parser::language_for_path(std::path::Path::new(path));
+    let language = greppy_parser::language_of(path.as_ref(), content.as_bytes());
     if !language.is_supported() {
         return Ok(read_line_slice(content, shown_start, shown_end).to_string());
     }
@@ -1686,9 +1778,9 @@ pub(crate) fn dispatch_read_smart(
     let mut failed = false;
     let mut printed = false;
     let mut previous_ended_with_newline = true;
-    for query in symbols {
+    for query in &read_all_overloads(&store, symbols, &path_filters)? {
         read_begin_group(&mut printed, &mut previous_ended_with_newline);
-        let ids = resolve_symbol_nodes(&store, Some(query))?;
+        let ids = resolve_exact_symbol_nodes(&store, Some(query))?;
         let mut nodes = read_real_nodes(&store, &ids)?;
         nodes.retain(|node| path_filters.matches(&node.file_path));
         if read_is_ambiguous(&nodes) {
@@ -1814,11 +1906,11 @@ fn read_resolve_file(
 }
 
 fn read_parse_file_range(raw: &str, line_count: usize) -> Result<(usize, usize)> {
-    let Some((start, end)) = raw.split_once(':') else {
-        return Err(Error::Invalid(format!(
-            "read-file --lines expects A:B, got `{raw}`"
-        )));
-    };
+    // `10-20` is how other tools write it, and `10` is one line.
+    let (start, end) = raw
+        .split_once(':')
+        .or_else(|| raw.split_once('-'))
+        .unwrap_or((raw, raw));
     let start = start
         .parse::<usize>()
         .map_err(|_| Error::Invalid(format!("read-file --lines expects A:B, got `{raw}`")))?;
@@ -1873,10 +1965,10 @@ fn read_bounded_file_range(
         }
         line_count += 1;
     }
-    let text = String::from_utf8(selected).map_err(|error| {
+    let text = source_text::decode_text(selected).map_err(|error| {
         Error::io(
-            format!("read-file cannot decode requested lines {start}:{end} in {path} as UTF-8"),
-            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            format!("read-file cannot show requested lines {start}:{end} in {path}"),
+            error,
         )
     })?;
     Ok((text, start, end))
@@ -1953,7 +2045,11 @@ fn read_render_file_page(
     with_handle: bool,
     root_path: &std::path::Path,
 ) -> Result<(String, Option<String>)> {
-    let mut out = format!("{path}:{start_line}-{end_line}\n");
+    let mut out = if end_line < start_line {
+        format!("{path}: the file is empty\n")
+    } else {
+        format!("{path}:{start_line}-{end_line}\n")
+    };
     out.push_str(&read_numbered_lines(
         read_line_slice(content, start_line, end_line),
         start_line,
@@ -2100,6 +2196,28 @@ pub(crate) fn dispatch_read_files(
     // File operands join against `file_base` (the explicit --root, if any);
     // shown paths, handles and continuation packs stay workspace-relative.
     let canonical_root = root_path.clone();
+    if let ([path], None, false) = (paths, lines, all) {
+        let is_file = |path: &str| read_resolve_file(&file_base, &canonical_root, path).is_some();
+        // `src/a.rs:10-20`, as results and other tools write a place.
+        let place = path
+            .match_indices(':')
+            .map(|(at, _)| (&path[..at], &path[at + 1..]))
+            .find(|(file, range)| {
+                read_parse_file_range(range, usize::MAX).is_ok() && is_file(file)
+            });
+        if let (Some((file, range)), false) = (place, is_file(path)) {
+            return dispatch_read_files(
+                &[file.to_owned()],
+                Some(range),
+                all,
+                outline,
+                with_handle,
+                json_output,
+                path_filter_args,
+                root,
+            );
+        }
+    }
     let mut project = None::<String>;
     let mut store = None;
     let mut failed = false;
@@ -2182,7 +2300,7 @@ pub(crate) fn dispatch_read_files(
         let preview = if lines.is_none() && !all && !outline {
             read_file_preview(&canonical)
         } else {
-            std::fs::read_to_string(&canonical).map(|text| (text, None))
+            source_text::read(&canonical).map(|text| (text, None))
         };
         let (content, truncated_size) = match preview {
             Ok(preview) => preview,
@@ -2448,14 +2566,14 @@ fn read_locate_file_pack(
     path: &str,
     expected_hash: &str,
 ) -> Result<Option<(String, String)>> {
-    if let Ok(content) = std::fs::read_to_string(root_path.join(path)) {
+    if let Ok(content) = source_text::read(&root_path.join(path)) {
         if read_sha256(content.as_bytes()) == expected_hash {
             return Ok(Some((path.to_string(), content)));
         }
     }
     let mut matches = Vec::new();
     for state in store.list_file_states(project)? {
-        let Ok(content) = std::fs::read_to_string(root_path.join(&state.rel_path)) else {
+        let Ok(content) = source_text::read(&root_path.join(&state.rel_path)) else {
             continue;
         };
         if read_sha256(content.as_bytes()) == expected_hash {
@@ -2511,7 +2629,7 @@ fn read_locate_smart_pack(
     expected_hash: &str,
     payload: &str,
 ) -> Result<Option<(String, String, usize, usize)>> {
-    if let Ok(content) = std::fs::read_to_string(root_path.join(path)) {
+    if let Ok(content) = source_text::read(&root_path.join(path)) {
         let current = read_line_slice(&content, start_line, end_line);
         if read_sha256(current.as_bytes()) == expected_hash && current == payload {
             return Ok(Some((path.to_string(), content, start_line, end_line)));
@@ -2519,7 +2637,7 @@ fn read_locate_smart_pack(
     }
     let mut found = Vec::new();
     for state in store.list_file_states(project)? {
-        let Ok(content) = std::fs::read_to_string(root_path.join(&state.rel_path)) else {
+        let Ok(content) = source_text::read(&root_path.join(&state.rel_path)) else {
             continue;
         };
         for (start, end) in read_find_payload(&content, payload) {

@@ -1230,6 +1230,7 @@ pub(crate) fn dispatch_impact(
         };
         println!("{what}");
         print_possible_caller_note(&store, dir, &starts, query_symbol)?;
+        crate::possible::print_possible_impact(&store, dir, &starts, &[], query_symbol)?;
         return Ok(0);
     }
     let total = reached.len();
@@ -1397,6 +1398,9 @@ pub(crate) fn dispatch_impact(
         println!("… {omitted} more reached — greppy impact {query_symbol} --all");
     }
     print_possible_caller_note(&store, dir, &starts, query_symbol)?;
+    let mut ends: Vec<i64> = nodes.keys().copied().collect();
+    ends.retain(|id| !children.contains_key(id));
+    crate::possible::print_possible_impact(&store, dir, &starts, &ends, query_symbol)?;
     Ok(0)
 }
 
@@ -1448,9 +1452,11 @@ pub(crate) fn print_impact_tree(
     ids.sort_by_key(|id| {
         nodes
             .get(id)
-            .map(|n| (n.file_path.clone(), n.start_line))
+            .map(|n| (n.file_path.clone(), n.start_line, *id))
             .unwrap_or_default()
     });
+    // One caller of two overloads, or a call that is also passed on.
+    ids.dedup();
     for id in ids {
         let Some(node) = nodes.get(&id) else {
             continue;
@@ -1682,7 +1688,7 @@ pub(crate) fn dispatch_brief(
     )? {
         return Ok(code);
     }
-    let targets = resolve_symbol_nodes(&store, symbol)?;
+    let targets = resolve_exact_symbol_nodes(&store, symbol)?;
     if json {
         // `brief` is graph-first and must remain useful when EmbeddingGemma
         // cannot be resolved. Probe configuration only (never load the model)
@@ -1755,8 +1761,8 @@ pub(crate) fn dispatch_brief(
     let mut seen_def = std::collections::BTreeSet::new();
     let mut seen_span = std::collections::BTreeSet::new();
     let mut printed = 0usize;
-    for id in &targets {
-        let Some(node) = store.get_node(*id)? else {
+    for id in overloads::without_parts(&store, &targets)? {
+        let Some(node) = store.get_node(id)? else {
             continue;
         };
         if !path_filters.matches(&node.file_path) || !seen_def.insert(node.id) {
@@ -2042,7 +2048,7 @@ impl<'a> BriefRender<'a> {
         self.outlines
             .entry(file_path.to_string())
             .or_insert_with(|| {
-                let source = std::fs::read_to_string(self.root.join(file_path)).ok()?;
+                let source = source_text::read(&self.root.join(file_path)).ok()?;
                 brief_rust_outline(&source)
             })
             .as_ref()
@@ -2530,7 +2536,11 @@ impl<'a> BriefRender<'a> {
     fn callers_line(&mut self, node: &greppy_store::Node) -> Result<Option<String>> {
         let mut seen = std::collections::BTreeSet::new();
         let mut callers = Vec::new();
-        for edge in self.store.incoming_edges(node.id, Some("CALLS"), 1024)? {
+        let mut edges = Vec::new();
+        for id in overloads::with_overloads(self.store, vec![node.id])? {
+            edges.extend(self.store.incoming_edges(id, Some("CALLS"), 1024)?);
+        }
+        for edge in edges {
             if !seen.insert(edge.source_id) {
                 continue;
             }
@@ -2910,26 +2920,10 @@ pub(crate) fn nav_short_name(node: &greppy_store::Node) -> String {
         .split_once("::")
         .map(|(_, rest)| rest)
         .unwrap_or(qualified);
+    // `Field::clean` of a class named `Field` is no kind and a name.
     let name = tail
-        .split_once("::")
-        .and_then(|(head, rest)| {
-            matches!(
-                head,
-                "Function"
-                    | "Method"
-                    | "Class"
-                    | "Struct"
-                    | "Enum"
-                    | "Trait"
-                    | "Interface"
-                    | "EnumVariant"
-                    | "Field"
-                    | "Variable"
-                    | "Constant"
-                    | "Module"
-            )
-            .then_some(rest)
-        })
+        .strip_prefix(&*node.label)
+        .and_then(|rest| rest.strip_prefix("::"))
         .unwrap_or(tail);
     if name.is_empty() {
         node.name.clone()
@@ -3028,7 +3022,7 @@ pub(crate) fn nav_is_test(lines: Option<&Vec<String>>, node: &greppy_store::Node
 }
 
 pub(crate) fn nav_file_lines(root: &std::path::Path, file: &str) -> Option<Vec<String>> {
-    std::fs::read_to_string(root.join(file))
+    source_text::read(&root.join(file))
         .ok()
         .map(|text| text.lines().map(str::to_string).collect())
 }
@@ -3069,11 +3063,18 @@ pub(crate) fn nav_kind_word(lines: Option<&Vec<String>>, node: &greppy_store::No
                         && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
                 })
                 .map_or(line.as_str(), |(at, _)| &line[..at]);
-            for word in head.split_whitespace() {
+            // `static int area() const` and `const fn area()` are functions;
+            // `const area = () =>` is what the source calls it.
+            let is_function = matches!(&*node.label, "Function" | "Method");
+            let mut words = head.split_whitespace().peekable();
+            while let Some(word) = words.next() {
                 if word.starts_with('\'') {
                     continue;
                 }
                 let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+                if is_function && !(word == "const" && words.peek().is_none()) {
+                    continue;
+                }
                 if KEYWORDS.contains(&word) {
                     return word.to_string();
                 }
@@ -3204,8 +3205,8 @@ pub(crate) fn nav_refuse_ambiguous(
     }
     let path_qualified = split_path_qualified(target).is_some();
     let mut sites: Vec<(String, i64, String)> = Vec::new();
-    for id in ids {
-        let Some(node) = store.get_node(*id)? else {
+    for id in overloads::without_parts(store, ids)? {
+        let Some(node) = store.get_node(id)? else {
             continue;
         };
         if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
@@ -3214,12 +3215,14 @@ pub(crate) fn nav_refuse_ambiguous(
         // Same definition identity `read` counts: one row per file and start
         // line. Deduping by file alone under-counted several definitions that
         // share a file, so who-calls and read disagreed on the number.
+        // Overloads are one name, and calls do not tell them apart.
         let start = node.start_line.max(1);
+        let name = overloads::family(&node);
         if !sites
             .iter()
-            .any(|(file, line, _)| file == &node.file_path && *line == start)
+            .any(|(file, line, other)| file == &node.file_path && (*line == start || other == name))
         {
-            sites.push((node.file_path.clone(), start, node.qualified_name.clone()));
+            sites.push((node.file_path.clone(), start, name.to_string()));
         }
     }
     if sites.len() < 2 {
@@ -3258,7 +3261,6 @@ pub(crate) fn definition_addresses(sites: &[(String, i64, String)]) -> Vec<Strin
         .iter()
         .map(|(file, _, qualified)| {
             let name = qualified.rsplit("::").next().unwrap_or(qualified);
-            let name = name.split('@').next().unwrap_or(name);
             let shared_file = sites.iter().filter(|(other, _, _)| other == file).count() > 1;
             match crate::qname_owner_segment(qualified) {
                 Some(owner) if shared_file => format!("{file}::{owner}::{name}"),
@@ -3517,6 +3519,18 @@ pub(crate) fn unresolved_receiver_line(item: &UnresolvedReceiver) -> String {
     if item
         .reasons
         .iter()
+        .any(|reason| reason == "receiver_subtype")
+    {
+        // `store.save()` with `store: Store` runs the `save` of whichever
+        // class the object has.
+        return format!(
+            "possible caller: {}:{} {} — calls it through a base type",
+            item.file, item.line, item.caller
+        );
+    }
+    if item
+        .reasons
+        .iter()
         .any(|reason| reason == "field_owner_unproven")
     {
         return format!(
@@ -3711,6 +3725,49 @@ pub(crate) fn trait_dispatch_declarations(
     Ok(declarations)
 }
 
+/// What `who-calls` answers with. Kotlin and Ruby keep a use of a value and one
+/// of a type apart.
+pub(crate) const CALLER_EDGE_TYPES: [&str; 4] = ["CALLS", "USAGE", "USES", "TYPE_REF"];
+
+/// The files that call or use one of `targets` outside of every definition, as
+/// in `route("/", index)`. Without them the answer would be a false `no
+/// callers`; a file that only defines the target is not one.
+pub(crate) fn module_callers(
+    store: &greppy_store::Store,
+    targets: &[i64],
+    edges: &[greppy_store::Edge],
+) -> Result<std::collections::HashSet<i64>> {
+    let mut defined_at = Vec::new();
+    for target in targets {
+        if let Some(node) = store.get_node(*target)? {
+            defined_at.push((node.file_path, node.start_line));
+        }
+    }
+    let mut callers = std::collections::HashSet::new();
+    for edge in edges {
+        if callers.contains(&edge.source_id) {
+            continue;
+        }
+        let property = |name: &str| edge.properties.get(name);
+        let lines = match property("lines").and_then(|lines| lines.as_array()) {
+            Some(lines) => lines.iter().filter_map(|line| line.as_i64()).collect(),
+            None => Vec::from_iter(property("line").and_then(|line| line.as_i64())),
+        };
+        let elsewhere = edge.edge_type == "CALLS"
+            || store.get_node(edge.source_id)?.is_some_and(|source| {
+                lines.iter().any(|line| {
+                    !defined_at
+                        .iter()
+                        .any(|(file, start)| file == &source.file_path && start == line)
+                })
+            });
+        if elsewhere {
+            callers.insert(edge.source_id);
+        }
+    }
+    Ok(callers)
+}
+
 pub(crate) fn dispatch_who_calls(
     symbol: Option<&str>,
     paths: &[String],
@@ -3805,7 +3862,7 @@ pub(crate) fn dispatch_who_calls(
     edge_targets.dedup();
     let mut edges = Vec::new();
     for target in &edge_targets {
-        for edge_type in ["CALLS", "USAGE"] {
+        for edge_type in CALLER_EDGE_TYPES {
             edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
         }
     }
@@ -3841,7 +3898,9 @@ pub(crate) fn dispatch_who_calls(
         // textual consolation prize. An unresolved Option receiver is a
         // different answer: the call exists, but its payload was not proven.
         if !unresolved_report.incomplete() {
-            if path_filters.is_empty() {
+            if names_an_operator(query_symbol) {
+                println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
+            } else if path_filters.is_empty() {
                 println!("no callers");
             } else {
                 println!("no callers under path filter: {}", path_filters.shown());
@@ -3896,16 +3955,7 @@ pub(crate) fn dispatch_who_calls(
             nodes.push(n);
         }
     }
-    // A file anchor reached only through a bookkeeping USAGE edge (notably the
-    // C++ extractor's definition edge) is not a caller. A CALLS edge sourced
-    // from the anchor is different: it is a real module-scope call and must
-    // remain visible, or we would turn source evidence into a false
-    // authoritative `no callers` answer.
-    let module_callers = edges
-        .iter()
-        .filter(|edge| edge.edge_type == "CALLS")
-        .map(|edge| edge.source_id)
-        .collect::<std::collections::HashSet<_>>();
+    let module_callers = module_callers(&store, &edge_targets, &edges)?;
     nodes.retain(|node| {
         !is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
             || module_callers.contains(&node.id)
@@ -3932,7 +3982,9 @@ pub(crate) fn dispatch_who_calls(
             return Ok(0);
         }
         if !unresolved_report.incomplete() {
-            if path_filters.is_empty() {
+            if names_an_operator(query_symbol) {
+                println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
+            } else if path_filters.is_empty() {
                 println!("no callers");
             } else {
                 println!("no callers under path filter: {}", path_filters.shown());
@@ -4418,6 +4470,10 @@ pub(crate) fn dispatch_callees(
             return Ok(0);
         }
         print_unresolved_factory_receivers(&unresolved_factories, query_symbol);
+        let keeps = |file: &str| path_filters.matches(file);
+        if crate::possible::print_possible_callees(&store, &callee_sources, keeps, all)? > 0 {
+            return Ok(0);
+        }
         if path_filters.is_empty() {
             println!("no resolved indexed callees; external or unresolved calls may still exist");
             println!("inspect source with: greppy read {query_symbol}");
@@ -4501,6 +4557,8 @@ pub(crate) fn dispatch_callees(
     }
     print_nav_rows(&repo_root, "callees", &mut rows, code, all);
     print_unresolved_factory_receivers(&unresolved_factories, query_symbol);
+    let keeps = |file: &str| path_filters.matches(file);
+    crate::possible::print_possible_callees(&store, &callee_sources, keeps, all)?;
     Ok(0)
 }
 
@@ -4962,7 +5020,12 @@ pub(crate) fn dispatch_path(
         &mut capped,
     )?;
     if paths.is_empty() {
-        println!("no path from {from} to {to}");
+        let names = (from, to);
+        if edge_upper != "CALLS"
+            || !crate::possible::print_possible_path(&store, &start, to_id, names, max_hops)?
+        {
+            println!("no path from {from} to {to}");
+        }
         return Ok(0);
     }
 

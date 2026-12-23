@@ -13,17 +13,25 @@
     var r = /^\/([\s\S]*)\/([imsu]*)$/.exec(v);
     return r ? new RegExp(r[1], r[2]) : new RegExp(v);
   }
-  if (kind === "css") return Array.prototype.slice.call(document.querySelectorAll(val));
+  // What the document itself has comes first; only then look into shadow trees.
+  function every(css) {
+    var plain = Array.prototype.slice.call(document.querySelectorAll(css));
+    return plain.length || !greppyHasTrees(document) ? plain : greppyDeepAll(document, css);
+  }
+  function pick(test) {
+    var plain = Array.prototype.slice.call(document.querySelectorAll("*")).filter(test);
+    return plain.length || !greppyHasTrees(document) ? plain : greppyDeepAll(document, "*").filter(test);
+  }
+  if (kind === "css") return every(val);
   if (kind === "xpath") {
     var out = [], it = document.evaluate(val, document, null, 5, null), n;
     while ((n = it.iterateNext())) out.push(n);
     return out;
   }
-  if (kind === "id") return Array.prototype.slice.call(document.querySelectorAll(String.fromCharCode(35) + val));
-  if (kind === "tag") return Array.prototype.slice.call(document.getElementsByTagName(val));
-  var all = Array.prototype.slice.call(document.querySelectorAll("*"));
+  if (kind === "id") return every(String.fromCharCode(35) + val);
+  if (kind === "tag") return every(val);
   if (kind === "role") {
-    return all.filter(function (e) {
+    return pick(function (e) {
       var r = e.getAttribute("role");
       if (r) return r === val;
       var t = e.tagName.toLowerCase();
@@ -37,8 +45,9 @@
     });
   }
   if (kind === "text") {
-    if (op === "~") { var re = reOf(val); return all.filter(function (e) { return re.test(norm(e.textContent)); }); }
-    return all.filter(function (e) { return norm(e.textContent) === norm(val); });
+    var re = op === "~" ? reOf(val) : null;
+    var says = function (text) { return re ? re.test(norm(text)) : norm(text) === norm(val); };
+    return greppySaying(pick, says);
   }
   return [];
 })

@@ -3,7 +3,7 @@
 use super::common::*;
 use clap::Subcommand;
 use greppy_core::error::Result;
-use greppy_web_client::ErrorObject;
+use greppy_web_client::{ErrorObject, Response};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -228,7 +228,7 @@ fn rpc_in_live_session(
     json_out: bool,
     operation: &str,
     mut payload: Value,
-    session: String,
+    (session, named): (String, bool),
     spawn: &SupervisorSpawn,
     profile: &str,
 ) -> Result<i32> {
@@ -240,10 +240,10 @@ fn rpc_in_live_session(
     let ended = response
         .as_ref()
         .map_or_else(Some, |answer| answer.error.as_ref())
-        .is_some_and(|error| should_recreate_cached_session(root, &session, error));
-    if ended && forget_current_session(root, &session) {
-        remove_session_route(root, &session);
-        session = match super::nav::create_session(root, json_out, spawn, profile) {
+        .is_some_and(|error| ended_session_is_replaceable(root, &session, named, error));
+    if ended {
+        session = match super::nav::replace_ended_session(root, &session, json_out, spawn, profile)
+        {
             Ok(fresh) => fresh,
             Err(code) => return Ok(code),
         };
@@ -251,13 +251,65 @@ fn rpc_in_live_session(
         response = send(payload, &session);
     }
     let code = match response {
-        Ok(response) => emit_response(json_out, response)?,
+        Ok(response) => emit_response(json_out, with_whole_text(root, json_out, response))?,
         Err(error) => emit_error(json_out, error)?,
     };
     if code == 0 {
         let _ = write_current_scope(root, &session, None);
     }
     Ok(code)
+}
+
+/// Above this a page is a file to work with, not a text to turn pages in.
+const PAGED_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+/// Above this the export stays named beside the next page.
+const EXPORT_NAMED_ABOVE: usize = 64 * 1024;
+
+/// A long page comes shortened, with the whole text saved beside it. A reader
+/// turns its pages like those of any other long answer, so put the whole text
+/// back in; the view cuts it and names the command for the next page.
+pub(super) fn with_whole_text(
+    root: Option<&str>,
+    json_out: bool,
+    mut response: Response,
+) -> Response {
+    if json_out || !super::view::enabled() || super::chain_output::machine_active() {
+        return response;
+    }
+    let whole = response.result.as_ref().and_then(|result| {
+        let source = result.get("source")?;
+        if source.get("text_truncated")? != true || source.get("full_text")? != "artifact" {
+            return None;
+        }
+        let session = result.get("session_id")?.as_str()?;
+        let saved = rpc_response(
+            root,
+            "web.artifact.path",
+            json!({ "session_id": session, "id": source.get("digest")?.as_str()? }),
+            Some(session.to_owned()),
+        )
+        .ok()?;
+        let path = saved.result.as_ref()?.get("path")?.as_str()?.to_owned();
+        let size = std::fs::metadata(&path).ok()?.len();
+        (size <= PAGED_TEXT_BYTES)
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+    });
+    // Without it the answer stays as it came: shortened, with the export named.
+    if let (Some(text), Some(source)) = (
+        whole,
+        response
+            .result
+            .as_mut()
+            .and_then(|result| result.get_mut("source")),
+    ) {
+        if text.len() <= EXPORT_NAMED_ABOVE {
+            source["text_truncated"] = json!(false);
+            source["full_text"] = json!("inline");
+        }
+        source["text"] = json!(text);
+    }
+    response
 }
 
 pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i32> {
@@ -337,6 +389,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 fixture_url,
                 search_endpoint,
             };
+            let named = names_session(&session);
             let session = match super::nav::resolve_or_create_session_with_spawn(
                 root,
                 session,
@@ -358,7 +411,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                     "limit": result_limit,
                     "session_id": session
                 }),
-                session,
+                (session, named),
                 &spawn,
                 super::nav::standalone_profile(&spawn, None),
             )
@@ -373,12 +426,24 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
             json,
         }) => {
             let Some(url) = url.or(positional_url).filter(|url| !url.is_empty()) else {
-                return emit_error(json, invalid("web read requires URL or --url URL"));
+                // The page that is open, as it is shown now.
+                let session = match resolve_session(root, session) {
+                    Ok(session) => session,
+                    Err(error) => return emit_error(json, error),
+                };
+                return rpc(
+                    root,
+                    json,
+                    "web.read",
+                    json!({ "query": query, "session_id": session }),
+                    Some(session),
+                );
             };
             let spawn = SupervisorSpawn {
                 fixture_url,
                 search_endpoint,
             };
+            let named = names_session(&session);
             let session = match super::nav::resolve_or_create_session_with_spawn(
                 root,
                 session,
@@ -396,7 +461,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 json,
                 "web.read",
                 json!({ "url": url, "query": query, "session_id": session }),
-                session,
+                (session, named),
                 &spawn,
                 profile,
             )
@@ -424,6 +489,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 fixture_url,
                 search_endpoint,
             };
+            let named = names_session(&session);
             let session = match super::nav::resolve_or_create_session_with_spawn(
                 root,
                 session,
@@ -445,7 +511,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                     "depth": depth,
                     "session_id": session
                 }),
-                session,
+                (session, named),
                 &spawn,
                 super::nav::standalone_profile(&spawn, None),
             )

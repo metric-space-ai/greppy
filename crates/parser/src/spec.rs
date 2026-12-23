@@ -29,6 +29,7 @@
 //! path (type-refs, usages, type-assigns, inheritance) which the uniform
 //! template does not express.
 
+use crate::up::Up;
 use serde_json::json;
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
@@ -77,6 +78,9 @@ pub enum Owner {
     /// Owned by the enclosing C++ class/struct, OR by an out-of-line
     /// `Class::method` qualifier on the declarator (resolved structurally).
     CppClass,
+    /// Owned by the class or constructor function that the left side of a
+    /// JavaScript assignment names.
+    JsTarget,
 }
 
 /// One definition rule: a grammar node-kind, its label, and ownership.
@@ -245,15 +249,27 @@ pub const PYTHON: LangSpec = LangSpec {
     docs: DocStyle::PythonBodyString,
 };
 
+/// `Box.prototype.run = function () {}`, `exports.run = () => {}`.
+const JS_ASSIGNMENT: DefRule = DefRule {
+    node_kind: "assignment_expression",
+    label: "Function",
+    method_label: "Method",
+    owner: Owner::JsTarget,
+    callable: true,
+};
+
 /// JavaScript: functions, classes, methods, arrow/function bindings; methods
 /// owned by their class; JSDoc docstrings; `require` callee skipped.
 pub const JAVASCRIPT: LangSpec = LangSpec {
     name: NameStrategy::Capture,
     defs: &[
         DefRule::func("function_declaration"),
+        DefRule::func("generator_function_declaration"),
         DefRule::ty("class_declaration", "Class"),
         DefRule::method("method_definition"),
         DefRule::method("variable_declarator"),
+        DefRule::method("field_definition"),
+        JS_ASSIGNMENT,
         // `{ agentNow: () => heard }`: an object-literal function member.
         DefRule::method("pair"),
     ],
@@ -270,7 +286,12 @@ pub const TYPESCRIPT: LangSpec = LangSpec {
     name: NameStrategy::Capture,
     defs: &[
         DefRule::func("function_declaration"),
+        DefRule::func("generator_function_declaration"),
         DefRule::ty("class_declaration", "Class"),
+        DefRule::ty("abstract_class_declaration", "Class"),
+        DefRule::method("public_field_definition"),
+        JS_ASSIGNMENT,
+        DefRule::method("abstract_method_signature"),
         DefRule::method("method_definition"),
         DefRule::method("variable_declarator"),
         DefRule::method("pair"),
@@ -283,6 +304,7 @@ pub const TYPESCRIPT: LangSpec = LangSpec {
     ],
     owner_kinds: &[
         "class_declaration",
+        "abstract_class_declaration",
         "class",
         "interface_declaration",
         "type_alias_declaration",
@@ -340,6 +362,8 @@ pub const JAVA: LangSpec = LangSpec {
         DefRule::ty("class_declaration", "Class"),
         DefRule::ty("interface_declaration", "Interface"),
         DefRule::ty("enum_declaration", "Enum"),
+        DefRule::ty("record_declaration", "Class"),
+        DefRule::ty("annotation_type_declaration", "Interface"),
         DefRule::method("method_declaration"),
         DefRule::method("constructor_declaration"),
     ],
@@ -347,6 +371,7 @@ pub const JAVA: LangSpec = LangSpec {
         "class_declaration",
         "interface_declaration",
         "enum_declaration",
+        "record_declaration",
     ],
     calls: CallSpec { skip_callees: &[] },
     imports: ImportStrategy::Java,
@@ -412,6 +437,7 @@ pub const CSHARP: LangSpec = LangSpec {
         DefRule::ty("enum_declaration", "Enum"),
         DefRule::method("method_declaration"),
         DefRule::method("constructor_declaration"),
+        DefRule::func("local_function_statement"),
     ],
     owner_kinds: &[
         "class_declaration",
@@ -562,7 +588,7 @@ pub fn spec_extract(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_qname = format!("{file_path}::__file__");
@@ -577,7 +603,19 @@ pub fn spec_extract(
         &mut spans,
         &mut result,
     );
-    spec_calls(spec, queries, root, source, file_path, &spans, &mut result);
+    // JavaScript and TypeScript have a pass of their own for calls.
+    if !language.is_js_family() {
+        spec_calls(
+            language,
+            spec,
+            queries,
+            root,
+            source,
+            file_path,
+            &spans,
+            &mut result,
+        );
+    }
     spec_imports(
         spec,
         queries,
@@ -620,6 +658,10 @@ fn def_label_and_qname(
     match rule.owner {
         Owner::None => free(),
         Owner::EnclosingName => match enclosing_owner_name(source, def_node, spec.owner_kinds) {
+            Some(owner) => owned(owner),
+            None => free(),
+        },
+        Owner::JsTarget => match crate::extract::js_assignment_owner(def_node, source) {
             Some(owner) => owned(owner),
             None => free(),
         },
@@ -679,7 +721,7 @@ fn spec_definitions(
                 let (def_node, name): (Node<'_>, String) = match spec.name {
                     NameStrategy::Capture => {
                         let node = m.captures[index].node;
-                        let parent = node.parent().unwrap_or(node);
+                        let parent = node.up().unwrap_or(node);
                         let explicit = explicit_def_ancestor(cq, m.captures, parent);
                         let Some(def_node) = choose_capture_def(spec, parent, explicit) else {
                             continue;
@@ -726,13 +768,18 @@ fn spec_definitions(
                     properties.insert("doc_full".into(), serde_json::Value::String(doc));
                 }
 
+                // `template <typename T>` belongs to what it stands before.
+                let head = def_node
+                    .up()
+                    .filter(|parent| parent.kind() == "template_declaration")
+                    .unwrap_or(def_node);
                 result.nodes.push(ExtractedNode {
                     label,
                     name,
                     qualified_name: qname,
                     file_path: file_path.to_string(),
-                    start_line: def_node.start_position().row as u32 + 1,
-                    end_line: def_node.end_position().row as u32 + 1,
+                    start_line: head.start_position().row as u32 + 1,
+                    end_line: crate::last_line(def_node),
                     properties: serde_json::Value::Object(properties),
                 });
             }
@@ -810,7 +857,9 @@ fn adjusted_rule(rule: &DefRule, def_node: Node<'_>) -> Option<DefRule> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spec_calls(
+    language: Language,
     spec: &LangSpec,
     queries: &[CompiledQuery],
     root: Node<'_>,
@@ -820,6 +869,7 @@ fn spec_calls(
     result: &mut ExtractionResult,
 ) {
     let mut cpp_bindings = std::collections::HashMap::new();
+    let with_position = crate::receivers::supports(language);
     for cq in queries.iter().filter(|cq| cq.kind == QueryKind::Calls) {
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&cq.query, root, source);
@@ -843,34 +893,34 @@ fn spec_calls(
                 // inflated the node count ~4x (slowing indexing) and flooded
                 // symbol/semantic search (forensics F2). The call's information
                 // lives entirely in the edge + its `callee_name` property.
-                if let Some(caller_qname) =
-                    enclosing_callable_qname(spec, source, node, file_path, spans)
-                {
-                    result.edges.push(ExtractedEdge {
-                        edge_type: "CALLS".into(),
-                        source_qualified_name: caller_qname,
-                        target_qualified_name: format!("{file_path}::Function::{text}"),
-                        file_path: file_path.to_string(),
-                        line: node.start_position().row as u32 + 1,
-                        properties: {
-                            let mut props = json!({ "callee_text": text, "callee_name": text });
-                            if matches!(spec.imports, ImportStrategy::Cpp)
-                                && node
-                                    .parent()
-                                    .is_some_and(|p| p.kind() == "field_expression")
+                // A script's own line, or the value of a field: the file calls.
+                let caller_qname = enclosing_callable_qname(spec, source, node, file_path, spans)
+                    .unwrap_or_else(|| format!("{file_path}::__file__"));
+                result.edges.push(ExtractedEdge {
+                    edge_type: "CALLS".into(),
+                    source_qualified_name: caller_qname,
+                    target_qualified_name: format!("{file_path}::Function::{text}"),
+                    file_path: file_path.to_string(),
+                    line: node.start_position().row as u32 + 1,
+                    properties: {
+                        let mut props = json!({ "callee_text": text, "callee_name": text });
+                        if with_position {
+                            // For `receivers::annotate`, which removes it.
+                            props["at"] = json!(node.start_byte());
+                        }
+                        if matches!(spec.imports, ImportStrategy::Cpp)
+                            && node.up().is_some_and(|p| p.kind() == "field_expression")
+                        {
+                            // A receiver miss cannot name an unrelated method.
+                            props["callee_form"] = json!("receiver");
+                            if let Some(fact) = cpp_member_receiver(source, node, &mut cpp_bindings)
                             {
-                                // A receiver miss cannot name an unrelated method.
-                                props["callee_form"] = json!("receiver");
-                                if let Some(fact) =
-                                    cpp_member_receiver(source, node, &mut cpp_bindings)
-                                {
-                                    props["receiver_provenance"] = fact;
-                                }
+                                props["receiver_provenance"] = fact;
                             }
-                            props
-                        },
-                    });
-                }
+                        }
+                        props
+                    },
+                });
             }
         }
     }
@@ -883,17 +933,17 @@ fn cpp_member_receiver(
     callee: Node<'_>,
     bindings: &mut std::collections::HashMap<usize, std::collections::HashSet<String>>,
 ) -> Option<serde_json::Value> {
-    let receiver = callee.parent()?.child_by_field_name("argument")?;
+    let receiver = callee.up()?.child_by_field_name("argument")?;
     if receiver.kind() != "identifier" {
         return None;
     }
     let field = node_text(source, receiver);
-    let mut function = callee.parent()?;
+    let mut function = callee.up()?;
     while function.kind() != "function_definition" {
         if function.kind() == "lambda_expression" {
             return None;
         }
-        function = function.parent()?;
+        function = function.up()?;
     }
     let owner = cpp_function_owner(source, function)?;
     if !owner.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -996,14 +1046,33 @@ fn spec_imports(
 
 /// The `name:` of the nearest ancestor of `node` whose kind is in `kinds`.
 fn enclosing_owner_name<'a>(source: &'a [u8], node: Node<'_>, kinds: &[&str]) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if kinds.contains(&cur.kind()) {
+            if cur.kind() == "class" && kinds.contains(&"class_declaration") {
+                return crate::extract::js_class(cur).map(|(name, _)| node_text(source, name));
+            }
+            // PowerShell gives the name of a class no field.
             return cur
                 .child_by_field_name("name")
+                .or_else(|| cur.named_child(0).filter(|n| n.kind() == "simple_name"))
                 .map(|n| node_text(source, n));
         }
-        p = cur.parent();
+        // A function that stands in a method is no member of the class.
+        if matches!(
+            cur.kind(),
+            "function_definition"
+                | "function_declaration"
+                | "method_definition"
+                | "arrow_function"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "local_function_declaration"
+        ) {
+            return None;
+        }
+        p = cur.up();
     }
     None
 }
@@ -1018,7 +1087,7 @@ fn enclosing_callable_qname(
     file_path: &str,
     spans: &[CallableSpan],
 ) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if let Some(rule) = rule_for(spec, cur.kind()) {
             if rule.callable {
@@ -1036,7 +1105,7 @@ fn enclosing_callable_qname(
                 return span_qname_for_node(spans, cur);
             }
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -1138,6 +1207,12 @@ fn go_base_type_name<'a>(source: &'a [u8], node: Node<'_>) -> &'a str {
 fn c_def_name(source: &[u8], def_node: Node<'_>) -> Option<String> {
     match def_node.kind() {
         "function_definition" => c_function_name(source, def_node).map(|(n, _)| n.to_string()),
+        // `struct node *next` and `struct node;` only name the type.
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+            if def_node.child_by_field_name("body").is_none() =>
+        {
+            None
+        }
         "struct_specifier"
         | "union_specifier"
         | "enum_specifier"
@@ -1168,6 +1243,9 @@ fn c_declarator_name<'a>(
 ) -> Option<(&'a str, Option<&'a str>)> {
     match declarator.kind() {
         "identifier" | "field_identifier" => Some((node_text(source, declarator), None)),
+        "operator_name" | "operator_cast" | "destructor_name" => {
+            Some((cpp_special_name(source, declarator)?, None))
+        }
         "qualified_identifier" => {
             let name = declarator.child_by_field_name("name")?;
             let owner = declarator
@@ -1190,6 +1268,61 @@ fn c_declarator_name<'a>(
     }
 }
 
+/// `operator==`, `operator bool` and `~Box`: names that are no identifier. The
+/// space that some write before the sign is left out.
+pub(crate) fn cpp_special_name<'a>(source: &'a [u8], name: Node<'_>) -> Option<&'a str> {
+    const SIGNS: &[&str] = &[
+        "operator()",
+        "operator[]",
+        "operator->",
+        "operator->*",
+        "operator+",
+        "operator-",
+        "operator*",
+        "operator/",
+        "operator%",
+        "operator^",
+        "operator&",
+        "operator|",
+        "operator~",
+        "operator!",
+        "operator=",
+        "operator<",
+        "operator>",
+        "operator+=",
+        "operator-=",
+        "operator*=",
+        "operator/=",
+        "operator%=",
+        "operator^=",
+        "operator&=",
+        "operator|=",
+        "operator<<",
+        "operator>>",
+        "operator<<=",
+        "operator>>=",
+        "operator==",
+        "operator!=",
+        "operator<=",
+        "operator>=",
+        "operator<=>",
+        "operator&&",
+        "operator||",
+        "operator++",
+        "operator--",
+        "operator,",
+    ];
+    // The conversion has its parameters inside: `operator bool() const`.
+    let end = match name.kind() {
+        "operator_cast" => name.child_by_field_name("type")?.end_byte(),
+        _ => name.end_byte(),
+    };
+    let text = std::str::from_utf8(source.get(name.start_byte()..end)?).ok()?;
+    let dense: String = text.split_whitespace().collect();
+    let sign = SIGNS.iter().find(|sign| **sign == dense);
+    Some(sign.copied().unwrap_or(text)).filter(|text| !text.is_empty())
+}
+
 /// `(name, owner)` of a C / C++ `function_definition`.
 fn c_function_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<(&'a str, Option<&'a str>)> {
     let declarator = func.child_by_field_name("declarator")?;
@@ -1200,14 +1333,14 @@ fn c_function_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<(&'a str, Opt
 
 /// The name of the nearest enclosing C++ `class_specifier` / `struct_specifier`.
 fn cpp_enclosing_class<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "class_specifier" | "struct_specifier") {
             if let Some(name) = cur.child_by_field_name("name") {
                 return Some(node_text(source, name));
             }
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -1268,7 +1401,7 @@ fn doc_anchor(def_node: Node<'_>) -> Node<'_> {
     // Go: a lone `type_spec` is wrapped in a `type_declaration` that carries the
     // leading comment.
     if def_node.kind() == "type_spec" {
-        if let Some(parent) = def_node.parent() {
+        if let Some(parent) = def_node.up() {
             if parent.kind() == "type_declaration" {
                 return parent;
             }
@@ -1276,7 +1409,7 @@ fn doc_anchor(def_node: Node<'_>) -> Node<'_> {
     }
     // JS/TS: the JSDoc of `export function f()` precedes the export
     // statement, not the declaration inside it.
-    if let Some(parent) = def_node.parent() {
+    if let Some(parent) = def_node.up() {
         if parent.kind() == "export_statement" {
             return parent;
         }
@@ -1284,7 +1417,7 @@ fn doc_anchor(def_node: Node<'_>) -> Node<'_> {
     // Ruby: a method/class with no prev sibling sits first in a wrapping
     // `body_statement`; the comment is a sibling of that body_statement.
     if def_node.prev_sibling().is_none() {
-        if let Some(parent) = def_node.parent() {
+        if let Some(parent) = def_node.up() {
             if parent.kind() == "body_statement" {
                 return parent;
             }

@@ -2172,6 +2172,12 @@ impl DocumentEventHandler {
             return;
         }
 
+        // An event made by a script has no default action. The code name alone
+        // used to be enough here to click a button on a scripted space key.
+        if !event.upcast::<Event>().IsTrusted() {
+            return;
+        }
+
         if self.maybe_dispatch_simulated_click(cx, node, event) {
             return;
         }

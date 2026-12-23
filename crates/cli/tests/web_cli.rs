@@ -571,10 +571,13 @@ fn web_search_requires_query() {
 }
 
 #[test]
-fn web_read_requires_url() {
+fn web_read_without_an_address_needs_an_open_page() {
     let (code, stdout, _stderr) = run(&["web", "read", "--json"]);
     assert_eq!(code, 30, "stdout={stdout}");
-    assert!(stdout.contains("url"));
+    assert!(
+        stdout.contains("NO_SESSION") && stdout.contains("web open URL"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1014,10 +1017,23 @@ fn greppy_web_status(
     )
 }
 
+/// A failing assertion must not leave the runtime behind: it holds the output
+/// of the test open, and whoever reads that waits for ever.
+#[cfg(unix)]
+struct KilledOnDrop(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
-    use greppy::{generate_attach_token, give_child_attach_token, web_runtime_socket};
+    use greppy::{generate_attach_token, give_child_attach_token};
     use greppy_web_client::Request;
     use serde_json::json;
     use std::os::unix::process::CommandExt;
@@ -1042,7 +1058,24 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
         "0".repeat(token.len()),
         "entropy must not be silent zeros"
     );
-    let socket = web_runtime_socket(&run_id).expect("web-runtime socket path");
+    // The commands name the socket after the run, the checkout and the image, so
+    // ask them: a runtime anywhere else is one they never talk to.
+    let output = Command::new(bin())
+        .args(["web", "runtime", "status", "--json"])
+        .env("GREPPY_RUN_ID", &run_id)
+        .env("GREPPY_WEB_RUNTIME", &runtime)
+        .env_remove("GREPPY_WEB_RUNTIME_DIST")
+        .stdin(Stdio::null())
+        .output()
+        .expect("greppy web runtime status");
+    let status: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("runtime status JSON");
+    assert_eq!(status["result"]["running"], false, "{status}");
+    let socket = std::path::PathBuf::from(
+        status["result"]["socket"]
+            .as_str()
+            .expect("runtime socket path"),
+    );
     let _ = std::fs::remove_file(&socket);
 
     let mut supervisor = Command::new(&runtime);
@@ -1056,9 +1089,9 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
         .stderr(Stdio::inherit())
         .process_group(0);
     let pass = give_child_attach_token(&mut supervisor, &token).expect("supervisor attach fd");
-    let mut supervisor_child = supervisor.spawn().expect("spawn supervisor");
+    let mut supervisor_child = KilledOnDrop(supervisor.spawn().expect("spawn supervisor"));
     drop(pass);
-    wait_unix_socket(&socket, &mut supervisor_child, Duration::from_secs(60));
+    wait_unix_socket(&socket, &mut supervisor_child.0, Duration::from_secs(60));
 
     let (code, stdout, stderr) = greppy_web_status(&run_id, &runtime, Some(&token));
     assert_eq!(
@@ -1115,15 +1148,151 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
     assert_eq!(stopped.status, "ok", "{stopped:?}");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match supervisor_child.try_wait() {
+        match supervisor_child.0.try_wait() {
             Ok(Some(_)) | Err(_) => break,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = supervisor_child.try_wait();
+                let _ = supervisor_child.0.try_wait();
                 panic!("supervisor did not exit after web.shutdown; do not treat kill as success");
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
+}
+
+/// A site that builds every page from its path.
+#[cfg(unix)]
+fn serve_pages(page: impl Fn(&str) -> String + Send + 'static) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]).into_owned();
+            let body = page(line.split_whitespace().nth(1).unwrap_or("/"));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    site
+}
+
+/// A long page used to end in mid-sentence after 4,096 characters, with no word
+/// that more was there or how to get it.
+#[cfg(unix)]
+#[test]
+fn a_long_page_is_read_to_its_end_page_by_page() {
+    let Some(runtime) = locate_web_runtime() else {
+        eprintln!("skipping long page proof: optional web-runtime binary is not built");
+        return;
+    };
+    let entry =
+        |number: usize| format!("Entry {number}: Zusammenschlu\u{00df} der Firma Nr. {number}");
+    let site = serve_pages(move |_| {
+        let rows: String = (0..600).map(|n| format!("<p>{}</p>", entry(n))).collect();
+        format!("<meta charset=utf-8><title>Long</title>{rows}")
+    });
+    let checkout = tempfile::tempdir().unwrap();
+    let web = |args: &[&str]| {
+        let output = Command::new(bin())
+            .arg("web")
+            .args(args)
+            .current_dir(checkout.path())
+            .env("GREPPY_RUN_ID", format!("run_long_{}", std::process::id()))
+            .env("GREPPY_WEB_RUNTIME", &runtime)
+            .env_remove("GREPPY_WEB_RUNTIME_DIST")
+            .env_remove("GREPPY_WEB_SESSION")
+            .env_remove("GREPPY_WEB_VIEW")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{args:?}: {text}");
+        text
+    };
+    let mut page = web(&["read", &site]);
+    let mut lines = Vec::new();
+    let mut pages = 1;
+    loop {
+        assert!(page.len() <= 8192, "{}", page.len());
+        lines.extend(
+            page.lines()
+                .filter(|line| line.starts_with("Entry "))
+                .map(str::to_owned),
+        );
+        let Some((_, next)) = page.split_once("bytes remain; next: greppy web result next ") else {
+            break;
+        };
+        let words: Vec<_> = next
+            .split_whitespace()
+            .map(|w| w.trim_matches('\''))
+            .collect();
+        page = web(&[&["result", "next"], &words[..]].concat());
+        pages += 1;
+        assert!(pages < 20, "no end");
+    }
+    web(&["runtime", "stop"]);
+    assert!(pages > 2, "{pages}");
+    assert_eq!(lines, (0..600).map(entry).collect::<Vec<_>>());
+}
+
+/// Several commands of one turn start the browser together, in a checkout that
+/// still remembers the session of an earlier run. Some used to end with
+/// `session_not_found` or `session_not_owned`.
+#[cfg(unix)]
+#[test]
+fn commands_that_start_the_browser_together_all_get_their_page() {
+    let Some(runtime) = locate_web_runtime() else {
+        eprintln!("skipping parallel start proof: optional web-runtime binary is not built");
+        return;
+    };
+    let site = serve_pages(|path| format!("<p>Answer of {path}</p>"));
+    let checkout = tempfile::tempdir().unwrap();
+    let web = |run: &str, args: &[&str]| {
+        let mut command = Command::new(bin());
+        command
+            .arg("web")
+            .args(args)
+            .current_dir(checkout.path())
+            .env("GREPPY_RUN_ID", run)
+            .env("GREPPY_WEB_RUNTIME", &runtime)
+            .env_remove("GREPPY_WEB_RUNTIME_DIST")
+            .env_remove("GREPPY_WEB_SESSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let runs: Vec<_> = (0..4)
+        .map(|round| format!("run_together_{}_{round}", std::process::id()))
+        .collect();
+    let mut wrong = Vec::new();
+    for run in &runs {
+        let started: Vec<_> = (0..4)
+            .map(|page| {
+                let url = format!("{site}/{run}/{page}");
+                (
+                    page,
+                    web(run, &["read", &url]).spawn().expect("greppy web read"),
+                )
+            })
+            .collect();
+        for (page, child) in started {
+            let output = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !output.status.success() || !text.contains(&format!("Answer of /{run}/{page}")) {
+                wrong.push(format!("{run}/{page}: {:?} {text}", output.status));
+            }
+        }
+    }
+    for run in &runs {
+        let _ = web(run, &["runtime", "stop"]).output();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[cfg(unix)]

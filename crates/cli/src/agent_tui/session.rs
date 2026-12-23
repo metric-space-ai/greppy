@@ -185,6 +185,8 @@ pub(crate) struct ImportHistoryCommit<'a> {
     pub acknowledgements: &'a [ImportAck],
 }
 
+const LEASE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+
 impl SessionStore {
     pub fn new(data_root: impl Into<PathBuf>, project: impl Into<String>) -> Self {
         Self {
@@ -263,13 +265,23 @@ impl SessionStore {
             .write(true)
             .open(&path)?;
         greppy_core::cache::secure_private_file(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "session is busy: another writer holds the session lease",
-            )),
-            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        // A process this one is just starting holds a copy of every lease until
+        // it has become its own program. That passes; a real writer stays.
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LEASE_PATIENCE => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "session is busy: another writer holds the session lease",
+                    ))
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
         }
     }
 

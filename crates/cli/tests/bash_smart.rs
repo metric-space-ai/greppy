@@ -55,6 +55,36 @@ fn run(workspace: &Workspace, args: &[&str]) -> Output {
     command(workspace).args(args).output().expect("run greppy")
 }
 
+/// greppy started by its path, with no greppy installed: a script it runs used
+/// to end with `greppy: not found`.
+#[cfg(unix)]
+#[test]
+fn a_command_can_call_greppy_where_none_is_installed() {
+    let workspace = fresh_workspace("self-call");
+    let tools = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+    for args in [
+        &["bash-smart", "--", "greppy --version | cat"][..],
+        &["bash-smart", "--", "sh", "-c", "greppy --version"][..],
+    ] {
+        let output = command(&workspace)
+            .env("PATH", &tools)
+            .args(args)
+            .output()
+            .unwrap();
+        let shown = text(&output.stdout);
+        assert!(output.status.success(), "{shown}{}", text(&output.stderr));
+        assert!(shown.contains(env!("CARGO_PKG_VERSION")), "{shown}");
+    }
+    // A PATH the caller sets stays as it was given.
+    let output = command(&workspace)
+        .env("PATH", &tools)
+        .args(["bash-smart", "--", "PATH=/usr/bin:/bin", "sh", "-c"])
+        .arg("test \"$PATH\" = /usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stdout));
+}
+
 #[test]
 fn node_error_codes_and_process_warnings_reach_the_cli_verdict() {
     let workspace = fresh_workspace("node-diagnostics");

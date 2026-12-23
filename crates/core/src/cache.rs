@@ -1979,9 +1979,24 @@ fn ensure_one_directory(dir: &Path) -> io::Result<()> {
             ));
         }
     } else {
-        fs::create_dir_all(dir)?;
+        create_private_directories(dir)?;
     }
     secure_private_directory(dir)
+}
+
+/// Create `dir` and what is missing above it for the user alone, as the XDG
+/// rules ask for `~/.local/share`. With the file mode mask that Ubuntu gives
+/// its users it would be writable for a group, and nothing below it is then
+/// good enough for proofs about a store.
+fn create_private_directories(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 pub fn secure_private_directory(path: &Path) -> io::Result<()> {
@@ -3586,5 +3601,18 @@ mod tests {
 
         std::env::remove_var("GREPPY_STORE_DIR");
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_above_a_new_namespace_are_private_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir("private-parents");
+        ensure_one_directory(&home.join(".local/share/greppy")).unwrap();
+        for folder in [".local", ".local/share", ".local/share/greppy"] {
+            let mode = fs::metadata(home.join(folder)).unwrap();
+            assert_eq!(mode.permissions().mode() & 0o777, 0o700, "{folder}");
+        }
+        let _ = fs::remove_dir_all(home);
     }
 }

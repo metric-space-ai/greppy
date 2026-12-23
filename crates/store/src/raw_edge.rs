@@ -198,25 +198,20 @@ impl Store {
             let mut stmt = raw.prepare_cached(
                 "INSERT INTO main.raw_edges
                    (project, file_path, source_qname, target_qname, edge_type, properties)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 RETURNING id",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for e in edges {
                 let props_str = serde_json::to_string(&e.properties)?;
-                let id: i64 = stmt
-                    .query_row(
-                        params![
-                            e.project,
-                            e.file_path,
-                            e.source_qname,
-                            e.target_qname,
-                            e.edge_type,
-                            props_str,
-                        ],
-                        |row| row.get(0),
-                    )
-                    .map_err(Error::Sqlite)?;
-                ids.push(id);
+                stmt.execute(params![
+                    e.project,
+                    e.file_path,
+                    e.source_qname,
+                    e.target_qname,
+                    e.edge_type,
+                    props_str,
+                ])
+                .map_err(Error::Sqlite)?;
+                ids.push(raw.last_insert_rowid());
             }
         }
         tx.commit()?;
@@ -427,6 +422,39 @@ impl Store {
             .query_map(params![project], row_to_raw_edge)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// How many raw edges the store itself holds, without those of a Base.
+    pub fn count_own_raw_edges(&self, project: &str) -> Result<usize> {
+        let count: i64 = self
+            .conn()
+            .prepare_cached("SELECT COUNT(*) FROM main.raw_edges WHERE project = ?1")?
+            .query_row(params![project], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Read the raw edges of the store itself one by one in the order of
+    /// [`Store::list_raw_edges`]: the imports, or all others.
+    pub fn each_own_raw_edge<E: From<Error>>(
+        &self,
+        project: &str,
+        imports: bool,
+        mut each: impl FnMut(RawEdge) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let mut stmt = self
+            .conn()
+            .prepare_cached(
+                "SELECT id, project, file_path, source_qname, target_qname, edge_type, properties
+                 FROM main.raw_edges
+                 WHERE project = ?1 AND (edge_type = 'IMPORTS') = ?2
+                 ORDER BY file_path, id",
+            )
+            .map_err(Error::from)?;
+        let mut rows = stmt.query(params![project, imports]).map_err(Error::from)?;
+        while let Some(row) = rows.next().map_err(Error::from)? {
+            each(row_to_raw_edge(row).map_err(Error::from)?)?;
+        }
+        Ok(())
     }
 
     /// List the raw edges contributed by a single `(project, file_path)`,

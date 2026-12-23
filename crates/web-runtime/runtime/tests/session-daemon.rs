@@ -67,6 +67,10 @@ fn unix_request(
             request.capability = token;
         }
     }
+    // As greppy itself sends it.
+    if let Some(payload) = request.payload.as_object_mut() {
+        payload.insert("waited_ms".into(), json!(0));
+    }
     raw_unix_request(socket, &request, timeout)
 }
 fn supervisor_lock() -> &'static Mutex<()> {
@@ -3661,6 +3665,905 @@ fn unreachable_targets_and_script_policies_are_explained() {
 }
 
 #[test]
+fn a_fixed_bar_does_not_stop_a_click_and_a_dialog_is_named() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><title>form</title><div style='height:1800px'>top</div>\
+         <button id=go onclick=\"document.title='sent'\">Search</button>\
+         <button id=ask onclick=\"document.getElementById('dialog').style.display='block'\">Ask</button>\
+         <div style='height:1800px'>end</div>\
+         <a href='#top' style='position:fixed;left:0;right:0;bottom:0;height:60px;background:#ccc'>to top</a>\
+         <div id=dialog style='display:none;position:fixed;left:0;top:0;right:0;bottom:0;background:#fff'>We use cookies\
+         <button>Accept</button><button>Decline</button></div>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-bar-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_fixed_bar", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_fixed_bar", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let click = |selector: &str| {
+        call("web.click", json!({ "session_id": id, "selector": { "type": "css", "value": selector } }))
+    };
+
+    let sent = click("#go");
+    assert!(sent.error.is_none(), "{sent:?}");
+    let title = call("web.evaluate", json!({ "session_id": id, "source": "document.title" }));
+    assert!(format!("{title:?}").contains("sent"), "{title:?}");
+
+    let asked = click("#ask");
+    assert!(asked.error.is_none(), "{asked:?}");
+    let started = Instant::now();
+    let refused = click("#go").error.expect("covered by the dialog");
+    let message = &refused.message;
+    assert!(message.contains("covered by div#dialog"), "{message}");
+    assert!(message.contains("it offers: Accept, Decline"), "{message}");
+    assert_eq!(refused.code, "COVERED");
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+
+    // An address as a link on this page would write it.
+    let next = call("web.goto", json!({ "session_id": id, "url": "?again=1" }));
+    let arrived = next.result.as_ref().expect("a relative address opens")["url"].to_string();
+    assert_eq!(arrived, format!("{:?}", format!("{}?again=1", page.split('?').next().unwrap())));
+}
+
+/// What a person's typing and key presses do to a page, frameworks included.
+#[test]
+fn typing_and_keys_reach_the_page_as_from_a_keyboard() {
+    let (_owner, page) = serve_fixture(
+        r##"<!DOCTYPE html><title>keys</title>
+<form id=f><input name=q id=q><input id=many><button name=art value=erste>Send</button></form>
+<input id=n type=number><input id=d type=date><input id=ro readonly value=fixed>
+<input id=o1 class=code maxlength=1><input id=o2 class=code maxlength=1><input id=o3 class=code maxlength=1>
+<label id=l>Name <input id=inlabel></label><input id=c type=checkbox value=ja>
+<div id=editor contenteditable>old</div><a id=a href="#target">go</a><button id=b>plain</button>
+<details id=det><summary id=s>more</summary>hidden</details>
+<script>
+const native = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+const state = {}, log = [];
+// The way React notices a change: what a script wrote through the element
+// itself is known already and no news.
+for (const id of ['q', 'many']) {
+  const el = document.getElementById(id); let known = '';
+  Object.defineProperty(el, 'value', { configurable: true,
+    get() { return native.get.call(this) }, set(v) { known = '' + v; native.set.call(this, v) } });
+  el.addEventListener('input', () => { const now = native.get.call(el); if (now !== known) { known = now; state[id] = now } });
+}
+const codes = [...document.querySelectorAll('.code')];
+codes.forEach((el, i) => el.addEventListener('input', () => codes[i + 1] && codes[i + 1].focus()));
+document.getElementById('f').addEventListener('submit', e => { e.preventDefault(); log.push('submit ' + (e.submitter && e.submitter.value)) });
+document.getElementById('b').addEventListener('click', () => log.push('click'));
+const at = id => document.getElementById(id);
+</script>"##,
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-keys-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_keys", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_keys", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let on = |method: &str, selector: &str, name: &str, value: &str| {
+        let mut payload = json!({ "session_id": id, "selector": { "type": "css", "value": selector } });
+        payload[name] = json!(value);
+        call(method, payload)
+    };
+    let ok = |method: &str, selector: &str, name: &str, value: &str| {
+        let answer = on(method, selector, name, value);
+        assert!(answer.error.is_none(), "{method} {selector} {value}: {answer:?}");
+    };
+    let shows = |source: &str, expected: &str| {
+        let answer = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        let text = format!("{:?}", answer.result);
+        assert!(text.contains(expected), "{source}: expected {expected}, got {answer:?}");
+    };
+
+    ok("web.fill", "#q", "value", "filled");
+    shows("'state=' + state.q", "state=filled");
+    ok("web.type", "#many", "text", "typed");
+    shows("'state=' + state.many", "state=typed");
+    ok("web.press", "#q", "key", "Enter");
+    shows("log.join()", "submit erste");
+
+    // Text that is no value yet must not get lost on the way to one.
+    ok("web.type", "#n", "text", "-1.5");
+    ok("web.type", "#d", "text", "2026-12-23");
+    shows("'n=' + at('n').value + ' d=' + at('d').value", "n=-1.5 d=2026-12-23");
+    ok("web.type", "#o1", "text", "123");
+    shows("'code=' + codes.map(el => el.value).join('-')", "code=1-2-3");
+    ok("web.type", "#ro", "text", "x");
+    shows("'ro=' + at('ro').value", "ro=fixed");
+    ok("web.fill", "#l", "value", "Ada");
+    shows("'label=' + at('inlabel').value", "label=Ada");
+    ok("web.fill", "#editor", "value", "new text");
+    shows("'editor=' + at('editor').textContent + '.'", "editor=new text.");
+    let refused = on("web.fill", "#c", "value", "x").error.expect("a checkbox takes no text");
+    assert!(refused.message.contains("checkbox takes no text"), "{refused:?}");
+
+    ok("web.press", "#q", "key", "Control+a");
+    ok("web.press", "#q", "key", "Backspace");
+    shows("'q=' + at('q').value + '.'", "q=.");
+    ok("web.press", "#q", "key", "Tab");
+    shows("'focus=' + document.activeElement.id", "focus=many");
+
+    ok("web.press", "#c", "key", "Space");
+    shows("at('c').checked + at('c').value + '.'", "trueja.");
+    ok("web.press", "#b", "key", "Enter");
+    ok("web.press", "#b", "key", "Space");
+    shows("log.join()", "click,click");
+    ok("web.press", "#s", "key", "Enter");
+    shows("'open=' + at('det').open", "open=true");
+    ok("web.press", "#a", "key", "Enter");
+    shows("location.hash", "#target");
+}
+
+#[test]
+fn components_and_frames_are_part_of_the_page() {
+    let (_owner, page) = serve_fixture(
+        r##"<!DOCTYPE html><title>nested</title><style>html{margin:0}</style>
+<p>Outer words</p><cookie-box></cookie-box>
+<ul><li><a href="#first"><span>Only link</span></a></li></ul>
+<div style="display:none"><button onclick="log.push('hidden')">Reject all</button></div>
+<div><button onclick="log.push('reject')">Reject all</button></div>
+<div style="height:40px"></div>
+<iframe id=f style="width:400px;height:160px;border:3px solid"
+ srcdoc="<p>Frame words</p><button onclick='parent.log.push(`frame`)'>In the frame</button><input aria-label='Frame field'>"></iframe>
+<script>
+var log = [];
+customElements.define('cookie-box', class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = '<style>b{color:red}</style><p>Shadow words</p><button>Accept all</button><input aria-label="Shadow field"><p style="display:none">Hidden words</p>';
+    root.querySelector('button').addEventListener('click', () => log.push('shadow'));
+  }
+});
+</script>"##,
+    );
+    let socket =
+        std::env::temp_dir().join(format!("greppy-web-nested-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_nested", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_nested", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let on = |method: &str, selector: serde_json::Value, extra: serde_json::Value| {
+        let mut payload = json!({ "session_id": id, "selector": selector });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        let answer = call(method, payload);
+        assert!(answer.error.is_none(), "{method} {selector}: {answer:?}");
+    };
+    let shows = |source: &str, expected: &str| {
+        let answer = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        let text = format!("{:?}", answer.result);
+        assert!(text.contains(expected), "{source}: expected {expected}, got {answer:?}");
+    };
+
+    let seen = call("web.observe", json!({ "session_id": id }));
+    let result = seen.result.clone().unwrap_or_else(|| panic!("{seen:?}"));
+    let text = result["text"].as_str().unwrap_or_default();
+    for words in ["Outer words", "Shadow words", "Frame words"] {
+        assert!(text.contains(words), "{words}: {text}");
+    }
+    assert!(!text.contains("Hidden words") && !text.contains("color:red"), "{text}");
+    let reference = |name: &str| {
+        let control = result["actionables"].as_array().unwrap().iter();
+        let control = control.clone().find(|control| control["name"] == name);
+        control.unwrap_or_else(|| panic!("{name}: {result}"))["ref"].clone()
+    };
+    for name in ["Accept all", "In the frame", "Shadow field", "Frame field"] {
+        reference(name);
+    }
+
+    // By words, by role, and by the reference from the view.
+    on("web.click", json!({ "type": "text", "value": "Accept all" }), json!({}));
+    shows("log.join()", "shadow");
+    on("web.click", json!({ "type": "role", "role": "button", "name": "In the frame" }), json!({}));
+    shows("log.join()", "shadow,frame");
+    on("web.fill", json!({ "type": "css", "value": "[aria-label='Shadow field']" }), json!({ "value": "one" }));
+    shows("document.querySelector('cookie-box').shadowRoot.querySelector('input').value", "one");
+    on("web.type", json!({ "type": "css", "value": "[aria-label='Frame field']" }), json!({ "text": "two" }));
+    shows("document.getElementById('f').contentDocument.querySelector('input').value", "two");
+    // List entry, link and caption all show these words; the link is meant.
+    on("web.click", json!({ "type": "text", "value": "Only link" }), json!({}));
+    shows("location.hash", "#first");
+
+    // A page for two window sizes holds the button twice and shows one.
+    on("web.click", json!({ "type": "text", "value": "Reject all" }), json!({}));
+    shows("log.join()", "shadow,frame,reject");
+
+    // The page as it is now, without loading it again.
+    let read = call("web.read", json!({ "session_id": id }));
+    let read = read.result.clone().unwrap_or_else(|| panic!("{read:?}"));
+    let text = read["source"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("Shadow words") && text.contains("Frame words"), "{read}");
+    shows("log.join()", "shadow,frame,reject");
+
+    let started = Instant::now();
+    let missing = call(
+        "web.click",
+        json!({ "session_id": id, "selector": { "type": "text", "value": "Nowhere" } }),
+    );
+    assert_eq!(missing.error.expect("no such target").code, "NO_MATCH");
+    assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+
+    // Refusals are words, not the engine's record, and a mistyped query is no
+    // element that may still appear.
+    let css = |value: &str| json!({ "type": "css", "value": value });
+    for (method, payload, code) in [
+        ("web.type", json!({ "selector": css("#none"), "text": "a" }), "NO_MATCH"),
+        ("web.click", json!({ "selector": css("a[") }), "QUERY_SYNTAX"),
+        ("web.structured_dom", json!({ "op": "find", "query": "css=a[", "fields": [], "limit": 1 }), "QUERY_SYNTAX"),
+        ("web.structured_dom", json!({ "op": "extract", "query": "xpath=//[", "fields": ["text"], "limit": 1 }), "QUERY_SYNTAX"),
+    ] {
+        let mut payload = payload;
+        payload["session_id"] = id.clone();
+        let error = call(method, payload).error.expect("a refusal");
+        assert_eq!(error.code, code, "{method}: {error:?}");
+        assert!(!error.message.contains("JavaScriptErrorInfo"), "{method}: {error:?}");
+        assert!(!error.next_action.contains("doctor"), "{method}: {error:?}");
+    }
+}
+
+#[test]
+fn files_and_new_tabs_reach_the_reader() {
+    use std::io::{Read, Write};
+    let content = "BT /F1 12 Tf 72 720 Td (Bilanzsumme 4711) Tj ET";
+    let mut pdf = "%PDF-1.4\n".to_owned();
+    let mut offsets = Vec::new();
+    for object in [
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        "<</Type/Pages/Count 1/Kids[4 0 R]>>".to_owned(),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_owned(),
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents 5 0 R>>".to_owned(),
+        format!("<</Length {}>>\nstream\n{content}\nendstream", content.len()),
+    ] {
+        offsets.push(pdf.len());
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", offsets.len()));
+    }
+    let table = pdf.len();
+    pdf.push_str("xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    pdf.push_str(&format!("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{table}\n%%EOF"));
+    let pdf = pdf.into_bytes();
+    let served = pdf.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]);
+            let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let (kind, body): (&str, Vec<u8>) = match path.as_str() {
+                "/" => ("text/html", br##"<!DOCTYPE html><title>start</title><p>Start page</p>
+<a href="/other" target="_blank">New window</a><a href="/Bericht%202025.pdf">Report</a>
+<a href="/table.xlsx">Table</a><button onclick="window.open('/third')">Script window</button>
+<a href="/save">Accept</a>Loose words<div id="host"></div>
+<script>var code = "Start page, Loose words"; host.attachShadow({mode: "open"}).innerHTML = "<i>In a component</i>"</script>"##.to_vec()),
+                "/other" => ("text/html", b"<title>other</title><p>Other page</p>".to_vec()),
+                "/third" => ("text/html", b"<title>third</title><p>Third page</p>".to_vec()),
+                "/table.xlsx" => (
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    b"PK\x03\x04\0\xff".to_vec(),
+                ),
+                _ => ("application/pdf", served.clone()),
+            };
+            // As consent pages do: the way on, with the type of a file.
+            if path == "/save" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /other\r\nContent-Type: application/binary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let socket = std::env::temp_dir().join(format!("greppy-web-files-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_files", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_files", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let text = |result: &serde_json::Value| {
+        result["page_state"]["snapshot"]["text"].as_str().unwrap_or_default().to_owned()
+    };
+    let click = |words: &str| {
+        call(
+            "web.click",
+            json!({ "session_id": id, "selector": { "type": "text", "value": words } }),
+        )
+    };
+    let start = call("web.goto", json!({ "session_id": id, "url": page }));
+    let first_tab = start["tab_id"].clone();
+
+    // A new window comes to the front, whether a link or a script opens it.
+    let other = click("New window");
+    assert!(text(&other).contains("Other page"), "{other}");
+    assert_ne!(other["tab_id"], first_tab);
+    assert!(other["new_tab"].as_str().unwrap().contains(first_tab.as_str().unwrap()), "{other}");
+    call("web.tab.close", json!({ "session_id": id }));
+    let third = click("Script window");
+    assert!(text(&third).contains("Third page"), "{third}");
+    call("web.tab.close", json!({ "session_id": id }));
+
+    // A PDF is read like a page, and the file itself is there under its name.
+    let report = click("Report");
+    assert!(text(&report).contains("Bilanzsumme 4711"), "{report}");
+    let stored = report["downloads"][0]["path"].as_str().unwrap_or_else(|| panic!("{report}"));
+    assert!(stored.ends_with("Bericht_2025.pdf"), "{stored}");
+    assert_eq!(std::fs::read(stored).unwrap(), pdf);
+    let read = call("web.read", json!({ "session_id": id, "url": format!("{page}report.pdf") }));
+    assert!(read["source"]["text"].as_str().unwrap().contains("Bilanzsumme 4711"), "{read}");
+    assert!(read["source"]["file"]["path"].as_str().unwrap().ends_with("report.pdf"), "{read}");
+
+    // Other files are named and stored; the way back leads to the page.
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let table = click("Table");
+    assert!(text(&table).contains("table.xlsx"), "{table}");
+    assert!(table["downloads"][0]["path"].as_str().unwrap().ends_with("table.xlsx"), "{table}");
+    let back = call("web.back", json!({ "session_id": id }));
+    assert!(text(&back).contains("Start page"), "{back}");
+
+    // A text is found where it stands, not in everything around it or in code.
+    for (query, tag) in [
+        ("text~/start page/i", Some("p")),
+        ("text=Start page", Some("p")),
+        ("text~/loose words/i", Some("body")),
+        ("text~/in a component/i", Some("i")),
+        ("text~/var code/", None),
+    ] {
+        let payload =
+            json!({ "op": "find", "query": query, "fields": [], "limit": 9, "session_id": id });
+        let found = &call("web.structured_dom", payload)["value"];
+        let count = if tag.is_some() { 1.0 } else { 0.0 };
+        assert_eq!(found["count"].as_f64(), Some(count), "{query} {found}");
+        assert_eq!(found["nodes"][0]["tag"].as_str(), tag, "{query} {found}");
+    }
+
+    // A redirect that names the type of a file is no file.
+    let accepted = click("Accept");
+    assert!(text(&accepted).contains("Other page"), "{accepted}");
+    assert!(accepted.get("downloads").is_none(), "{accepted}");
+}
+
+/// A page that loads a document of its own after it was read must not pass for
+/// the answer of the next address. Every later answer was one page behind.
+#[test]
+fn a_page_that_reloads_itself_never_answers_for_the_next_address() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let script = |code: &str| format!("<script>{code}</script>");
+                let reload = "setTimeout(function(){location.replace(location.pathname+'?again')},0)";
+                let late = "setTimeout(function(){document.body.innerHTML='<p>Built late</p>'},700)";
+                let body = match path.as_str() {
+                    "/reloads" | "/back" => format!("<p>Old page</p>{}", script(reload)),
+                    "/reloads?again" | "/back?again" => "<p>Old page</p>".to_owned(),
+                    "/search?q=one" => format!("<p>Hits for one</p>{}", script(reload)),
+                    "/late" => format!("<title>late</title><body>{}", script(late)),
+                    _ => {
+                        thread::sleep(Duration::from_millis(400));
+                        format!("<p>Answer of {path}</p>")
+                    }
+                };
+                let head = if path == "/to-back" {
+                    "302 Found\r\nLocation: /back"
+                } else {
+                    "200 OK"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-own-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_own", |command| {
+        command.arg("--fixture-url").arg(format!("{page}/"));
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_own", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let read = |path: &str| {
+        let url = format!("{page}{path}");
+        call("web.read", json!({ "session_id": id, "url": url }))["source"]["text"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    for round in 0..3 {
+        for (path, text) in [
+            ("/reloads", "Old page"),
+            ("/slow", "Answer of /slow"),
+            ("/third", "Answer of /third"),
+            ("/search?q=one", "Hits for one"),
+            ("/search?q=two", "Answer of /search?q=two"),
+            // Leads back to the address shown before.
+            ("/back", "Old page"),
+            ("/to-back", "Old page"),
+            ("/slow", "Answer of /slow"),
+            // Shows nothing until its script has run.
+            ("/late", "Built late"),
+        ] {
+            assert_eq!(read(path), text, "round {round}: {path}");
+        }
+    }
+}
+
+/// The engine looked for the box around a watched element for ever where the
+/// parent has none. Such a page never answered and kept one core busy.
+#[test]
+fn a_watched_element_in_a_parent_without_a_box_does_not_stop_the_page() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = "<!DOCTYPE html><title>none</title><main><div style='display:contents'>\
+                        <p id=p>Text</p></div></main><script>new IntersectionObserver(seen => \
+                        { document.title = 'seen ' + seen[0].isIntersecting; }).observe(p);</script>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-box-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_box", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_box", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(40)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let title = || {
+        let source = "document.title";
+        call("web.evaluate", json!({ "session_id": id, "source": source })).to_string()
+    };
+    let since = Instant::now();
+    while !title().contains("seen true") {
+        assert!(since.elapsed() < Duration::from_secs(10), "{}", title());
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Consent dialogs put a `body` into a page that has loaded. The page counted as
+/// loading from then on, and every answer took five seconds longer.
+#[test]
+fn a_body_added_later_does_not_make_the_page_load_for_good() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if String::from_utf8_lossy(&request[..read]).contains("/late") {
+                    thread::sleep(Duration::from_millis(400));
+                    "list"
+                } else {
+                    "<!DOCTYPE html><title>Page</title><p id=out>none</p><script>onload = () => \
+                     setTimeout(() => { const box = document.createElement('div'); \
+                     box.append(document.createElement('body')); document.body.append(box); \
+                     new DOMParser().parseFromString('<p>part</p>', 'text/html'); \
+                     fetch('/late').then(it => it.text()).then(it => { out.textContent = it }); \
+                     }, 0)</script>"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-body-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_body", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload: serde_json::Value| {
+        let request = Request::new("run_body", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let created = ask("web.session.create", json!({ "profile": "project" }));
+    let id = created.result.expect("session")["session_id"].clone();
+    let began = Instant::now();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    let took = began.elapsed();
+    let state = opened.result.expect("page")["page_state"].to_string();
+    assert!(state.contains("list"), "{state}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+/// A server may close a kept connection just as a form is sent over it. The
+/// form goes over a new one, and a page that could not be reached leaves the
+/// last one to look at.
+#[test]
+fn a_form_survives_a_connection_the_server_gave_up() {
+    let https = spawn_tls_origin("given-up-connection.py");
+    let origin = format!("https://{}/", https.addr);
+    let socket = std::env::temp_dir().join(format!("greppy-web-given-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_given_up", |command| {
+        command
+            .arg("--fixture-url")
+            .arg(&origin)
+            .env("GREPPY_WEB_TEST_IGNORE_CERTS", "1");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload: serde_json::Value| {
+        let request = Request::new("run_given_up", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let created = ask("web.session.create", json!({ "profile": "project" }));
+    let id = created.result.expect("session")["session_id"].clone();
+    let open = || {
+        let opened = ask("web.goto", json!({ "session_id": id, "url": origin }));
+        assert_eq!(opened.status, "ok", "{opened:?}");
+    };
+    let press = |css: &str| {
+        let selector = json!({ "type": "css", "value": css });
+        ask("web.click", json!({ "session_id": id, "selector": selector }))
+    };
+    open();
+    let sent = press("form button");
+    assert_eq!(sent.status, "ok", "{sent:?}");
+    let shown = sent.result.unwrap().to_string();
+    assert!(shown.contains("got word=turck 1 times"), "{shown}");
+
+    open();
+    let script = "setTimeout(() => document.getElementById('gone').click(), 20)";
+    ask("web.evaluate", json!({ "session_id": id, "source": script }));
+    thread::sleep(Duration::from_millis(1500));
+    let seen = ask("web.observe", json!({ "session_id": id }));
+    assert_eq!(seen.status, "ok", "{seen:?}");
+    let seen = seen.result.unwrap();
+    let failed = seen["navigation_failed"].as_str().unwrap_or_default();
+    assert!(failed.contains("/never"), "{seen}");
+    eprintln!("PAGE AFTER {seen}");
+    drop(https);
+}
+
+/// Two `open` sent together: the second used to replace the page of the first
+/// before anyone saw it, and its references led nowhere.
+#[test]
+fn commands_sent_together_leave_each_other_their_pages() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]).into_owned();
+                let name = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/');
+                thread::sleep(Duration::from_millis(300));
+                let body = format!(
+                    "<!DOCTYPE html><title>{name}</title><button \
+                     onclick=\"document.title='{name} pressed'\">Press {name}</button>"
+                );
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-beside-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_beside", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload: serde_json::Value| {
+        let request = Request::new("run_beside", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let open = |name: &str| {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}/{name}") }))
+    };
+    let tabs = || {
+        let list = call("web.tab.list", json!({ "session_id": id }));
+        list["tabs"].as_array().map_or(0, Vec::len)
+    };
+    let button = |answer: &serde_json::Value| {
+        let found = answer.to_string();
+        let found = found.split("\"ref\":\"@").nth(1).expect("a reference");
+        found.split('"').next().unwrap().parse::<u64>().expect("a number")
+    };
+    let press = |reference: u64| {
+        let target = json!({ "type": "ref", "value": reference });
+        call("web.click", json!({ "session_id": id, "selector": target })).to_string()
+    };
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| open("one"));
+        thread::sleep(Duration::from_millis(100));
+        let second = scope.spawn(|| open("two"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(press(button(&first)).contains("one pressed"));
+    assert!(press(button(&second)).contains("two pressed"));
+    assert_eq!(tabs(), 2);
+    // A text that is read meanwhile comes and goes.
+    let (third, _) = thread::scope(|scope| {
+        let third = scope.spawn(|| open("three"));
+        thread::sleep(Duration::from_millis(100));
+        let read = json!({ "session_id": id, "url": format!("{site}/four") });
+        let read = scope.spawn(|| call("web.read", read));
+        (third.join().unwrap(), read.join().unwrap())
+    });
+    assert_eq!(tabs(), 1, "the next page closes the tabs that were kept");
+    assert!(press(button(&third)).contains("three pressed"));
+    // One after the other they share a tab, as before.
+    open("five");
+    open("six");
+    assert_eq!(tabs(), 1);
+}
+
+/// The list that a choice reloads and the file that a script sends for. An
+/// agent used to get the page from before, asked again and again, and the page
+/// stood still in between.
+#[test]
+fn an_action_waits_for_what_it_asked_the_server() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}/register", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let (kind, body) = if line.starts_with("POST") {
+                    thread::sleep(Duration::from_millis(700));
+                    let kind = "application/octet-stream\r\nContent-Disposition: attachment; filename=\"SI.xml\"";
+                    (kind, "<street>Witzlebenstrasse</street>")
+                } else if line.starts_with("GET /list") {
+                    thread::sleep(Duration::from_millis(700));
+                    ("text/html", "<a href=#>Firm 1</a> <a href=#>Firm 2</a>")
+                } else {
+                    (
+                        "text/html",
+                        "<!DOCTYPE html><title>Hits</title><select id=n \
+                         onchange=\"fetch('/list').then(r => r.text()).then(t => list.innerHTML = t)\">\
+                         <option>1</option><option>2</option></select><div id=list>Firm 1</div>\
+                         <form id=f method=post action=/register></form>\
+                         <a href=# onclick=\"setTimeout(() => f.submit(), 300)\">SI</a>\
+                         <button id=ask onclick=\"busy.style.display='block'; setTimeout(() => f.submit(), 500)\">\
+                         Ask</button><div id=busy role=dialog aria-modal=true style=display:none>Please wait</div>",
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-settle-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_settle", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_settle", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let open = || call("web.goto", json!({ "session_id": id, "url": page })).to_string();
+    let start_download = || {
+        let source = "document.querySelector('a[onclick]').click()";
+        call("web.evaluate", json!({ "session_id": id, "source": source }))
+    };
+    open();
+    let chosen = call(
+        "web.select",
+        json!({ "session_id": id, "selector": { "type": "css", "value": "#n" }, "value": "2" }),
+    );
+    assert!(chosen.to_string().contains("Firm 2"), "{chosen}");
+    let clicked = call(
+        "web.click",
+        json!({ "session_id": id, "selector": { "type": "text", "value": "^firm 2$", "flags": "i" } }),
+    );
+    assert!(clicked["dispatch"].is_string(), "{clicked}");
+
+    // The page goes on while no command runs.
+    start_download();
+    thread::sleep(Duration::from_millis(1500));
+    let shown = call("web.observe", json!({ "session_id": id }));
+    assert!(shown.to_string().contains("Witzlebenstrasse"), "{shown}");
+    assert_eq!(shown["downloads"][0]["name"], "SI.xml", "{shown}");
+
+    // A dialog that only asks to wait is no answer.
+    open();
+    let asked = call(
+        "web.click",
+        json!({ "session_id": id, "selector": { "type": "css", "value": "#ask" } }),
+    );
+    assert!(asked.to_string().contains("Witzlebenstrasse"), "{asked}");
+
+    // What was under way before does not answer for the page asked for now.
+    open();
+    start_download();
+    thread::sleep(Duration::from_millis(400));
+    let opened = open();
+    assert!(opened.contains("Firm 1"), "{opened}");
+}
+
+/// Answers every path but those with "silent" in them, which it accepts and
+/// then leaves without a byte.
+fn serve_with_silent_paths(html: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]);
+            if line.lines().next().is_some_and(|line| line.contains("silent")) {
+                kept.push(stream);
+                continue;
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+        }
+    });
+    url
+}
+
+#[test]
+fn a_silent_server_costs_seconds_and_never_shows_the_previous_page() {
+    let page = serve_with_silent_paths(
+        "<!DOCTYPE html><html><head><title>shop</title></head><body><p>Opening hours: 9 to 5</p>\
+         <script src='/silent.js'></script><p>never parsed</p></body></html>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-quiet-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_silent_server", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_silent_server", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+
+    // One file of the page never comes: what is there is the answer.
+    let started = Instant::now();
+    let read = call("web.read", json!({ "session_id": id, "url": page }));
+    assert_eq!(read.status, "ok", "{read:?}");
+    let source = &read.result.as_ref().unwrap()["source"];
+    assert!(source["text"].to_string().contains("Opening hours: 9 to 5"), "{source}");
+    assert_eq!(source["partial"], json!(true), "{source}");
+    assert!(started.elapsed() < Duration::from_secs(16), "{:?}", started.elapsed());
+
+    let opened = call("web.goto", json!({ "session_id": id, "url": page }));
+    assert_eq!(opened.result.as_ref().expect("opens")["still_loading"], json!(true));
+
+    // The page itself never comes: an error, not the text shown before.
+    let silent = call("web.read", json!({ "session_id": id, "url": format!("{page}silent") }));
+    let error = silent.error.as_ref().unwrap_or_else(|| panic!("{silent:?}"));
+    assert_eq!(error.code, "no_answer", "{error:?}");
+    assert!(silent.result.is_none(), "{silent:?}");
+}
+
+#[test]
 fn a_page_whose_script_never_returns_does_not_block_the_session() {
     let (_owner, page) = serve_fixture(
         "<!DOCTYPE html><title>loop</title><p>text</p><script>if (!location.search) setTimeout(() => { while (true) {} }, 200)</script>",
@@ -3886,6 +4789,9 @@ fn top_level_204_terminates_without_replacing_the_document() {
     );
     let observed = call("web.observe", json!({"session_id":subresource_session}));
     assert_eq!(observed.status, "ok", "subresource isolation: {observed:?}");
+    // The page's status, not that of the picture which came last.
+    let read = call("web.read", json!({"session_id":subresource_session}));
+    assert_eq!(read.result.as_ref().unwrap()["source"]["http_status"], 200, "{read:?}");
 
     let controller_session = call("web.session.create", json!({"profile":"project"}));
     let controller_session = controller_session.result.as_ref().unwrap()["session_id"]
@@ -11816,6 +12722,111 @@ fn content_rss_limit_is_enforced_by_supervisor() {
 }
 
 #[test]
+fn a_large_page_is_freed_when_the_next_one_opens() {
+    let socket =
+        std::env::temp_dir().join(format!("greppy-web-freed-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_freed", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |operation: &str, payload: serde_json::Value| {
+        let response = unix_request(
+            &socket,
+            &Request::new("run_freed", operation, payload),
+            Duration::from_secs(60),
+        )
+        .expect(operation);
+        assert!(response.error.is_none(), "{response:?}");
+        response
+    };
+    let rows: String = (0..8000)
+        .map(|row| {
+            format!(
+                "<div class=c{}><a href=x{row}>row {row}</a> <b>bold</b></div>",
+                row % 50
+            )
+        })
+        .collect();
+    // Everything here once held on to the page it came from.
+    let rows = format!(
+        "{rows}<script>
+        const keep = document.createElement('p');
+        keep.addEventListener('click', () => keep);
+        document.body.onclick = () => document;
+        new MutationObserver(() => document).observe(document.body, {{childList: true}});
+        new ResizeObserver(() => document).observe(document.body);
+        new IntersectionObserver(() => document).observe(document.body);
+        new PerformanceObserver(() => document).observe({{entryTypes: ['mark']}});
+        setInterval(() => document, 1000); setTimeout(() => document, 60000);
+        (function frame() {{ requestAnimationFrame(frame); }})();
+        matchMedia('(min-width: 1px)').addEventListener('change', () => document);
+        const stop = new AbortController();
+        stop.signal.addEventListener('abort', () => document);
+        const request = new XMLHttpRequest();
+        request.onload = () => document; request.open('GET', location.href); request.send();
+        fetch(location.href, {{signal: stop.signal}}).then(r => r.text()).then(() => document);
+        new Response('text').body.getReader().read();
+        new ReadableStream({{pull: () => new Promise(() => document)}}).getReader().read();
+        const channel = new MessageChannel(); channel.port1.onmessage = () => document;
+        channel.port2.postMessage(1);
+        customElements.define('x-row', class extends HTMLElement {{ connectedCallback() {{}} }});
+        customElements.whenDefined('x-never').then(() => document);
+        document.body.append(document.createElement('x-row'));
+        document.fonts.ready.then(() => document);
+        </script>"
+    );
+    let (_origin_owner, page) = serve_fixture(rows);
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    // The last few pages are kept for "back"; what comes after replaces them.
+    // Collection comes in waves, so compare the low points of three visits.
+    let after: Vec<u64> = (0..18)
+        .map(|_| {
+            call("web.goto", json!({ "session_id": id, "url": page }));
+            tree_rss_bytes(guard.child.id()) >> 20
+        })
+        .collect();
+    let early = after[4..7].iter().min().unwrap();
+    let late = after[15..].iter().min().unwrap();
+    // Eleven more visits used to leave about 1.1 GB, and with the scripts gone
+    // still 130 MB: the renderer kept what it had drawn of every page.
+    assert!(*late < early + 60, "MB after each visit: {after:?}");
+    eprintln!("MB after each visit: {after:?}");
+}
+
+/// Every session has an engine of its own, and that goes when the session does.
+#[test]
+fn closed_sessions_leave_no_threads_and_no_memory_behind() {
+    let socket =
+        std::env::temp_dir().join(format!("greppy-web-closed-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_closed", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |operation: &str, payload: serde_json::Value| {
+        let response = unix_request(
+            &socket,
+            &Request::new("run_closed", operation, payload),
+            Duration::from_secs(60),
+        )
+        .expect(operation);
+        assert!(response.error.is_none(), "{response:?}");
+        response
+    };
+    let (_origin_owner, page) = serve_fixture("<h1>one</h1>");
+    let after: Vec<u64> = (0..24)
+        .map(|_| {
+            let session = call("web.session.create", json!({ "profile": "project" }));
+            let id = session.result.as_ref().unwrap()["session_id"].clone();
+            call("web.goto", json!({ "session_id": id, "url": page }));
+            call("web.session.close", json!({ "session_id": id }));
+            tree_rss_bytes(guard.child.id()) >> 20
+        })
+        .collect();
+    eprintln!("MB after each session: {after:?}");
+    // Eighteen more sessions used to leave about 60 MB and 18 threads.
+    assert!(after[23] < after[5] + 25, "MB after each session: {after:?}");
+}
+
+#[test]
 fn web_read_metrics_include_network_and_rss() {
     let socket =
         std::env::temp_dir().join(format!("greppy-web-metrics-{}.sock", std::process::id()));
@@ -12218,6 +13229,11 @@ fn large_read_is_truncated_and_artifact_backed() {
     let text = source["text"].as_str().unwrap_or("");
     assert!(text.len() <= 4096 + 32, "model text {}", text.len());
     assert_eq!(source["text_truncated"], true);
+    assert!(source["full_text_command"].as_str().is_some_and(|command| {
+        command.starts_with("greppy web artifact export ")
+            && command.contains(source["digest"].as_str().unwrap())
+            && command.contains(source["session_id"].as_str().unwrap())
+    }));
     assert_eq!(source["digest"].as_str().unwrap().len(), 64);
     let artifacts = unix_request(
         &socket,

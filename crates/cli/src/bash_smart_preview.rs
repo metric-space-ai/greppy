@@ -1,12 +1,35 @@
 //! Bound individual displayed lines; capture and explicit expansion stay raw.
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const MAX_LINE_BYTES: usize = 4096;
-const HEAD_BYTES: usize = 2048;
-const TAIL_BYTES: usize = 1024;
+
+/// What few lines may come to before the long ones among them are shortened.
+const SHORT_OUTPUT_BYTES: usize = 16 * 1024;
+/// A line of a command or a path stays whole in any case.
+const MIN_LINE_BYTES: usize = 300;
+
+/// The longest line this process shows whole.
+static LINE_BYTES: AtomicUsize = AtomicUsize::new(MAX_LINE_BYTES);
+
+/// Fifty lines of 800 characters are few lines and a lot of text.
+pub(crate) fn fit_lines(lengths: impl Iterator<Item = usize> + Clone) {
+    LINE_BYTES.store(line_limit(lengths), Ordering::Relaxed);
+}
+
+fn line_limit(lengths: impl Iterator<Item = usize> + Clone) -> usize {
+    let shown: usize = lengths
+        .clone()
+        .map(|length| length.min(MAX_LINE_BYTES))
+        .sum();
+    if shown <= SHORT_OUTPUT_BYTES {
+        return MAX_LINE_BYTES;
+    }
+    (SHORT_OUTPUT_BYTES / lengths.count()).clamp(MIN_LINE_BYTES, MAX_LINE_BYTES)
+}
 
 pub(crate) fn oversized(bytes: &[u8]) -> bool {
-    bytes.len() > MAX_LINE_BYTES
+    bytes.len() > LINE_BYTES.load(Ordering::Relaxed)
 }
 
 pub(crate) fn write_stream(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {
@@ -23,8 +46,9 @@ pub(crate) fn write_line(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()>
     if !oversized(bytes) {
         return writer.write_all(bytes);
     }
-    let mut head = HEAD_BYTES;
-    let mut tail = bytes.len() - TAIL_BYTES;
+    let limit = LINE_BYTES.load(Ordering::Relaxed);
+    let mut head = limit / 2;
+    let mut tail = bytes.len() - limit / 4;
     if let Ok(text) = std::str::from_utf8(bytes) {
         while !text.is_char_boundary(head) {
             head -= 1;
@@ -57,6 +81,15 @@ mod tests {
         let mut out = Vec::new();
         write_stream(&mut out, &many_lines).unwrap();
         assert_eq!(out, many_lines, "the limit applies per line, not per block");
+    }
+
+    #[test]
+    fn few_lines_with_a_lot_of_text_are_shortened_together() {
+        let limit = |lines: usize, length: usize| line_limit(std::iter::repeat_n(length, lines));
+        assert_eq!(limit(80, 200), MAX_LINE_BYTES);
+        assert_eq!(limit(3, 5000), MAX_LINE_BYTES);
+        assert_eq!(limit(52, 800), SHORT_OUTPUT_BYTES / 52);
+        assert_eq!(limit(80, 800), MIN_LINE_BYTES);
     }
 
     #[test]

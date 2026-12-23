@@ -4,11 +4,12 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const context = vm.createContext({});
-vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/observed-working-scope.js'), 'utf8'), context);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '../../../web-client/src/deep-dom.js'), 'utf8')
+  + fs.readFileSync(path.join(__dirname, '../src/observed-working-scope.js'), 'utf8'), context);
 
 function element(tag, parent = null, role = null) {
   return {
-    tagName: tag, parentElement: parent, innerText: '',
+    tagName: tag, parentElement: parent, innerText: '', querySelectorAll: () => [],
     getAttribute: key => key === 'role' ? role : null,
     contains(other) {
       for (let node = other; node; node = node.parentElement) if (node === this) return true;
@@ -24,6 +25,7 @@ function plan({ native = [], declared = [], focus = null, unsupported = false } 
         if (unsupported) throw new SyntaxError('unsupported selector');
         return native;
       }
+      if (selector === '*') return [];
       assert.equal(selector, '[aria-modal="true"]');
       return declared;
     }

@@ -57,8 +57,13 @@ pub fn is_active() -> bool {
 /// One stderr line for a finished step when [`PROFILE_ENV`] is set: where an
 /// index run spends its time must be readable without a profiler.
 pub fn step(label: &str, started: Instant) {
+    took(label, started.elapsed());
+}
+
+/// [`step`] for work done in turns with other work.
+pub fn took(label: &str, elapsed: Duration) {
     if std::env::var_os(PROFILE_ENV).is_some() {
-        eprintln!("[profile] {label} {:?}", started.elapsed());
+        eprintln!("[profile] {label} {elapsed:?}");
     }
 }
 

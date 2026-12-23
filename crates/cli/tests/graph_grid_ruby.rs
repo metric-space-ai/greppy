@@ -168,19 +168,19 @@ fn graph_grid_ruby_who_calls_finds_cross_file_caller() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. who-calls is empty for an uncalled symbol.
+// 2. who-calls names the use of a class that nothing calls.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn graph_grid_ruby_who_calls_empty_for_uncalled() {
+fn graph_grid_ruby_who_calls_names_the_use_of_a_class() {
     let (repo, store) = index_fixture("whocalls-none");
 
-    // `Marker` is a class definition — nothing CALLS it.
+    // `build` returns the class `Marker`.
     let (code, out, _err) = run(&["who-calls", "Marker"], &repo, &store);
     assert_eq!(code, 0);
     assert_eq!(
-        out, "no callers\n",
-        "who-calls on an uncalled class must report no callers; got: {out:?}"
+        out, "app.rb:13  build\n",
+        "who-calls must name where the class is used; got: {out:?}"
     );
 }
 

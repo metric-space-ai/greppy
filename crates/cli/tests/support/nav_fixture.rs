@@ -167,6 +167,10 @@ pub fn resume(state: Option<SourceState>) -> Option<usize> {
     state.and_then(|state| state.next_page.map(|page| page + 1)) // next-page-closure
 }
 
+pub fn resume_elsewhere() -> Option<usize> {
+    elsewhere::with_state(|state| state.next_page) // next-page-unproven
+}
+
 pub struct Source {
     pub article_type: String,
 }

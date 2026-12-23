@@ -10,6 +10,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY_BASE = "62420447f0fa82de4f30bd9e7a4eb7cd1c528136"
 EXTRACT = ROOT / "crates/parser/src/extract.rs"
+SCOPES = ROOT / "crates/parser/src/scopes.rs"
 POLICY = ROOT / "crates/parser/src/lib.rs"
 INDEXER = ROOT / "crates/indexer/src/lib.rs"
 COLD = "rust_cfg_siblings_survive_parser_store_and_public_read"
@@ -65,7 +66,7 @@ changed = checked(["git", "diff", "--no-renames", "--name-only", LEGACY_BASE, "-
 BUILD_ONLY = ("crates/cli/src/build_policy.rs", "crates/git/")
 production = [ROOT / name for name in changed
               if "/src/" in name and name.endswith(".rs") and not name.startswith(BUILD_ONLY)]
-assert EXTRACT in production and POLICY in production
+assert all(path in production for path in (EXTRACT, SCOPES, POLICY))
 original = read_sources(production)
 old = legacy_sources(production)
 metadata = json.loads(checked(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
@@ -87,23 +88,25 @@ try:
     run(warm=True)
     print("mutation: parser/Store/public-read siblings and selectors, helper-edge owners, actual legacy private/Base warm publication, stable nodes/vectors and real fixture-vector content reuse green; no GPU/model claim", flush=True)
 
-    text = original[EXTRACT].decode()
-    anchor = "let free_function_qnames = rust_free_function_qnames(source, tree.root_node(), file_path);"
+    # What tells definitions of one name apart, for every language.
+    text = original[SCOPES].decode()
+    anchor = "    names.apply(language, result);"
     assert text.count(anchor) == 1
     try:
-        EXTRACT.write_text(text.replace(anchor, "let free_function_qnames = std::collections::HashMap::new();", 1))
+        SCOPES.write_text(text.replace(anchor, "    let _ = names;", 1))
         run(red="cfg sibling definitions collapsed: parser=2, store=1, read_exit=0")
-        print("mutation: disabling only collision identity map restores real parser2/Store1/public-read later-body loss; renamed source control stays required", flush=True)
+        print("mutation: disabling only the names of collisions restores real parser2/Store1/public-read later-body loss; renamed source control stays required", flush=True)
     finally:
-        EXTRACT.write_bytes(original[EXTRACT])
+        SCOPES.write_bytes(original[SCOPES])
 
+    # A call belongs to every sibling, as no source says which cfg is active.
     text = original[INDEXER].decode()
-    anchor = 'if referrer_file.ends_with(".rs")\n            && local'
+    anchor = "overloads.entry(first).or_default().push(id);"
     assert text.count(anchor) == 1
     try:
-        INDEXER.write_text(text.replace(anchor, 'if false && referrer_file.ends_with(".rs")\n            && local', 1))
-        run(red="incoming ambiguous call guessed a platform")
-        print("mutation: disabling only the same-file free-function ambiguity guard creates the false unique incoming edge; real graph/read contract red", flush=True)
+        INDEXER.write_text(text.replace(anchor, "let _ = (first, id);", 1))
+        run(red="a call is of both, not of a guessed platform")
+        print("mutation: disabling only the link between the siblings guesses one platform for the call; real graph/read contract red", flush=True)
     finally:
         INDEXER.write_bytes(original[INDEXER])
 

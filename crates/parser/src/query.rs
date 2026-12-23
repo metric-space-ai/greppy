@@ -121,6 +121,9 @@ pub mod rust_queries {
         (type_item
             name: (type_identifier) @name) @def
 
+        (macro_definition
+            name: (identifier) @name) @def
+
         (field_declaration
             name: (field_identifier) @field
             type: (_)) @field_decl
@@ -358,6 +361,9 @@ pub mod js_queries {
         (function_declaration
             name: (identifier) @name) @def
 
+        (generator_function_declaration
+            name: (identifier) @name) @def
+
         (class_declaration
             name: (identifier) @name) @def
 
@@ -366,11 +372,21 @@ pub mod js_queries {
 
         (variable_declarator
             name: (identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
 
         (pair
             key: (property_identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
+
+        (field_definition
+            property: [(property_identifier) (private_property_identifier)] @name
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
+
+        (assignment_expression
+            left: (member_expression
+                property: (property_identifier) @name)
+            right: [(arrow_function) (function_expression) (generator_function)]
+            (#not-eq? @name "exports")) @def
     "#;
 
     /// Captures:
@@ -423,19 +439,28 @@ pub mod ts_queries {
         (function_declaration
             name: (identifier) @name) @def
 
+        (generator_function_declaration
+            name: (identifier) @name) @def
+
         (class_declaration
             name: (type_identifier) @name) @def
+
+        (abstract_class_declaration
+            name: (type_identifier) @name) @def
+
+        (abstract_method_signature
+            name: (property_identifier) @name) @def
 
         (method_definition
             name: (_) @name) @def
 
         (variable_declarator
             name: (identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
 
         (pair
             key: (property_identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
 
         (method_signature
             name: (property_identifier) @name) @def
@@ -448,6 +473,16 @@ pub mod ts_queries {
 
         (enum_declaration
             name: (identifier) @name) @def
+
+        (public_field_definition
+            name: [(property_identifier) (private_property_identifier)] @name
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
+
+        (assignment_expression
+            left: (member_expression
+                property: (property_identifier) @name)
+            right: [(arrow_function) (function_expression) (generator_function)]
+            (#not-eq? @name "exports")) @def
     "#;
 
     /// Same call shape as JavaScript: final callee identifier of a bare or
@@ -631,6 +666,12 @@ pub mod java_queries {
 
         (constructor_declaration
             name: (identifier) @name) @def
+
+        (record_declaration
+            name: (identifier) @name) @def
+
+        (annotation_type_declaration
+            name: (identifier) @name) @def
     "#;
 
     /// Captures:
@@ -658,6 +699,13 @@ pub mod java_queries {
         (object_creation_expression
             type: (generic_type
                 (type_identifier) @callee))
+
+        (object_creation_expression
+            type: (scoped_type_identifier
+                (type_identifier) @callee .))
+
+        (method_reference
+            (identifier) @callee .)
     "#;
 
     /// Captures each `import_declaration` so the extractor can emit one IMPORTS
@@ -775,6 +823,26 @@ pub mod cpp_queries {
         (call_expression
             function: (qualified_identifier
                 name: (identifier) @callee))
+        (call_expression
+            function: (qualified_identifier
+                name: (qualified_identifier
+                    name: (identifier) @callee)))
+        (call_expression
+            function: (qualified_identifier
+                name: (qualified_identifier
+                    name: (qualified_identifier
+                        name: (identifier) @callee))))
+        (call_expression
+            function: (template_function
+                name: (identifier) @callee))
+        (call_expression
+            function: (qualified_identifier
+                name: (template_function
+                    name: (identifier) @callee)))
+        (call_expression
+            function: (field_expression
+                field: (template_method
+                    name: (field_identifier) @callee)))
     "#;
 
     /// Captures `#include`s and `using` declarations so the extractor can emit
@@ -818,6 +886,9 @@ pub mod csharp_queries {
 
         (constructor_declaration
             name: (identifier) @name) @def
+
+        (local_function_statement
+            name: (identifier) @name) @def
     "#;
 
     /// Captures the final callee identifier of an `invocation_expression`:
@@ -833,6 +904,20 @@ pub mod csharp_queries {
         (invocation_expression
             function: (member_access_expression
                 name: (identifier) @callee))
+        (invocation_expression
+            function: (member_access_expression
+                name: (generic_name
+                    (identifier) @callee)))
+        (invocation_expression
+            function: (generic_name
+                (identifier) @callee))
+        (invocation_expression
+            function: (member_binding_expression
+                name: (identifier) @callee))
+        (invocation_expression
+            function: (conditional_access_expression
+                (member_binding_expression
+                    name: (identifier) @callee)))
         (object_creation_expression
             type: (identifier) @callee)
         (object_creation_expression
@@ -880,7 +965,12 @@ pub mod php_queries {
     pub const CALLS: &str = r#"
         (function_call_expression
             function: (name) @callee)
+        (function_call_expression
+            function: (qualified_name
+                (name) @callee .))
         (member_call_expression
+            name: (name) @callee)
+        (nullsafe_member_call_expression
             name: (name) @callee)
         (scoped_call_expression
             name: (name) @callee)
@@ -975,7 +1065,7 @@ pub mod lua_queries {
 
 /// Kotlin query sources (data-path onboarding). Definitions for `class` /
 /// `interface` (both `class_declaration`) / `object` and functions (owned by
-/// their enclosing class/object); calls via the bare-identifier form of
+/// their enclosing class/object); calls via the bare and member forms of
 /// `call_expression`; `import` directives as imports. Leading `/** */`
 /// KDoc/JSDoc block comments are docstrings.
 pub mod kotlin_queries {
@@ -992,14 +1082,16 @@ pub mod kotlin_queries {
             name: (identifier) @name) @def
     "#;
 
-    /// Captures the bare-identifier callee of a `call_expression`
-    /// (`helper(...)`). A member call (`Helper.run()`) names the function with
-    /// a `navigation_expression`, not a direct identifier, so only bare calls
-    /// are captured (the resolver keys on the final callee name).
+    /// Captures the callee of a `call_expression`: the name itself
+    /// (`helper(...)`, `helper { ... }`) or the last name of a member call
+    /// (`shape.area()`, `shapes.forEach { ... }`).
     pub const CALLS: &str = r#"
         (call_expression
-            (identifier) @callee
-            (value_arguments))
+            . (identifier) @callee)
+
+        (call_expression
+            . (navigation_expression
+                (identifier) @callee .))
     "#;
 
     /// Captures each `import` directive; the spec engine reads its qualified

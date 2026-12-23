@@ -100,12 +100,13 @@ use `greppy -e -p …` (or place `-p` later in the invocation).
 
 Usage:
   greppy agent [\"INITIAL TASK\"]
-  greppy agent stdio [--model M] [--endpoint URL]
+  greppy agent stdio [--model M] [--endpoint URL] [--append-system-prompt TEXT]
   greppy -p \"TASK\" [--model M] [--endpoint URL] [--max-turns N]
                    [--deadline-secs N] [--apply] [--diff] [--keep-worktree]
                    [--isolated] [--no-sandbox] [--skip-selfcheck]
                    [--continue | --resume ID] [--json]
                    [--enable web|desktop] [--deliver JSON|FILE] [--on RUN_ID]
+                   [--append-system-prompt TEXT]
   greppy -p --help
   greppy delivery list | show ID | accept ID | reject ID | export ID
 
@@ -144,6 +145,9 @@ Flags:
   --on RUN_ID         Go on from what an earlier run handed in
   --enable CAP        Include web and/or desktop manuals from the first turn
                       (`--enable web`, `--enable desktop`, or `--enable web,desktop`)
+  --append-system-prompt TEXT
+                      Put the caller's instructions into the system prompt,
+                      behind greppy's own signed prompt (also for agent stdio)
 
 Interactive keys and commands (`greppy agent`):
   Enter               Send the prompt
@@ -298,6 +302,11 @@ pub struct AgentArgs {
     /// commands stay refused until `greppy capabilities enable`.
     #[arg(long, value_name = "web|desktop")]
     pub enable: Vec<String>,
+
+    /// Instructions of the caller, placed in the system prompt behind greppy's
+    /// own (not in the task). An embedding harness passes its rules here.
+    #[arg(long, value_name = "TEXT")]
+    pub append_system_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -350,6 +359,9 @@ struct ServeArgs {
     /// Include a capability manual from the first turn (`web`, `desktop`, or both).
     #[arg(long, value_name = "web|desktop")]
     enable: Vec<String>,
+    /// Instructions of the caller, placed in the system prompt behind greppy's own.
+    #[arg(long, value_name = "TEXT")]
+    append_system_prompt: Option<String>,
 }
 
 /// Data root and logical project used by the agent session store for `repo_root`.
@@ -456,6 +468,7 @@ fn run_agent_serve_invocation(rest: &[std::ffi::OsString]) -> u8 {
             deliver: None,
             on: None,
             enable: serve.enable,
+            append_system_prompt: serve.append_system_prompt,
         };
         run_agent(
             args,
@@ -1384,9 +1397,10 @@ fn run_agent(
         context_summary: headless_session
             .as_ref()
             .and_then(|(record, _)| record.context_summary.clone()),
-        system: Some(greppy_agent::system_prompt_with_capabilities(
+        system: Some(greppy_agent::system_prompt_with_appended(
             prompt_mode,
             capabilities,
+            args.append_system_prompt.as_deref(),
         )),
         model: model.clone(),
         deadline,
@@ -4021,6 +4035,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         assert_eq!(validate_args(&a, false), Err(EXIT_USAGE));
     }
@@ -4048,6 +4063,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         assert_eq!(validate_args(&a, false), Err(EXIT_USAGE));
     }
@@ -4400,6 +4416,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         let wt = unique("sb-off");
         fs::create_dir_all(&wt).unwrap();
@@ -4442,6 +4459,7 @@ mod tests {
             resume: None,
             json: false,
             enable: Vec::new(),
+            append_system_prompt: None,
         };
         let wt = unique("sb-on");
         fs::create_dir_all(&wt).unwrap();

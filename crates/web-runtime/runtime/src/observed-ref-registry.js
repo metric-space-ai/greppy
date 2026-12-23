@@ -1,4 +1,5 @@
 // Expression embedded into the observation script, not a page-global API.
+// Runs next to deep-dom.js: a node in a shadow tree or frame is on the page.
 // Only WeakMap keys retain node identity: detached nodes are not kept alive by
 // the registry. DOM attributes are lookup hints and never prove identity.
 (function(document, previous, snapshot, first, last, expectedSnapshot) {
@@ -23,7 +24,7 @@
     identities: identities,
     lastReserved: last,
     refFor: function(node) {
-      if (!node || node.ownerDocument !== document || !node.isConnected) {
+      if (!node || !node.isConnected || !greppyOnPage(document, node)) {
         throw new Error('cannot observe a detached or foreign document node');
       }
       const existing = identities.get(node);
@@ -35,7 +36,7 @@
     },
     matches: function(node, reference) {
       return Number.isSafeInteger(reference) && reference > 0 && !!node &&
-        node.ownerDocument === document && node.isConnected && identities.get(node) === reference;
+        node.isConnected && greppyOnPage(document, node) && identities.get(node) === reference;
     }
   };
 })

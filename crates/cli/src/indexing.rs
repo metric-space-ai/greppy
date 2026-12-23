@@ -110,7 +110,9 @@ pub(crate) fn dispatch_index_recover(
         }
         None => find_repo_root(&target),
     };
-    if effective_root.join(".git").is_file() && !target.join(".git").is_file() {
+    if workspace_locator::primary_checkout(&effective_root).is_some()
+        && !target.join(".git").is_file()
+    {
         return Err(Error::Invalid(format!(
             "index recover requires the repository root; use `greppy index recover {}`",
             effective_root.display()
@@ -1950,7 +1952,9 @@ fn dispatch_index_with_progress(
     // comparing those strings rejects the repository root as if it were a
     // partial subdirectory. A real subdirectory has no `.git` marker of its
     // own and is still rejected here.
-    if effective_root.join(".git").is_file() && !target.join(".git").is_file() {
+    if workspace_locator::primary_checkout(&effective_root).is_some()
+        && !target.join(".git").is_file()
+    {
         return Err(Error::Invalid(format!(
             "linked-worktree CoW indexing requires the repository root; run `greppy index --root {}` instead of indexing only {}",
             effective_root.display(),
@@ -2078,7 +2082,7 @@ fn dispatch_index_with_progress(
     };
     let embedding_only = embedding_job
         && store_path.is_file()
-        && (!effective_root.join(".git").is_file()
+        && (workspace_locator::primary_checkout(&effective_root).is_none()
             || embedding_overlay.is_some()
             || standalone_embedding_reuse);
     if embedding_only {
@@ -2258,6 +2262,9 @@ fn dispatch_index_with_progress(
         || report.files_skipped_by_time_budget > 0
     {
         return Ok(EXIT_IO as i32);
+    }
+    if snapshot.changed_meanwhile {
+        eprintln!("greppy index: files changed meanwhile; the next query refreshes them");
     }
     if let Some(embedding_report) = &snapshot.embeddings {
         println!(
@@ -2532,8 +2539,7 @@ pub(crate) fn index_atomic_snapshot_from(
         Some(sibling) => SnapshotSeed::Sibling(sibling),
         None => SnapshotSeed::ActiveUnverified,
     };
-    let mut workspace_changes = 0;
-    while workspace_changes < 2 {
+    loop {
         match index_atomic_snapshot_attempt(
             active_path,
             target,
@@ -2544,15 +2550,7 @@ pub(crate) fn index_atomic_snapshot_from(
             background_job.as_deref_mut(),
             &seed,
         ) {
-            Ok(Some(report)) => return Ok(report),
-            Ok(None) => {
-                workspace_changes += 1;
-                if workspace_changes == 1 {
-                    eprintln!(
-                        "greppy: workspace changed during indexing; rebuilding snapshot once"
-                    );
-                }
-            }
+            Ok(report) => return Ok(report),
             Err(error)
                 if seed == SnapshotSeed::ActiveUnverified
                     && active_snapshot_is_recoverable(&error)
@@ -2575,9 +2573,6 @@ pub(crate) fn index_atomic_snapshot_from(
             Err(error) => return Err(error),
         }
     }
-    Err(Error::Store(
-        "workspace kept changing during indexing; snapshot was not published".into(),
-    ))
 }
 
 /// What an atomic snapshot build starts from.
@@ -2602,7 +2597,7 @@ pub(crate) fn index_atomic_snapshot_attempt(
     allow_deferred_embeddings: bool,
     mut background_job: Option<&mut BackgroundJobGuard>,
     seed: &SnapshotSeed,
-) -> Result<Option<IndexSnapshotReport>> {
+) -> Result<IndexSnapshotReport> {
     let step = std::time::Instant::now();
     cleanup_stale_snapshot_artifacts(active_path, true)?;
     let temp_path = unique_store_sibling(active_path, "next");
@@ -2690,12 +2685,13 @@ pub(crate) fn index_atomic_snapshot_attempt(
     {
         drop(temp_store);
         cleanup_sqlite_family(&temp_path)?;
-        return Ok(Some(IndexSnapshotReport {
+        return Ok(IndexSnapshotReport {
             index: report,
             embeddings: None,
             embedding_deferred: false,
             embedding_degraded: None,
-        }));
+            changed_meanwhile: false,
+        });
     }
 
     let embedding_deferred = embedding_config.is_some_and(|cfg| {
@@ -2773,13 +2769,20 @@ pub(crate) fn index_atomic_snapshot_attempt(
         std::time::Duration::ZERO,
     )?;
     drop(verify_store);
-    if !matches!(
-        verification.state.outcome,
-        greppy_freshness::FreshnessOutcome::Fresh
-    ) {
-        cleanup_sqlite_family(&temp_path)?;
-        return Ok(None);
-    }
+    // Files that changed while the snapshot was built do not make it wrong,
+    // only behind: it records what it read of each file, so the next query
+    // sees the difference and refreshes those files. Building again instead
+    // never ends in a workspace that somebody is working in.
+    let changed_meanwhile = match (&verification.state.outcome, &verification.changed_paths) {
+        (greppy_freshness::FreshnessOutcome::Fresh, _) => false,
+        (greppy_freshness::FreshnessOutcome::Stale { .. }, Some(_)) => true,
+        (outcome, _) => {
+            cleanup_sqlite_family(&temp_path)?;
+            return Err(Error::Store(format!(
+                "the finished index could not be compared with the files ({outcome:?}); it was not published"
+            )));
+        }
+    };
 
     greppy_core::profile::step("snapshot: verify freshness", step);
     let step = std::time::Instant::now();
@@ -2806,12 +2809,13 @@ pub(crate) fn index_atomic_snapshot_attempt(
             && report.files_skipped_by_time_budget == 0,
         embedding_report.is_some() && embedding_degraded.is_none() && !embedding_deferred,
     );
-    Ok(Some(IndexSnapshotReport {
+    Ok(IndexSnapshotReport {
         index: report,
         embeddings: embedding_report,
         embedding_deferred,
         embedding_degraded,
-    }))
+        changed_meanwhile,
+    })
 }
 
 fn validate_standalone_embedding_path(

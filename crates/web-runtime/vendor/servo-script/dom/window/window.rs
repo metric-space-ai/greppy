@@ -2495,6 +2495,8 @@ impl Window {
             factory.abort_pending_upgrades_and_close_databases();
         }
 
+        self.with_timers(|timers| timers.stop());
+
         // Callbacks may contain `Trusted` references, which are rooted and would
         // prevent the window from being GCed.
         self.pending_image_callbacks.borrow_mut().clear();

@@ -38,10 +38,13 @@ mod response_tests {
         use clap::Parser;
         let pause_of = |args: &[&str]| {
             let parsed = TestCli::try_parse_from([&["test", "wait"], args].concat()).unwrap();
-            let ExpectCommand::Wait { condition, .. } = parsed.command else {
+            let ExpectCommand::Wait {
+                condition, timeout, ..
+            } = parsed.command
+            else {
                 panic!("wait")
             };
-            pause(&condition)
+            pause(&or_any_change(condition, timeout))
         };
         assert_eq!(pause_of(&["5s"]), Some(Duration::from_secs(5)));
         assert_eq!(pause_of(&["500ms"]), Some(Duration::from_millis(500)));
@@ -49,6 +52,57 @@ mod response_tests {
             assert_eq!(pause_of(&[other]), None, "{other}");
         }
         assert_eq!(pause_of(&["5s", "--absent"]), None);
+        assert_eq!(
+            pause_of(&["--timeout", "3000"]),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(pause_of(&["--timeout", "3000", "css=#late"]), None);
+        assert!(is_load_state(&or_any_change(Condition::default(), None)));
+    }
+
+    #[test]
+    fn a_url_pattern_means_the_same_here_as_in_the_page() {
+        for (value, pattern, holds) in [
+            ("https://a.test/done", "https://a.test/done", true),
+            ("https://a.test/done", "done", false),
+            ("https://a.test/done", "~/\\/done$/", true),
+            ("https://a.test/Done", "~/\\/done$/", false),
+            ("https://a.test/Done", "~/\\/done$/i", true),
+            ("https://a.test/a/b", "~/a/b/", true),
+        ] {
+            assert_eq!(text_holds(value, pattern), Ok(holds), "{pattern} {value}");
+        }
+        for broken in ["~done", "~/(/", "~/a/x"] {
+            assert!(text_holds("a", broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn load_states_are_words_and_open_requests_are_counted() {
+        use clap::Parser;
+        let load_state = |args: &[&str]| {
+            let parsed = TestCli::try_parse_from([&["test", "wait"], args].concat()).unwrap();
+            let ExpectCommand::Wait { condition, .. } = parsed.command else {
+                panic!("wait")
+            };
+            is_load_state(&condition)
+        };
+        assert!(load_state(&["networkidle"]) && load_state(&["load"]));
+        for other in [
+            &["css=load"][..],
+            &["text=load"],
+            &["networkidle", "--absent"],
+            &["load", "--url", "x"],
+        ] {
+            assert!(!load_state(other), "{other:?}");
+        }
+        let response = reply(json!({"requests": [
+            {"status": 200, "failure": null},
+            {"status": null, "failure": "refused"},
+            {"status": null, "failure": null},
+        ]}));
+        assert_eq!(network_counts(&response), Some((3, 1)));
+        assert_eq!(network_counts(&reply(json!({}))), None);
     }
 
     #[test]
@@ -208,6 +262,16 @@ mod response_tests {
     }
 
     #[test]
+    fn the_count_of_a_page_may_be_a_float() {
+        for (value, count) in [(json!(4.0), 4), (json!(0.0), 0), (json!(2), 2)] {
+            let response = reply(json!({ "value": { "count": value } }));
+            assert_eq!(value_of(response, match_count).unwrap(), count);
+        }
+        let response = reply(json!({ "value": { "count": null } }));
+        assert!(value_of(response, match_count).is_err());
+    }
+
+    #[test]
     fn valid_boolean_and_details_are_preserved() {
         for holds in [false, true] {
             let detail = json!({"matched": if holds { 1 } else { 0 }});
@@ -224,6 +288,26 @@ mod response_tests {
         let mut response = reply(json!({"value": {"holds": false}}));
         response.status = "error".into();
         assert!(decode_condition_response(response).is_err());
+    }
+
+    #[test]
+    fn words_within_a_longer_text_are_whole_words() {
+        let condition = |query: &str, absent| Condition {
+            query: Some(query.to_owned()),
+            absent,
+            ..Condition::default()
+        };
+        let within = words_within(&condition("text=TRUMPF SE", false)).unwrap();
+        assert!(
+            super::super::see::validate_query(&within).is_ok(),
+            "{within}"
+        );
+        let pattern = within.trim_start_matches("text~/").trim_end_matches("/u");
+        let pattern = regex::Regex::new(pattern).unwrap();
+        assert!(pattern.is_match("Impressum der TRUMPF SE + Co. KG"));
+        assert!(!pattern.is_match("TRUMPF SEITEN"));
+        assert!(words_within(&condition("text=Saved", true)).is_none());
+        assert!(words_within(&condition("css=#go", false)).is_none());
     }
 
     #[test]
@@ -246,7 +330,7 @@ mod response_tests {
     }
 }
 
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct Condition {
     /// Node query: css=, xpath=, text=, text~/re/, role=, id=, tag=.
     /// text= matches normalized whole-element text; text~/re/ matches a part.
@@ -271,19 +355,23 @@ pub struct Condition {
     pub json: bool,
 }
 
+/// How long `wait` lasts at most.
+pub(super) const TIMEOUT: u64 = 10_000;
+
 #[derive(Debug, Subcommand)]
 pub enum ExpectCommand {
     /// Wait until a condition holds, or fail at the deadline.
     ///
     ///   greppy web wait 'css=#late'
     ///   greppy web wait --url '~/\/dashboard/' --timeout 10000
+    ///   greppy web wait networkidle             until the page stops loading
     ///   greppy web wait 2s                      just pause
     Wait {
         #[command(flatten)]
         condition: Condition,
-        /// Deadline in milliseconds.
-        #[arg(long, default_value_t = 10_000)]
-        timeout: u64,
+        /// Deadline in milliseconds, 10000 unless given.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Poll interval in milliseconds for the legacy backend.
         #[arg(long, default_value_t = 120, conflicts_with = "native")]
         interval: u64,
@@ -318,6 +406,8 @@ pub(super) fn dispatch(command: ExpectCommand, root: Option<&str>) -> Result<i32
             interval,
             native,
         } => {
+            let condition = or_any_change(condition, timeout);
+            let timeout = timeout.unwrap_or(TIMEOUT);
             if native {
                 wait_native(root, condition, timeout)
             } else {
@@ -425,6 +515,267 @@ fn text_check(accessor: &str, pattern: &str) -> std::result::Result<String, Stri
     ))
 }
 
+/// The pattern as Rust compiles it, or the exact text it has to equal.
+fn text_holds(value: &str, pattern: &str) -> std::result::Result<bool, String> {
+    // The same validation as the page expression, so both accept one grammar.
+    text_check("", pattern)?;
+    let pattern = pattern.trim();
+    let Some((body, flags)) = pattern
+        .strip_prefix('~')
+        .and_then(|rest| rest.trim().strip_prefix('/')?.rsplit_once('/'))
+    else {
+        return Ok(value == pattern);
+    };
+    let has = |flag| flags.contains(flag);
+    regex::RegexBuilder::new(body)
+        .case_insensitive(has('i'))
+        .multi_line(has('m'))
+        .dot_matches_new_line(has('s'))
+        .build()
+        .map(|re| re.is_match(value))
+        .map_err(|error| format!("invalid regex: {error}"))
+}
+
+/// Ask through the fixed queries of the runtime, which run no script of ours
+/// in the page and so work on a page whose policy forbids foreign scripts.
+/// `None`: this condition needs the page expression (an observed reference,
+/// an older runtime, a tab the listing does not name).
+fn ask_fixed_queries(
+    root: Option<&str>,
+    condition: &Condition,
+    session: &str,
+) -> std::result::Result<Option<(bool, serde_json::Value)>, ErrorObject> {
+    if condition_ref_selector(condition)
+        .map_err(|message| query_syntax(&message))?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let tab = resolve_tab(root, condition.tab.clone());
+    let ask = |operation: &str, mut payload: serde_json::Value| {
+        payload["session_id"] = json!(session);
+        if let Some(tab) = &tab {
+            payload["tab_id"] = json!(tab);
+        }
+        super::common::rpc_response_unless_legacy(root, operation, payload, session)
+    };
+    let pattern_error = |message: String| invalid(&message);
+    let mut details = Vec::new();
+    if let Some(query) = &condition.query {
+        let query = super::see::normalize_node_query(query);
+        let request = json!({"op":"find", "query":query, "limit":0, "fields":[]});
+        let Some(reply) = ask("web.structured_dom", request)? else {
+            return Ok(None);
+        };
+        let count = value_of(reply, match_count)?;
+        let detail = json!({ "matched": count });
+        if count == 0 {
+            return Ok(Some((false, detail)));
+        }
+        details.push(detail);
+    }
+    if let Some(pattern) = &condition.url {
+        let Some(reply) = ask("web.tab.list", json!({}))? else {
+            return Ok(None);
+        };
+        if let Some(error) = reply.error {
+            return Err(error);
+        }
+        let url = reply
+            .result
+            .as_ref()
+            .and_then(|result| result.get("tabs")?.as_array())
+            .and_then(|rows| {
+                rows.iter().find(|row| match &tab {
+                    Some(tab) => row["tab"] == json!(tab),
+                    None => row["active"] == json!(true),
+                })
+            })
+            .and_then(|row| row["url"].as_str().map(str::to_owned));
+        let Some(url) = url else { return Ok(None) };
+        let detail = json!({ "value": url });
+        if !text_holds(&url, pattern).map_err(pattern_error)? {
+            return Ok(Some((false, detail)));
+        }
+        details.push(detail);
+    }
+    if let Some(pattern) = &condition.title {
+        let request = json!({"op":"extract", "query":"css=title", "limit":1, "fields":["text"]});
+        let Some(reply) = ask("web.structured_dom", request)? else {
+            return Ok(None);
+        };
+        let title = value_of(reply, |value| {
+            let rows = value.get("rows")?.as_array()?;
+            Some(match rows.first() {
+                Some(row) => row.get("text")?.as_str()?.to_owned(),
+                None => String::new(),
+            })
+        })?;
+        let detail = json!({ "value": title });
+        if !text_holds(&title, pattern).map_err(pattern_error)? {
+            return Ok(Some((false, detail)));
+        }
+        details.push(detail);
+    }
+    Ok(Some(match details.len() {
+        1 => (true, details.remove(0)),
+        _ => (true, json!(details)),
+    }))
+}
+
+/// Numbers of a page arrive as `4.0`.
+fn match_count(value: &serde_json::Value) -> Option<u64> {
+    value.get("count")?.as_f64().map(|count| count as u64)
+}
+
+/// One field of a query reply. A reply without it proves nothing.
+fn value_of<T>(
+    response: greppy_web_client::Response,
+    pick: impl Fn(&serde_json::Value) -> Option<T>,
+) -> std::result::Result<T, ErrorObject> {
+    if let Some(error) = response.error {
+        return Err(error);
+    }
+    response
+        .result
+        .as_ref()
+        .filter(|_| response.status == "ok")
+        .and_then(|result| pick(result.get("value")?))
+        .ok_or_else(|| invalid_condition_result(&response.request_id))
+}
+
+fn invalid_condition_result(request_id: &str) -> ErrorObject {
+    ErrorObject::new(
+        "INVALID_CONDITION_RESULT",
+        "condition evaluation returned an invalid reply; expected status=ok and a boolean value.holds",
+        request_id.to_owned(),
+        34,
+        "inspect the runtime response contract; an invalid reply cannot prove presence or absence",
+    )
+}
+
+/// `text=` compares the whole text of an element. When it does not hold but
+/// the words are on the page, say how to match them instead of leaving the
+/// caller to wait again.
+fn part_match_hint(root: Option<&str>, condition: &Condition) -> Option<String> {
+    if condition.absent {
+        return None;
+    }
+    let query = super::see::normalize_node_query(condition.query.as_deref()?);
+    let text = query.strip_prefix("text=")?.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    let part = format!("text~/{}/i", regex::escape(&text));
+    query_holds(root, condition, part.clone()).then(|| {
+        format!(
+            "no element's whole text is {text:?}, but it is part of one: `greppy web wait '{part}'` holds now"
+        )
+    })
+}
+
+fn query_holds(root: Option<&str>, condition: &Condition, query: String) -> bool {
+    let looser = Condition {
+        query: Some(query),
+        url: None,
+        title: None,
+        ..condition.clone()
+    };
+    resolve_session(root, condition.session.clone())
+        .and_then(|session| ask_fixed_queries(root, &looser, &session))
+        .is_ok_and(|answer| answer.is_some_and(|(holds, _)| holds))
+}
+
+/// The words of a `text=` condition on their own within a longer text, as in
+/// "TRUMPF SE + Co. KG" for `text=TRUMPF`.
+fn words_within(condition: &Condition) -> Option<String> {
+    if condition.absent || condition.url.is_some() || condition.title.is_some() {
+        return None;
+    }
+    let query = super::see::normalize_node_query(condition.query.as_deref()?);
+    let words = super::see::containing(query.strip_prefix("text=")?.trim());
+    let edge = r"[^\p{L}\p{N}]";
+    (!words.is_empty()).then(|| format!("text~/(^|{edge}){words}($|{edge})/u"))
+}
+
+/// Playwright's load states, which agents write as a plain word. None of them
+/// is an element name, so none can be meant as a CSS selector.
+fn is_load_state(condition: &Condition) -> bool {
+    condition.url.is_none()
+        && condition.title.is_none()
+        && !condition.absent
+        && condition.query.as_deref().is_some_and(|query| {
+            matches!(
+                query.trim().to_ascii_lowercase().as_str(),
+                "networkidle" | "network-idle" | "load" | "domcontentloaded" | "idle"
+            )
+        })
+}
+
+/// How long nothing may have happened on the network: with everything
+/// answered, and with a request the page keeps open (a stream, a long poll).
+const QUIET: Duration = Duration::from_millis(500);
+const QUIET_WITH_OPEN_REQUESTS: Duration = Duration::from_secs(2);
+
+/// Requests made and requests still unanswered, from a `web.network` reply.
+fn network_counts(response: &greppy_web_client::Response) -> Option<(usize, usize)> {
+    let rows = response.result.as_ref()?.get("requests")?.as_array()?;
+    let open = rows
+        .iter()
+        .filter(|row| row["status"].is_null() && row["failure"].is_null())
+        .count();
+    Some((rows.len(), open))
+}
+
+fn wait_until_quiet(root: Option<&str>, condition: Condition, timeout: u64) -> Result<i32> {
+    let started = Instant::now();
+    let mut last = None;
+    let mut since = started;
+    loop {
+        let reply = resolve_session(root, condition.session.clone()).and_then(|session| {
+            let mut payload = json!({ "session_id": session });
+            if let Some(tab) = resolve_tab(root, condition.tab.clone()) {
+                payload["tab_id"] = json!(tab);
+            }
+            rpc_response(root, "web.network", payload, Some(session))
+        });
+        let mut reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => return emit_error(condition.json, error),
+        };
+        if let Some(error) = reply.error.take() {
+            return emit_error(condition.json, error);
+        }
+        let Some(counts) = network_counts(&reply) else {
+            return emit_error(condition.json, invalid_condition_result(&reply.request_id));
+        };
+        if last != Some(counts) {
+            last = Some(counts);
+            since = Instant::now();
+        }
+        let (requests, open) = counts;
+        let quiet = if open == 0 {
+            QUIET
+        } else {
+            QUIET_WITH_OPEN_REQUESTS
+        };
+        let held = since.elapsed() >= quiet;
+        if held || started.elapsed() >= Duration::from_millis(timeout) {
+            let mut result = json!({
+                "held": held,
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "detail": { "requests": requests, "unanswered": open },
+            });
+            if !held {
+                result["timeout_ms"] = json!(timeout);
+            }
+            let code = if held { 0 } else { EXIT_WAIT_TIMEOUT };
+            return ok_envelope(condition.json, "web.wait", result, code);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Ask the selected page once. Invalid replies cannot prove presence or absence.
 fn evaluate_condition(
     root: Option<&str>,
@@ -432,6 +783,9 @@ fn evaluate_condition(
     source: &str,
 ) -> std::result::Result<(bool, serde_json::Value), ErrorObject> {
     let session = resolve_session(root, condition.session.clone())?;
+    if let Some(answer) = ask_fixed_queries(root, condition, &session)? {
+        return Ok(answer);
+    }
     let mut payload = json!({ "session_id": session, "source": source });
     bind_condition_payload(condition, &mut payload)?;
     if let Some(tab) = resolve_tab(root, condition.tab.clone()) {
@@ -447,15 +801,7 @@ fn decode_condition_response(
     if let Some(error) = response.error {
         return Err(error);
     }
-    let invalid_result = || {
-        ErrorObject::new(
-        "INVALID_CONDITION_RESULT",
-        "condition evaluation returned an invalid reply; expected status=ok and a boolean value.holds",
-        response.request_id.clone(),
-        34,
-        "inspect the runtime response contract; an invalid reply cannot prove presence or absence",
-    )
-    };
+    let invalid_result = || invalid_condition_result(&response.request_id);
     if response.status != "ok" {
         return Err(invalid_result());
     }
@@ -573,6 +919,18 @@ fn wait_native(root: Option<&str>, condition: Condition, timeout: u64) -> Result
     }
 }
 
+/// `wait --timeout 3000` is a pause, `wait` alone lasts until the page is quiet.
+fn or_any_change(mut condition: Condition, timeout: Option<u64>) -> Condition {
+    let given = [&condition.query, &condition.url, &condition.title];
+    if !condition.absent && given.iter().all(|given| given.is_none()) {
+        condition.query = Some(match timeout {
+            Some(time) => format!("{time}ms"),
+            None => "networkidle".into(),
+        });
+    }
+    condition
+}
+
 /// `wait 5s` and `wait 500ms` mean a pause, not a text to look for.
 fn pause(condition: &Condition) -> Option<Duration> {
     if condition.url.is_some() || condition.title.is_some() || condition.absent {
@@ -599,6 +957,9 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
             0,
         );
     }
+    if is_load_state(&condition) {
+        return wait_until_quiet(root, condition, timeout);
+    }
     let source = match condition_expression(&condition) {
         Ok(source) => source,
         Err(message) => {
@@ -608,6 +969,10 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let started = Instant::now();
     let mut last_detail = json!(null);
+    // An element that says just this comes first; a page that has the words
+    // elsewhere has them after ten seconds as well.
+    let within = words_within(&condition);
+    let mut look_within = started + Duration::from_millis(1_500);
     loop {
         match evaluate_condition(root, &condition, &source) {
             Err(error) => return emit_error(condition.json, error),
@@ -627,18 +992,28 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
                 }
             }
         }
-        if Instant::now() >= deadline {
-            return ok_envelope(
-                condition.json,
-                "web.wait",
-                json!({
-                    "held": false,
+        if let Some(query) = within.as_ref().filter(|_| Instant::now() >= look_within) {
+            if query_holds(root, &condition, query.clone()) {
+                let result = json!({
+                    "held": true,
                     "waited_ms": started.elapsed().as_millis() as u64,
-                    "timeout_ms": timeout,
-                    "detail": last_detail,
-                }),
-                EXIT_WAIT_TIMEOUT,
-            );
+                    "note": "the page says this as part of a longer text",
+                });
+                return ok_envelope(condition.json, "web.wait", result, 0);
+            }
+            look_within = Instant::now() + Duration::from_secs(1);
+        }
+        if Instant::now() >= deadline {
+            let mut result = json!({
+                "held": false,
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "timeout_ms": timeout,
+                "detail": last_detail,
+            });
+            if let Some(hint) = part_match_hint(root, &condition) {
+                result["hint"] = json!(hint);
+            }
+            return ok_envelope(condition.json, "web.wait", result, EXIT_WAIT_TIMEOUT);
         }
         std::thread::sleep(Duration::from_millis(interval.max(10)));
     }

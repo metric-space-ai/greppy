@@ -61,6 +61,7 @@ mod capabilities;
 mod cli_surface;
 mod delivery;
 mod desktop;
+mod help;
 mod json_schema;
 mod mcp;
 mod self_update;
@@ -79,6 +80,7 @@ mod index_admission;
 mod isolate;
 mod query_progress;
 mod sibling_seed;
+mod source_text;
 use freshness::*;
 mod emit;
 use emit::*;
@@ -88,11 +90,14 @@ mod vcs;
 use vcs::*;
 mod edit;
 use edit::*;
+mod member_rename;
+mod overloads;
 mod search;
 use search::*;
 mod read;
 use read::*;
 mod plus;
+mod possible;
 use plus::*;
 mod indexing;
 use indexing::*;
@@ -1058,7 +1063,9 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
         Err(e) => {
             use clap::error::ErrorKind;
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-                let _ = e.print();
+                if !help::print(&argv) {
+                    let _ = e.print();
+                }
                 return 0;
             }
             let msg = e.to_string();
@@ -1071,17 +1078,16 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
             // guess away a rejected selector, flag or positional argument and
             // dispatch a different operation against the current session.
             if sub == "web" {
+                if let Some(meant) = web::plain::argv_as_meant(&argv)
+                    .filter(|meant| <Cli as Parser>::try_parse_from(meant.iter()).is_ok())
+                {
+                    return run_os(meant);
+                }
                 if let Some(stray) = first
                     .strip_prefix("error: unexpected argument '")
                     .and_then(|rest| rest.split('\'').next())
                 {
-                    if sub == "web" && stray == "::" {
-                        println!(
-                            "`::` chains browser steps only after `web do`. No browser action was run. \
-                             Use `greppy web do fill TARGET VALUE :: click TARGET`; do not repeat \
-                             the executable or `web` after `::`."
-                        );
-                    } else if sub == "web"
+                    if sub == "web"
                         && grep_passthrough_args(&argv)
                             .get(1)
                             .and_then(|arg| arg.to_str())
@@ -1108,10 +1114,9 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
                         );
                     }
                 }
-                println!(
-                    "invalid web arguments: {}",
-                    first.trim_start_matches("error: ")
-                );
+                let missing = missing_arguments(&msg).join(", ");
+                let refused = format!("{} {missing}", first.trim_start_matches("error: "));
+                println!("invalid web arguments: {}", refused.trim_end());
                 if let Some(usage) = msg
                     .lines()
                     .find(|line| line.trim_start().starts_with("Usage:"))
@@ -1170,14 +1175,6 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
                         .map(str::trim)
                 }),
             ) {
-                // `trace` names its start with `--symbol`. Dropping the name
-                // would trace from an arbitrary first node instead.
-                if sub == "trace" {
-                    println!(
-                        "`trace` takes its start symbol as `--symbol S`; nothing was traced: greppy trace --symbol {stray}"
-                    );
-                    return 64;
-                }
                 println!("note: `{sub}` takes no argument; ignoring `{stray}`");
                 return run_os(reduced);
             }
@@ -1229,11 +1226,7 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
             // STDOUT, not stderr: agents habitually append `2>/dev/null`,
             // and a usage lesson they never see teaches nothing (P3).
             if first.contains("required arguments were not provided") {
-                let missing: Vec<&str> = msg
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| line.starts_with('<') || line.starts_with("--"))
-                    .collect();
+                let missing = missing_arguments(&msg);
                 if missing.is_empty() {
                     println!("missing a required argument for `{sub}`");
                 } else {
@@ -2811,13 +2804,18 @@ fn dispatch_subcommand(
             }
             dispatch_search_graph(q, name_filter, json, root)
         }
-        Command::Trace { symbol: None, .. } => {
+        Command::Trace {
+            start: None,
+            symbol: None,
+            ..
+        } => {
             // A trace without a start would begin at whatever node comes
             // first in the store (a manifest entry), which answers nothing.
-            println!("`trace` needs its start symbol: greppy trace --symbol S");
+            println!("`trace` needs its start symbol: greppy trace SYMBOL");
             Ok(64)
         }
         Command::Trace {
+            start,
             symbol,
             direction,
             edge,
@@ -2825,7 +2823,7 @@ fn dispatch_subcommand(
             code,
             json,
         } => dispatch_trace(
-            symbol.as_deref(),
+            symbol.or(start).as_deref(),
             &direction,
             &edge,
             depth,
@@ -2843,7 +2841,7 @@ fn dispatch_subcommand(
             all,
             json,
         } => {
-            let targets = nav_targets(&symbols)?;
+            let targets = nav_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             // The prompt's signature is `impact S` — one symbol. The multi
             // note covers who-calls and callees only; a second symbol here is
@@ -2873,7 +2871,7 @@ fn dispatch_subcommand(
             all: _,
             json,
         } => {
-            let targets = nav_targets(&symbols)?;
+            let targets = nav_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             dispatch_briefs(&targets, &path_opts, json, root)
         }
@@ -2910,7 +2908,7 @@ fn dispatch_subcommand(
             json,
             path_opts,
         } => {
-            let subjects = read_targets(&symbols)?;
+            let subjects = read_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             dispatch_read(
                 &subjects,
@@ -2930,7 +2928,7 @@ fn dispatch_subcommand(
             handle,
             path_opts,
         } => {
-            let symbols = nav_targets(&symbols)?;
+            let symbols = nav_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             dispatch_read_smart(&symbols, depth, handle, &path_opts, root)
         }
@@ -3161,7 +3159,7 @@ fn dispatch_subcommand(
         Command::Doctor { json } => {
             dispatch_doctor(json, root, EmbeddingCliArgs { device, no_gpu })
         }
-        Command::Update { version } => Ok(self_update::run(version)),
+        Command::Update { version, check } => Ok(self_update::run(version, check)),
         Command::Web { command } => web::dispatch(command, root),
         Command::Desktop { command } => {
             let json = command.requests_json();
@@ -3232,7 +3230,11 @@ fn dispatch_subcommand(
             json,
             code: _,
             all: _,
-        } => dispatch_path(from.as_deref(), to.as_deref(), &edge, json, root),
+        } => {
+            let named = |end: Option<String>| end.map(|name| symbol_as_named(&name, root));
+            let (from, to) = (named(from), named(to));
+            dispatch_path(from.as_deref(), to.as_deref(), &edge, json, root)
+        }
         Command::SearchPattern {
             query,
             json,
@@ -5749,12 +5751,22 @@ fn publish_locked_background_job(path: &std::path::Path, value: &serde_json::Val
         .map_err(|error| Error::io(format!("create {}", temp.display()), error))?;
     file.write_all(&bytes)
         .map_err(|error| Error::io(format!("write {}", temp.display()), error))?;
-    file.sync_all()
-        .map_err(|error| Error::io(format!("sync {}", temp.display()), error))?;
+    // Progress is out of date after a power failure anyway. Waiting for the disk
+    // twice a second took a tenth of the time of an update.
+    let is_last_word = matches!(
+        value.get("state").and_then(serde_json::Value::as_str),
+        Some("cancelled" | "failed")
+    );
+    if is_last_word {
+        file.sync_all()
+            .map_err(|error| Error::io(format!("sync {}", temp.display()), error))?;
+    }
     drop(file);
     replace_background_job_file(&temp, path)
         .map_err(|error| Error::io(format!("publish {}", path.display()), error))?;
-    sync_parent_dir(path)?;
+    if is_last_word {
+        sync_parent_dir(path)?;
+    }
     Ok(())
 }
 
@@ -8529,7 +8541,9 @@ fn content_fallback(
 /// Path-shaped: it carries a directory separator and is not one of the
 /// `file.rs::Symbol` qualified names greppy itself prints.
 fn looks_like_path(target: &str) -> bool {
-    (target.contains('/') || target.contains('\\')) && !target.contains("::")
+    !names_an_operator(target)
+        && (target.contains('/') || target.contains('\\'))
+        && !target.contains("::")
 }
 
 /// Exit code of a multi-name search: a retryable refusal (75) or an error
@@ -8543,7 +8557,19 @@ fn combine_search_exit(previous: i32, status: i32) -> i32 {
     }
 }
 
+/// `operator[]`, `operator*` and `Box::operator/` of C++.
+fn names_an_operator(target: &str) -> bool {
+    let name = target.rsplit("::").next().unwrap_or(target);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.strip_prefix("operator")
+        .and_then(|sign| sign.trim_start().chars().next())
+        .is_some_and(|sign| sign.is_ascii_punctuation() && sign != '_' && sign != '"')
+}
+
 fn looks_like_glob(target: &str) -> bool {
+    if names_an_operator(target) {
+        return false;
+    }
     // In a qualified `file::Symbol` target the brackets of the file part are
     // literal: route files such as `api/[...path].js` or `app/[id]/page.tsx`
     // are ordinary names, and greppy prints them that way itself.
@@ -8585,6 +8611,13 @@ fn validate_nav_target(target: &str) -> Result<()> {
         )));
     }
     if looks_like_path(target) {
+        let line = target.rsplit_once(':').map(|(_, line)| line);
+        if line.is_some_and(|line| line.parse::<usize>().is_ok()) {
+            return Err(Error::Invalid(format!(
+                "`{target}` is a place, not a symbol. `greppy graph-locate {target}` names the \
+                 symbol there"
+            )));
+        }
         return Err(Error::Invalid(format!(
             "`{target}` is a path, but a positional argument is always a symbol. To restrict the \
              results to it write `--path {target}`"
@@ -8593,15 +8626,60 @@ fn validate_nav_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Targets exactly as written, with `-` replaced by what arrived on the pipe.
-fn nav_targets(raw: &[String]) -> Result<Vec<String>> {
+/// The name in `value` where it is written the way code or a tool writes it:
+/// `fill()` for `fill`, Go's `(*Box).Area` for `Box.Area`, and an absolute file
+/// before `::` for the one in the workspace.
+fn symbol_as_named(value: &str, root: Option<&str>) -> String {
+    let mut name = value.trim();
+    if let Some(called) = name.strip_suffix("()") {
+        if !called.is_empty() && !called.ends_with("operator") {
+            name = called;
+        }
+    }
+    let (file, symbol) = name.rsplit_once("::").unwrap_or(("", name));
+    let receiver = symbol
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(")."))
+        .map(|(owner, method)| (owner.trim_start_matches('*'), method))
+        .filter(|(owner, method)| !owner.is_empty() && !method.is_empty());
+    let symbol = receiver.map_or(symbol.to_owned(), |(owner, method)| {
+        format!("{owner}.{method}")
+    });
+    if file.is_empty() {
+        // `::name` keeps its colons: it is not the same as `name`.
+        return if name.starts_with("::") {
+            name.to_owned()
+        } else {
+            symbol
+        };
+    }
+    let inside = std::path::Path::new(file)
+        .is_absolute()
+        .then(|| resolve_root(root).ok())
+        .flatten()
+        .and_then(|root| {
+            Some(
+                std::path::Path::new(file)
+                    .strip_prefix(root)
+                    .ok()?
+                    .to_owned(),
+            )
+        });
+    let file = inside.map_or(file.to_owned(), |file| {
+        file.to_string_lossy().replace('\\', "/")
+    });
+    format!("{file}::{symbol}")
+}
+
+/// Targets as written, by the name they have in the index, with `-` replaced by what arrived on the pipe.
+fn nav_targets(raw: &[String], root: Option<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for value in raw {
         if value == "-" {
             out.extend(targets_from_stdin()?);
             continue;
         }
-        out.push(value.clone());
+        out.push(symbol_as_named(value, root));
     }
     for target in &out {
         validate_nav_target(target)?;
@@ -8613,13 +8691,13 @@ fn nav_targets(raw: &[String]) -> Result<Vec<String>> {
 /// meaning: either the spelling is path-shaped or it resolves to a real file.
 /// Keep every other target validation so empty input, globs, and mistyped flags
 /// still receive their precise usage status.
-fn read_targets(raw: &[String]) -> Result<Vec<String>> {
+fn read_targets(raw: &[String], root: Option<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for value in raw {
         if value == "-" {
             out.extend(targets_from_stdin()?);
         } else {
-            out.push(value.clone());
+            out.push(symbol_as_named(value, root));
         }
     }
     for target in &out {
@@ -8855,8 +8933,8 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
     let path_qualified = split_path_qualified(target).is_some();
     let mut files: Vec<String> = Vec::new();
     let mut sites: Vec<(String, i64, String)> = Vec::new();
-    for id in ids {
-        let Some(node) = store.get_node(*id)? else {
+    for id in overloads::without_parts(store, ids)? {
+        let Some(node) = store.get_node(id)? else {
             continue;
         };
         if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
@@ -8866,11 +8944,12 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
             files.push(node.file_path.clone());
         }
         let start = node.start_line.max(1);
+        let name = overloads::family(&node);
         if !sites
             .iter()
-            .any(|(file, line, _)| file == &node.file_path && *line == start)
+            .any(|(file, line, other)| file == &node.file_path && (*line == start || other == name))
         {
-            sites.push((node.file_path.clone(), start, node.qualified_name.clone()));
+            sites.push((node.file_path.clone(), start, name.to_string()));
         }
     }
     if path_qualified {
@@ -9009,7 +9088,7 @@ fn dispatch_nav(
     json: bool,
     root: Option<&str>,
 ) -> Result<i32> {
-    let targets = nav_targets(symbols)?;
+    let targets = nav_targets(symbols, root)?;
     validate_path_filters(root, paths, "--path")?;
     if targets.len() > 1 {
         return dispatch_nav_multi(NavMultiRequest {
@@ -9394,17 +9473,17 @@ fn nav_rows_for_target(
 ) -> Result<Vec<NavRow>> {
     let out = match kind {
         NavKind::WhoCalls => {
-            // Same evidence as the single-symbol path: every CALLS and USAGE
-            // site line, with CALLS winning, and a file anchor kept only when
-            // it is the source of a real module-scope CALLS edge.
+            // Same evidence as the single-symbol path: every site line, with
+            // CALLS winning, and a file anchor kept only for a call or use
+            // outside of every definition.
             let mut nodes = std::collections::BTreeMap::new();
             let mut sites: std::collections::HashMap<i64, Vec<u32>> =
                 std::collections::HashMap::new();
             let mut call_sites: std::collections::HashMap<i64, Vec<u32>> =
                 std::collections::HashMap::new();
-            let mut module_callers = std::collections::HashSet::new();
+            let mut edges = Vec::new();
             for id in ids {
-                for edge_type in ["CALLS", "USAGE"] {
+                for edge_type in CALLER_EDGE_TYPES {
                     for edge in store.incoming_edges(*id, Some(edge_type), 1024)? {
                         if let Some(line) = edge.properties.get("line").and_then(|v| v.as_u64()) {
                             sites.entry(edge.source_id).or_default().push(line as u32);
@@ -9415,9 +9494,6 @@ fn nav_rows_for_target(
                                     .push(line as u32);
                             }
                         }
-                        if edge.edge_type == "CALLS" {
-                            module_callers.insert(edge.source_id);
-                        }
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             nodes.entry(edge.source_id)
                         {
@@ -9425,9 +9501,11 @@ fn nav_rows_for_target(
                                 slot.insert(node);
                             }
                         }
+                        edges.push(edge);
                     }
                 }
             }
+            let module_callers = module_callers(store, ids, &edges)?;
             nodes
                 .into_iter()
                 .filter(|(_, node)| {
@@ -10007,10 +10085,10 @@ fn live_grep_search_code_paths_pattern(
     }
 
     let grep_args = match (fixed, ignore_case) {
-        (true, false) => ["-HnIF", "--", query],
-        (true, true) => ["-HnIFi", "--", query],
-        (false, false) => ["-HnIE", "--", query],
-        (false, true) => ["-HnIEi", "--", query],
+        (true, false) => ["-HnF", "--", query],
+        (true, true) => ["-HnFi", "--", query],
+        (false, false) => ["-HnE", "--", query],
+        (false, true) => ["-HnEi", "--", query],
     };
     let mut hits = Vec::new();
     let mut completed = 0;
@@ -10041,8 +10119,13 @@ fn live_grep_search_code_paths_pattern(
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        hits.extend(text.lines().filter_map(parse_grep_code_hit));
+        let as_text = match (fixed, ignore_case) {
+            (true, false) => "-HnaF",
+            (true, true) => "-HnaFi",
+            (false, false) => "-HnaE",
+            (false, true) => "-HnaEi",
+        };
+        hits.extend(grep_code_hits(root_path, out, [as_text, "--", query]));
         completed += chunk.len();
         if let Some(progress) = progress {
             progress.completed(completed);
@@ -10075,10 +10158,10 @@ fn internal_literal_search_code_paths(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(Error::io(format!("read source file {path}"), error)),
         };
-        if greppy_discover::is_binary_bytes(&bytes) {
+        let Ok(text) = source_text::decode_text(bytes) else {
             continue;
-        }
-        for (index, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+        };
+        for (index, line) in text.lines().enumerate() {
             if line.contains(query) {
                 hits.push(greppy_search::CodeHit {
                     location: format!("{path}:{}", index + 1),
@@ -10092,6 +10175,55 @@ fn internal_literal_search_code_paths(
         progress.completed(paths.len());
     }
     Ok(hits)
+}
+
+/// The hits in what `grep` said. It stops at the first byte of a file that is
+/// not UTF-8 and only says that something matches; such a file is searched
+/// again as text unless it is a binary.
+fn grep_code_hits(
+    root_path: &std::path::Path,
+    said: std::process::Output,
+    as_text: [&str; 3],
+) -> Vec<greppy_search::CodeHit> {
+    // Which of the two it says that on depends on the version.
+    let found = source_text::decode(said.stdout);
+    let notes = source_text::decode(said.stderr);
+    let mut again = Vec::new();
+    let mut hits = Vec::new();
+    for line in found.lines().chain(notes.lines()) {
+        let named = line
+            .strip_prefix("grep: ")
+            .and_then(|rest| rest.strip_suffix(": binary file matches"))
+            .or_else(|| {
+                let rest = line.strip_prefix("Binary file ")?;
+                rest.strip_suffix(" matches")
+            });
+        match named {
+            Some(path) if source_text::read(&root_path.join(path)).is_ok() => again.push(path),
+            Some(_) => {}
+            None => hits.extend(parse_grep_code_hit(line)),
+        }
+    }
+    if again.is_empty() {
+        return hits;
+    }
+    let is_again = |hit: &greppy_search::CodeHit| {
+        let file = hit.location.rsplit_once(':').map(|(file, _)| file);
+        file.is_some_and(|file| again.contains(&file))
+    };
+    hits.retain(|hit| !is_again(hit));
+    // In the C locale every byte is a character.
+    let output = std::process::Command::new("grep")
+        .args(as_text)
+        .args(&again)
+        .env("LC_ALL", "C")
+        .current_dir(root_path)
+        .output();
+    if let Ok(output) = output {
+        let text = source_text::decode(output.stdout);
+        hits.extend(text.lines().filter_map(parse_grep_code_hit));
+    }
+    hits
 }
 
 fn parse_grep_code_hit(line: &str) -> Option<greppy_search::CodeHit> {
@@ -12041,6 +12173,9 @@ struct IndexSnapshotReport {
     /// never cost the caller the graph index (nor the vectors that DID
     /// embed).
     embedding_degraded: Option<String>,
+    /// Files changed while the snapshot was built: it is published, but the
+    /// next query still has to refresh them.
+    changed_meanwhile: bool,
 }
 
 /// Outcome of the inline embedding pass over the freshly built temp store.

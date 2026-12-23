@@ -34,12 +34,16 @@ use crate::registry::LangDef;
 use crate::spec::{CallSpec, DefRule, DocStyle, ImportStrategy, LangSpec, NameStrategy};
 
 /// Each `function_statement` (the parent of the `@name` `function_name`) becomes
-/// a Function definition. No class/method ownership is modelled (PowerShell
-/// functions defined at script scope are free functions).
+/// a Function definition, and classes own their methods.
 static POWERSHELL_SPEC: LangSpec = LangSpec {
     name: NameStrategy::Capture,
-    defs: &[DefRule::func("function_statement")],
-    owner_kinds: &[],
+    defs: &[
+        DefRule::func("function_statement"),
+        DefRule::ty("class_statement", "Class"),
+        DefRule::ty("enum_statement", "Enum"),
+        DefRule::method("class_method_definition"),
+    ],
+    owner_kinds: &["class_statement"],
     calls: CallSpec { skip_callees: &[] },
     // PowerShell `using` / dot-sourcing / `Import-Module` are not extracted
     // (no PowerShell import strategy exists); `import_query` is empty so any
@@ -55,6 +59,9 @@ static POWERSHELL_SPEC: LangSpec = LangSpec {
 const DEFINITIONS: &str = r#"
     (function_statement
       (function_name) @name) @def
+    (class_statement . (simple_name) @name) @def
+    (enum_statement . (simple_name) @name) @def
+    (class_method_definition (simple_name) @name) @def
 "#;
 
 /// A command invocation parses as `(command command_name: (command_name) @callee
@@ -69,7 +76,7 @@ const CALLS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "powershell",
-        extensions: &["ps1", "psm1"],
+        extensions: &["ps1", "psm1", "psd1"],
         filenames: &[],
         grammar: || tree_sitter_powershell::LANGUAGE.into(),
         spec: &POWERSHELL_SPEC,

@@ -91,7 +91,7 @@ static ERROR_MARKER_RE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     // Fatal severity requires a diagnostic header separator, like error: above.
     // Wrapped help prose such as "fatal errors" is not a diagnostic.
     regex::bytes::Regex::new(
-        r"(?i-u)^[\t ]*(?:error(?:\[[a-z0-9_-]+\])?:(?:[\t ]|$)|error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|error[\t ]*$|fatal(?:[\t ]+error)?:(?:[\t ]|$)|fatal[\t ]+error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|fatal[\t ]*$|panic|FAIL(?:ED)?\b|Traceback|Exception\b|(?:Syntax|Type|Reference|Range|URI|Eval|Aggregate|Internal)Error:(?:[\t ]|$)|AssertionError\b|assert(?:ion)?(?:[\t ]+.*)?[\t ]+(?:failed|error)\b|E:|[0-9]+:[0-9]+[\t ]+error[\t ]+|test .+ \.\.\. FAILED\b|thread .+ panicked at\b)",
+        r"(?i-u)^[\t ]*(?:error(?:\[[a-z0-9_-]+\])?:(?:[\t ]|$)|error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|error[\t ]*$|fatal(?:[\t ]+error)?:(?:[\t ]|$)|fatal[\t ]+error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|fatal[\t ]*$|panic(?:ked)?(?:[^a-z0-9_!(]|$)|FAIL(?:ED)?\b|Traceback|Exception\b|(?:Syntax|Type|Reference|Range|URI|Eval|Aggregate|Internal)Error:(?:[\t ]|$)|AssertionError\b|assert(?:ion)?(?:[\t ]+.*)?[\t ]+(?:failed|error)\b|E:|[0-9]+:[0-9]+[\t ]+error[\t ]+|test .+ \.\.\. FAILED\b|thread .+ panicked at\b)",
     )
     .expect("bash-smart error marker regex")
 });
@@ -530,6 +530,10 @@ pub(crate) fn run(argv: &[String], regexes: &[String], root: Option<&str>) -> Re
     // Keep its stream and bytes intact instead of printing those lines twice.
     // Interrupted output still uses the diagnostic prefix and recovery pack.
     let verbatim_short = short && !interrupted;
+    if short {
+        let lines = stdout_lines.iter().chain(&stderr_lines);
+        preview::fit_lines(lines.map(|line| line.raw.len()));
+    }
     render_answer_prefix(
         &stdout_lines,
         &stderr_lines,
@@ -1787,6 +1791,7 @@ fn command_for_argv(argv: &[String]) -> Result<std::process::Command> {
         {
             let mut command = std::process::Command::new("bash");
             command.args(["-o", "pipefail", "-c"]).arg(&argv[0]);
+            keep_greppy_callable(&mut command);
             return Ok(command);
         }
     }
@@ -1810,11 +1815,39 @@ fn command_for_argv(argv: &[String]) -> Result<std::process::Command> {
 
     let mut command = std::process::Command::new(&command_argv[0]);
     command.args(&command_argv[1..]);
+    keep_greppy_callable(&mut command);
     for assignment in &argv[..assignment_count] {
         let (name, value) = env_assignment(assignment).expect("counted assignment");
         command.env(name, value);
     }
     Ok(command)
+}
+
+/// A command may call greppy itself, also where greppy was started by its path
+/// and is not installed. Its directory then comes last, so it hides nothing.
+fn keep_greppy_callable(command: &mut std::process::Command) {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(path) = path_with_greppy(std::env::var_os("PATH"), &executable) {
+        command.env("PATH", path);
+    }
+}
+
+fn path_with_greppy(
+    path: Option<std::ffi::OsString>,
+    executable: &std::path::Path,
+) -> Option<std::ffi::OsString> {
+    let name = executable.file_name()?;
+    if executable.file_stem()? != "greppy" {
+        return None;
+    }
+    let mut directories: Vec<_> = std::env::split_paths(&path?).collect();
+    if directories.iter().any(|dir| dir.join(name).is_file()) {
+        return None;
+    }
+    directories.push(executable.parent()?.to_path_buf());
+    std::env::join_paths(directories).ok()
 }
 
 fn env_assignment(arg: &str) -> Option<(&str, &str)> {
@@ -3977,6 +4010,33 @@ mod tests {
             blocks[1].lines[0].bytes,
             b"warning: `fixture` (lib) generated 2 warnings"
         );
+    }
+
+    #[test]
+    fn printed_panic_calls_are_source_and_real_panics_are_errors() {
+        for source in [
+            "    panic!(\"expected value\");",
+            "panic!(\"a\")",
+            "\tpanic(\"unreachable\")",
+            "    panicked!()",
+            "panic_handler = true",
+        ] {
+            assert!(
+                !ERROR_MARKER_RE.is_match(source.as_bytes()),
+                "counted source: {source}"
+            );
+        }
+        for diagnostic in [
+            "panic: runtime error: index out of range [5] with length 3",
+            "thread 'main' panicked at src/main.rs:2:5:",
+            "panicked at src/main.rs:2:5",
+            "Panic",
+        ] {
+            assert!(
+                ERROR_MARKER_RE.is_match(diagnostic.as_bytes()),
+                "missed: {diagnostic}"
+            );
+        }
     }
 
     #[test]

@@ -118,7 +118,13 @@ fn compile_action(command: ActCommand, json_out: bool) -> std::result::Result<Co
                 opts,
             )
         }
-        ActCommand::Scroll { to, by, opts } => {
+        ActCommand::Scroll {
+            target,
+            to,
+            by,
+            opts,
+        } => {
+            let (to, by) = super::act::scroll_meaning(target, to, by);
             let target = to
                 .as_ref()
                 .map(|target| selector(target, &opts, json_out))
@@ -197,7 +203,7 @@ fn compile(command: WebCommand, json_out: bool) -> std::result::Result<Compiled,
             Ok(Compiled {
                 step: Step { action: None, expect: Some(Expectation {
                     condition: Condition { query: condition.query.as_deref().map(super::see::normalize_node_query), url: condition.url, title: condition.title, absent: condition.absent },
-                    timeout_ms: timeout,
+                    timeout_ms: timeout.unwrap_or(super::expect::TIMEOUT),
                 }) }, session: condition.session, tab: condition.tab, open: false,
             })
         }

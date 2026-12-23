@@ -537,6 +537,7 @@ pub fn run_agent_loop_with_history(
 
                 let mut result_parts: Vec<ContentPart> = Vec::with_capacity(tool_calls.len());
                 let mut cancel_remaining = false;
+                env.answer_received();
                 for (id, name, arguments) in tool_calls {
                     if cancel_remaining {
                         result_parts.push(cancelled_tool_result(id));
@@ -547,7 +548,10 @@ pub fn run_agent_loop_with_history(
                         name: name.clone(),
                         arguments: arguments.clone(),
                     });
-                    let mut outcome = dispatch_tool(env, &name, &arguments);
+                    let mut outcome = match unreadable_arguments(&arguments, &turn) {
+                        Some(why) => ToolOutcome::err(why),
+                        None => dispatch_tool(env, &name, &arguments),
+                    };
 
                     // Turn-budget awareness: once, when ≤25% of max_turns remain
                     // and at least one turn was already used.
@@ -814,6 +818,30 @@ fn dispatch_tool(
     // `is_error: true` (see [`ToolOutcome::unknown_tool`]); the loop never
     // panics on model misbehavior.
     env.call_tool(name, arguments)
+}
+
+/// Why a call whose arguments are not JSON was not run. The client leaves such
+/// arguments as the text that arrived.
+fn unreadable_arguments(arguments: &serde_json::Value, turn: &TurnResult) -> Option<String> {
+    let text = arguments.as_str()?;
+    if turn.stop_reason == StopReason::MaxTokens {
+        let limit = turn.usage.output_tokens;
+        return Some(format!(
+            "This call was cut off and not run: the response reached its output limit ({limit} \
+tokens). Send it again in smaller parts, for example a long file in several steps."
+        ));
+    }
+    let from = text.char_indices().rev().nth(59).map_or(0, |(at, _)| at);
+    let problem = match serde_json::from_str::<serde_json::Value>(text) {
+        Err(error) if error.is_eof() => "they end too early".to_string(),
+        Err(error) => error.to_string(),
+        Ok(_) => "expected an object".to_string(),
+    };
+    Some(format!(
+        "This call was not run: its arguments are not a JSON object ({problem}). They arrived \
+ending with: {}\nSend the call again.",
+        &text[from..]
+    ))
 }
 
 /// Tool calls run from one model response at most. A batch call already
@@ -2113,6 +2141,52 @@ mod tests {
         assert_eq!(result.stop, LoopStop::EndTurn);
         assert_eq!(result.final_text, "completed");
         assert_eq!(model.calls, 2);
+    }
+
+    #[test]
+    fn a_cut_call_is_not_run_and_says_why() {
+        let cut = json!("{\"args\":[\"write\",\"a.md\",\"# Title");
+        for (stop_reason, expected) in [
+            (StopReason::MaxTokens, "output limit (99 tokens)"),
+            (StopReason::ToolUse, "they end too early"),
+        ] {
+            let call = ContentPart::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                arguments: cut.clone(),
+            };
+            let mut model = FakeModel::new(vec![
+                ScriptedTurn {
+                    events: vec![],
+                    result: Ok(TurnResult {
+                        message: Message {
+                            role: Role::Assistant,
+                            content: vec![call],
+                        },
+                        stop_reason,
+                        usage: usage(1, 99),
+                    }),
+                },
+                text_turn("done", usage(1, 1)),
+            ]);
+            let mut env =
+                FakeEnv::new(vec![bash_tool()]).with_outcome("bash", ToolOutcome::ok("ran"));
+            let config = AgentConfig::default().with_model("mock");
+            let (result, _) = run(&mut model, &mut env, &config, "hi").expect("ok");
+            let answers: Vec<_> = result
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|part| match part {
+                    ContentPart::ToolResult { content, .. } => Some(content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                answers.len() == 1 && answers[0].contains(expected),
+                "{answers:?}"
+            );
+        }
     }
 
     #[test]

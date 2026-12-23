@@ -3,20 +3,9 @@
 //! grammar and self-registers with `inventory::submit!`. No shared file is
 //! edited (build.rs discovers this module automatically).
 //!
-//! Status: **experimental**. Dart's tree-sitter grammar
-//! (`tree-sitter-dart` 0.2) models both top-level functions and class methods
-//! with an inner `function_signature` carrying the `name:` identifier
-//! (top-level: `function_declaration > function_signature > identifier`;
-//! method: `method_declaration > method_signature > function_signature >
-//! identifier`). The generic `NameStrategy::Capture` extractor keys the
-//! DefRule off the `@name` identifier's *direct parent*, which is
-//! `function_signature` in BOTH cases, so a single `DefRule::method`
-//! "function_signature" rule covers both — `Owner::EnclosingName` promotes a
-//! def inside a `class_declaration` (etc.) to `Method` and leaves a truly
-//! top-level def as `Function`. Getter/setter/operator/constructor members are
-//! NOT extracted (their signatures are different node kinds), so definition
-//! extraction is real but incomplete. No a verification corpus exists, so it is
-//! intentionally NOT claimed as `supported`.
+//! The name sits in a signature (`function_signature`, `getter_signature`, …)
+//! beside the body, so the queries capture the declaration around both as
+//! `@def`: the definition covers its body.
 //!
 //! CALLS caveat: Dart splits the signature (`function_signature`) from the body
 //! (`function_body`) as siblings under the declaration, so the generic
@@ -28,12 +17,18 @@
 use crate::registry::LangDef;
 use crate::spec::{CallSpec, DefRule, DocStyle, ImportStrategy, LangSpec, NameStrategy};
 
-/// A single rule on `function_signature` (the `@name` identifier's direct
-/// parent for both free functions and methods). `Owner::EnclosingName` decides
-/// Function vs Method by whether an `owner_kinds` node encloses it.
+/// `Owner::EnclosingName` decides Function vs Method by whether an
+/// `owner_kinds` node encloses the declaration.
 static DART_SPEC: LangSpec = LangSpec {
     name: NameStrategy::Capture,
-    defs: &[DefRule::method("function_signature")],
+    defs: &[
+        DefRule::func("function_declaration"),
+        DefRule::func("getter_declaration"),
+        DefRule::func("setter_declaration"),
+        DefRule::func("local_function_declaration"),
+        DefRule::method("method_declaration"),
+        DefRule::method("declaration"),
+    ],
     owner_kinds: &[
         "class_declaration",
         "mixin_declaration",
@@ -47,17 +42,37 @@ static DART_SPEC: LangSpec = LangSpec {
     docs: DocStyle::LineSlashComment,
 };
 
-/// Top-level functions and class methods that carry a plain function
-/// signature. The `@name` identifier's parent is `function_signature` in both
-/// forms. Getters/setters/operators/constructors are intentionally left out
-/// (their signatures are different node kinds).
+/// Functions, methods, getters and setters, functions within a body, and
+/// constructors with a name of their own.
 const DEFINITIONS: &str = r#"
     (function_declaration
       signature: (function_signature name: (identifier) @name)) @def
 
+    (getter_declaration
+      signature: (getter_signature name: (identifier) @name)) @def
+
+    (setter_declaration
+      signature: (setter_signature name: (identifier) @name)) @def
+
+    (local_function_declaration
+      (function_signature name: (identifier) @name)) @def
+
     (method_declaration
-      signature: (method_signature
-        (function_signature name: (identifier) @name))) @def
+      signature: (method_signature [
+        (function_signature name: (identifier) @name)
+        (getter_signature name: (identifier) @name)
+        (setter_signature name: (identifier) @name)
+        (constructor_signature name: (identifier) . name: (identifier) @name)
+        (factory_constructor_signature name: (identifier) . name: (identifier) @name)
+      ])) @def
+
+    (declaration [
+        (function_signature name: (identifier) @name)
+        (getter_signature name: (identifier) @name)
+        (setter_signature name: (identifier) @name)
+        (constructor_signature name: (identifier) . name: (identifier) @name)
+        (constant_constructor_signature (identifier) . (identifier) @name)
+      ]) @def
 "#;
 
 /// Direct `foo(...)` calls and method calls `recv.foo(...)` (including

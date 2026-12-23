@@ -37,24 +37,24 @@ fn qualified_go_type_usage_reaches_the_graph_without_guessing_ambiguous_names() 
         "who-calls must have the indexed type-switch/composite-literal usage"
     );
 
-    fs::create_dir_all(repo.path().join("other")).unwrap();
-    fs::write(
-        repo.path().join("other/stmt.go"),
-        "package other\ntype VarStmt struct{}\n",
-    )
-    .unwrap();
-    let mut ambiguous = Store::open_memory().unwrap();
-    index(&mut ambiguous, repo.path(), "anko").unwrap();
-    for path in ["ast/stmt.go", "other/stmt.go"] {
-        let target = ambiguous
-            .get_node_by_qname("anko", &format!("{path}::Class::VarStmt"))
-            .unwrap()
-            .unwrap();
-        assert!(
-            ambiguous
-                .incoming_edges(target.id, Some("USAGE"), 30)
-                .unwrap()
-                .is_empty(),
+    // The import tells `ast` from `other`, but not from another `ast`.
+    let users = |folder: &str, file: &str| {
+        fs::create_dir_all(repo.path().join(folder)).unwrap();
+        let source = "package ast\ntype VarStmt struct{}\n";
+        fs::write(repo.path().join(folder).join("stmt.go"), source).unwrap();
+        let mut store = Store::open_memory().unwrap();
+        index(&mut store, repo.path(), "anko").unwrap();
+        let name = format!("{file}::Class::VarStmt");
+        let target = store.get_node_by_qname("anko", &name).unwrap().unwrap();
+        let edges = store.incoming_edges(target.id, Some("USAGE"), 30);
+        edges.unwrap().len()
+    };
+    assert_eq!(users("other", "ast/stmt.go"), 1);
+    assert_eq!(users("other", "other/stmt.go"), 0);
+    for file in ["ast/stmt.go", "old/ast/stmt.go"] {
+        assert_eq!(
+            users("old/ast", file),
+            0,
             "the existing conservative resolver must not guess among duplicate types"
         );
     }

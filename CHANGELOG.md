@@ -4,6 +4,408 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.10] — 2026-12-23
+
+### Browser
+
+- Web components and frames of the same site are part of the page: `observe`,
+  `read`, every target, clicks and typing reach into them. Cookie dialogs built
+  this way could neither be seen nor closed. A frame of another site is named
+  with its address.
+- PDF files are read as text, page by page, by `web open` and `web read`. Any
+  file a click or an address leads to is stored under its name and the answer
+  says where. Before, the page only said "Unknown content type".
+- A link or script that opens a new window brings that tab to the front, and
+  the answer says which tab is still open. Nothing used to report it.
+- Typing and filling reach React and other frameworks; keys do what they do on
+  a keyboard: Enter follows links and sends forms, Space ticks boxes, Tab moves
+  the focus.
+- `text=` picks the innermost element with these words, or the link or button
+  around it, instead of failing on nested matches.
+- A target that is not on the page fails after 6 seconds, not 30.
+- `web read` without an address reads the open page as it is shown now.
+  `web scroll` takes an element, a number of pixels, or `up`, `down`, `top`,
+  `bottom`, and scrolls the inner area of applications that keep the page still.
+- Several web commands at the same time wait for each other. Three of five used
+  to fail with `runtime_unavailable`.
+- Long work in one session no longer runs into lifetime limits: 256 page loads
+  or 16 MB of screenshots and texts ended it. Stored pages and files are removed
+  after a week, or earlier beyond 2 GB.
+- Pages go on loading between two commands. They stood still until the next one,
+  so waiting never helped and an agent asked again and again.
+- `select`, `click`, `press` and `js` return the page with what they asked the
+  server for, after at most five seconds: the reloaded list, or the file that a
+  form is answered with. They used to show the page from before.
+- A dialog that only says "please wait" is waited for, up to four seconds.
+- `observe` and `js` name the files that arrived as well.
+- `open` never takes the answer to a form that was sent before for its page.
+- `wait text=TRUMPF` holds when the page has the word in a longer text, and says
+  so. It used to wait ten seconds and fail.
+- Clicks and all other actions take patterns: `click 'text~/^Turck GmbH$/'`.
+- A page is freed as soon as the next one opens. Every page with an event
+  listener, a timer or web fonts stayed in memory for good, a large one with
+  about 100 MB, until its process was replaced at 1.3 GB.
+- The renderer kept the drawing of every page ever shown, 12 MB for a long one.
+  It goes with the page now, and freed memory is returned to the system: a page
+  process that reads long pages stays at 255 MB, where it had 355 MB and climbed.
+- A page process that has grown large is replaced before the session is refused.
+- Downloads that take longer than 30 seconds are no longer cut, and pages that
+  use many hosts load all of them; the 33rd connection used to get an error.
+- A closed session gives back its network thread and socket.
+- `web find`, `extract` and `wait` with a text name the element that says it, not
+  `html`, `body` and all others around it, and no longer match scripts.
+- Values and texts of several words need no quotes in the steps of `web do`:
+  `fill @12 Turck GmbH :: click @14`.
+- An empty answer with the type of a file, as consent pages send before they lead
+  on, is not reported as a download, and the click waits for the next page.
+- `web read` shows a long page to its end: every part names the command for the
+  next one. It used to stop after 4,096 characters without a word about the
+  rest. Parts of a long answer now end with a whole line.
+- A command run by `greppy bash-smart` can call `greppy` also where greppy was
+  started by its path and is not installed.
+- An answer always belongs to the address asked for. When the page read before
+  reloaded itself or moved on at that moment, `web read` returned that page with
+  success, and every later answer was one page behind.
+- `web read` waits up to five seconds for a page that is still empty because its
+  scripts have not built it yet. It used to say that the page shows no text.
+- Commands that start the browser together, or follow the session of an earlier
+  run, no longer end with `session_not_found` or `session_not_owned`.
+- `web read --json` of a long page names the command that writes the full text to
+  a file. (#342)
+- `web network api/search` lists the requests with these words in the address.
+- `web wait --timeout 3000` pauses, and `web wait` alone lasts until the page is
+  quiet. Both were refused.
+- A list box shows the chosen option as its text, not all options in a row.
+- A page that watches an element inside one without a box of its own
+  (`display: contents`, common in Angular) no longer hangs. The engine looked
+  for the surrounding box for ever: the page never answered, and one processor
+  core stayed busy until the session ended.
+- Several `web open` at once each get a tab, and a reference such as `@204` leads
+  to the tab it was seen in. The second page took the place of the first, whose
+  references all ended in `STALE_REF`. The tabs go when the next page opens, and
+  a `read` or `search` beside an open page leaves that page as it is.
+- A form or a click no longer fails with `client error (SendRequest)` when the
+  server had just closed the connection that was kept open. It is sent again
+  over a new one, as other browsers do.
+- `observe` after a page that did not arrive shows the page that is still there
+  and says what failed. It used to answer with the error alone.
+- Servers without HTTPS see the reader until they have answered. The browser
+  closed its side right after the request, which Go and nginx take for a reader
+  who left: they broke off the work on the page. Answers without a length no
+  longer take 30 seconds to end.
+- A page whose scripts put a `body` into it later or parse HTML with a
+  `DOMParser`, as many consent dialogs do, no longer counts as loading for good.
+- `read` and `observe` no longer fail with a `SecurityError` when the page
+  replaces its document at that moment.
+- Two pages that the model opens in one answer stay open side by side, and so
+  does a page beside a text that it reads.
+- A click finds the shown button where the page holds a second, hidden copy for
+  other window sizes, as Google's consent page does. It was refused as
+  ambiguous.
+- `http_status` of `web read` is the status of the page. It was that of the last
+  picture or script, so a missing page or a check for bots passed as 200.
+- One processor core keeps two pages where 2 GB of memory are free.
+- `web session close` without an id closes the current session, as its help says.
+  It was refused.
+- A web command with too few arguments names the missing ones.
+- A selector that is no valid CSS or XPath is refused as `QUERY_SYNTAX` at once. A
+  click waited six seconds and said that nothing matched.
+- Failed actions say what is wrong in words. `type`, `press`, `scroll`, `find` and
+  `extract` printed the browser engine's internal record.
+
+### Help
+
+- `--help` of a command describes each of its options and names those that work
+  with every command in one line. 150 options had no description, and the help
+  of `web read` is a quarter as long as before.
+
+### Update
+
+- `greppy update` never goes back to an older release, and the static Linux file
+  finds the newest release that has one. `--check` only says whether there is
+  something newer; it was ignored, and the update went ahead.
+
+### Agent
+
+- A tool call that was cut off says why: the response reached its output limit,
+  with the number of tokens, or the arguments ended too early. It used to read
+  "tool arguments must be a JSON object", so the model sent the same again.
+  Arguments with bare line breaks, or encoded twice, are read as they are meant.
+  (#343)
+- `greppy agent serve` delivers a checkpoint after every prompt again; every
+  run with changes failed.
+- `--append-system-prompt TEXT` adds instructions of the caller to a `greppy -p`
+  run or an `agent stdio` session, after greppy's own prompt.
+
+### Index
+
+- An update after an edit is faster. On one core, a changed line in Django took 4.0
+  instead of 9.6 seconds, and a new function 8.2 instead of 12.8. Definitions that are
+  still there keep their place, and only the uses in the changed files are read.
+- A changed `pub use`, `export … from`, `#include`, package name or re-export in
+  an `__init__.py` reaches the files that go through it. They kept the callers of
+  before until the index was built anew.
+- With several agents at work a command waits up to five seconds for its turn to
+  bring the index up to date. It used to fail at once when two others were at it.
+- A new version keeps the embeddings and the definitions that did not change
+  instead of computing the whole index anew.
+- An index that was updated is the same as one made from scratch. Which of two
+  definitions of a name a use belongs to depended on which one was read
+  first, and a file such as `dict` passed for a module of the project.
+
+### Editing
+
+- `rename` changes `<Card/>`, `Box<string>`, `a.Item`, `a.Total()` in C#, `$a->total()`
+  in PHP, `M::Item` in Ruby, `Item { .. }` in Rust and `export { Card };` like every
+  other use. A key that only has the same name stays: `{ run: a.run }`.
+- `rename` in Rust works for names with several uses in a function or on a line,
+  in tests, in `use a::{X, Y}` and next to fields of the name. It used to refuse
+  about half of all names. 200 random renames were checked by the compiler. Where
+  the meaning stays open it writes nothing and lists the places.
+- C and C++ files with macros are no longer refused as broken: `JNIEXPORT`,
+  `Q_OBJECT`, `list_for_each_entry`, `TEST(A, B) {`, `__init`, X macros, and code
+  whose braces are spread over the branches of an `#ifdef`. 21 of 30 common
+  patterns could not be written. Every branch is checked for itself, and
+  unbalanced brackets or missing operands stay refused. Of 416 C and C++ headers
+  of a Linux system 191 were refused, now 26.
+- Valid CSS, JavaScript, TypeScript, Rust and Bash that the grammars do not know
+  is accepted: `@media (width >= 600px)`, nested rules, `import { x as catch }`,
+  `type Event;` in an `extern` block, `${detail:+ ($detail)}`. 107 of 548 style
+  sheets in use were refused, now 14.
+- SQL, make, PowerShell, Tcl, Scheme, GLSL, Groovy, D and Verilog no longer
+  refuse an edit over syntax. Their grammars reject up to three quarters of the
+  files in use, PostgreSQL's `ON CONFLICT` for one. The receipt names the place
+  the parser stops at.
+- `greppy patch` deletes lines without leaving an empty one, changes a missing
+  line break at the end of a file, and takes the place the `@@` line names when
+  the same text stands in a file more than once.
+- `rename` of a method changes its declarations in the class, its bases and its
+  subclasses and the calls on objects of these. It used to rename the methods of
+  the same name of other classes in the file and their calls as well. Calls on
+  objects of unknown type stay and are listed.
+- `rename` of a function follows the uses the index knows: the one of several
+  functions of a name that is meant, its imports and re-exports, and its uses as
+  an argument. `{ load }` becomes `{ load: fetchAll }`, so that whoever reads the
+  object still finds its key.
+- Functions in the `<script>` of Vue and Svelte components can be read,
+  replaced, renamed and deleted by name.
+- `a.py::work` means the file `a.py` where `lib/a.py` has a `work` as well.
+- `replace` and `delete` change the definition that `read` shows. With several of
+  one name in a file, `read` could print one and `replace` overwrite another.
+- `rename` refuses a name that several unrelated definitions have, and says how
+  to name the one that is meant. It used to rename all of them.
+- `patch` takes diffs that create and delete files, all or nothing with the rest,
+  file names with spaces and umlauts as Git writes them, files in Latin-1, and a
+  diff inside a Markdown fence.
+- `rename` says when the new name is already defined in the same place.
+- Source files that are not UTF-8, such as old C, Java and PHP in Latin-1, are read,
+  sketched and searched like all others, and edits keep their encoding. `read` said
+  that there was no such symbol and proposed the same one.
+- An empty `GREPPY_STORE_DIR` counts as not set, and `read-file` says that a file is
+  empty.
+- `replace` and `delete` refuse to drop another definition that stands on the same
+  line. In `fn a() {} fn b() {}`, `delete b` removed both and reported success, and
+  deleting a method of a class written on one line removed the class.
+
+### Navigation
+
+- Rust: calls in `assert_eq!(half(4), 2)` in the tests of a `lib.rs` or `main.rs`
+  are found, and `use a::{X, Y}` imports `Y` as well, through the `pub use` of
+  another crate, too.
+- A `.h` file is read as what is written in it: C, C++ or Objective-C. All were
+  read as C, so classes in C++ headers had no methods, `who-calls Shape.area` no
+  answer, and a namespace was a function.
+- `Box.area()`, `box/area`, `Box\area()` and `o::area()` lead to the `area` of
+  that module, also behind an alias: in Elixir, Haskell, Elm, Clojure, PHP,
+  OCaml, F#, Julia, Crystal, D, GDScript, Kotlin, C++ and TypeScript namespaces.
+  With an `area` in two modules, both had "no callers".
+- `Box` means the class together with its constructor in Java, C# and C++, and
+  with its `@interface` in Objective-C. Every such name was "2 definitions" and
+  took a second query.
+- What a list, a map or an `Option` holds is known: `boxes[0].area()`,
+  `boxes.forEach(b => b.area())`, `for (k, v) in boxes`, `if let Some(b) = …`,
+  also for a list in a map. Rust, Python, TypeScript, Go, Java, Kotlin, C#, C++,
+  Swift, Dart, Scala, PHP and Ruby. These were "possible callers" at best.
+- What a function gives is known without a written type: `make().area()` after
+  `const make = () => new Box()`, `def make(): return Box()` and the like in
+  Python, JavaScript, Ruby, PHP, Kotlin and Scala, also from another file, for
+  properties and for what a pytest fixture hands to a test.
+- An import of a package of the same repository (`zod/v3`, `@org/ui`) is followed
+  by its `package.json`, and a name through `export { z }`, `export { make as box }`
+  and `const make = Box.create`. In zod the calls with a certain target went from
+  2,728 to 5,611.
+- Files that Git tracks are indexed although a `.gitignore` names them, such as
+  generated code that was added on purpose. They were missing without a word.
+- `using Fast = Table<int>` and `type Fast = Table` lead to the methods of
+  `Table`, from other files, too. In Go, Swift, Dart and Python such a name is a
+  definition now.
+- Rust: `fs::File` and `io::Error` of the standard library are no `File` and
+  `Error` of the project. Calls of `error.kind()` were callers of any type with
+  that name.
+- Objective-C sees the C functions and types that it uses.
+- Zig: a struct, enum or union is a type with methods and constants, also one
+  that a function returns, and a call on a value reaches the method of its type.
+  `Box.area` was not found, and two types with an `area` were mixed up.
+- A Git submodule and a worktree of a bare repository have an index. Every
+  command failed there with "does not identify a primary checkout". Worktrees of
+  a bare repository start from each other's index.
+- A repository that somebody works in while it is indexed gets its index. It was
+  built twice and then thrown away, so no query had an answer.
+- Worktrees and `greppy -p` work below a path with umlauts or other letters
+  outside ASCII.
+- A definition that only moved keeps its embedding. One inserted line made every
+  definition below it be computed again.
+- Every definition of a file is in the index, also when several have one name:
+  overloads, `Meta` of two models, `wrapper` of two decorators, methods of
+  classes within classes, functions of two modules or namespaces. Only the last
+  one was, and the others could not be found, read or changed. They are named by
+  what they stand in, `Author.Meta`, `Author.Meta.label`, `outer.wrapper`,
+  `a::run`, and overloads are counted: `over`, `over#2`.
+- `read over` prints all overloads, and `who-calls over` the callers of each.
+- Uses keep the type before the name: `Author.Meta` and `Book.Meta`, `Out.In`
+  and `Two.In` have their own callers, also across files.
+- Rust paths start in the module they stand in. `super::name()` within
+  `mod tests` had no target, and neither had calls within an inline module that
+  shares a name with another one.
+- `struct node *next` and `enum kind k` in C and C++ are uses. They replaced the
+  definition of the type, which `read` then did not show.
+- The clauses of a function in Elixir, Erlang and Haskell are one definition, and
+  a method is no longer listed a second time as a function.
+- `impact`, `path` and `callees` go on behind every overload and behind each
+  `#[cfg]` version of a function. The chain ended at all but the first.
+- `read` shows definitions to their end and no further: Dart printed the first
+  line alone, Fortran, Scala and Makefiles the start of the next one, C++
+  templates began below `template <…>`.
+- More definitions are found: fields that hold a function, `exports.low = …`,
+  `Box.prototype.run = …` and generators in JavaScript and TypeScript, records
+  and annotations in Java, local functions in C# and Dart, getters, setters,
+  named constructors, mixins and extensions in Dart, macros in Rust, members in
+  F#, classes and enums in PowerShell, types in Gleam.
+- `who-calls` lists the uses of macros in C, C++ and Rust, and of types, enums
+  and constants in 38 languages: in signatures, generics, casts and patterns.
+  44 of 99 such uses had no result.
+- Constants and enum members are found by their type or module: `Conf.LIMIT`,
+  `Kind::One`, `conf.MAX`. Two types with a `LIMIT` each keep them apart. Class
+  constants in TypeScript, Python, PHP and Dart, enum members in Kotlin, Swift,
+  PHP and Scala, and constants, variables and type aliases of a file in C, C++,
+  Go, D, F#, Julia, Crystal and Gleam are definitions.
+- Classes that a variable or a property holds are classes, with their methods
+  and bases: `const Box = class {…}`, `exports.Late = class extends Box {…}`.
+- A Rust function in the body of a method is no method of the type around it.
+- Where TypeScript has a type and a constant of one name, a use counts for the
+  one it means.
+- `search-symbol` takes the owner or the file before the name, as `read` does:
+  `Cart.total`, `Cart#total`, `src/shop.py::Cart.total`.
+- Lua modules: `util.run()` leads to the file that `require("util")` names, and
+  `self:step()` to the table around it. Neither had a target. A method is found
+  as `walk`, `M.walk` and `M:walk`.
+- `schema.sql::users` and `api.proto::User` name a table and a message in a file;
+  only functions, types and variables could be named that way.
+- Rust calls on a field of `self` that is an `Option` find their target. (#204)
+- `who-calls`, `callees` and `impact` know whose method a call means, in Python,
+  JavaScript, TypeScript, Go, Java, C#, C++, Kotlin, Swift, Scala, PHP, Ruby and
+  Dart. The type of the object comes from parameters, variables, fields, results
+  of functions in other files, loops, lambdas, base classes and imports. Before,
+  a method name that two classes share had no callers at all, and one that a
+  library has, too, got the calls of the library. In okhttp 16,400 calls are
+  resolved instead of 4,200, in gson 7,400 instead of 4,500.
+- A call whose object has no known type is listed as a possible caller.
+- A call in a chain over several lines is listed with its own line.
+- Abstract classes in TypeScript and one-line classes in Kotlin are classes.
+- Files that no command found before are now in the index: scripts without an
+  extension by their first line (`#!/usr/bin/env python3`), `Dockerfile`,
+  `CMakeLists.txt`, `Rakefile`, `Gemfile`, `Jenkinsfile`, and the extensions
+  `.pyi`, `.mts`, `.cts`, `.hxx`, `.inl`, `.tpp`, `.zsh`, `.bats`, `.rake`,
+  `.sbt`, `.bzl`, `.phtml` and others. Extensions count in any case.
+- Vue and Svelte components: the functions in their `<script>` are found, with
+  their callers, and so is their use in the markup.
+- `who-calls` names the function around a call in Clojure, Crystal, D, F#,
+  Julia, Objective-C, PureScript, R, Racket and Scheme, where it named the file
+  or nothing. Erlang calls reach other modules, Objective-C knows plain
+  functions and `.mm` files.
+- Makefile targets, SQL tables and views, Verilog modules and Terraform blocks
+  name who uses them. All Terraform resources were called `resource`.
+- C++ modules (`.cppm`, `.ixx`): exported functions and types are found, and
+  `import fmt;` is no longer a variable.
+- Imports of Python, JavaScript and TypeScript lead to the file they name:
+  relative ones, packages of a workspace, `index` files, `__init__.py`,
+  `import *`, renamed names and re-exports. A function that several files define
+  under one name now has the callers that import it.
+- `who-calls` lists where a function is passed on and not called:
+  `items.map(half)`, `route("/", half)`, `{ half }`, `method(:half)`, `&half/1`,
+  in every language. Uses outside of any function appear as `<module>`; it used
+  to answer "no callers" for a function used only there.
+- Calls outside of any function count, in 45 kinds of files: a script's own
+  lines, the values of fields and constants, `static` blocks. 19 of them had
+  none. Every call of a function is listed, also the second one in Zig and R, and
+  a use in a class body names the class.
+- Of functions, types and constants that several packages or folders have under
+  one name, each has its own uses, by package, import, `#include` or folder, in
+  Go, Java, Kotlin, Scala, C#, PHP, Groovy, Swift, C, C++, R, Protocol Buffers,
+  Solidity and Terraform. They had none, or the wrong ones.
+- Go packages are told apart by their import path, also renamed ones, the one at
+  the root of a module, and paths that end in `/v2`. The methods an interface
+  asks for are definitions, and a call through it lists the types that have them
+  all as possible targets.
+- Terraform blocks go by their address: `aws_vpc.main`, `var.region`,
+  `module.net`. Two resources called `main` could not be told apart.
+- A field that a Rust struct literal sets or a pattern takes apart is used
+  there: `Size { wide: 1 }`, `let Size { wide } = size`, `Kind::A { deep }`. In
+  greppy's own source 4,500 uses were missing.
+- `impact`, `path`, `trace` and `brief` take one overload by its number,
+  `over#2`, and `impact` lists a caller of two overloads once. `trace NAME`
+  works without `--symbol`.
+- Data sets, database dumps and minified bundles are searched as text and have
+  no definitions. A JSON file of 33 MB took 1 GB of memory to index.
+- `read LIMIT` and other questions about a constant that several files define
+  list all of them, not the first one alone.
+- A local variable, a parameter or a label is no longer a use of the function or
+  method that happens to have its name.
+- Short definitions in Julia (`f(x) = …`) are functions, local variables in
+  GDScript are not definitions, and a field access in Elixir is not a call.
+- The index of a large project needs less memory and time. On one core Django
+  takes 177 MB instead of 749 and 31 seconds instead of 35, zod 66 MB instead of
+  247 and 4.7 seconds instead of 10.9; on four cores Django takes 214 MB instead
+  of 1,299.
+- The folders of the index and of the caches are readable by their owner only,
+  whatever the umask says.
+- Rust: the type of a receiver is followed through fields, function results,
+  locks, lists, maps, iterators, closures, tuples, patterns, constants and type
+  aliases, also from another file. `home.shared.lock().unwrap().ping()` is a
+  caller of the one `ping` it means and no longer a possible one of all. In
+  greppy's own source 9,133 calls and uses have a certain target now, and 2,083
+  possible ones that were wrong are gone.
+- A value of another file has the methods of its type: `reg.run()` is a caller
+  of `Box.run` where `reg` is an imported constant, a package variable or a
+  static field, in all languages with classes. In Python such calls were
+  missing. Calls of the standard library, such as `os.path.join`, are no
+  longer possible callers of a `join` in the project.
+- Go: the second and third result of a function have their types, constants
+  that follow `iota` have theirs, and so has `One | Two`.
+- `z.int()` on an imported module is the function `int`, not a method of that
+  name in the same file.
+- `callees` lists what a call on an object of unknown type may reach, `path`
+  shows a way through such calls marked `possible` where no proven one exists,
+  and `impact` names the callers that may have callers of their own. The
+  chain ended there without a word.
+- Symbols may be written the way code writes them: `fill()`, Go's `(*Box).Area`,
+  and an absolute file before `::`. `read-file` takes `--lines 10-20`, `--lines 10`
+  and `src/a.rs:10-20`.
+- C++ operators, conversions and destructors are in the index: `operator()`,
+  `operator==`, `operator bool`, `~Box`. Calls inside them name them as callers.
+- `search-pattern` searches for a pattern that is no valid regular expression, such
+  as `func (`, as text and says so.
+
+### Running commands
+
+- `bash-smart` shortens the long lines of a short output: fifty lines of 800
+  characters came to 42,000. The complete log is named above them.
+- `greppy bash-smart` no longer reports printed source with `panic!(` in it as a
+  failure. (#43)
+- A CUDA build for GeForce RTX 50 cards alone sizes the shared memory for them.
+- The local summary model starts again after a GPU fault instead of failing every
+  request until it was restarted by hand. (#366)
+
 ## [0.4.9] — 2026-12-22
 
 ### What a run hands in

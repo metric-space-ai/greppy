@@ -275,15 +275,19 @@ pub(super) fn is_missing_session(error: &ErrorObject) -> bool {
     error.code == "session_not_found"
 }
 
-/// A stale `current.json` session should be replaced. An explicit session id
-/// that was never the remembered one must still fail as not found.
-pub(super) fn should_recreate_cached_session(
+/// A remembered session that has ended is replaced. One that the caller named
+/// and that was never the remembered one must still fail as not found.
+///
+/// Of several commands at once each finds the same ended session, and the first
+/// has replaced it when the next one looks: that one goes on in the new session.
+pub(super) fn ended_session_is_replaceable(
     root: Option<&str>,
-    rejected_session: &str,
+    ended: &str,
+    named: bool,
     error: &ErrorObject,
 ) -> bool {
     is_missing_session(error)
-        && read_current_scope(root).session.as_deref() == Some(rejected_session)
+        && (!named || read_current_scope(root).session.as_deref() == Some(ended))
 }
 
 pub(super) fn read_current_scope(root: Option<&str>) -> CurrentScope {
@@ -372,6 +376,13 @@ pub(super) fn resolve_session(
     Err(no_session(
         "no current web session; pass --session, set GREPPY_WEB_SESSION, or run greppy web open URL",
     ))
+}
+
+/// Did the caller name the session, rather than continue the remembered one?
+pub(super) fn names_session(flagged: &Option<String>) -> bool {
+    let filled = |name: &str| !name.trim().is_empty();
+    flagged.as_deref().is_some_and(filled)
+        || std::env::var("GREPPY_WEB_SESSION").is_ok_and(|name| filled(&name))
 }
 
 pub(super) fn resolve_tab(root: Option<&str>, flagged: Option<String>) -> Option<String> {
@@ -772,7 +783,7 @@ pub(super) fn screenshot(
                 let mut request = Request::new(&ctx.run_id, "web.screenshot", payload);
                 request.session_id = Some(session);
                 request.capability = ctx.capability.clone();
-                match greppy_web_client::unix_request(
+                match greppy_web_client::unix_request_in_turn(
                     &ctx.socket,
                     &request,
                     Duration::from_secs(120),
@@ -940,7 +951,12 @@ pub(super) fn export_regular_file(
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&dest)
-            .map_err(|error| invalid(&format!("cannot create --output: {error}")))?;
+            .map_err(|error| {
+                invalid(&format!(
+                    "cannot create --output {}: {error}",
+                    dest.display()
+                ))
+            })?;
         file.write_all(bytes)
             .map_err(|error| invalid(&format!("cannot write --output: {error}")))?;
         file.flush()
@@ -1069,6 +1085,7 @@ fn rpc_with_spawn_legacy(
                             }
                         }
                     }
+                    let response = super::results::with_whole_text(root, json_out, response);
                     emit_response(json_out, response)
                 }
                 Err(error) => {
@@ -1238,7 +1255,7 @@ fn runtime_has_session(socket: &Path, run_id: &str, capability: &str, session: &
         .map_or_else(|| json!({}), |agent| json!({ "agent_id": agent.trim() }));
     let mut request = Request::new(run_id, "web.session.list", payload);
     request.capability = capability.to_owned();
-    greppy_web_client::unix_request(socket, &request, Duration::from_millis(400))
+    greppy_web_client::unix_request_in_turn(socket, &request, Duration::from_millis(400))
         .ok()
         .filter(|response| response.status == "ok" && response.error.is_none())
         .and_then(|response| response.result)
@@ -1344,6 +1361,21 @@ pub(super) fn rpc_response(
     )
 }
 
+/// The reply, or `None` when the session lives on a runtime from before the
+/// typed DOM channel, whose caller then keeps to what that runtime knows.
+pub(super) fn rpc_response_unless_legacy(
+    root: Option<&str>,
+    operation: &str,
+    payload: serde_json::Value,
+    session_id: &str,
+) -> std::result::Result<Option<Response>, ErrorObject> {
+    let ctx = supervisor_for_session(root, &SupervisorSpawn::default(), Some(session_id))?;
+    if ctx.legacy {
+        return Ok(None);
+    }
+    rpc_on_response(&ctx, operation, payload, Some(session_id.to_owned())).map(Some)
+}
+
 pub(super) fn rpc_response_with_spawn(
     root: Option<&str>,
     operation: &str,
@@ -1394,7 +1426,7 @@ pub(super) fn rpc_on_response(
         } else {
             Duration::from_secs(120)
         };
-        greppy_web_client::unix_request(&ctx.socket, &request, wait)
+        greppy_web_client::unix_request_in_turn(&ctx.socket, &request, wait)
             .map(|response| {
                 if operation == "web.observe" {
                     if let Some(query) = payload.get("query").and_then(serde_json::Value::as_str) {
@@ -1604,7 +1636,13 @@ fn ensure_supervisor_with_identity(
         let mut attach_error = None;
         let mut startup_log = None;
         let mut spawn_error = None;
-        let spawned = crate::inference_daemon::spawn_once(&endpoint, || {
+        let already_there = std::cell::Cell::new(false);
+        let (spawned, starting) = crate::inference_daemon::spawn_holding(&endpoint, || {
+            // Another command got it ready between our look and the lock.
+            if socket_connected(&socket) {
+                already_there.set(true);
+                return None;
+            }
             // Only the spawn winner may publish the token or unlink the socket.
             // A contending process that did this deleted the live socket and
             // replaced the owner cookie, so its session create returned exit 32.
@@ -1682,14 +1720,15 @@ fn ensure_supervisor_with_identity(
                 "failed to pass attach token on inherited fd: {error}"
             )));
         }
+        let spawned = if already_there.get() {
+            crate::inference_daemon::SpawnOutcome::Contended
+        } else {
+            spawned
+        };
+        let contended = matches!(spawned, crate::inference_daemon::SpawnOutcome::Contended);
         match spawned {
-            crate::inference_daemon::SpawnOutcome::Spawned => {}
-            crate::inference_daemon::SpawnOutcome::Contended => {
-                if let Some(cookie) = wait_for_attach_cookie(&socket, Duration::from_secs(5)) {
-                    crate::web_attach::adopt_persistent_token(cookie.clone());
-                    capability = cookie;
-                }
-            }
+            crate::inference_daemon::SpawnOutcome::Spawned
+            | crate::inference_daemon::SpawnOutcome::Contended => {}
             crate::inference_daemon::SpawnOutcome::Cooldown => {
                 crate::inference_daemon::record_spawn_failure(&endpoint, spawned.attempted());
                 return Err(unavailable(
@@ -1715,6 +1754,16 @@ fn ensure_supervisor_with_identity(
         let mut startup_exit = None;
         let mut poll_attempt = 0u32;
         loop {
+            if contended {
+                // The token of whoever is starting it. A file of an earlier
+                // runtime may still be there, so look every time.
+                if let Some(cookie) = load_attach_cookie(&socket) {
+                    if cookie != capability {
+                        crate::web_attach::take_over_token(cookie.clone());
+                        capability = cookie;
+                    }
+                }
+            }
             match observe_runtime_startup(&socket, &run_id, &capability) {
                 RuntimeProbe::Ready(live) if live.runtime_image_id == expected_runtime_image_id => {
                     let ctx = SupervisorCtx {
@@ -1724,10 +1773,11 @@ fn ensure_supervisor_with_identity(
                         runtime_image_id: expected_runtime_image_id,
                         legacy: false,
                     };
+                    drop(starting);
                     save_runtime_route(root, &ctx)?;
                     return Ok(ctx);
                 }
-                RuntimeProbe::Starting => saw_starting = true,
+                RuntimeProbe::Starting | RuntimeProbe::Busy => saw_starting = true,
                 RuntimeProbe::Ready(_) | RuntimeProbe::Pending | RuntimeProbe::Failed(_) => {}
             }
             if started.elapsed() >= startup_wait_budget(saw_starting) {
@@ -1829,6 +1879,7 @@ enum RuntimeProbe {
     Ready(LiveRuntimeStatus),
     Starting,
     Pending,
+    Busy,
     Failed(StatusProbeError),
 }
 
@@ -1851,6 +1902,7 @@ fn observe_runtime_startup(socket: &Path, run_id: &str, capability: &str) -> Run
             Ok(RuntimeStatusProbe::Ready(status)) => RuntimeProbe::Ready(status),
             Ok(RuntimeStatusProbe::Starting) => RuntimeProbe::Starting,
             Err(StatusProbeError::NotRunning) => RuntimeProbe::Pending,
+            Err(StatusProbeError::Busy) => RuntimeProbe::Busy,
             Err(error) => RuntimeProbe::Failed(error),
         };
     }
@@ -1873,6 +1925,8 @@ fn wait_runtime_status(
         match observe_runtime_startup(socket, run_id, capability) {
             RuntimeProbe::Ready(status) => return Ok(Some(status)),
             RuntimeProbe::Starting => saw_starting = true,
+            RuntimeProbe::Busy if started.elapsed() < RUNTIME_BUSY_BUDGET => continue,
+            RuntimeProbe::Busy => return Err(StatusProbeError::Busy),
             RuntimeProbe::Pending => {}
             RuntimeProbe::Failed(error) => return Err(error),
         }
@@ -2475,6 +2529,7 @@ pub(super) fn parse_target(
     let mut text = None;
     let mut role = None;
     let mut name = None;
+    let (mut text_flags, mut name_flags) = (None, None);
     let mut rest = trimmed;
     while !rest.is_empty() {
         let (atom, next) = parse_target_atom(rest)?;
@@ -2484,6 +2539,14 @@ pub(super) fn parse_target(
             TargetAtom::Text(value) => assign_once(&mut text, value, "text")?,
             TargetAtom::Role(value) => assign_once(&mut role, value, "role")?,
             TargetAtom::Name(value) => assign_once(&mut name, value, "name")?,
+            TargetAtom::TextPattern(value, flags) => {
+                assign_once(&mut text, value, "text")?;
+                text_flags = Some(flags);
+            }
+            TargetAtom::NamePattern(value, flags) => {
+                assign_once(&mut name, value, "name")?;
+                name_flags = Some(flags);
+            }
         }
         rest = next.trim_start();
     }
@@ -2509,13 +2572,20 @@ pub(super) fn parse_target(
     } else if let Some(value) = xpath {
         json!({ "type": "xpath", "value": value })
     } else if let Some(value) = text {
-        json!({ "type": "text", "value": value })
+        let mut object = json!({ "type": "text", "value": value });
+        if let Some(flags) = text_flags {
+            object["flags"] = json!(flags);
+        }
+        object
     } else {
         let mut object = serde_json::Map::new();
         object.insert("type".into(), json!("role"));
         object.insert("role".into(), json!(role.expect("role set")));
         if let Some(name) = name {
             object.insert("name".into(), json!(name));
+        }
+        if let Some(flags) = name_flags {
+            object.insert("nameFlags".into(), json!(flags));
         }
         serde_json::Value::Object(object)
     };
@@ -2539,6 +2609,9 @@ enum TargetAtom {
     Text(String),
     Role(String),
     Name(String),
+    /// A regular expression and its flags.
+    TextPattern(String, String),
+    NamePattern(String, String),
 }
 
 fn assign_once(
@@ -2570,10 +2643,20 @@ fn parse_target_atom(input: &str) -> std::result::Result<(TargetAtom, &str), Err
             return Ok((ctor(value), next));
         }
     }
-    if input.starts_with("text~/") || input.starts_with("name~/") {
-        return Err(query_syntax(
-            "regex targets (text~/…/, name~/…/) land with find/extract",
-        ));
+    for (prefix, ctor) in [
+        (
+            "text~",
+            TargetAtom::TextPattern as fn(String, String) -> TargetAtom,
+        ),
+        ("name~", TargetAtom::NamePattern),
+    ] {
+        if let Some(rest) = input.strip_prefix(prefix) {
+            let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+            let (pattern, flags, next) = parse_pattern(rest);
+            super::see::validate_query(&format!("text~/{pattern}/{flags}"))
+                .map_err(|message| query_syntax(&message))?;
+            return Ok((ctor(pattern, flags), next));
+        }
     }
     if input.is_empty() {
         return Err(query_syntax(
@@ -2584,6 +2667,26 @@ fn parse_target_atom(input: &str) -> std::result::Result<(TargetAtom, &str), Err
         ("text", value) => (TargetAtom::Text(value), ""),
         (_, value) => (TargetAtom::Css(value), ""),
     })
+}
+
+/// `/one|two/i`, or plain words that are to be contained, whatever the case.
+fn parse_pattern(input: &str) -> (String, String, &str) {
+    if let Some(body) = input.strip_prefix('/') {
+        let mut is_escaped = false;
+        for (at, ch) in body.char_indices() {
+            if ch == '/' && !is_escaped {
+                let after = &body[at + 1..];
+                let flags = after.trim_start_matches(|c: char| c.is_ascii_lowercase());
+                if flags.is_empty() || flags.starts_with(char::is_whitespace) {
+                    let length = after.len() - flags.len();
+                    return (body[..at].to_owned(), after[..length].to_owned(), flags);
+                }
+            }
+            is_escaped = ch == '\\' && !is_escaped;
+        }
+    }
+    let words = input.trim().trim_matches('"');
+    (super::see::containing(words), "i".to_owned(), "")
 }
 
 fn parse_selector_value(input: &str) -> std::result::Result<(String, &str), ErrorObject> {
@@ -2983,6 +3086,32 @@ mod scope_tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_target_can_be_a_pattern() {
+        for (typed, selector) in [
+            (
+                "text~/^TURCK GmbH$/",
+                json!({ "type": "text", "value": "^TURCK GmbH$", "flags": "" }),
+            ),
+            (
+                r"text~/a\/b c/i",
+                json!({ "type": "text", "value": r"a\/b c", "flags": "i" }),
+            ),
+            (
+                "text~=Turck GmbH",
+                json!({ "type": "text", "value": r"Turck\s+GmbH", "flags": "i" }),
+            ),
+            (
+                "role=link name~/save|apply/i",
+                json!({ "type": "role", "role": "link", "name": "save|apply", "nameFlags": "i" }),
+            ),
+        ] {
+            let parsed = parse_target(typed, false, false, None).expect(typed);
+            assert_eq!(parsed.selector, selector, "{typed}");
+        }
+        assert!(parse_target("text~/[bad/", false, false, None).is_err());
+    }
+
+    #[test]
     fn screenshot_export_returns_file_receipt_without_inline_image() {
         let parent = artifact_store_root("placeholder")
             .parent()
@@ -3115,22 +3244,19 @@ mod scope_tests {
         write_current_scope(Some(root), "wrs_stale", None).unwrap();
         let mut missing = invalid("session wrs_stale was not found");
         missing.code = "session_not_found".into();
-        assert!(should_recreate_cached_session(
-            Some(root),
-            "wrs_stale",
-            &missing
-        ));
-        assert!(!should_recreate_cached_session(
-            Some(root),
-            "wrs_explicit",
-            &missing
-        ));
+        let replaceable = |ended, named, error: &ErrorObject| {
+            ended_session_is_replaceable(Some(root), ended, named, error)
+        };
+        assert!(replaceable("wrs_stale", false, &missing));
+        assert!(replaceable("wrs_stale", true, &missing));
+        assert!(!replaceable("wrs_explicit", true, &missing));
+        // Another command has put a new session in its place meanwhile.
+        write_current_scope(Some(root), "wrs_new", None).unwrap();
+        assert!(replaceable("wrs_stale", false, &missing));
+        assert!(!replaceable("wrs_stale", true, &missing));
+        assert!(!forget_current_session(Some(root), "wrs_stale"));
         missing.code = "engine_error".into();
-        assert!(!should_recreate_cached_session(
-            Some(root),
-            "wrs_stale",
-            &missing
-        ));
+        assert!(!replaceable("wrs_new", false, &missing));
     }
 
     fn restore(name: &str, value: Option<String>) {

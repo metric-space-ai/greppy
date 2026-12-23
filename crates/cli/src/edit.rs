@@ -538,7 +538,7 @@ pub(crate) fn edit_resolve_symbol(
             10,
         )
     })?;
-    let ids = resolve_symbol_nodes(&store, Some(name)).map_err(|error| {
+    let ids = resolve_exact_symbol_nodes(&store, Some(name)).map_err(|error| {
         EditRefusal::new(
             "symbol_not_found",
             format!("no symbol `{name}`: {error}"),
@@ -625,7 +625,7 @@ pub(crate) fn edit_resolve_symbol(
             10,
         )
     })?;
-    let language = greppy_edit::language_for_path(std::path::Path::new(&node.file_path));
+    let language = greppy_parser::language_of(node.file_path.as_ref(), &content);
     let (start_line, end_line) = edit_live_definition_lines(language, &content, node)
         .unwrap_or((node.start_line as usize, node.end_line as usize));
     let range = line_range_to_bytes(&content, start_line, end_line);
@@ -806,7 +806,8 @@ pub(crate) fn edit_locate(
                         ));
                     }
                     let (rel, abs, content) = edit_read_file(root_path, file_base, file)?;
-                    let ranges = edit_find_all(&content, &needle);
+                    let ranges =
+                        edit_find_all(&content, &source_text::encode_like(&content, &needle));
                     let shown = String::from_utf8_lossy(&needle).into_owned();
                     (rel, abs, content, ranges, None, Some(shown))
                 }
@@ -1334,6 +1335,15 @@ fn edit_validate_syntax(
             diagnostic.as_deref(),
         )));
     }
+    if !greppy_edit::txn::refuses_edits(language) {
+        return Ok(diagnostic.map(|point| {
+            format!(
+                "written; the {} parser stops at {path}:{point}. It does not know every \
+                 dialect, so check only that place",
+                language.name()
+            )
+        }));
+    }
     let location = diagnostic
         .as_ref()
         .map(|item| format!("{path}:{item}"))
@@ -1549,6 +1559,7 @@ fn edit_check_regex_replacement(regex: &regex::bytes::Regex, replacement: &[u8])
 }
 
 pub(crate) fn edit_op_replace(located: &Located, new_bytes: &[u8]) -> EditResult<EditedContent> {
+    let new_bytes = &source_text::encode_like(&located.content, new_bytes)[..];
     if let Some(regex) = &located.regex {
         edit_check_regex_replacement(regex, new_bytes)?;
     }
@@ -1581,6 +1592,72 @@ pub(crate) fn edit_op_replace(located: &Located, new_bytes: &[u8]) -> EditResult
         edits.push((*start, *end, replacement));
     }
     Ok(edit_splice(&located.content, &mut edits))
+}
+
+/// Lines are replaced and deleted whole. What else is defined on them must
+/// still be there afterwards: in `fn a() {} fn b() {}`, `delete b` took `a`
+/// along and said that all was well.
+fn edit_keeps_neighbours(located: &Located, symbol: &str, new_content: &[u8]) -> EditResult<()> {
+    let (Some(&range), [_]) = (located.ranges.first(), &located.ranges[..]) else {
+        return Ok(());
+    };
+    let line_of = |at: usize| {
+        let before = &located.content[..at];
+        before.iter().filter(|byte| **byte == b'\n').count() + 1
+    };
+    let (first, last) = (line_of(range.0), line_of(range.1.max(range.0 + 1) - 1));
+    let language = greppy_parser::language_of(located.rel.as_ref(), &located.content);
+    let definitions = |content: &[u8]| {
+        greppy_parser::extract::extract(language, content, &located.rel)
+            .map(|extracted| extracted.nodes)
+            .unwrap_or_default()
+    };
+    let target = symbol.rsplit("::").next().unwrap_or(symbol);
+    let target = target.split('#').next().unwrap_or(target);
+    let target = target.rsplit('.').next().unwrap_or(target);
+    let neighbours: Vec<_> = definitions(&located.content)
+        .into_iter()
+        .filter(|node| {
+            let (start, end) = (node.start_line as usize, node.end_line as usize);
+            [start, end].iter().any(|line| [first, last].contains(line))
+                && node.name != target
+                && is_addressable_definition_label(&node.label)
+                && !is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+        })
+        .collect();
+    if neighbours.is_empty() {
+        return Ok(());
+    }
+    let places =
+        |name: &str| greppy_edit::verbs::places_named(language, &located.content, range, name);
+    let own = places(target);
+    if own.is_empty() {
+        return Ok(());
+    }
+    let left = definitions(new_content);
+    let lost = neighbours.iter().find(|node| {
+        let outside =
+            |place: &(usize, usize)| !own.iter().any(|own| own.0 <= place.0 && place.1 <= own.1);
+        places(&node.name).iter().any(outside)
+            && !left
+                .iter()
+                .any(|kept| kept.qualified_name == node.qualified_name)
+    });
+    let Some(lost) = lost else {
+        return Ok(());
+    };
+    Err(EditRefusal::new(
+        "shared_line",
+        format!(
+            "`{}` stands on the same line as `{target}` and would be lost — nothing written\n\
+             {}:{first} is replaced as a whole: pass the whole line with your change, or use \
+             greppy replace-text {} OLD NEW",
+            lost.name,
+            located.rel,
+            shell_example_arg(&located.rel)
+        ),
+        13,
+    ))
 }
 
 pub(crate) fn edit_op_delete(located: &Located) -> EditedContent {
@@ -2894,8 +2971,14 @@ struct TrainedPatchHunk {
     input_hunk_number: usize,
     input_line: usize,
     declared_old_line: usize,
+    /// The header's line counts are those of the body, as a diff tool writes
+    /// them; its position then tells equal places apart.
+    counted: bool,
     old_lines: Vec<String>,
     new_lines: Vec<String>,
+    /// Whether the new text ends with a line break, where the hunk says so
+    /// with `\\ No newline at end of file` on either side.
+    final_newline: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -2912,9 +2995,23 @@ struct TrainedPatchFile {
     operation: TrainedPatchOperation,
 }
 
+/// The path of a `---` or `+++` line. Git ends a name that has a space with a
+/// tab and quotes one that is not ASCII; other tools add the time.
 fn trained_patch_path(header: &str) -> Option<String> {
-    let raw = header.split_whitespace().next()?;
-    if raw == "/dev/null" {
+    let raw = header.split('\t').next()?.trim_end();
+    let is_time = |word: &str| {
+        let mut parts = word.split('-');
+        let is_number = |part: Option<&str>| part.is_some_and(|part| part.parse::<u32>().is_ok());
+        is_number(parts.next()) && is_number(parts.next()) && is_number(parts.next())
+    };
+    let end = raw
+        .match_indices(' ')
+        .find(|(at, _)| raw[at + 1..].split(' ').next().is_some_and(is_time))
+        .map_or(raw.len(), |(at, _)| at);
+    let raw = raw[..end].trim_end();
+    let unquoted = git_unquoted(raw);
+    let raw = unquoted.as_deref().unwrap_or(raw);
+    if raw == "/dev/null" || raw.is_empty() {
         return None;
     }
     Some(
@@ -2923,6 +3020,36 @@ fn trained_patch_path(header: &str) -> Option<String> {
             .unwrap_or(raw)
             .to_string(),
     )
+}
+
+/// `"a/gr\\303\\266\\303\\237e.py"` as Git writes `a/größe.py`.
+fn git_unquoted(name: &str) -> Option<String> {
+    let inner = name.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut at = 0;
+    while at < inner.len() {
+        if inner[at] != b'\\' {
+            bytes.push(inner[at]);
+            at += 1;
+            continue;
+        }
+        let octal = inner.get(at + 1..at + 4).and_then(|digits| {
+            let digits = std::str::from_utf8(digits).ok()?;
+            u8::from_str_radix(digits, 8).ok()
+        });
+        if let Some(byte) = octal {
+            bytes.push(byte);
+            at += 4;
+            continue;
+        }
+        bytes.push(match inner.get(at + 1)? {
+            b'n' => b'\n',
+            b't' => b'\t',
+            other => *other,
+        });
+        at += 2;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Parse explicit file operations without dropping unknown markers or payload.
@@ -2948,8 +3075,12 @@ fn parse_marker_patch(text: &str) -> EditResult<Vec<TrainedPatchFile>> {
         } else {
             return Err(EditRefusal::new("invalid_patch", format!("unsupported marker `{header}`; expected Update File, Add File or Delete File; Move to and End of File are unsupported; nothing written"), 20));
         };
-        if path.is_empty() || path.trim() != path || path.chars().any(char::is_whitespace) {
-            return Err(EditRefusal::new("invalid_patch", "marker file operation requires one nonempty path without whitespace; nothing written", 20));
+        if path.is_empty() || path.trim() != path {
+            return Err(EditRefusal::new(
+                "invalid_patch",
+                "marker file operation requires one nonempty path; nothing written",
+                20,
+            ));
         }
         index += 1;
         let start = index;
@@ -2966,7 +3097,8 @@ fn parse_marker_patch(text: &str) -> EditResult<Vec<TrainedPatchFile>> {
                         diff.push_str("@@\n");
                         in_hunk = true;
                     } else {
-                        if !in_hunk || !matches!(line.as_bytes().first(), Some(b' ' | b'-' | b'+'))
+                        if !in_hunk
+                            || !matches!(line.as_bytes().first(), None | Some(b' ' | b'-' | b'+'))
                         {
                             return Err(EditRefusal::new("invalid_patch", format!("{path}: invalid marker hunk line `{line}`; use @@ and prefixed context/removal/addition lines; nothing written"), 20));
                         }
@@ -3018,6 +3150,12 @@ fn parse_marker_patch(text: &str) -> EditResult<Vec<TrainedPatchFile>> {
 fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
     let text = std::str::from_utf8(diff)
         .map_err(|_| EditRefusal::new("invalid_patch", "the unified diff is not UTF-8", 20))?;
+    // An answer in Markdown brings its fence along.
+    let fenced = text.trim().strip_prefix("```").and_then(|rest| {
+        let (_, body) = rest.split_once('\n')?;
+        body.strip_suffix("```")
+    });
+    let text = fenced.unwrap_or(text);
     if text.starts_with("*** Begin Patch\n") || text.starts_with("*** Begin Patch\r\n") {
         return parse_marker_patch(text);
     }
@@ -3032,6 +3170,12 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
             // rename or mode-only section from an otherwise valid transaction.
             let section = lines[index];
             index += 1;
+            // The mode of an ordinary file says nothing that is not in the
+            // headers. Any other one would be lost.
+            let ordinary = ["new file mode 100644", "deleted file mode 100644"];
+            if lines.get(index).is_some_and(|line| ordinary.contains(line)) {
+                index += 1;
+            }
             if lines
                 .get(index)
                 .is_some_and(|line| line.starts_with("index "))
@@ -3046,7 +3190,7 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 return Err(EditRefusal::new(
                     "invalid_patch",
                     format!(
-                        "Git patch section `{section}` requires textual ---/+++ headers after its optional index line; found `{found}`. Patch only edits existing file contents, not binary data, modes, renames or Git file creation/deletion metadata. Supply a text-only existing-file patch and handle unsupported operations separately; nothing written"
+                        "Git patch section `{section}` requires textual ---/+++ headers after its optional index line; found `{found}`. Patch edits, creates and deletes text files, not binary data, modes or renames. Handle those separately; nothing written"
                     ),
                     20,
                 ));
@@ -3056,7 +3200,9 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
             index += 1;
             continue;
         }
-        let creates_file = lines[index][4..].split_whitespace().next() == Some("/dev/null");
+        let is_nothing = |header: &str| header.split_whitespace().next() == Some("/dev/null");
+        let old_path = trained_patch_path(&lines[index][4..]);
+        let creates_file = is_nothing(&lines[index][4..]);
         index += 1;
         let Some(next) = lines.get(index).filter(|line| line.starts_with("+++ ")) else {
             return Err(EditRefusal::new(
@@ -3065,22 +3211,16 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 20,
             ));
         };
-        let Some(path) = trained_patch_path(&next[4..]) else {
+        let new_path = trained_patch_path(&next[4..]);
+        let deletes_file = is_nothing(&next[4..]);
+        let named = if deletes_file { old_path } else { new_path };
+        let Some(path) = named else {
             return Err(EditRefusal::new(
                 "invalid_patch",
-                "patch only edits existing files; file deletion is not supported — nothing written",
+                "a file header names no file — nothing written",
                 20,
             ));
         };
-        if creates_file {
-            return Err(EditRefusal::new(
-                "invalid_patch",
-                format!(
-                    "{path}: patch only edits existing files; to create a file, use `greppy write PATH` with its content on stdin. This is a separate transaction, not atomic with edits in this patch — nothing written"
-                ),
-                20,
-            ));
-        }
         index += 1;
         let mut hunks = Vec::new();
         while index < lines.len()
@@ -3130,6 +3270,8 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
             index += 1;
             let mut old_lines = Vec::new();
             let mut new_lines = Vec::new();
+            let mut final_newline = None;
+            let mut previous = None;
             while index < lines.len()
                 && !lines[index].starts_with("@@")
                 && !lines[index].starts_with("diff --git ")
@@ -3163,6 +3305,25 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                         }
                     }
                 }
+                if line.is_empty() {
+                    // Editors and models drop the blank of an empty context
+                    // line. Empty lines after a finished hunk are padding.
+                    let next = lines[index..].iter().find(|line| !line.is_empty());
+                    let ends = next.is_none_or(|next| {
+                        next.starts_with("@@")
+                            || next.starts_with("diff --git ")
+                            || next.starts_with("--- ")
+                    });
+                    let complete = declared_counts
+                        .is_none_or(|(old, new)| old_lines.len() >= old && new_lines.len() >= new);
+                    if !(ends && complete) {
+                        old_lines.push(String::new());
+                        new_lines.push(String::new());
+                        previous = Some(b' ');
+                    }
+                    index += 1;
+                    continue;
+                }
                 match line.as_bytes().first() {
                     Some(b' ') => {
                         old_lines.push(line[1..].to_string());
@@ -3170,7 +3331,11 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                     }
                     Some(b'-') => old_lines.push(line[1..].to_string()),
                     Some(b'+') => new_lines.push(line[1..].to_string()),
-                    Some(b'\\') => {}
+                    Some(b'\\') => match previous {
+                        Some(b'-') => final_newline = final_newline.or(Some(true)),
+                        Some(_) => final_newline = Some(false),
+                        None => {}
+                    },
                     _ => {
                         return Err(EditRefusal::new(
                             "invalid_patch",
@@ -3182,9 +3347,10 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                         ));
                     }
                 }
+                previous = line.as_bytes().first().copied();
                 index += 1;
             }
-            if old_lines.is_empty() {
+            if old_lines.is_empty() && (!creates_file || new_lines.is_empty()) {
                 return Err(EditRefusal::new(
                     "invalid_patch",
                     if new_lines.is_empty() {
@@ -3205,8 +3371,10 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 input_hunk_number,
                 input_line,
                 declared_old_line,
+                counted: declared_counts == Some((old_lines.len(), new_lines.len())),
                 old_lines,
                 new_lines,
+                final_newline,
             });
         }
         if hunks.is_empty() {
@@ -3216,10 +3384,38 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 20,
             ));
         }
+        let operation = if creates_file {
+            let [hunk] = &hunks[..] else {
+                return Err(EditRefusal::new(
+                    "invalid_patch",
+                    format!("{path}: a new file has exactly one hunk — nothing written"),
+                    20,
+                ));
+            };
+            if !hunk.old_lines.is_empty() {
+                return Err(EditRefusal::new(
+                    "invalid_patch",
+                    format!(
+                        "{path}: every line of a new file must start with '+' — nothing written"
+                    ),
+                    20,
+                ));
+            }
+            let mut content = hunk.new_lines.join("\n");
+            if hunk.final_newline != Some(false) {
+                content.push('\n');
+            }
+            hunks.clear();
+            TrainedPatchOperation::Add(content.into_bytes())
+        } else if deletes_file {
+            TrainedPatchOperation::Delete
+        } else {
+            TrainedPatchOperation::Update
+        };
         files.push(TrainedPatchFile {
             path,
             hunks,
-            operation: TrainedPatchOperation::Update,
+            operation,
         });
     }
     if files.is_empty() {
@@ -3237,9 +3433,6 @@ fn apply_trained_patch_file(
     content: &[u8],
     hunks: &[TrainedPatchHunk],
 ) -> EditResult<EditedContent> {
-    let text = std::str::from_utf8(content)
-        .map_err(|_| EditRefusal::new("invalid_patch", format!("{path} is not UTF-8"), 20))?;
-    let line_texts: Vec<&str> = text.lines().collect();
     let mut line_ranges = Vec::new();
     let mut cursor = 0usize;
     while cursor < content.len() {
@@ -3251,6 +3444,17 @@ fn apply_trained_patch_file(
         line_ranges.push((cursor, end));
         cursor = end;
     }
+    let line_texts: Vec<&[u8]> = line_ranges
+        .iter()
+        .map(|(start, end)| {
+            let mut line = &content[*start..*end];
+            line = line.strip_suffix(b"\n").unwrap_or(line);
+            while let Some(rest) = line.strip_suffix(b"\r") {
+                line = rest;
+            }
+            line
+        })
+        .collect();
     let ending = if content.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
     } else {
@@ -3258,14 +3462,19 @@ fn apply_trained_patch_file(
     };
     let mut edits = Vec::new();
     for hunk in hunks {
+        let old_lines: Vec<Vec<u8>> = hunk
+            .old_lines
+            .iter()
+            .map(|line| source_text::encode_like(content, line.as_bytes()))
+            .collect();
         let candidates: Vec<usize> = line_texts
-            .windows(hunk.old_lines.len())
+            .windows(old_lines.len())
             .enumerate()
             .filter(|(_, window)| {
                 window
                     .iter()
-                    .zip(&hunk.old_lines)
-                    .all(|(actual, expected)| actual.trim_end_matches('\r') == expected)
+                    .zip(&old_lines)
+                    .all(|(actual, expected)| *actual == &expected[..])
             })
             .map(|(index, _)| index)
             .collect();
@@ -3280,6 +3489,9 @@ fn apply_trained_patch_file(
                     ),
                     13,
                 ))
+            }
+            many if hunk.counted && many.contains(&hunk.declared_old_line.wrapping_sub(1)) => {
+                hunk.declared_old_line - 1
             }
             many => {
                 {
@@ -3317,9 +3529,15 @@ fn apply_trained_patch_file(
         };
         let start = line_ranges[first].0;
         let end = line_ranges[first + hunk.old_lines.len() - 1].1;
-        let had_final_ending = content[start..end].ends_with(b"\n");
-        let mut replacement = hunk.new_lines.join(ending).into_bytes();
-        if had_final_ending {
+        // Only a hunk that reaches the end of the file can change its last
+        // line break. A hunk without any new line leaves nothing behind.
+        let final_ending = match hunk.final_newline {
+            Some(stated) if end == content.len() => stated,
+            _ => content[start..end].ends_with(b"\n"),
+        };
+        let replacement = hunk.new_lines.join(ending);
+        let mut replacement = source_text::encode_like(content, replacement.as_bytes());
+        if final_ending && !hunk.new_lines.is_empty() {
             replacement.extend_from_slice(ending.as_bytes());
         }
         edits.push((start, end, replacement));
@@ -3445,7 +3663,23 @@ fn run_trained_patch_with_publish_hook(
                         }
                         (rel, abs, Some(content), Some(after), changed)
                     }
-                    TrainedPatchOperation::Delete => (rel, abs, Some(content), None, vec![(0, 0)]),
+                    TrainedPatchOperation::Delete => {
+                        // A diff that deletes a file lists all of it.
+                        if !file.hunks.is_empty()
+                            && !apply_trained_patch_file(&rel, &content, &file.hunks)?
+                                .0
+                                .is_empty()
+                        {
+                            return Err(EditRefusal::new(
+                                "patch_context",
+                                format!(
+                                    "{rel} has more lines than the patch removes — nothing written"
+                                ),
+                                13,
+                            ));
+                        }
+                        (rel, abs, Some(content), None, vec![(0, 0)])
+                    }
                     TrainedPatchOperation::Add(_) => unreachable!(),
                 }
             }
@@ -3682,6 +3916,8 @@ fn rename_edge_identity(
     };
     let owner_relation = |candidate: &str| match owner {
         Some(selected) if candidate == selected => RenameEdgeIdentity::Related,
+        // A type of the standard library.
+        Some(_) if candidate.starts_with("std::") => RenameEdgeIdentity::Unrelated,
         Some(selected)
             if candidate.ends_with(&format!("::{selected}"))
                 || selected.ends_with(&format!("::{candidate}")) =>
@@ -4131,6 +4367,33 @@ pub(crate) fn run_trained_rename(
     dry_run: bool,
     verify: bool,
 ) -> Result<EditResult<EditRecord>> {
+    let mut open = None;
+    let outcome = rename_symbol(
+        root_path, root, symbol, new_name, dry_run, verify, &mut open,
+    )?;
+    Ok(outcome.map_err(|mut refusal| {
+        // No index is stale here: these places leave open what they mean.
+        if let Some(open) = open.filter(|_| {
+            matches!(
+                refusal.code,
+                "unresolved_reference_identity" | "ambiguous_reference"
+            )
+        }) {
+            refusal.message = open;
+        }
+        refusal
+    }))
+}
+
+fn rename_symbol(
+    root_path: &std::path::Path,
+    root: Option<&str>,
+    symbol: &str,
+    new_name: &str,
+    dry_run: bool,
+    verify: bool,
+    open: &mut Option<String>,
+) -> Result<EditResult<EditRecord>> {
     let store = open_default_store_query_writer(root)?;
     let ids = match resolve_symbol_nodes(&store, Some(symbol)) {
         Ok(ids) => ids,
@@ -4157,9 +4420,62 @@ pub(crate) fn run_trained_rename(
             10,
         )));
     }
+    let is_file = |node: &greppy_store::Node| {
+        is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+    };
+    if !def_nodes.iter().all(is_file) {
+        def_nodes.retain(|node| !is_file(node));
+    }
+    if let Some(several) = crate::member_rename::unrelated(&store, &def_nodes)? {
+        return Ok(Err(EditRefusal::new(
+            "ambiguous_symbol",
+            format!(
+                "`{symbol}` is {} definitions, nothing written\n  {}",
+                several.len(),
+                several.join("\n  ")
+            ),
+            11,
+        )
+        .with("candidates", serde_json::json!(several))));
+    }
     let short_name = def_nodes[0].name.clone();
     use std::collections::BTreeMap;
     let mut scopes: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let rust = crate::member_rename::plan_rust(&store, root_path, &def_nodes, &short_name, symbol)?;
+    let rust = match rust {
+        Some(Ok(plan)) => Some(plan),
+        Some(Err(places)) => {
+            *open = Some(format!(
+                "`{short_name}` is not proven to be or not to be `{symbol}` at {} — nothing written",
+                crate::member_rename::listed(&places)
+            ));
+            None
+        }
+        None => None,
+    };
+    let is_known = rust.is_some();
+    let members = match rust {
+        Some(plan) => Some(plan),
+        None => {
+            match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
+                Some(Ok(plan)) => Some(plan),
+                Some(Err(refusal)) => return Ok(Err(refusal)),
+                None => match crate::member_rename::plan_free(
+                    &store,
+                    root_path,
+                    &def_nodes,
+                    &short_name,
+                    symbol,
+                    false,
+                )? {
+                    Some(Ok(plan)) => Some(plan),
+                    Some(Err(refusal)) => return Ok(Err(refusal)),
+                    None => None,
+                },
+            }
+        }
+    };
+    let selected = def_nodes.clone();
     let first_owner = def_nodes[0].qualified_name.rsplit("::").nth(1);
     let rust_method_inventory_eligible = first_owner.is_some()
         && def_nodes.iter().all(|def| {
@@ -4179,6 +4495,28 @@ pub(crate) fn run_trained_rename(
         .iter()
         .map(|def| def.file_path.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let exact = rust_inventory_eligible || members.is_some();
+    let mut notes = members.map_or_else(Vec::new, |plan| {
+        scopes = plan.scopes;
+        def_nodes.clear();
+        plan.notes
+    });
+    // Where a language has overloads this is what was meant; elsewhere it is not.
+    let place = |file: &str, name: &str| {
+        let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
+        (file.to_owned(), owner.to_owned())
+    };
+    for row in symbol_candidate_rows(&store, Some(new_name))? {
+        let same_place = |def: &greppy_store::Node| {
+            place(&def.file_path, &def.qualified_name) == place(&row.file_path, &row.qualified_name)
+        };
+        if row.name == new_name && selected.iter().any(same_place) {
+            notes.push(format!(
+                "`{new_name}` was already defined at {}:{}",
+                row.file_path, row.start_line
+            ));
+        }
+    }
     for def in &def_nodes {
         let owner = def.qualified_name.rsplit("::").nth(1);
         if !rust_inventory_eligible {
@@ -4196,6 +4534,11 @@ pub(crate) fn run_trained_rename(
                 let Ok(content) = std::fs::read(root_path.join(&source.file_path)) else {
                     continue;
                 };
+                // An import stands outside of what the file defines.
+                scopes.entry(source.file_path.clone()).or_default().extend(
+                    crate::member_rename::lines_of(&edge.properties)
+                        .map(|line| line_range_to_bytes(&content, line, line)),
+                );
                 let Some(span) = read_span_with_meta(
                     root_path,
                     &source.file_path,
@@ -4396,7 +4739,9 @@ pub(crate) fn run_trained_rename(
             }
         }
     }
-    if rust_method_inventory_eligible {
+    if is_known {
+        // Every place that has the name is accounted for.
+    } else if rust_method_inventory_eligible {
         if let Err(refusal) = rust_rename_reference_inventory(
             root_path,
             &scopes,
@@ -4417,45 +4762,61 @@ pub(crate) fn run_trained_rename(
             return Ok(Err(refusal));
         }
     }
-    let scope_vec: Vec<greppy_edit::verbs::RenameFileScope> = scopes
-        .into_iter()
-        .map(|(rel_path, mut spans)| {
-            spans.sort_unstable();
-            spans.dedup();
-            greppy_edit::verbs::RenameFileScope { rel_path, spans }
-        })
-        .collect();
-    let before: Vec<UndoBefore> = scope_vec
-        .iter()
-        .map(|scope| UndoBefore {
-            rel: scope.rel_path.clone(),
-            content: std::fs::read(root_path.join(&scope.rel_path)).ok(),
-        })
-        .collect();
     let options = greppy_edit::verbs::VerbOptions {
         dry_run,
         with_diff: true,
         expect_residual: Some(0),
         ..Default::default()
     };
-    let certificate = if rust_inventory_eligible {
-        greppy_edit::verbs::rename_symbol_files_scoped(
-            root_path,
-            &scope_vec,
-            &short_name,
-            new_name,
-            &options,
-        )?
-    } else {
-        greppy_edit::verbs::rename_symbol_files(
-            root_path,
-            &scope_vec,
-            &short_name,
-            new_name,
-            &options,
-        )?
+    let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>, exact: bool| {
+        let scopes: Vec<greppy_edit::verbs::RenameFileScope> = scopes
+            .into_iter()
+            .map(|(rel_path, mut spans)| {
+                spans.sort_unstable();
+                spans.dedup();
+                greppy_edit::verbs::RenameFileScope { rel_path, spans }
+            })
+            .collect();
+        let before: Vec<UndoBefore> = scopes
+            .iter()
+            .map(|scope| UndoBefore {
+                rel: scope.rel_path.clone(),
+                content: std::fs::read(root_path.join(&scope.rel_path)).ok(),
+            })
+            .collect();
+        let rename = if exact {
+            greppy_edit::verbs::rename_symbol_files_scoped
+        } else {
+            greppy_edit::verbs::rename_symbol_files
+        };
+        rename(root_path, &scopes, &short_name, new_name, &options)
+            .map(|certificate| (before, certificate))
     };
+    let (mut before, mut certificate) = publish(scopes, exact)?;
+    // The old name stays somewhere: change what is proven and report the rest.
+    if !exact && certificate.exit_code() != 0 {
+        if let Some(Ok(plan)) = crate::member_rename::plan_free(
+            &store,
+            root_path,
+            &selected,
+            &short_name,
+            symbol,
+            true,
+        )? {
+            let (again, proven) = publish(plan.scopes, true)?;
+            if proven.exit_code() == 0 {
+                (before, certificate, notes) = (again, proven, plan.notes);
+            }
+        }
+    }
     if certificate.exit_code() != 0 {
+        if let Some(open) = open {
+            return Ok(Err(EditRefusal::new(
+                "unresolved_reference_identity",
+                open.clone(),
+                12,
+            )));
+        }
         let message = certificate.compact_failure_diagnosis().unwrap_or_else(|| {
             format!(
                 "rename {} — nothing written",
@@ -4507,6 +4868,7 @@ pub(crate) fn run_trained_rename(
         operations,
         published: !dry_run,
         already_as_sent: already && !dry_run,
+        notes,
         ..EditRecord::default()
     };
     if certificate.published {
@@ -4821,6 +5183,9 @@ pub(crate) fn dispatch_edit_grammar(
                     );
                 }
                 let (new_content, changed) = edit_op_replace(&located, &new_bytes)?;
+                if !body {
+                    edit_keeps_neighbours(&located, &symbol_label, &new_content)?;
+                }
                 let mut record = edit_publish(
                     root_path,
                     &located,
@@ -4996,8 +5361,10 @@ pub(crate) fn dispatch_edit_grammar(
                     target: None,
                     path: None,
                 };
+                let label = spec.symbol.clone().unwrap_or_default();
                 let located = edit_locate(&spec, SelectorKind::Symbol, root, root_path, file_base)?;
                 let (new_content, changed) = edit_op_delete(&located);
+                edit_keeps_neighbours(&located, &label, &new_content)?;
                 edit_publish(
                     root_path,
                     &located,
@@ -5054,6 +5421,7 @@ pub(crate) fn dispatch_edit_grammar(
             let outcome = (|| -> EditResult<EditRecord> {
                 let mut inserted = edit_positional_payload(new, "NEW")?;
                 let (rel, abs, content) = edit_read_file(root_path, file_base, &file)?;
+                inserted = source_text::encode_like(&content, &inserted);
                 let total = edit_line_count(&content);
                 if line > total {
                     return Err(EditRefusal::new(
@@ -5929,6 +6297,68 @@ mod patch_rollback_tests {
         let (after, _) = apply_trained_patch_file("example.txt", original, &corrected[0].hunks)
             .unwrap_or_else(|refusal| panic!("{}", refusal.message));
         assert_eq!(after, b"HEAD\nextra\ntimer();\nlock();declare();\ntail\n");
+    }
+
+    #[test]
+    fn patches_keep_line_breaks_and_find_the_stated_place() {
+        let apply = |content: &str, hunks: &str| {
+            let diff = format!("--- a/f.txt\n+++ b/f.txt\n{hunks}");
+            let files = parse_trained_patch(diff.as_bytes())
+                .unwrap_or_else(|refusal| panic!("{}", refusal.message));
+            apply_trained_patch_file("f.txt", content.as_bytes(), &files[0].hunks)
+                .map(|(after, _)| String::from_utf8(after).unwrap())
+                .map_err(|refusal| refusal.code)
+        };
+        let none = "\\ No newline at end of file\n";
+        for (content, hunks, expected) in [
+            // The line break at the end of the file is itself a change.
+            (
+                "a\nb",
+                format!("@@ -1,2 +1,2 @@\n a\n-b\n{none}+b\n"),
+                "a\nb\n",
+            ),
+            (
+                "a\nb\n",
+                format!("@@ -1,2 +1,2 @@\n a\n-b\n+b\n{none}"),
+                "a\nb",
+            ),
+            (
+                "a\nb",
+                format!("@@ -1,2 +1,2 @@\n-a\n+c\n b\n{none}"),
+                "c\nb",
+            ),
+            ("a\nb", format!("@@ -2 +2 @@\n-b\n{none}+c\n{none}"), "a\nc"),
+            // Without a word about it, it stays as it is.
+            ("a\nb", "@@ -2 +2 @@\n-b\n+c\n".into(), "a\nc"),
+            // A removed line leaves no empty one.
+            ("a\nb\nc\n", "@@ -2 +1,0 @@\n-b\n".into(), "a\nc\n"),
+            // An empty context line without its blank, and padding.
+            (
+                "a\n\nb\n",
+                "@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n\n".into(),
+                "a\n\nc\n",
+            ),
+            // Equal places: the position of a counted hunk decides.
+            (
+                "x\ny\nx\ny\n",
+                "@@ -4 +4 @@\n-y\n+z\n".into(),
+                "x\ny\nx\nz\n",
+            ),
+            ("a\r\nb\r\n", "@@ -2 +2 @@\n-b\n+c\n".into(), "a\r\nc\r\n"),
+        ] {
+            assert_eq!(
+                apply(content, &hunks).unwrap(),
+                expected,
+                "{content:?} {hunks:?}"
+            );
+        }
+        for unclear in ["@@\n-y\n+z\n", "@@ -4,2 +4,2 @@\n-y\n+z\n"] {
+            assert_eq!(
+                apply("x\ny\nx\ny\n", unclear),
+                Err("patch_context"),
+                "{unclear:?}"
+            );
+        }
     }
 
     #[test]

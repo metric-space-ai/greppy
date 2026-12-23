@@ -10,6 +10,7 @@
 //! `impl`/`trait` type so two methods named `new` on different impls
 //! do not collide on `{file}::Function::new`.
 
+use crate::up::Up;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
@@ -52,6 +53,10 @@ pub struct ExtractedEdge {
 pub struct ExtractionResult {
     pub nodes: Vec<ExtractedNode>,
     pub edges: Vec<ExtractedEdge>,
+    /// What the names that the file imports stand for.
+    pub imports: crate::imports::Imports,
+    /// The types of the global values, `=Box`, until their nodes are there.
+    pub(crate) globals: std::collections::HashMap<String, String>,
 }
 
 impl ExtractionResult {
@@ -62,14 +67,158 @@ impl ExtractionResult {
     pub fn extend(&mut self, other: ExtractionResult) {
         self.nodes.extend(other.nodes);
         self.edges.extend(other.edges);
+        self.imports.imports.extend(other.imports.imports);
+        self.imports.exports.extend(other.imports.exports);
+        self.globals.extend(other.globals);
     }
 }
 
 /// Run all extraction passes for `language` over `source`.
-///
-/// Currently implements Rust only; other languages return an explicit
-/// `Error::NotImplemented`.
 pub fn extract(
+    language: Language,
+    source: &[u8],
+    file_path: &str,
+) -> greppy_core::Result<ExtractionResult> {
+    crate::forget_tree();
+    let language = crate::header::as_written(language, file_path.as_ref(), source);
+    if !is_written_by_hand(language.name(), source) {
+        return Ok(ExtractionResult::default());
+    }
+    let mut result = extract_language(language, source, file_path)?;
+    if !language.holds_script() {
+        let tree = crate::parse_once(language, source)?;
+        let root = tree.root_node();
+        crate::types::define(language.name(), source, root, file_path, &mut result);
+        crate::alias::define(language.name(), source, root, file_path, &mut result);
+        crate::members::define(language.name(), source, root, file_path, &mut result);
+        crate::values::add(language.name(), source, root, file_path, &mut result);
+        crate::types::add_uses(language.name(), source, root, file_path, &mut result);
+        crate::members::add_uses(language.name(), source, root, file_path, &mut result);
+        crate::qualified::add(language.name(), source, root, file_path, &mut result);
+    }
+    if crate::references::covers(language.name()) {
+        let tree = crate::parse_once(language, source)?;
+        crate::references::add(
+            language.name(),
+            source,
+            tree.root_node(),
+            file_path,
+            &mut result,
+        );
+    }
+    // In C a type may have the name of what it defines, so there it is one:
+    // `typedef struct Point Point`.
+    let own_names = matches!(language, Language::Registered(_) | Language::R);
+    name_users(&mut result, language, file_path, own_names);
+    type_globals(&mut result);
+    crate::scopes::separate(language.name(), source, file_path, &mut result);
+    if result.imports.is_empty() {
+        result.imports = crate::visible::of(language.name(), source);
+    }
+    crate::forget_tree();
+    Ok(result)
+}
+
+/// `const reg = new Box()`: `=Box`, for the files that use `reg`.
+fn type_globals(result: &mut ExtractionResult) {
+    let globals = std::mem::take(&mut result.globals);
+    for node in &mut result.nodes {
+        let is_global = node.label == "Variable"
+            && node.qualified_name.matches("::").count() == 2
+            && node.properties.is_object()
+            && node.properties.get("returns").is_none();
+        if let Some(ty) = globals.get(&node.name).filter(|_| is_global) {
+            node.properties["returns"] = serde_json::json!(ty);
+        }
+    }
+}
+
+/// Whether the definitions of a file are worth their memory, which is 30 to 90
+/// times the size of the file. A data set, a database dump or a minified bundle
+/// has thousands of names that nobody asks for; it is searched as text.
+fn is_written_by_hand(language: &str, source: &[u8]) -> bool {
+    const DATA: usize = 1 << 20;
+    const CODE: usize = 16 << 20;
+    const SHORT: usize = 64 << 10;
+    const LONG_LINES: usize = 1_000;
+    let most = match language {
+        "json" | "yaml" | "sql" => DATA,
+        _ => CODE,
+    };
+    let lines = || source.iter().filter(|byte| **byte == b'\n').count() + 1;
+    source.len() <= SHORT || (source.len() <= most && source.len() / lines() < LONG_LINES)
+}
+
+/// Several passes note every call and use as one of the file. Who calls is the
+/// definition around that line; the file remains the answer only outside of
+/// every definition. With `own_names` the name in a definition was noted as a
+/// use, which it is not.
+fn name_users(result: &mut ExtractionResult, language: Language, file_path: &str, own_names: bool) {
+    let file = format!("{file_path}::__file__");
+    let is_the_files = |edge: &ExtractedEdge| {
+        let kinds = ["CALLS", "USAGE", "USES", "TYPE_REF"];
+        edge.source_qualified_name == file && kinds.contains(&&*edge.edge_type)
+    };
+    if !result.edges.iter().any(is_the_files) {
+        return;
+    }
+    let holds_code = |label: &str| {
+        !matches!(
+            label,
+            "File" | "Variable" | "Field" | "Property" | "Parameter" | "EnumMember" | "Import"
+        )
+    };
+    let mut definitions: Vec<_> = result
+        .nodes
+        .iter()
+        .filter(|node| holds_code(&node.label))
+        // `{ [key()]() {} }`: what JavaScript has not put in a function is
+        // outside of it, also on the same line.
+        .filter(|node| !language.is_js_family() || !matches!(&*node.label, "Function" | "Method"))
+        .collect();
+    // The innermost comes last and stays.
+    definitions.sort_by_key(|node| std::cmp::Reverse(node.end_line - node.start_line));
+    let lines = definitions.iter().map(|node| node.end_line).max();
+    let mut around = vec![None; lines.unwrap_or(0) as usize + 1];
+    for definition in definitions {
+        let lines = definition.start_line as usize..=definition.end_line as usize;
+        if let Some(lines) = around.get_mut(lines) {
+            lines.fill(Some(definition));
+        }
+    }
+    let named_here: std::collections::HashSet<_> = result
+        .nodes
+        .iter()
+        .map(|node| (node.start_line, node.name.as_str()))
+        .collect();
+    let (mut placed, mut names) = (Vec::new(), std::collections::HashSet::new());
+    for (at, edge) in result.edges.iter().enumerate() {
+        if !is_the_files(edge) {
+            continue;
+        }
+        // The name in `function f()` is no use of `f`.
+        if edge.edge_type == "USAGE"
+            && own_names
+            && edge.properties["ref_name"]
+                .as_str()
+                .is_some_and(|name| named_here.contains(&(edge.line, name)))
+        {
+            names.insert(at);
+        } else if let Some(Some(definition)) = around.get(edge.line as usize) {
+            placed.push((at, definition.qualified_name.clone()));
+        }
+    }
+    for (at, definition) in placed {
+        result.edges[at].source_qualified_name = definition;
+    }
+    let mut at = 0;
+    result.edges.retain(|_| {
+        at += 1;
+        !names.contains(&(at - 1))
+    });
+}
+
+fn extract_language(
     language: Language,
     source: &[u8],
     file_path: &str,
@@ -94,6 +243,9 @@ pub fn extract(
         Language::Zig => extract_zig(source, file_path),
         Language::R => extract_r(source, file_path),
         Language::Registered(d) => {
+            if language.holds_script() {
+                return extract_component(language, d, source, file_path);
+            }
             // Elixir's tree-sitter grammar models every `def`/`defp`/`defmodule`
             // as a generic `call` node, so the uniform spec template cannot express
             // a richer taxonomy (defmodule → Class, def/defp/defmacro → Function, and a
@@ -201,9 +353,8 @@ pub fn extract(
             // `class_interface`/`class_implementation` → "Class" (collapsed by
             // qname), `protocol_declaration` → "Interface",
             // `method_definition` (inside `@implementation`) → "Method" +
-            // DEFINES_METHOD, free `function_definition` emits NO node (no
-            // Function/Field/Variable for objc), a `message_expression`
-            // selector → CALLS, and every reference identifier → USAGE.
+            // DEFINES_METHOD, free `function_definition` → "Function", a
+            // `message_expression` selector or called function → CALLS, and every reference identifier → USAGE.
             if d.name == "objc" {
                 return extract_objc(language, d, source, file_path);
             }
@@ -290,14 +441,18 @@ fn impl_type_name<'a>(source: &'a [u8], type_node: Node<'_>) -> &'a str {
 
 /// Walk `node`'s ancestors and return the owner type of the first impl/trait
 /// block it sits inside, if any. Used to qualify method / associated-item
-/// qnames.
-fn enclosing_impl_type<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut p = node.parent();
+/// qnames. An item in the body of a method is none of the type's.
+pub(crate) fn enclosing_impl_type<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
+    let mut in_item = node.kind().ends_with("_item");
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "impl_item" | "trait_item") {
             return impl_owner_type(source, cur);
         }
-        p = cur.parent();
+        if cur.kind() == "function_item" && std::mem::replace(&mut in_item, true) {
+            return None;
+        }
+        p = cur.up();
     }
     None
 }
@@ -305,43 +460,8 @@ fn enclosing_impl_type<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> 
 /// Walk `node`'s ancestors and return the first enclosing
 /// `function_item`'s qname (constructed with the same collision-
 /// avoiding rules as the definition pass).
-/// Disambiguate colliding free functions without evaluating cfg on the host.
-/// Build once per tree; definition and reference passes share exact AST owners.
-fn rust_free_function_qnames(
-    source: &[u8],
-    root: Node<'_>,
-    file_path: &str,
-) -> std::collections::HashMap<usize, String> {
-    let mut groups: std::collections::HashMap<String, Vec<usize>> =
-        std::collections::HashMap::new();
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if node.kind() == "function_item" && enclosing_impl_type(source, node).is_none() {
-            if let Some(name) = node.child_by_field_name("name") {
-                let qname = format!("{file_path}::Function::{}", node_text(source, name));
-                groups.entry(qname).or_default().push(node.start_byte());
-            }
-        }
-        pending.extend(node.named_children(&mut node.walk()));
-    }
-    let mut identities = std::collections::HashMap::new();
-    for (qname, starts) in groups {
-        if starts.len() > 1 {
-            for start in starts {
-                identities.insert(start, format!("{qname}@{start}"));
-            }
-        }
-    }
-    identities
-}
-
-fn enclosing_function_qname(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    free_function_qnames: &std::collections::HashMap<usize, String>,
-) -> Option<String> {
-    let mut p = node.parent();
+fn enclosing_function_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_item" {
             // Find the function's name child.
@@ -352,17 +472,14 @@ fn enclosing_function_qname(
                         let impl_ctx = enclosing_impl_type(source, cur);
                         return Some(match impl_ctx {
                             Some(t) => format!("{file_path}::{t}::{name}"),
-                            None => free_function_qnames
-                                .get(&cur.start_byte())
-                                .cloned()
-                                .unwrap_or_else(|| format!("{file_path}::Function::{name}")),
+                            None => format!("{file_path}::Function::{name}"),
                         });
                     }
                 }
             }
             return None;
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -385,7 +502,7 @@ fn rust_visible_binding_type<'tree>(
             .filter_map(|i| node.named_child(i))
             .any(|child| binds(source, child, name))
     }
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(node) = ancestor {
         if node.kind() == "block" {
             // Value items are visible throughout their lexical block, including
@@ -462,7 +579,7 @@ fn rust_visible_binding_type<'tree>(
             }
             return None;
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     None
 }
@@ -471,7 +588,7 @@ fn rust_visible_binding_type<'tree>(
 /// Rust method lookup. Imports, traits and item-generating macros/attributes
 /// make that lookup opaque; retain Unknown rather than guessing their contents.
 fn rust_slice_iter_lookup_is_transparent(callee: Node<'_>) -> bool {
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(scope) = ancestor {
         if matches!(scope.kind(), "block" | "declaration_list" | "source_file") {
             for i in 0..scope.named_child_count() {
@@ -498,7 +615,7 @@ fn rust_slice_iter_lookup_is_transparent(callee: Node<'_>) -> bool {
                 }
             }
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     true
 }
@@ -570,7 +687,7 @@ fn rust_option_factory_pattern_path<'a>(
                 .filter_map(|i| node.named_child(i))
                 .any(|child| binds(source, child, name))
     }
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(node) = ancestor {
         if node.kind() == "block" {
             for binding in (0..node.named_child_count()).filter_map(|i| node.named_child(i)) {
@@ -629,7 +746,7 @@ fn rust_option_factory_pattern_path<'a>(
         if node.kind() == "function_item" {
             break;
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     None
 }
@@ -639,7 +756,7 @@ fn rust_option_factory_pattern_path<'a>(
 /// local module path; the indexer validates that module's source exports.
 fn rust_anyhow_factory_scope_globs(source: &[u8], callee: Node<'_>) -> Option<Vec<String>> {
     let mut root = callee;
-    while let Some(parent) = root.parent() {
+    while let Some(parent) = root.up() {
         root = parent;
     }
     let mut modules = std::collections::HashMap::new();
@@ -666,7 +783,7 @@ fn rust_anyhow_factory_scope_globs(source: &[u8], callee: Node<'_>) -> Option<Ve
         path_attribute = None;
     }
     let mut files = Vec::new();
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(scope) = ancestor {
         if matches!(scope.kind(), "block" | "declaration_list" | "source_file") {
             for declaration in (0..scope.named_child_count()).filter_map(|i| scope.named_child(i)) {
@@ -690,7 +807,7 @@ fn rust_anyhow_factory_scope_globs(source: &[u8], callee: Node<'_>) -> Option<Ve
                 }
             }
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     Some(files)
 }
@@ -726,7 +843,7 @@ fn rust_option_factory_owner_with_anyhow<'a>(
         return None;
     }
     let mut root = value;
-    while let Some(parent) = root.parent() {
+    while let Some(parent) = root.up() {
         root = parent;
     }
     let mut pending = vec![root];
@@ -776,14 +893,10 @@ fn rust_option_factory_owner_with_anyhow<'a>(
             aliases.push(node);
         }
         if node.kind() == "function_item" && declared_name == Some(factory_name) {
-            let Some(body) = node
-                .parent()
-                .filter(|node| node.kind() == "declaration_list")
-            else {
+            let Some(body) = node.up().filter(|node| node.kind() == "declaration_list") else {
                 continue;
             };
-            let Some(implementation) = body.parent().filter(|node| node.kind() == "impl_item")
-            else {
+            let Some(implementation) = body.up().filter(|node| node.kind() == "impl_item") else {
                 continue;
             };
             if implementation.child_by_field_name("trait").is_none()
@@ -978,12 +1091,12 @@ fn rust_option_pattern_owner<'a>(
                     .any(|child| generic_shadow(source, child, path))
         }
         let mut root = value;
-        while let Some(parent) = root.parent() {
+        while let Some(parent) = root.up() {
             root = parent;
         }
         (!generic_shadow(source, root, path)).then_some(path)
     }
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(node) = ancestor {
         if node.kind() == "block" {
             if rust_block_item_shadows_binding(source, node, name) {
@@ -1012,8 +1125,8 @@ fn rust_option_pattern_owner<'a>(
         }
         let pair = if node.kind() == "match_arm" {
             node.child_by_field_name("pattern").zip(
-                node.parent()
-                    .and_then(|body| body.parent())
+                node.up()
+                    .and_then(|body| body.up())
                     .and_then(|expression| expression.child_by_field_name("value")),
             )
         } else if matches!(node.kind(), "if_expression" | "while_expression") {
@@ -1064,7 +1177,7 @@ fn rust_option_pattern_owner<'a>(
                         .any(|child| shadows_prelude(source, child))
                 }
                 let mut root = node;
-                while let Some(parent) = root.parent() {
+                while let Some(parent) = root.up() {
                     root = parent;
                 }
                 let transparent =
@@ -1079,7 +1192,7 @@ fn rust_option_pattern_owner<'a>(
         if node.kind() == "function_item" {
             break;
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     None
 }
@@ -1300,7 +1413,7 @@ fn rust_option_scope_limits(source: &[u8], callee: Node<'_>) -> Option<RustOptio
         attributes: Vec::new(),
         standard_namespace_bindings: Vec::new(),
     };
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(scope) = ancestor {
         if matches!(scope.kind(), "block" | "declaration_list" | "source_file") {
             let mut pending_attributes = Vec::new();
@@ -1401,7 +1514,7 @@ fn rust_option_scope_limits(source: &[u8], callee: Node<'_>) -> Option<RustOptio
                 }
             }
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     Some(limits)
 }
@@ -1418,7 +1531,7 @@ fn field_option_payload_is_generic(source: &[u8], field_name: Node<'_>, declared
     if payload.contains(['<', '&', ' ', ':']) {
         return false;
     }
-    let mut ancestor = field_name.parent();
+    let mut ancestor = field_name.up();
     while let Some(node) = ancestor {
         if matches!(node.kind(), "struct_item" | "enum_item" | "union_item") {
             let Some(parameters) = node.child_by_field_name("type_parameters") else {
@@ -1433,7 +1546,7 @@ fn field_option_payload_is_generic(source: &[u8], field_name: Node<'_>, declared
                             .is_some_and(|name| node_text(source, name) == payload)
                 });
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     false
 }
@@ -1443,7 +1556,7 @@ fn field_option_payload_is_generic(source: &[u8], field_name: Node<'_>, declared
 /// it only when the imported item cannot override Option::as_ref. Wildcard
 /// scopes, item macros and unknown attributes remain unresolved candidates.
 fn rust_direct_self_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_json::Value> {
-    let method = callee.parent()?;
+    let method = callee.up()?;
     let access = method.child_by_field_name("value")?;
     if access.kind() != "field_expression" {
         return None;
@@ -1460,7 +1573,7 @@ fn rust_direct_self_field_receiver(source: &[u8], callee: Node<'_>) -> Option<se
 /// the receiver is the field of the enclosing inherent impl's type. A closure
 /// inside the method still sees the method's `self`.
 fn rust_self_field_fact(source: &[u8], at: Node<'_>, field: &str) -> Option<serde_json::Value> {
-    let mut ancestor = at.parent();
+    let mut ancestor = at.up();
     while let Some(node) = ancestor {
         if node.kind() == "trait_item" {
             return None;
@@ -1488,7 +1601,7 @@ fn rust_self_field_fact(source: &[u8], at: Node<'_>, field: &str) -> Option<serd
                 serde_json::json!({"kind":"direct_self_field", "base_type":node_text(source, ty), "field":field}),
             );
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     None
 }
@@ -1497,7 +1610,7 @@ fn rust_self_field_fact(source: &[u8], at: Node<'_>, field: &str) -> Option<serd
 /// parameter or local annotation. One field access only; generics, calls, and
 /// `self.field` (handled separately) stay unresolved.
 fn rust_typed_field_chain_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_json::Value> {
-    let method = callee.parent()?;
+    let method = callee.up()?;
     if method.kind() != "field_expression" {
         return None;
     }
@@ -1542,6 +1655,29 @@ fn rust_plain_type_path<'a>(source: &'a [u8], ty: Node<'_>) -> Option<&'a str> {
             });
         return plain.then_some(text);
     }
+}
+
+/// The type of the impl block whose method `at` stands in.
+fn rust_self_type<'t>(source: &[u8], at: Node<'t>) -> Option<Node<'t>> {
+    let mut ancestor = at.up();
+    while let Some(node) = ancestor {
+        match node.kind() {
+            "trait_item" => return None,
+            "impl_item" => {
+                let ty = node.child_by_field_name("type")?;
+                let own_parameter =
+                    node.child_by_field_name("type_parameters")
+                        .is_some_and(|parameters| {
+                            node_text(source, parameters)
+                                .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                                .any(|word| word == node_text(source, ty))
+                        });
+                return (!own_parameter).then_some(ty);
+            }
+            _ => ancestor = node.up(),
+        }
+    }
+    None
 }
 
 fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_json::Value> {
@@ -1616,7 +1752,7 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
             .filter_map(|i| node.named_child(i))
             .any(|child| shadows(source, child))
     }
-    let field = callee.parent()?;
+    let field = callee.up()?;
     if field.kind() != "field_expression" {
         return None;
     }
@@ -1625,7 +1761,8 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
         return None;
     }
     let name = node_text(source, receiver);
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
+    let mut bound: Option<(Node<'_>, Node<'_>)> = None;
     while let Some(node) = ancestor {
         if node.kind() == "block" {
             if rust_block_item_shadows_binding(source, node, name) {
@@ -1639,11 +1776,23 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
                         .child_by_field_name("pattern")
                         .is_some_and(|pattern| binds(source, pattern, name))
                 {
-                    return None;
+                    let let_else = binding.child_by_field_name("alternative").and(
+                        binding
+                            .child_by_field_name("pattern")
+                            .zip(binding.child_by_field_name("value")),
+                    );
+                    match let_else {
+                        Some(pair) => {
+                            bound = Some(pair);
+                            break;
+                        }
+                        None => return None,
+                    }
                 }
             }
         }
-        if matches!(node.kind(), "closure_expression" | "for_expression")
+        if bound.is_none()
+            && matches!(node.kind(), "closure_expression" | "for_expression")
             && node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("parameters"))
@@ -1651,10 +1800,12 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
         {
             return None;
         }
-        let pair = if node.kind() == "match_arm" {
+        let pair = if bound.is_some() {
+            bound
+        } else if node.kind() == "match_arm" {
             node.child_by_field_name("pattern").zip(
-                node.parent()
-                    .and_then(|body| body.parent())
+                node.up()
+                    .and_then(|body| body.up())
                     .and_then(|expression| expression.child_by_field_name("value")),
             )
         } else if matches!(node.kind(), "if_expression" | "while_expression") {
@@ -1678,27 +1829,36 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
         };
         if let Some((pattern, value)) = pair {
             if binds(source, pattern, name) {
-                let value = selected(source, pattern, value, name)?;
-                if value.kind() != "call_expression" {
-                    return None;
+                let mut access = selected(source, pattern, value, name)?;
+                // `&self.f`, `self.f.as_ref()`, `.as_mut()` and `.take()` all
+                // bind the declared payload, owned or borrowed.
+                if access.kind() == "reference_expression" {
+                    access = access.child_by_field_name("value")?;
+                } else if access.kind() == "call_expression" {
+                    let function = access.child_by_field_name("function")?;
+                    let arguments = access.child_by_field_name("arguments")?;
+                    if function.kind() != "field_expression"
+                        || arguments.named_child_count() != 0
+                        || !matches!(
+                            node_text(source, function.child_by_field_name("field")?),
+                            "as_ref" | "as_mut" | "take"
+                        )
+                    {
+                        return None;
+                    }
+                    access = function.child_by_field_name("value")?;
                 }
-                let function = value.child_by_field_name("function")?;
-                let arguments = value.child_by_field_name("arguments")?;
-                if function.kind() != "field_expression"
-                    || arguments.named_child_count() != 0
-                    || node_text(source, function.child_by_field_name("field")?) != "as_ref"
-                {
-                    return None;
-                }
-                let access = function.child_by_field_name("value")?;
                 if access.kind() != "field_expression" {
                     return None;
                 }
                 let base = access.child_by_field_name("value")?;
-                if base.kind() != "identifier" {
-                    return None;
-                }
-                let mut ty = rust_visible_binding_type(source, base, node_text(source, base))?;
+                let mut ty = match base.kind() {
+                    "identifier" => {
+                        rust_visible_binding_type(source, base, node_text(source, base))?
+                    }
+                    "self" => rust_self_type(source, base)?,
+                    _ => return None,
+                };
                 while ty.kind() == "reference_type" {
                     ty = ty.child_by_field_name("type")?;
                 }
@@ -1713,7 +1873,7 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
                 // Expensive whole-source checks belong only to an applicable
                 // typed Option pattern, never every unresolved receiver call.
                 let mut root = callee;
-                while let Some(parent) = root.parent() {
+                while let Some(parent) = root.up() {
                     root = parent;
                 }
                 #[cfg(test)]
@@ -1756,7 +1916,7 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
         if node.kind() == "function_item" {
             break;
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     None
 }
@@ -1773,7 +1933,7 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
 /// binds the call only when that type really defines the method, so an
 /// unknown owner never attaches the call to an unrelated same-named method.
 fn rust_receiver_owner(source: &[u8], callee: Node<'_>) -> Option<String> {
-    let field = callee.parent()?;
+    let field = callee.up()?;
     if field.kind() != "field_expression" {
         return None;
     }
@@ -1787,6 +1947,10 @@ fn rust_value_owner(source: &[u8], receiver: Node<'_>, at: Node<'_>) -> Option<S
     let receiver_text = node_text(source, receiver).trim();
     if receiver_text == "self" {
         return enclosing_impl_type(source, at).map(str::to_string);
+    }
+    if receiver.kind() == "struct_expression" {
+        let name = receiver.child_by_field_name("name")?;
+        return rust_literal_owner(source, name).map(str::to_string);
     }
     if receiver.kind() != "identifier" || receiver_text.is_empty() {
         return rust_slice_iterator_owner(source, receiver, at).map(str::to_string);
@@ -1805,15 +1969,35 @@ fn rust_deref_wrapper(name: &str) -> bool {
 
 /// The type whose methods a receiver of type `ty` calls: references and the
 /// `Deref` wrappers above are transparent, `Self` is the enclosing impl type,
-/// and `dyn Trait` / `impl Trait` name the trait.
-fn rust_receiver_type_owner<'a>(source: &'a [u8], ty: Node<'_>, at: Node<'_>) -> Option<&'a str> {
+/// and `dyn Trait` / `impl Trait` name the trait. `fs::File` of the standard
+/// library is `std::File`, so that it is no `File` of the project.
+pub(crate) fn rust_receiver_type_owner(
+    source: &[u8],
+    ty: Node<'_>,
+    at: Node<'_>,
+) -> Option<String> {
     let mut names = Vec::new();
     type_identifiers_in(source, ty, &mut names);
     let owner = names.into_iter().find(|name| !rust_deref_wrapper(name))?;
     if owner == "Self" {
-        return enclosing_impl_type(source, at);
+        return enclosing_impl_type(source, at).map(str::to_string);
     }
-    Some(owner)
+    fn path_to<'t>(source: &[u8], node: Node<'t>, owner: &str) -> Option<Node<'t>> {
+        if node.kind() == "scoped_type_identifier" {
+            let name = node.child_by_field_name("name")?;
+            return (node_text(source, name) == owner).then_some(node);
+        }
+        (0..node.named_child_count())
+            .filter_map(|index| node.named_child(index))
+            .find_map(|child| path_to(source, child, owner))
+    }
+    let is_std = path_to(source, ty, owner).is_some_and(|path| {
+        crate::rust_elements::is_std_path(source, path, node_text(source, path))
+    });
+    Some(match is_std {
+        true => format!("std::{owner}"),
+        false => owner.to_string(),
+    })
 }
 
 /// Methods that hand back their receiver's value, unwrapped or converted
@@ -1863,7 +2047,7 @@ fn rust_initializer_owner(
             let type_node = value
                 .child_by_field_name("name")
                 .or_else(|| value.named_child(0))?;
-            rust_receiver_type_owner(source, type_node, at).map(str::to_string)
+            rust_receiver_type_owner(source, type_node, at)
         }
         "identifier" => {
             let name = node_text(source, value);
@@ -1919,6 +2103,9 @@ fn rust_initializer_owner(
                         // `Arc::new(x)`, `Arc::clone(&x)`, `Box::pin(x)`.
                         return rust_initializer_owner(source, first_argument?, at, depth + 1);
                     }
+                    let is_std =
+                        crate::rust_elements::is_std_path(source, path, node_text(source, path));
+                    let library = if is_std { "std::" } else { "" };
                     let owner = if owner == "Self" {
                         enclosing_impl_type(source, at)?
                     } else {
@@ -1928,7 +2115,7 @@ fn rust_initializer_owner(
                         .chars()
                         .next()
                         .is_some_and(|first| first.is_ascii_uppercase())
-                        .then(|| format!("{owner}::{name}()"))
+                        .then(|| format!("{library}{owner}::{name}()"))
                 }
                 "identifier" => {
                     let name = node_text(source, function);
@@ -2017,7 +2204,7 @@ fn rust_named_value_owner(source: &[u8], at: Node<'_>, name: &str, depth: usize)
     if found {
         return owner;
     }
-    let mut ancestor = at.parent();
+    let mut ancestor = at.up();
     while let Some(node) = ancestor {
         if node.kind() == "function_item" {
             let parameters = node.child_by_field_name("parameters")?;
@@ -2036,11 +2223,11 @@ fn rust_named_value_owner(source: &[u8], at: Node<'_>, name: &str, depth: usize)
                     continue;
                 }
                 let ty = parameter.child_by_field_name("type")?;
-                return rust_receiver_type_owner(source, ty, at).map(str::to_string);
+                return rust_receiver_type_owner(source, ty, at);
             }
             return None;
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     None
 }
@@ -2054,7 +2241,7 @@ fn rust_local_binding_owner_at(
     receiver_name: &str,
     depth: usize,
 ) -> (bool, Option<String>) {
-    let mut ancestor = callee.parent();
+    let mut ancestor = callee.up();
     while let Some(node) = ancestor {
         if node.kind() == "function_item" {
             break;
@@ -2081,9 +2268,7 @@ fn rust_local_binding_owner_at(
                     if text == receiver_name
                         || text.strip_prefix("mut ").map(str::trim) == Some(receiver_name)
                     {
-                        let owner = ty
-                            .and_then(|ty| rust_receiver_type_owner(source, ty, node))
-                            .map(str::to_string);
+                        let owner = ty.and_then(|ty| rust_receiver_type_owner(source, ty, node));
                         return (true, owner);
                     }
                     if rust_pattern_binds(source, pattern, receiver_name) {
@@ -2117,7 +2302,7 @@ fn rust_local_binding_owner_at(
                     continue;
                 }
                 if let Some(ty) = binding.child_by_field_name("type") {
-                    let owner = rust_receiver_type_owner(source, ty, binding).map(str::to_string);
+                    let owner = rust_receiver_type_owner(source, ty, binding);
                     return (true, owner);
                 }
                 let owner = binding
@@ -2126,7 +2311,7 @@ fn rust_local_binding_owner_at(
                 return (true, owner);
             }
         }
-        ancestor = node.parent();
+        ancestor = node.up();
     }
     (false, None)
 }
@@ -2154,13 +2339,8 @@ fn rust_pattern_binds(source: &[u8], pattern: Node<'_>, name: &str) -> bool {
 ///
 /// Construction mirrors PASS 1's qname scheme so the endpoints resolve
 /// against the nodes emitted there.
-fn enclosing_def_qname(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    free_function_qnames: &std::collections::HashMap<usize, String>,
-) -> Option<String> {
-    let mut p = node.parent();
+fn enclosing_def_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
+    let mut p = node.up();
     while let Some(cur) = p {
         match cur.kind() {
             "function_item" => {
@@ -2168,10 +2348,7 @@ fn enclosing_def_qname(
                 let name = node_text(source, name_node);
                 return Some(match enclosing_impl_type(source, cur) {
                     Some(t) => format!("{file_path}::{t}::{name}"),
-                    None => free_function_qnames
-                        .get(&cur.start_byte())
-                        .cloned()
-                        .unwrap_or_else(|| format!("{file_path}::Function::{name}")),
+                    None => format!("{file_path}::Function::{name}"),
                 });
             }
             "struct_item" | "union_item" => {
@@ -2191,7 +2368,7 @@ fn enclosing_def_qname(
             }
             _ => {}
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -2382,7 +2559,7 @@ fn is_rust_keyword_or_self(name: &str) -> bool {
 /// True if `node` is the *name* field of its parent definition (so it is a
 /// definition, not a usage).
 fn is_definition_name(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     if let Some(name_field) = parent.child_by_field_name("name") {
@@ -2396,7 +2573,7 @@ fn is_definition_name(node: Node<'_>) -> bool {
 /// parent-depth bound used by several usage passes.
 fn is_inside_kind(node: Node<'_>, kinds: &[&str]) -> bool {
     const MAX_PARENT_DEPTH: usize = 12;
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     while let Some(n) = cur {
         if depth >= MAX_PARENT_DEPTH {
@@ -2405,7 +2582,7 @@ fn is_inside_kind(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&n.kind()) {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -2461,13 +2638,13 @@ fn rust_node_is_call_target(node: Node<'_>, call: Node<'_>) -> bool {
 /// nested `scoped_identifier` nodes so `crate::a::b::f` is returned whole.
 fn rust_scoped_call_path<'a>(source: &'a [u8], leaf: Node<'_>) -> Option<&'a str> {
     let mut top = None;
-    let mut cur = leaf.parent();
+    let mut cur = leaf.up();
     while let Some(parent) = cur {
         if parent.kind() != "scoped_identifier" {
             break;
         }
         top = Some(parent);
-        cur = parent.parent();
+        cur = parent.up();
     }
     top.map(|node| node_text(source, node))
 }
@@ -2494,7 +2671,7 @@ fn rust_reference_leaf<'t>(node: Node<'t>) -> Node<'t> {
 /// 10-parent bound.
 fn rust_usage_is_suppressed(node: Node<'_>) -> bool {
     const MAX_PARENT_DEPTH: usize = 10;
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     // A callback argument belongs to its nearest call. An outer chained
     // method's receiver also contains the inner arguments, but does not turn
@@ -2528,7 +2705,7 @@ fn rust_usage_is_suppressed(node: Node<'_>) -> bool {
         if n.kind() == "macro_invocation" {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -2554,7 +2731,7 @@ fn rust_usage_has_local_value_binding(source: &[u8], reference: Node<'_>, name: 
     // Unlike body references, it occurs before the binding becomes visible.
     // Keep constructor/type paths as references while marking only bare binding
     // identifiers in let/if-let/while-let patterns.
-    let mut pattern_ancestor = reference.parent();
+    let mut pattern_ancestor = reference.up();
     while let Some(parent) = pattern_ancestor {
         if matches!(
             parent.kind(),
@@ -2591,9 +2768,9 @@ fn rust_usage_has_local_value_binding(source: &[u8], reference: Node<'_>, name: 
         ) {
             break;
         }
-        pattern_ancestor = parent.parent();
+        pattern_ancestor = parent.up();
     }
-    let mut ancestor = reference.parent();
+    let mut ancestor = reference.up();
     while let Some(scope) = ancestor {
         if scope.kind() == "block" {
             for index in 0..scope.named_child_count() {
@@ -2663,7 +2840,7 @@ fn rust_usage_has_local_value_binding(source: &[u8], reference: Node<'_>, name: 
         {
             return true;
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     false
 }
@@ -2708,7 +2885,7 @@ fn rust_local_call_initializer<'a>(
     if !rust_usage_has_local_value_binding(source, reference, name) {
         return None;
     }
-    let mut ancestor = reference.parent();
+    let mut ancestor = reference.up();
     while let Some(scope) = ancestor {
         if scope.kind() == "match_arm"
             && scope.child_by_field_name("pattern").is_some_and(|pattern| {
@@ -2791,7 +2968,7 @@ fn rust_local_call_initializer<'a>(
         if scope.kind() == "function_item" {
             break;
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     Some(None)
 }
@@ -2802,7 +2979,7 @@ fn rust_reference_is_type_usage(reference: Node<'_>) -> bool {
     if reference.kind() != "type_identifier" {
         return false;
     }
-    let mut ancestor = reference.parent();
+    let mut ancestor = reference.up();
     while let Some(scope) = ancestor {
         if matches!(
             scope.kind(),
@@ -2817,14 +2994,14 @@ fn rust_reference_is_type_usage(reference: Node<'_>) -> bool {
         if scope.kind() == "function_item" {
             break;
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     true
 }
 
 /// A generic type parameter is not a reference to a same-named project type.
 fn rust_usage_has_local_type_binding(source: &[u8], reference: Node<'_>, name: &str) -> bool {
-    let mut ancestor = reference.parent();
+    let mut ancestor = reference.up();
     let mut function_seen = false;
     while let Some(scope) = ancestor {
         if scope.kind() == "function_item" {
@@ -2846,7 +3023,7 @@ fn rust_usage_has_local_type_binding(source: &[u8], reference: Node<'_>, name: &
                 }
             }
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     false
 }
@@ -2870,14 +3047,14 @@ fn walk_rust_usages<'t, F: FnMut(Node<'t>, &str, Option<&str>)>(
     // it to an unrelated same-named parameter or function elsewhere.
     let field_label = node.kind() == "field_identifier"
         && node
-            .parent()
+            .up()
             .is_some_and(|parent| parent.kind() == "field_initializer");
     // Try to emit a usage for THIS node.
     if !field_label
         && is_rust_reference_kind(node.kind())
         && !rust_usage_is_suppressed(node)
         && (!is_definition_name(node)
-            || node.parent().is_some_and(|parent| {
+            || node.up().is_some_and(|parent| {
                 matches!(parent.kind(), "struct_expression" | "struct_pattern")
             }))
     {
@@ -3312,6 +3489,90 @@ fn modifier_info(source: &[u8], item: Node<'_>) -> ModifierInfo {
     info
 }
 
+/// `mac!(…)` uses the macro `mac`.
+fn rust_macro_uses(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        pending.extend(node.named_children(&mut node.walk()));
+        if node.kind() != "macro_invocation" {
+            continue;
+        }
+        let Some(mut name) = node.child_by_field_name("macro") else {
+            continue;
+        };
+        if let Some(last) = name.child_by_field_name("name") {
+            name = last;
+        }
+        let text = node_text(source, name);
+        if RUST_STANDARD_MACROS.contains(&text) {
+            continue;
+        }
+        let file = || format!("{file_path}::__file__");
+        result.edges.push(ExtractedEdge {
+            edge_type: "USAGE".into(),
+            source_qualified_name: enclosing_function_qname(source, node, file_path)
+                .unwrap_or_else(file),
+            target_qualified_name: format!("{file_path}::__ref__::{text}"),
+            file_path: file_path.to_string(),
+            line: name.start_position().row as u32 + 1,
+            properties: serde_json::json!({ "ref_name": text, "rust_macro": true }),
+        });
+    }
+}
+
+/// Macros of the standard library, which nearly every function uses.
+const RUST_STANDARD_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "format",
+    "include_bytes",
+    "include_str",
+    "matches",
+    "panic",
+    "print",
+    "println",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+/// Enters each inline `mod` as a scope for what is declared in it.
+fn note_rust_modules(
+    source: &[u8],
+    root: Node<'_>,
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        for item in node.named_children(&mut node.walk()) {
+            let body = item.child_by_field_name("body");
+            if let (Some(name), "mod_item") = (item.child_by_field_name("name"), item.kind()) {
+                if let Some(body) = body {
+                    let lines = (item.start_position().row, item.end_position().row);
+                    let name = node_text(source, name);
+                    let scope = crate::scopes::scope(file_path, name, lines);
+                    result.nodes.push(scope);
+                    pending.push(body);
+                }
+            }
+        }
+    }
+}
+
 /// Enclosing inline `mod` items, outermost first. File modules (`fn` in
 /// `trace.rs`) have no enclosing `mod_item`, so this stays `None`.
 ///
@@ -3321,7 +3582,7 @@ fn modifier_info(source: &[u8], item: Node<'_>) -> ModifierInfo {
 fn rust_enclosing_inline_modules(source: &[u8], def_node: Node<'_>) -> Option<(String, String)> {
     let mut names = Vec::new();
     let mut visibilities = Vec::new();
-    let mut current = def_node.parent();
+    let mut current = def_node.up();
     while let Some(node) = current {
         if node.kind() == "mod_item" {
             if let Some(name) = node.child_by_field_name("name") {
@@ -3332,7 +3593,7 @@ fn rust_enclosing_inline_modules(source: &[u8], def_node: Node<'_>) -> Option<(S
                 }
             }
         }
-        current = node.parent();
+        current = node.up();
     }
     if names.is_empty() {
         return None;
@@ -3479,6 +3740,62 @@ fn push_trait_bounds(
 /// variants — the node kinds and conventions are identical; the TypeScript
 /// query set merely adds interface/type/enum definitions, which the shared
 /// definition loop handles by node kind.
+/// Vue and Svelte: the markup by their own grammar, the `<script>` parts as the
+/// JavaScript or TypeScript they are, and the names the markup uses of them.
+fn extract_component(
+    language: Language,
+    d: &'static crate::registry::LangDef,
+    source: &[u8],
+    file_path: &str,
+) -> greppy_core::Result<ExtractionResult> {
+    let queries = d
+        .compiled_queries()
+        .map_err(|e| greppy_core::Error::Parse(format!("compile {} queries: {e}", d.name)))?;
+    let mut result = crate::spec::spec_extract(language, d.spec, queries, source, file_path)?;
+    let Some(script) = crate::script::component_script(source) else {
+        return Ok(result);
+    };
+    crate::forget_tree();
+    let mut code = extract_js_ts(script.language, &script.code, file_path)?;
+    let tree = crate::parse_once(script.language, &script.code)?;
+    let root = tree.root_node();
+    crate::values::add(
+        script.language.name(),
+        &script.code,
+        root,
+        file_path,
+        &mut code,
+    );
+    crate::types::add_uses(
+        script.language.name(),
+        &script.code,
+        root,
+        file_path,
+        &mut code,
+    );
+    let names: std::collections::HashSet<_> =
+        code.nodes.iter().map(|node| node.name.clone()).collect();
+    result.extend(code);
+    let mut seen = std::collections::HashSet::new();
+    let (mut line, mut counted) = (1, 0);
+    for (at, name) in script.names_in_markup(source) {
+        let between = &source[counted..at];
+        line += between.iter().filter(|byte| **byte == b'\n').count() as u32;
+        counted = at;
+        if names.contains(name) && seen.insert((line, name)) {
+            result.edges.push(ExtractedEdge {
+                edge_type: "USAGE".into(),
+                source_qualified_name: format!("{file_path}::__file__"),
+                target_qualified_name: format!("{file_path}::__ref__::{name}"),
+                file_path: file_path.to_string(),
+                line,
+                properties: serde_json::json!({ "ref_name": name }),
+            });
+        }
+    }
+    Ok(result)
+}
+
 fn extract_js_ts(
     language: Language,
     source: &[u8],
@@ -3513,24 +3830,42 @@ fn extract_js_ts(
     // variables and enum members, leaving the shared `spec_extract` (and every
     // other language it drives) untouched.
     let mut result = crate::spec::spec_extract(language, spec, queries, source, file_path)?;
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
+    result.imports = crate::imports::javascript(root, source);
+    for (line, [here, module, name]) in crate::imports::reexports(root, source) {
+        result.edges.push(ExtractedEdge {
+            edge_type: "IMPORTS".into(),
+            source_qualified_name: format!("{file_path}::__file__"),
+            target_qualified_name: format!("{file_path}::Import::{module}::{name}"),
+            file_path: file_path.to_string(),
+            line,
+            properties: serde_json::json!({
+                "glob": false,
+                "imported_name": here,
+                "original_name": name,
+                "path": module,
+                "reexport": true,
+            }),
+        });
+    }
     let effect_import = js_ts_has_effect_import(root, source);
     extract_js_ts_variables(root, source, file_path, effect_import, &mut result);
+    extract_js_ts_class_expressions(root, source, file_path, &mut result);
+    let twins = JsTwins::separate(root, source, file_path, &mut result);
 
-    // CALLS — the shared spec engine hangs a call's source endpoint off the
+    // CALLS — the shared spec engine would hang a call's source endpoint off the
     // nearest ancestor whose *kind* matches a callable `DefRule`. For JS/TS
     // that includes `variable_declarator`, so a call inside
     // `const rec = normalizeRecord(...)` is (wrongly) attributed to a
     // `Function::rec` that never existed — the indexer then drops the edge for
-    // want of a real source node. The spec engine also drops file-scope calls
-    // entirely (no enclosing callable). To capture both, we drop the spec
-    // engine's JS/TS CALLS and re-emit them with our own enclosing-function
+    // want of a real source node. It would also drop file-scope calls
+    // entirely (no enclosing callable). To capture both, it leaves them out
+    // for JS/TS and we emit them with our own enclosing-function
     // model: the nearest ancestor that is a `function_declaration` /
     // `method_definition` / `arrow_function` / `function_expression`, named the
     // way the def pass named it, with a `__file__` fallback at module scope.
-    result.edges.retain(|e| e.edge_type != "CALLS");
-    extract_js_ts_calls(root, source, file_path, effect_import, &mut result);
+    extract_js_ts_calls(root, source, file_path, effect_import, &twins, &mut result);
 
     // USAGE — a per-language reference pass: every bare
     // `identifier` / `type_identifier` that is NOT the callee/argument of a
@@ -3540,8 +3875,216 @@ fn extract_js_ts(
     // shared indexer resolves `ref_name` to any registered symbol and drops it
     // unless unique, so unresolved references never become edges (no
     // over-emission).
-    extract_js_ts_usages(root, source, file_path, effect_import, &mut result);
+    extract_js_ts_usages(root, source, file_path, effect_import, &twins, &mut result);
+    crate::receivers::annotate(language, source, root, &mut result);
     Ok(result)
+}
+
+/// Functions of one JS/TS file that share a name but not a scope: `load` of
+/// two objects, `inner` of two functions. One flat name would keep only the
+/// last of them, so each is named after the scope it stands in
+/// (`file::outer::inner`). A single one at the top level keeps the flat name,
+/// and definitions of the same scope (overloads, redeclarations) stay one.
+#[derive(Default)]
+struct JsTwins {
+    /// Start byte of the definition -> its own qualified name.
+    names: std::collections::HashMap<usize, String>,
+    /// Simple name -> start and end of the scope it is visible in, owner and
+    /// qualified name of each twin.
+    visible: std::collections::HashMap<String, Vec<JsTwin>>,
+}
+
+struct JsTwin {
+    scope: (usize, usize),
+    owner: Option<String>,
+    qualified_name: String,
+    /// Called by its bare name, unlike a member of an object.
+    bare: bool,
+}
+
+impl JsTwins {
+    fn separate(
+        root: Node<'_>,
+        source: &[u8],
+        file_path: &str,
+        result: &mut ExtractionResult,
+    ) -> Self {
+        let mut twins = Self::default();
+        let mut taken: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(result.nodes.len());
+        if result
+            .nodes
+            .iter()
+            .filter(|node| !node.qualified_name.is_empty())
+            .all(|node| taken.insert(node.qualified_name.clone()))
+        {
+            return twins;
+        }
+        taken.extend(result.nodes.iter().map(|node| node.qualified_name.clone()));
+        // Definitions in source order, by the flat name they share.
+        let mut groups: std::collections::BTreeMap<String, Vec<(Node<'_>, String)>> =
+            std::collections::BTreeMap::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if JS_TS_FUNC_KINDS.contains(&node.kind()) {
+                if let Some((name, definition)) = js_ts_func_name(node, source) {
+                    let owner = js_ts_func_owner(node, definition, source);
+                    let flat = format!("{file_path}::{}::{name}", owner.unwrap_or("Function"));
+                    groups
+                        .entry(flat)
+                        .or_default()
+                        .push((definition, name.to_owned()));
+                }
+            }
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        for (flat, definitions) in groups {
+            let scopes: std::collections::BTreeSet<usize> = definitions
+                .iter()
+                .map(|(definition, _)| js_ts_scope(*definition).id())
+                .collect();
+            if scopes.len() < 2 {
+                continue;
+            }
+            // The graph nodes of this name, matched by their lines. Where the
+            // two passes disagree, leave the names alone.
+            let mut nodes: Vec<usize> = (0..result.nodes.len())
+                .filter(|index| result.nodes[*index].qualified_name == flat)
+                .collect();
+            let mut pairs = Vec::new();
+            for (definition, _) in &definitions {
+                let line = definition.start_position().row as u32 + 1;
+                let Some(at) = nodes
+                    .iter()
+                    .position(|index| result.nodes[*index].start_line == line)
+                else {
+                    break;
+                };
+                pairs.push(nodes.remove(at));
+            }
+            if pairs.len() != definitions.len() || !nodes.is_empty() {
+                continue;
+            }
+            let mut named: std::collections::HashMap<usize, String> =
+                std::collections::HashMap::new();
+            for ((definition, name), index) in definitions.iter().zip(pairs) {
+                let scope = js_ts_scope(*definition);
+                let owner = js_ts_scope_name(*definition, source);
+                let qualified_name = named
+                    .entry(scope.id())
+                    .or_insert_with(|| {
+                        let base = match &owner {
+                            Some(owner) => format!("{file_path}::{owner}::{name}"),
+                            None => flat.clone(),
+                        };
+                        let own = if base == flat {
+                            scope.kind() == "program"
+                        } else {
+                            taken.insert(base.clone())
+                        };
+                        if own {
+                            return base;
+                        }
+                        (2..)
+                            .map(|number| format!("{base}#{number}"))
+                            .find(|candidate| taken.insert(candidate.clone()))
+                            .expect("an unused number")
+                    })
+                    .clone();
+                result.nodes[index].qualified_name = qualified_name.clone();
+                twins
+                    .names
+                    .insert(definition.start_byte(), qualified_name.clone());
+                twins.visible.entry(name.clone()).or_default().push(JsTwin {
+                    scope: (scope.start_byte(), scope.end_byte()),
+                    owner,
+                    qualified_name,
+                    bare: matches!(
+                        definition.kind(),
+                        "function_declaration" | "variable_declarator"
+                    ),
+                });
+            }
+        }
+        twins
+    }
+
+    /// The twin a call names: the innermost one in scope for `inner()`, the
+    /// one of that object for `api.load()`.
+    fn target(&self, call: Node<'_>, source: &[u8], callee: &str) -> Option<&str> {
+        let twins = self.visible.get(callee)?;
+        let function = call.child_by_field_name("function")?;
+        let twin = match function.kind() {
+            "identifier" => twins
+                .iter()
+                .filter(|twin| {
+                    twin.bare
+                        && twin.scope.0 <= call.start_byte()
+                        && call.end_byte() <= twin.scope.1
+                })
+                .min_by_key(|twin| twin.scope.1 - twin.scope.0)?,
+            "member_expression" => {
+                let object = js_ts_simple_name(function.child_by_field_name("object")?, source);
+                let mut own = twins
+                    .iter()
+                    .filter(|twin| !twin.bare && twin.owner.as_deref() == Some(object));
+                let only = own.next()?;
+                if own.next().is_some() {
+                    return None;
+                }
+                only
+            }
+            _ => return None,
+        };
+        Some(&twin.qualified_name)
+    }
+}
+
+/// The function body, class, object or file a definition belongs to.
+fn js_ts_scope(definition: Node<'_>) -> Node<'_> {
+    let mut scope = definition;
+    while let Some(parent) = scope.up() {
+        scope = parent;
+        if matches!(
+            scope.kind(),
+            "statement_block" | "class_body" | "object" | "program"
+        ) {
+            break;
+        }
+    }
+    scope
+}
+
+/// The name of the nearest function, variable or property around a definition.
+fn js_ts_scope_name(definition: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut ancestor = definition.up();
+    while let Some(node) = ancestor {
+        let name = match node.kind() {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "variable_declarator" => node.child_by_field_name("name"),
+            "pair" => node.child_by_field_name("key"),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|name| {
+            matches!(
+                name.kind(),
+                "identifier"
+                    | "property_identifier"
+                    | "private_property_identifier"
+                    | "type_identifier"
+            )
+        }) {
+            return Some(node_text(source, name).to_owned());
+        }
+        ancestor = node.up();
+    }
+    None
 }
 
 /// JS/TS grammar node kinds treated as an *enclosing function*. A call's /
@@ -3557,7 +4100,7 @@ const JS_TS_FUNC_KINDS: &[&str] = &[
 
 /// JS/TS class node kinds: a method/arrow owned by one of
 /// these is qualified `{file}::{Class}::{name}`, matching the def pass.
-const JS_TS_CLASS_KINDS: &[&str] = &["class_declaration", "class"];
+const JS_TS_CLASS_KINDS: &[&str] = &["class_declaration", "abstract_class_declaration", "class"];
 
 /// JS/TS call node kinds.
 const JS_TS_CALL_KINDS: &[&str] = &["call_expression", "new_expression"];
@@ -3679,10 +4222,11 @@ fn js_ts_enclosing_qname(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
 ) -> String {
     let file_qname = format!("{file_path}::__file__");
     let mut module_variable = None;
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if JS_TS_FUNC_KINDS.contains(&cur.kind()) {
             // A computed key is evaluated when the method is created, outside
@@ -3695,17 +4239,14 @@ fn js_ts_enclosing_qname(
                         && node.end_byte() <= name.end_byte()
                 })
             {
-                p = cur.parent();
+                p = cur.up();
                 continue;
             }
             if let Some((name, node_for_owner)) = js_ts_func_name(cur, source) {
-                // `function_declaration` is never class-owned by the def pass.
-                let owner = if cur.kind() == "function_declaration" {
-                    None
-                } else {
-                    js_ts_enclosing_class_name(node_for_owner, source)
-                };
-                return match owner {
+                if let Some(own) = twins.names.get(&node_for_owner.start_byte()) {
+                    return own.clone();
+                }
+                return match js_ts_func_owner(cur, node_for_owner, source) {
                     Some(class) => format!("{file_path}::{class}::{name}"),
                     None => format!("{file_path}::Function::{name}"),
                 };
@@ -3721,15 +4262,18 @@ fn js_ts_enclosing_qname(
         }
         if module_variable.is_none() && cur.kind() == "variable_declarator" {
             module_variable = js_ts_module_variable_name(cur, source).map(|name| {
+                let value = cur.child_by_field_name("value");
                 let label = if js_ts_effect_fn_binding(cur, source, effect_import) {
                     "Function"
+                } else if value.is_some_and(|value| value.kind() == "class") {
+                    "Class"
                 } else {
                     "Variable"
                 };
                 format!("{file_path}::{label}::{name}")
             });
         }
-        p = cur.parent();
+        p = cur.up();
     }
     module_variable.unwrap_or(file_qname)
 }
@@ -3742,20 +4286,20 @@ fn js_ts_enclosing_qname(
 /// falsely report `helper` as uncalled. The real module Variable is a stable,
 /// user-addressable source node for that call.
 fn js_ts_module_variable_name<'a>(declarator: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
-    let declaration = declarator.parent()?;
+    let declaration = declarator.up()?;
     if !matches!(
         declaration.kind(),
         "lexical_declaration" | "variable_declaration"
     ) {
         return None;
     }
-    let container = declaration.parent()?;
+    let container = declaration.up()?;
     let module_level = container.kind() == "program"
         || matches!(
             container.kind(),
             "export_statement" | "statement" | "expression_statement"
         ) && container
-            .parent()
+            .up()
             .is_some_and(|parent| parent.kind() == "program");
     if !module_level {
         return None;
@@ -3782,8 +4326,35 @@ fn js_ts_module_variable_name<'a>(declarator: Node<'_>, source: &'a [u8]) -> Opt
 /// Return only a name emitted by the definition pass. Internal names of
 /// callback expressions are lexical bindings, not standalone graph definitions.
 fn js_ts_func_name<'a, 't>(func: Node<'t>, source: &'a [u8]) -> Option<(&'a str, Node<'t>)> {
-    if matches!(func.kind(), "arrow_function" | "function_expression") {
-        let parent = func.parent()?;
+    if matches!(
+        func.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    ) {
+        let parent = func.up()?;
+        let member = match parent.kind() {
+            "field_definition" => Some(("property", "value")),
+            "public_field_definition" => Some(("name", "value")),
+            "assignment_expression" => Some(("left", "right")),
+            _ => None,
+        };
+        if let Some((name, value)) = member {
+            if parent.child_by_field_name(value).map(|value| value.id()) != Some(func.id()) {
+                return None;
+            }
+            let mut name = parent.child_by_field_name(name)?;
+            if name.kind() == "member_expression" {
+                name = name.child_by_field_name("property")?;
+            } else if parent.kind() == "assignment_expression" {
+                return None;
+            }
+            return matches!(
+                name.kind(),
+                "property_identifier" | "private_property_identifier"
+            )
+            .then(|| (node_text(source, name), parent))
+            // `module.exports = function () {}` is the module.
+            .filter(|(name, _)| *name != "exports" || parent.kind() != "assignment_expression");
+        }
         // `{ agentNow: () => heard }` is defined as the member `agentNow`.
         if parent.kind() == "pair"
             && parent.child_by_field_name("value").map(|value| value.id()) == Some(func.id())
@@ -3805,9 +4376,10 @@ fn js_ts_func_name<'a, 't>(func: Node<'t>, source: &'a [u8]) -> Option<(&'a str,
             .filter(|name| !name.is_empty())
             .map(|name| (name, parent));
     }
-    // Generator expressions/declarations are not emitted by the current
-    // definition query. Keep walking to their persisted enclosing owner.
-    if !matches!(func.kind(), "function_declaration" | "method_definition") {
+    if !matches!(
+        func.kind(),
+        "function_declaration" | "generator_function_declaration" | "method_definition"
+    ) {
         return None;
     }
     let name = func.child_by_field_name("name")?;
@@ -3815,18 +4387,99 @@ fn js_ts_func_name<'a, 't>(func: Node<'t>, source: &'a [u8]) -> Option<(&'a str,
     (!name.is_empty()).then_some((name, func))
 }
 
+/// The class that owns the function `func`, which `definition` names.
+fn js_ts_func_owner<'a>(func: Node<'_>, definition: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    match (func.kind(), definition.kind()) {
+        ("function_declaration" | "generator_function_declaration", _) => None,
+        (_, "assignment_expression") => js_assignment_owner(definition, source),
+        _ => js_ts_enclosing_class_name(definition, source),
+    }
+}
+
+/// `Box` for `Box.prototype.run = …`, `Box.make = …` and, within `Box`,
+/// `this.run = …`.
+pub(crate) fn js_assignment_owner<'a>(assignment: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    let is_type = |name: &&str| name.starts_with(|first: char| first.is_uppercase());
+    let object = assignment
+        .child_by_field_name("left")?
+        .child_by_field_name("object")?;
+    match object.kind() {
+        "identifier" => Some(node_text(source, object)).filter(is_type),
+        "member_expression" => {
+            let property = object.child_by_field_name("property")?;
+            let object = object.child_by_field_name("object")?;
+            (node_text(source, property) == "prototype" && object.kind() == "identifier")
+                .then(|| node_text(source, object))
+        }
+        "this" => {
+            let mut parent = assignment.up();
+            while let Some(node) = parent {
+                let named = JS_TS_CLASS_KINDS.contains(&node.kind())
+                    || node.kind() == "function_declaration";
+                let name = match node.kind() {
+                    "class" => js_class(node).map(|(name, _)| name),
+                    _ => node.child_by_field_name("name").filter(|_| named),
+                };
+                if let Some(name) = name {
+                    return Some(node_text(source, name)).filter(is_type);
+                }
+                parent = node.up();
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The name of a class and the node that defines it: `const Box = class {…}`,
+/// `exports.Box = class {…}` and `{ Box: class {…} }` define `Box`, whatever
+/// name the class has for itself.
+pub(crate) fn js_class(class: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let own = class.child_by_field_name("name").map(|name| (name, class));
+    if class.kind() != "class" {
+        return own;
+    }
+    let outside = || {
+        let parent = class.up()?;
+        let (name, value) = match parent.kind() {
+            "variable_declarator" => ("name", "value"),
+            "assignment_expression" => ("left", "right"),
+            "pair" => ("key", "value"),
+            "field_definition" => ("property", "value"),
+            "public_field_definition" => ("name", "value"),
+            _ => return None,
+        };
+        if parent.child_by_field_name(value)?.id() != class.id() {
+            return None;
+        }
+        let mut name = parent.child_by_field_name(name)?;
+        if name.kind() == "member_expression" {
+            let object = name.child_by_field_name("object")?;
+            name = name.child_by_field_name("property")?;
+            // `module.exports = class {…}` is the module.
+            if object.kind() == "identifier" && object.end_byte() - object.start_byte() == 6 {
+                return None;
+            }
+        }
+        matches!(name.kind(), "identifier" | "property_identifier").then_some((name, parent))
+    };
+    outside().or(own)
+}
+
 /// The name of the nearest enclosing `class` of `node`, if any (drives
 /// `{file}::{Class}::{member}` ownership, matching `Owner::EnclosingName`).
 fn js_ts_enclosing_class_name<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if JS_TS_CLASS_KINDS.contains(&cur.kind()) {
-            return cur
-                .child_by_field_name("name")
-                .map(|n| node_text(source, n))
+            return js_class(cur)
+                .map(|(name, _)| node_text(source, name))
                 .filter(|s| !s.is_empty());
         }
-        p = cur.parent();
+        if JS_TS_FUNC_KINDS.contains(&cur.kind()) {
+            return None;
+        }
+        p = cur.up();
     }
     None
 }
@@ -3840,6 +4493,7 @@ fn extract_js_ts_calls(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
     result: &mut ExtractionResult,
 ) {
     let imported = js_ts_import_bindings(root, source);
@@ -3848,12 +4502,15 @@ fn extract_js_ts_calls(
         if JS_TS_CALL_KINDS.contains(&node.kind()) {
             if let Some(callee) = js_ts_callee_name(node, source) {
                 if !callee.is_empty() && callee != "require" {
-                    let src = js_ts_enclosing_qname(node, source, file_path, effect_import);
+                    let src = js_ts_enclosing_qname(node, source, file_path, effect_import, twins);
+                    let twin = twins.target(node, source, callee);
                     let mut properties = serde_json::json!({
                         "callee_text": callee,
                         "callee_name": callee,
+                        "at": node.end_byte(),
                     });
                     match js_ts_library_member_call(node, source, callee, &imported) {
+                        _ if twin.is_some() => {}
                         JsLibraryMember::No => {}
                         JsLibraryMember::Yes => {
                             properties["js_builtin_member"] = serde_json::json!(true);
@@ -3865,7 +4522,10 @@ fn extract_js_ts_calls(
                     result.edges.push(ExtractedEdge {
                         edge_type: "CALLS".into(),
                         source_qualified_name: src,
-                        target_qualified_name: format!("{file_path}::Function::{callee}"),
+                        target_qualified_name: twin.map_or_else(
+                            || format!("{file_path}::Function::{callee}"),
+                            str::to_owned,
+                        ),
                         file_path: file_path.to_string(),
                         line: node.start_position().row as u32 + 1,
                         properties,
@@ -3905,7 +4565,7 @@ fn js_ts_import_bindings<'a>(
                     continue;
                 }
                 "identifier"
-                    if node.parent().is_some_and(|p| {
+                    if node.up().is_some_and(|p| {
                         matches!(p.kind(), "import_clause" | "namespace_import")
                     }) =>
                 {
@@ -4073,11 +4733,21 @@ fn extract_js_ts_usages(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
     result: &mut ExtractionResult,
 ) {
+    let mut bindings = JsBindings::new(source);
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        try_emit_js_ts_usage(node, source, file_path, effect_import, result);
+        try_emit_js_ts_usage(
+            node,
+            source,
+            file_path,
+            effect_import,
+            twins,
+            &mut bindings,
+            result,
+        );
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             stack.push(child);
@@ -4090,6 +4760,8 @@ fn try_emit_js_ts_usage(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
+    bindings: &mut JsBindings<'_>,
     result: &mut ExtractionResult,
 ) {
     if !matches!(node.kind(), "identifier" | "type_identifier") {
@@ -4099,7 +4771,7 @@ fn try_emit_js_ts_usage(
 
     // `name`. Handle them before call-ancestor suppression (render callbacks
     // often sit inside map calls), and suppress closing/member/intrinsic tags.
-    let mut ancestor = node.parent();
+    let mut ancestor = node.up();
     while let Some(parent) = ancestor {
         if matches!(
             parent.kind(),
@@ -4112,11 +4784,11 @@ fn try_emit_js_ts_usage(
                         && tag.kind() == "identifier"
                         && node.id() == tag.id()
                         && name.chars().next().is_some_and(char::is_uppercase)
-                        && !js_ts_jsx_locally_bound(node, source, name)
+                        && !bindings.bind(node, name)
                     {
                         result.edges.push(ExtractedEdge {
                             edge_type: "USAGE".into(),
-                            source_qualified_name: js_ts_enclosing_qname(node, source, file_path, effect_import),
+                            source_qualified_name: js_ts_enclosing_qname(node, source, file_path, effect_import, twins),
                             target_qualified_name: format!("{file_path}::__ref__::{name}"),
                             file_path: file_path.to_owned(),
                             line: node.start_position().row as u32 + 1,
@@ -4127,12 +4799,13 @@ fn try_emit_js_ts_usage(
                 }
             }
         }
-        ancestor = parent.parent();
-    }
-    // JS/TS references are `identifier` / `type_identifier`.
-
-    if !matches!(node.kind(), "identifier" | "type_identifier") {
-        return;
+        // `<a.b.C>` is the longest way from a name to its tag.
+        ancestor = parent.up().filter(|_| {
+            matches!(
+                parent.kind(),
+                "member_expression" | "nested_identifier" | "jsx_namespace_name"
+            )
+        });
     }
     // Skip callees/arguments of a call and import bindings (C checks up to 10
     // ancestors for each set).
@@ -4150,10 +4823,10 @@ fn try_emit_js_ts_usage(
     }
     // Parameters and active local value bindings are not references to a
     // same-named imported/project symbol. Type annotations remain usages.
-    if node.kind() == "identifier" && js_ts_jsx_locally_bound(node, source, name) {
+    if node.kind() == "identifier" && bindings.bind(node, name) {
         return;
     }
-    let src = js_ts_enclosing_qname(node, source, file_path, effect_import);
+    let src = js_ts_enclosing_qname(node, source, file_path, effect_import, twins);
     result.edges.push(ExtractedEdge {
         edge_type: "USAGE".into(),
         source_qualified_name: src,
@@ -4166,97 +4839,108 @@ fn try_emit_js_ts_usage(
     });
 }
 
-/// Check active lexical scopes only. Lexical declarations bind throughout
-/// their scope (including the temporal dead zone); var binds throughout the
-/// enclosing function. Sibling blocks and nested functions cannot shadow it.
-fn js_ts_jsx_locally_bound(node: Node<'_>, source: &[u8], name: &str) -> bool {
-    let mut parent = node.parent();
-    while let Some(scope) = parent {
-        let function = JS_TS_FUNC_KINDS.contains(&scope.kind());
-        let lexical = matches!(
-            scope.kind(),
-            "statement_block"
-                | "switch_body"
-                | "catch_clause"
-                | "for_statement"
-                | "for_in_statement"
-        );
-        if function {
-            for field in ["parameters", "parameter"] {
-                if scope
-                    .child_by_field_name(field)
-                    .is_some_and(|pattern| js_ts_pattern_binds(pattern, source, name))
-                {
-                    return true;
-                }
-            }
-        }
-        if lexical || function {
-            let mut stack = vec![scope];
-            while let Some(binding) = stack.pop() {
-                let nested_function =
-                    binding.id() != scope.id() && JS_TS_FUNC_KINDS.contains(&binding.kind());
-                let nested_scope = binding.id() != scope.id()
-                    && matches!(
-                        binding.kind(),
-                        "statement_block"
-                            | "switch_body"
-                            | "catch_clause"
-                            | "for_statement"
-                            | "for_in_statement"
-                    );
-                let declaration = binding.kind() == "variable_declarator"
-                    && binding.parent().is_some_and(|p| {
-                        if function {
-                            p.kind() == "variable_declaration"
-                        } else {
-                            p.kind() == "lexical_declaration"
-                        }
-                    });
-                if (declaration
-                    || (!function
-                        && matches!(binding.kind(), "function_declaration" | "class_declaration")))
-                    && binding
-                        .child_by_field_name("name")
-                        .is_some_and(|pattern| js_ts_pattern_binds(pattern, source, name))
-                {
-                    return true;
-                }
-                if binding.kind() == "catch_clause"
-                    && binding.id() == scope.id()
-                    && binding
-                        .child_by_field_name("parameter")
-                        .is_some_and(|pattern| js_ts_pattern_binds(pattern, source, name))
-                {
-                    return true;
-                }
-                // Function-level var discovery crosses blocks, but never
-                // crosses a nested function or class. Lexical discovery stops
-                // at every child scope; that scope is checked only if active.
-                if nested_function
-                    || matches!(binding.kind(), "class_declaration" | "class")
-                    || (!function && nested_scope)
-                {
-                    continue;
-                }
-                let mut cursor = binding.walk();
-                stack.extend(binding.named_children(&mut cursor));
-            }
-        }
-        parent = scope.parent();
-    }
-    false
+/// The names that each scope of a file binds, gathered when first asked for.
+struct JsBindings<'s> {
+    source: &'s [u8],
+    of: std::collections::HashMap<usize, std::collections::HashSet<&'s str>>,
 }
 
-fn js_ts_pattern_binds(pattern: Node<'_>, source: &[u8], name: &str) -> bool {
+impl<'s> JsBindings<'s> {
+    fn new(source: &'s [u8]) -> Self {
+        Self {
+            source,
+            of: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Check active lexical scopes only. Lexical declarations bind throughout
+    /// their scope (including the temporal dead zone); var binds throughout the
+    /// enclosing function. Sibling blocks and nested functions cannot shadow it.
+    fn bind(&mut self, node: Node<'_>, name: &str) -> bool {
+        let mut parent = node.up();
+        while let Some(scope) = parent {
+            let source = self.source;
+            if (js_is_block(scope) || JS_TS_FUNC_KINDS.contains(&scope.kind()))
+                && self
+                    .of
+                    .entry(scope.id())
+                    .or_insert_with(|| js_scope_names(scope, source))
+                    .contains(name)
+            {
+                return true;
+            }
+            parent = scope.up();
+        }
+        false
+    }
+}
+
+fn js_is_block(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "statement_block" | "switch_body" | "catch_clause" | "for_statement" | "for_in_statement"
+    )
+}
+
+fn js_scope_names<'s>(scope: Node<'_>, source: &'s [u8]) -> std::collections::HashSet<&'s str> {
+    let mut names = std::collections::HashSet::new();
+    let function = JS_TS_FUNC_KINDS.contains(&scope.kind());
+    if function {
+        for field in ["parameters", "parameter"] {
+            if let Some(pattern) = scope.child_by_field_name(field) {
+                js_ts_pattern_names(pattern, source, &mut names);
+            }
+        }
+    } else if scope.kind() == "catch_clause" {
+        if let Some(pattern) = scope.child_by_field_name("parameter") {
+            js_ts_pattern_names(pattern, source, &mut names);
+        }
+    }
+    let mut stack = vec![scope];
+    while let Some(binding) = stack.pop() {
+        let nested = binding.id() != scope.id();
+        let declaration = binding.kind() == "variable_declarator"
+            && binding.up().is_some_and(|p| {
+                if function {
+                    p.kind() == "variable_declaration"
+                } else {
+                    p.kind() == "lexical_declaration"
+                }
+            });
+        if declaration
+            || (!function && matches!(binding.kind(), "function_declaration" | "class_declaration"))
+        {
+            if let Some(pattern) = binding.child_by_field_name("name") {
+                js_ts_pattern_names(pattern, source, &mut names);
+            }
+        }
+        // Function-level var discovery crosses blocks, but never crosses a
+        // nested function or class. Lexical discovery stops at every child
+        // scope; that scope is checked only if active.
+        if (nested && JS_TS_FUNC_KINDS.contains(&binding.kind()))
+            || matches!(binding.kind(), "class_declaration" | "class")
+            || (!function && nested && js_is_block(binding))
+        {
+            continue;
+        }
+        let mut cursor = binding.walk();
+        stack.extend(binding.named_children(&mut cursor));
+    }
+    names
+}
+
+fn js_ts_pattern_names<'s>(
+    pattern: Node<'_>,
+    source: &'s [u8],
+    names: &mut std::collections::HashSet<&'s str>,
+) {
     let mut patterns = vec![pattern];
     while let Some(pattern) = patterns.pop() {
         if matches!(
             pattern.kind(),
             "identifier" | "shorthand_property_identifier_pattern"
-        ) && node_text(source, pattern) == name
-        {
-            return true;
+        ) {
+            names.insert(node_text(source, pattern));
         }
         if matches!(pattern.kind(), "required_parameter" | "optional_parameter") {
             if let Some(binding) = pattern
@@ -4287,12 +4971,11 @@ fn js_ts_pattern_binds(pattern: Node<'_>, source: &[u8], name: &str) -> bool {
         let mut cursor = pattern.walk();
         patterns.extend(pattern.named_children(&mut cursor));
     }
-    false
 }
 
 /// Whether any ancestor of `node` within 10 levels has a kind in `kinds`.
 fn js_ts_ancestor_in(node: Node<'_>, kinds: &[&str]) -> bool {
-    let mut p = node.parent();
+    let mut p = node.up();
     let mut depth = 0;
     while let Some(cur) = p {
         if depth >= 10 {
@@ -4305,7 +4988,7 @@ fn js_ts_ancestor_in(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&cur.kind()) {
             return true;
         }
-        p = cur.parent();
+        p = cur.up();
         depth += 1;
     }
     false
@@ -4318,7 +5001,7 @@ fn js_ts_ancestor_in(node: Node<'_>, kinds: &[&str]) -> bool {
 /// in an exported declaration's signature still count as usages; only a bare
 /// re-export (`export { X } from './m'`) suppresses them.
 fn js_ts_inside_import(node: Node<'_>) -> bool {
-    let mut p = node.parent();
+    let mut p = node.up();
     let mut depth = 0;
     while let Some(cur) = p {
         if depth >= 10 {
@@ -4334,7 +5017,7 @@ fn js_ts_inside_import(node: Node<'_>) -> bool {
         {
             return true;
         }
-        p = cur.parent();
+        p = cur.up();
         depth += 1;
     }
     false
@@ -4363,7 +5046,7 @@ fn js_ts_export_of_declaration(export: Node<'_>) -> bool {
 
 /// Whether `node` is the `name:` field of its own parent.
 fn js_ts_is_definition_name(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     match parent.child_by_field_name("name") {
@@ -4435,6 +5118,32 @@ fn extract_js_ts_variables(
     }
 }
 
+/// Add the classes that a variable, a property or `module.exports` holds.
+fn extract_js_ts_class_expressions(
+    root: Node<'_>,
+    source: &[u8],
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some((name, definition)) = js_class(node).filter(|_| node.kind() == "class") {
+            let name = node_text(source, name);
+            result.nodes.push(ExtractedNode {
+                label: "Class".into(),
+                name: name.to_owned(),
+                qualified_name: format!("{file_path}::Class::{name}"),
+                file_path: file_path.to_string(),
+                start_line: definition.start_position().row as u32 + 1,
+                end_line: crate::last_line(definition),
+                properties: serde_json::json!({}),
+            });
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+}
+
 /// Push one `Variable` node per non-function `variable_declarator` in a
 /// `lexical_declaration` / `variable_declaration`, expanding destructuring.
 fn emit_js_ts_declarators(
@@ -4453,7 +5162,7 @@ fn emit_js_ts_declarators(
         if let Some(value) = vd.child_by_field_name("value") {
             if matches!(
                 value.kind(),
-                "arrow_function" | "function_expression" | "generator_function"
+                "arrow_function" | "function_expression" | "generator_function" | "class"
             ) {
                 continue;
             }
@@ -4555,7 +5264,7 @@ fn emit_js_ts_enum_members(
             qualified_name: format!("{file_path}::{enum_name}::{name}"),
             file_path: file_path.to_string(),
             start_line: member.start_position().row as u32 + 1,
-            end_line: member.end_position().row as u32 + 1,
+            end_line: crate::last_line(member),
             properties: serde_json::json!({}),
         });
     }
@@ -4585,7 +5294,7 @@ fn push_js_ts_variable(
         qualified_name: format!("{file_path}::{label}::{name}"),
         file_path: file_path.to_string(),
         start_line: decl.start_position().row as u32 + 1,
-        end_line: decl.end_position().row as u32 + 1,
+        end_line: crate::last_line(decl),
         properties: serde_json::json!({}),
     });
 }
@@ -4628,7 +5337,7 @@ fn js_ts_effect_fn_binding(decl: Node<'_>, source: &[u8], effect_import: bool) -
 /// of Effect in this file. Unknown factories must remain ordinary Variables.
 fn js_ts_has_effect_import(node: Node<'_>, source: &[u8]) -> bool {
     let mut root = node;
-    while let Some(parent) = root.parent() {
+    while let Some(parent) = root.up() {
         root = parent;
     }
     let mut imported = false;
@@ -4776,7 +5485,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // qname follows the Rust extractor's `Variable` convention
     // (`{file}::Variable::{name}`); the File→DEFINES edge the indexer hangs off
     // this node keys on the node id, not the qname text.
-    let tree = crate::parse(Language::Python, source)?;
+    let tree = crate::parse_once(Language::Python, source)?;
     let root = tree.root_node();
     if root.kind() == "module" {
         let mut cursor = root.walk();
@@ -4808,26 +5517,11 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
                 qualified_name: format!("{file_path}::Variable::{vname}"),
                 file_path: file_path.to_string(),
                 start_line: assign.start_position().row as u32 + 1,
-                end_line: assign.end_position().row as u32 + 1,
+                end_line: crate::last_line(assign),
                 properties: serde_json::json!({}),
             });
         }
     }
-
-    // MODULE-SCOPE CALLS PASS.
-    //
-    // The shared `spec_calls` only emits a `CALLS` edge when the call has an
-    // enclosing callable (`enclosing_callable_qname` → `Some`). We additionally
-    // fall back to the *file* node when a call sits at module scope with no
-    // enclosing function, so a top-level `main()` (e.g. under
-    // `if __name__ == "__main__":`) still produces a `CALLS` edge
-    // `<file>::__file__ → main`: walk every `call` whose final callee is an
-    // identifier/attribute and which has NO enclosing `function_definition`,
-    // and emit the edge from the file Module node. The name-based resolver drops
-    // callees that don't resolve (builtins like `print`/`len`), so this never
-    // over-emits resolved edges.
-    let file_module_qname = format!("{file_path}::__file__");
-    emit_python_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
 
     // IMPORTS COLLAPSE.
     //
@@ -4842,6 +5536,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // imports (the overwhelming majority) and multi-*module* `import a, b`
     // statements are unaffected because their module prefixes differ.
     collapse_python_imports(source, root, &mut result);
+    result.imports = crate::imports::python(root, source);
 
     // USAGE PASS.
     //
@@ -4865,8 +5560,10 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // Module node at module scope. The
     // indexer resolves `ref_name` against any registered symbol and drops it
     // if not unique, so no real target qname is needed.
+    let file_module_qname = format!("{file_path}::__file__");
     emit_python_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Python, source, root, &mut result);
     Ok(result)
 }
 
@@ -4881,7 +5578,7 @@ fn is_python_reference_kind(kind: &str) -> bool {
 /// (the shared `is_inside_kind` uses a depth of 12).
 fn python_is_inside_kind(node: Node<'_>, kinds: &[&str]) -> bool {
     const MAX_PARENT_DEPTH: usize = 10;
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     while let Some(n) = cur {
         if depth >= MAX_PARENT_DEPTH {
@@ -4890,7 +5587,7 @@ fn python_is_inside_kind(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&n.kind()) {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -4969,7 +5666,7 @@ fn is_python_usage_keyword(name: &str) -> bool {
 /// Returns `None` when the reference is at module scope (the caller then uses
 /// the file-level `__file__` Module node).
 fn python_enclosing_usage_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_definition" {
             let name = cur
@@ -4979,7 +5676,7 @@ fn python_enclosing_usage_qname(source: &[u8], node: Node<'_>, file_path: &str) 
             // above this function makes it a method (qname `{file}::{Class}::
             // {name}`); otherwise it is a free function.
             let mut owner: Option<String> = None;
-            let mut q = cur.parent();
+            let mut q = cur.up();
             while let Some(anc) = q {
                 if anc.kind() == "class_definition" {
                     if let Some(cn) = anc.child_by_field_name("name") {
@@ -4992,14 +5689,14 @@ fn python_enclosing_usage_qname(source: &[u8], node: Node<'_>, file_path: &str) 
                     // scope, not the outer class — stop the class search.
                     break;
                 }
-                q = anc.parent();
+                q = anc.up();
             }
             return Some(match owner {
                 Some(cls) => format!("{file_path}::{cls}::{name}"),
                 None => format!("{file_path}::Function::{name}"),
             });
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -5043,68 +5740,6 @@ fn emit_python_usages(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         emit_python_usages(source, child, file_path, file_module_qname, result);
-    }
-}
-
-/// The final callee identifier of a Python `call` node, mirroring the shared
-/// CALLS query (`python_queries::CALLS`): a bare `function: (identifier)` gives
-/// that identifier; a `function: (attribute attribute: (identifier))` gives the
-/// final attribute segment. Returns `None` for other callee shapes (e.g. a call
-/// whose callee is itself a subscript or another call).
-fn python_call_callee_text<'a>(source: &'a [u8], call: Node<'_>) -> Option<&'a str> {
-    let func = call.child_by_field_name("function")?;
-    match func.kind() {
-        "identifier" => Some(node_text(source, func)),
-        "attribute" => {
-            let attr = func.child_by_field_name("attribute")?;
-            if attr.kind() == "identifier" {
-                Some(node_text(source, attr))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Emit `CALLS` edges for `call`s that sit at *module scope* (no enclosing
-/// `function_definition`), sourced from the file's `__file__` Module node.
-/// This is the file-node fallback that the shared `spec_calls` omits (it only
-/// emits when an enclosing callable exists). Recurses through the tree, skipping
-/// the bodies of function definitions (those calls already have an enclosing
-/// callable and are handled by `spec_calls`).
-fn emit_python_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    // A function body's calls are owned by that function — `spec_calls` already
-    // emits them. Do not descend into nested definitions here.
-    if node.kind() == "function_definition" {
-        return;
-    }
-    if node.kind() == "call" {
-        if let Some(text) = python_call_callee_text(source, node) {
-            if !text.is_empty() {
-                result.edges.push(ExtractedEdge {
-                    edge_type: "CALLS".into(),
-                    source_qualified_name: file_module_qname.to_string(),
-                    target_qualified_name: format!("{file_path}::Function::{text}"),
-                    file_path: file_path.to_string(),
-                    line: node.start_position().row as u32 + 1,
-                    properties: serde_json::json!({
-                        "callee_text": text,
-                        "callee_name": text,
-                    }),
-                });
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        emit_python_module_scope_calls(source, child, file_path, file_module_qname, result);
     }
 }
 
@@ -5265,7 +5900,7 @@ fn rust_expression_macro_has_local_type_binding(
     if rust_usage_has_local_type_binding(source, reference, name) {
         return true;
     }
-    let mut ancestor = reference.parent();
+    let mut ancestor = reference.up();
     while let Some(scope) = ancestor {
         if scope.kind() == "block" {
             let mut cursor = scope.walk();
@@ -5283,7 +5918,7 @@ fn rust_expression_macro_has_local_type_binding(
         if scope.kind() == "function_item" {
             break;
         }
-        ancestor = scope.parent();
+        ancestor = scope.up();
     }
     false
 }
@@ -5448,6 +6083,89 @@ fn rust_token_macros_admitted<'s>(
     }
 }
 
+/// The type that has the fields of a struct literal or pattern: `a::Size` of
+/// `a::Size::<u8>`, the enum of `Kind::A`, the type around `Self`.
+fn rust_literal_owner<'a>(source: &'a [u8], name: Node<'_>) -> Option<&'a str> {
+    let path = node_text(source, name).split('<').next()?;
+    let path = path.trim_end_matches("::");
+    let is_type = |path: &str| {
+        let last = path.rsplit("::").next().unwrap_or(path);
+        last.starts_with(char::is_uppercase)
+    };
+    let owner = match path.rsplit_once("::") {
+        Some((owner, _)) if is_type(owner) => owner,
+        _ => path,
+    };
+    match owner {
+        "Self" => enclosing_impl_type(source, name),
+        owner => Some(owner),
+    }
+}
+
+/// The fields that `Size { wide: 1, high }` sets or takes apart are uses of
+/// them, as `size.wide` is.
+fn rust_named_fields(
+    source: &[u8],
+    root: Node<'_>,
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let mut open = vec![root];
+    while let Some(node) = open.pop() {
+        open.extend(node.named_children(&mut node.walk()));
+        let field = match node.kind() {
+            "field_initializer" => node.child_by_field_name("field"),
+            "shorthand_field_initializer" => node.named_child(node.named_child_count() - 1),
+            "field_pattern" => node.child_by_field_name("name"),
+            _ => continue,
+        };
+        let whole = match node.kind() {
+            "field_pattern" => node.up().and_then(|all| all.child_by_field_name("type")),
+            _ => node
+                .up()
+                .and_then(|list| list.up())
+                .and_then(|all| all.child_by_field_name("name")),
+        };
+        let (Some(field), Some(whole)) = (field, whole) else {
+            continue;
+        };
+        let name = node_text(source, field);
+        let caller = enclosing_function_qname(source, node, file_path);
+        result.edges.push(ExtractedEdge {
+            edge_type: "USAGE".into(),
+            source_qualified_name: caller.unwrap_or_else(|| format!("{file_path}::__file__")),
+            target_qualified_name: format!("{file_path}::__ref__::{name}"),
+            file_path: file_path.to_string(),
+            line: field.start_position().row as u32 + 1,
+            properties: serde_json::json!({
+                "ref_name": name,
+                "rust_field_access": true,
+                "receiver_owner": rust_literal_owner(source, whole).unwrap_or(""),
+            }),
+        });
+    }
+}
+
+/// Write down what the source says about the type of a receiver: its name, or
+/// the function that gives it, or else the way to it.
+fn rust_receiver_facts(
+    properties: &mut serde_json::Value,
+    owner: Option<String>,
+    chain: impl FnOnce() -> Option<Vec<String>>,
+) {
+    let is_known = owner.as_ref().is_some_and(|owner| !owner.ends_with("()"));
+    if let Some(owner) = owner {
+        let key = match is_known {
+            true => "receiver_owner",
+            false => "receiver_return_of",
+        };
+        properties[key] = serde_json::json!(owner);
+    }
+    if let Some(chain) = (!is_known).then(chain).flatten() {
+        properties["receiver_chain"] = serde_json::json!(chain);
+    }
+}
+
 /// Calls and plain argument references inside macro token trees, which
 /// tree-sitter does not parse into expressions: `tokio::select!` arms,
 /// `tokio::join!`, `json!` and any other macro. The scan reads the token
@@ -5456,12 +6174,7 @@ fn rust_token_macros_admitted<'s>(
 /// parameter gets the owner its binding names; `self.field.name(…)` gets the
 /// same field fact as outside a macro. Direct calls of macros that
 /// [`rust_expression_macro_calls`] already reparses are left to it.
-fn rust_macro_token_edges(
-    source: &[u8],
-    root: Node<'_>,
-    file_path: &str,
-    free_function_qnames: &std::collections::HashMap<usize, String>,
-) -> Vec<ExtractedEdge> {
+fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec<ExtractedEdge> {
     let shadowed =
         rust_expression_macro_shadowed_bindings(source, root, RUST_EXPRESSION_MACROS, false);
     let admitted = rust_token_macros_admitted(source, root, &shadowed);
@@ -5480,7 +6193,7 @@ fn rust_macro_token_edges(
                 .child_by_field_name("macro")
                 .map(|name| node_text(source, name))
                 .unwrap_or("");
-            let caller = enclosing_function_qname(source, node, file_path, free_function_qnames);
+            let caller = enclosing_function_qname(source, node, file_path);
             if let (Some(tokens), Some(caller)) = (tokens, caller) {
                 let reparsed = rust_expression_macro_admitted(name, &shadowed);
                 let mut scan = vec![tokens];
@@ -5520,6 +6233,9 @@ fn rust_macro_token_edges(
                                 "ref_name": text,
                                 "rust_field_access": true,
                             });
+                            let chain = || {
+                                crate::rust_elements::chain_of_tokens(source, &children, index - 1)
+                            };
                             let owner = match receiver {
                                 Some(receiver)
                                     if !chained && node_text(source, receiver) == "self" =>
@@ -5536,14 +6252,7 @@ fn rust_macro_token_edges(
                                 }
                                 _ => None,
                             };
-                            if let Some(owner) = owner {
-                                let key = if owner.ends_with("()") {
-                                    "receiver_return_of"
-                                } else {
-                                    "receiver_owner"
-                                };
-                                properties[key] = serde_json::json!(owner);
-                            }
+                            rust_receiver_facts(&mut properties, owner, chain);
                             edges.push(ExtractedEdge {
                                 edge_type: "USAGE".into(),
                                 source_qualified_name: caller.clone(),
@@ -5593,6 +6302,9 @@ fn rust_macro_token_edges(
                             let before_receiver = index.checked_sub(3).map(|i| children[i]);
                             let chained =
                                 before_receiver.is_some_and(|n| node_text(source, n) == ".");
+                            let chain = || {
+                                crate::rust_elements::chain_of_tokens(source, &children, index - 1)
+                            };
                             match receiver {
                                 Some(receiver)
                                     if node_text(source, receiver) == "self" && !chained =>
@@ -5602,17 +6314,10 @@ fn rust_macro_token_edges(
                                     }
                                 }
                                 Some(receiver) if receiver.kind() == "identifier" && !chained => {
-                                    let receiver = node_text(source, receiver);
-                                    if let Some(owner) =
-                                        rust_named_value_owner(source, node, receiver, 0)
-                                    {
-                                        let key = if owner.ends_with("()") {
-                                            "receiver_return_of"
-                                        } else {
-                                            "receiver_owner"
-                                        };
-                                        properties[key] = serde_json::json!(owner);
-                                    }
+                                    let name = node_text(source, receiver);
+                                    let owner = rust_named_value_owner(source, node, name, 0)
+                                        .or_else(|| crate::rust_elements::owner(source, receiver));
+                                    rust_receiver_facts(&mut properties, owner, chain);
                                 }
                                 Some(receiver)
                                     if receiver.kind() == "identifier"
@@ -5636,10 +6341,16 @@ fn rust_macro_token_edges(
                                             properties["receiver_provenance"] = fact;
                                         }
                                     }
+                                    rust_receiver_facts(&mut properties, None, chain);
                                 }
-                                // A computed receiver (`format!(..).is_empty()`,
-                                // `a.b().c()`) has no type evidence here.
-                                _ => continue,
+                                // `format!(..).is_empty()`, `a.b().c()`: only
+                                // the index may know what they are.
+                                _ => {
+                                    rust_receiver_facts(&mut properties, None, chain);
+                                    if properties.get("receiver_chain").is_none() {
+                                        continue;
+                                    }
+                                }
                             }
                         } else {
                             if reparsed {
@@ -5692,7 +6403,6 @@ fn rust_expression_macro_calls(
     source: &[u8],
     root: Node<'_>,
     file_path: &str,
-    free_function_qnames: &std::collections::HashMap<usize, String>,
 ) -> greppy_core::Result<Vec<ExtractedEdge>> {
     const PREFIX: &str = "async fn __greppy_macro_arguments__() { let _ = (";
     const MACROS: &[&str] = RUST_EXPRESSION_MACROS;
@@ -5716,7 +6426,7 @@ fn rust_expression_macro_calls(
                 node.child_by_field_name("macro"),
                 node.named_children(&mut node.walk())
                     .find(|n| n.kind() == "token_tree"),
-                enclosing_function_qname(source, node, file_path, free_function_qnames),
+                enclosing_function_qname(source, node, file_path),
             ) {
                 let name = node_text(source, name);
                 if admitted(name, &shadowed) && tokens.end_byte() > tokens.start_byte() + 1 {
@@ -5774,19 +6484,13 @@ fn rust_expression_macro_calls(
                         != Some("callee")
                         || node.start_byte() < PREFIX.len()
                         || node.end_byte() > PREFIX.len() + body.len()
-                        || enclosing_function_qname(
-                            &wrapped,
-                            node,
-                            file_path,
-                            &std::collections::HashMap::new(),
-                        ) != Some(format!("{file_path}::Function::__greppy_macro_arguments__"))
+                        || enclosing_function_qname(&wrapped, node, file_path)
+                            != Some(format!("{file_path}::Function::__greppy_macro_arguments__"))
                     {
                         continue;
                     }
                     let name = node_text(&wrapped, node);
-                    let receiver = node
-                        .parent()
-                        .is_some_and(|n| n.kind() == "field_expression");
+                    let receiver = node.up().is_some_and(|n| n.kind() == "field_expression");
                     // The synthetic context has no surrounding receiver/type
                     // provenance. Do not manufacture unresolved or wrong method calls.
                     if receiver {
@@ -5842,12 +6546,8 @@ fn rust_expression_macro_calls(
         let mut nested = vec![tree.root_node()];
         while let Some(node) = nested.pop() {
             if node.kind() == "macro_invocation"
-                && enclosing_function_qname(
-                    &wrapped,
-                    node,
-                    file_path,
-                    &std::collections::HashMap::new(),
-                ) == Some(format!("{file_path}::Function::__greppy_macro_arguments__"))
+                && enclosing_function_qname(&wrapped, node, file_path)
+                    == Some(format!("{file_path}::Function::__greppy_macro_arguments__"))
             {
                 if let (Some(name), Some(tokens)) = (
                     node.child_by_field_name("macro"),
@@ -5902,12 +6602,12 @@ fn rust_expression_macro_calls(
 }
 
 fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Rust, source)?;
-    let free_function_qnames = rust_free_function_qnames(source, tree.root_node(), file_path);
+    let tree = crate::parse_once(Language::Rust, source)?;
     let queries = crate::query::cached_query_set(&Language::Rust)
         .map_err(|e| greppy_core::Error::Parse(format!("compile rust queries: {e}")))?;
 
     let mut result = ExtractionResult::default();
+    note_rust_modules(source, tree.root_node(), file_path, &mut result);
 
     // File-level synthetic qname for `IMPORTS` edges. We emit
     // per-file edges `file → imported_module` and approximate
@@ -5954,12 +6654,10 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     // (`enclosing_def_qname` walks to the nearest struct/enum/
                     // trait/function and rebuilds its qname with the same
                     // label scheme).
-                    let Some(owner_qn) =
-                        enclosing_def_qname(source, node, file_path, &free_function_qnames)
-                    else {
+                    let Some(owner_qn) = enclosing_def_qname(source, node, file_path) else {
                         continue;
                     };
-                    let decl = node.parent().unwrap_or(node);
+                    let decl = node.up().unwrap_or(node);
                     let mut properties = serde_json::Map::new();
                     if let Some(ty) = field_declared_type(source, decl) {
                         if field_option_payload_is_generic(source, node, &ty) {
@@ -5974,7 +6672,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                         qualified_name: format!("{owner_qn}::{fname}"),
                         file_path: file_path.to_string(),
                         start_line: decl.start_position().row as u32 + 1,
-                        end_line: decl.end_position().row as u32 + 1,
+                        end_line: crate::last_line(decl),
                         properties: serde_json::Value::Object(properties),
                     });
                     continue;
@@ -5991,15 +6689,21 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     {
                         continue;
                     }
-                    let item = node.parent().unwrap_or(node);
+                    let item = node.up().unwrap_or(node);
                     result.nodes.push(ExtractedNode {
                         label: "Variable".into(),
                         name: vname.to_string(),
                         qualified_name: format!("{file_path}::Variable::{vname}"),
                         file_path: file_path.to_string(),
                         start_line: item.start_position().row as u32 + 1,
-                        end_line: item.end_position().row as u32 + 1,
-                        properties: serde_json::json!({}),
+                        end_line: crate::last_line(item),
+                        properties: match node
+                            .up()
+                            .and_then(|item| item.child_by_field_name("type"))
+                        {
+                            Some(ty) => serde_json::json!({ "return_type": node_text(source, ty) }),
+                            None => serde_json::json!({}),
+                        },
                     });
                     continue;
                 }
@@ -6009,7 +6713,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 }
                 let node = cap.node;
                 let text = node_text(source, node);
-                let label = match node.parent().map(|p| p.kind()) {
+                let label = match node.up().map(|p| p.kind()) {
                     Some(k) => match k {
                         // A required trait method (`fn admits(&self) -> bool;`)
                         // is the method every `dyn Trait` call names.
@@ -6042,6 +6746,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                         "trait_item" => "Interface",
                         "impl_item" => "Impl",
                         "type_item" => "Type",
+                        "macro_definition" => "Macro",
                         _ => "Item",
                     }
                     .to_string(),
@@ -6058,10 +6763,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                         let impl_ctx = enclosing_impl_type(source, node);
                         match impl_ctx {
                             Some(t) => format!("{file_path}::{t}::{text}"),
-                            None => free_function_qnames
-                                .get(&node.parent().unwrap_or(node).start_byte())
-                                .cloned()
-                                .unwrap_or_else(|| format!("{file_path}::Function::{text}")),
+                            None => format!("{file_path}::Function::{text}"),
                         }
                     }
                     _ => format!("{file_path}::{label}::{text}"),
@@ -6069,7 +6771,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 // Captures name the identifier, while the parent is the full
                 // definition item. Persist the item span so navigation and
                 // semantic output cover the complete function body.
-                let def_node = node.parent().unwrap_or(node);
+                let def_node = node.up().unwrap_or(node);
                 // The enclosing-function qname of this def itself
                 // (used when emitting a call edge whose endpoint is
                 // THIS function — i.e., a method's qname when a
@@ -6084,7 +6786,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     name: text.to_string(),
                     qname: qname.clone(),
                     start_line: def_node.start_position().row as u32 + 1,
-                    end_line: def_node.end_position().row as u32 + 1,
+                    end_line: crate::last_line(def_node),
                     enclosing_function_qname: enclosing,
                 });
                 // Docstring: the leading `///` / `/** */` doc comment attached
@@ -6115,12 +6817,16 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 if mods.is_const {
                     properties.insert("is_const".into(), serde_json::Value::Bool(true));
                 }
+                properties.insert(
+                    crate::scopes::COLUMN.into(),
+                    serde_json::json!(def_node.start_position().column),
+                );
                 // A method of `impl Trait for Type` is reached through every
                 // call of the trait's method on a `dyn Trait` / generic value.
                 if label == "Method" {
                     let trait_impl = def_node
-                        .parent()
-                        .and_then(|list| list.parent())
+                        .up()
+                        .and_then(|list| list.up())
                         .filter(|item| item.kind() == "impl_item")
                         .and_then(|item| item.child_by_field_name("trait"))
                         .map(|name| impl_type_name(source, name))
@@ -6221,7 +6927,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     qualified_name: qname,
                     file_path: file_path.to_string(),
                     start_line: def_node.start_position().row as u32 + 1,
-                    end_line: def_node.end_position().row as u32 + 1,
+                    end_line: crate::last_line(def_node),
                     properties,
                 });
             }
@@ -6320,7 +7026,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 // the resolver never guesses a same-named free function for a
                 // receiver call.
                 let callee_form = if node
-                    .parent()
+                    .up()
                     .is_some_and(|parent| parent.kind() == "field_expression")
                 {
                     "receiver"
@@ -6328,7 +7034,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     "direct"
                 };
                 let receiver_option_pattern = node
-                    .parent()
+                    .up()
                     .and_then(|field| field.child_by_field_name("value"))
                     .filter(|receiver| receiver.kind() == "identifier")
                     .is_some_and(|receiver| {
@@ -6344,14 +7050,14 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     .filter(|owner| !owner.ends_with("()"));
                 let receiver_factory_pattern = (callee_form == "receiver"
                     && receiver_owner.is_none())
-                .then(|| node.parent()?.child_by_field_name("value"))
+                .then(|| node.up()?.child_by_field_name("value"))
                 .flatten()
                 .filter(|receiver| receiver.kind() == "identifier")
                 .and_then(|receiver| {
                     rust_option_factory_pattern_path(source, node, node_text(source, receiver))
                 });
                 let anyhow_factory_owner = receiver_factory_pattern.and_then(|factory_path| {
-                    let mut parent = node.parent();
+                    let mut parent = node.up();
                     while let Some(scope) = parent {
                         if scope.kind() == "if_expression" {
                             let value = scope
@@ -6369,7 +7075,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                 return rust_option_factory_owner_with_anyhow(source, value, true);
                             }
                         }
-                        parent = scope.parent();
+                        parent = scope.up();
                     }
                     None
                 });
@@ -6391,6 +7097,20 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             && receiver_factory_pattern.is_none()
                             && receiver_provenance.is_none()
                     });
+                // Weaker than all of these: what the list it comes from holds.
+                let element_owner = (callee_form == "receiver"
+                    && receiver_owner.is_none()
+                    && receiver_factory_pattern.is_none()
+                    && receiver_provenance.is_none()
+                    && receiver_return_of.is_none())
+                .then(|| node.up()?.child_by_field_name("value"))
+                .flatten()
+                .and_then(|receiver| crate::rust_elements::owner(source, receiver));
+                let receiver_owner = receiver_owner.or(element_owner.as_deref());
+                let receiver_chain = (callee_form == "receiver" && receiver_owner.is_none())
+                    .then(|| node.up()?.child_by_field_name("value"))
+                    .flatten()
+                    .and_then(|receiver| crate::rust_elements::chain(source, receiver));
                 // The scoped path a direct call names (`store::f` for
                 // `store::f()`), so the indexer can honour an explicit module
                 // over a same-named function in the caller's own file.
@@ -6401,8 +7121,9 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 // CALLS edge below targets the real `file::Function::<text>`
                 // qname (resolved by name when cross-file); the Call node was
                 // never a resolution endpoint, only dead weight + search noise.
-                if let Some(caller_qname) =
-                    enclosing_function_qname(source, node, file_path, &free_function_qnames)
+                // The value of a `const` or `static`: the file calls.
+                let caller_qname = enclosing_function_qname(source, node, file_path)
+                    .unwrap_or_else(|| format!("{file_path}::__file__"));
                 {
                     result.edges.push(ExtractedEdge {
                         edge_type: "CALLS".into(),
@@ -6428,6 +7149,8 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             "callee_name": text,
                             "callee_form": callee_form,
                             });
+                            properties[crate::scopes::COLUMN] =
+                                serde_json::json!(node.start_position().column);
                             if let Some(owner) = anyhow_factory_owner {
                                 properties["receiver_anyhow_factory_owner"] =
                                     serde_json::json!(owner);
@@ -6460,6 +7183,9 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                     "receiver_return_of".into(),
                                     serde_json::Value::String(owner.to_string()),
                                 );
+                            }
+                            if let Some(chain) = receiver_chain {
+                                properties["receiver_chain"] = serde_json::json!(chain);
                             }
                             if let (Some(fact), Some(object)) =
                                 (receiver_provenance, properties.as_object_mut())
@@ -6517,14 +7243,10 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         source,
         tree.root_node(),
         file_path,
-        &free_function_qnames,
     )?);
-    result.edges.extend(rust_macro_token_edges(
-        source,
-        tree.root_node(),
-        file_path,
-        &free_function_qnames,
-    ));
+    result
+        .edges
+        .extend(rust_macro_token_edges(source, tree.root_node(), file_path));
 
     // PASS 4+5 — usages (the unified reference model). There are NO separate
     // `TYPE_REF`/`USES` passes: every non-call, non-import identifier
@@ -6544,14 +7266,14 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
     // resolution. This subsumes the old TYPE_REF pass (a `type_identifier`
     // in a type position is just another reference node) so structs, enums,
     // and traits still get their usage edges.
+    rust_macro_uses(source, tree.root_node(), file_path, &mut result);
     {
         let mut emit = |node: Node<'_>, text: &str, ref_path: Option<&str>| {
             // The nearest enclosing function's qname, with the same file-node
             // fallback the resolver applies when the reference is not inside
             // any function.
-            let source_qname =
-                enclosing_function_qname(source, node, file_path, &free_function_qnames)
-                    .unwrap_or_else(|| file_qname.clone());
+            let source_qname = enclosing_function_qname(source, node, file_path)
+                .unwrap_or_else(|| file_qname.clone());
             result.edges.push(ExtractedEdge {
                 edge_type: "USAGE".into(),
                 source_qualified_name: source_qname,
@@ -6582,24 +7304,20 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     }
                     // A field read (`rights.may_lead`) names the field of the
                     // receiver's type: record that type for the resolver.
-                    if let Some(access) = node.parent().filter(|parent| {
+                    if let Some(access) = node.up().filter(|parent| {
                         node.kind() == "field_identifier"
                             && parent.kind() == "field_expression"
                             && parent.child_by_field_name("field").map(|field| field.id())
                                 == Some(node.id())
                     }) {
                         properties["rust_field_access"] = serde_json::json!(true);
-                        if let Some(owner) = access
-                            .child_by_field_name("value")
-                            .and_then(|value| rust_value_owner(source, value, node))
-                        {
-                            let key = if owner.ends_with("()") {
-                                "receiver_return_of"
-                            } else {
-                                "receiver_owner"
-                            };
-                            properties[key] = serde_json::json!(owner);
-                        }
+                        let value = access.child_by_field_name("value");
+                        let owner = value.and_then(|value| {
+                            rust_value_owner(source, value, node)
+                                .or_else(|| crate::rust_elements::owner(source, value))
+                        });
+                        let chain = || crate::rust_elements::chain(source, value?);
+                        rust_receiver_facts(&mut properties, owner, chain);
                     }
                     if let (Some(path), Some(object)) = (ref_path, properties.as_object_mut()) {
                         if rust_usage_has_local_type_binding(
@@ -6620,6 +7338,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         };
         walk_rust_usages(source, tree.root_node(), &mut emit);
     }
+    rust_named_fields(source, tree.root_node(), file_path, &mut result);
 
     // PASS 6 — declared-type assignments (a variable's declared type). For each
     // `let x: T = …`, `const C: T = …`, `static S: T = …`, and struct
@@ -6660,9 +7379,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 let Some(type_node) = node.child_by_field_name("type") else {
                     continue;
                 };
-                let Some(source_qname) =
-                    enclosing_def_qname(source, node, file_path, &free_function_qnames)
-                else {
+                let Some(source_qname) = enclosing_def_qname(source, node, file_path) else {
                     // Top-level const/static with no enclosing def — skip;
                     // type-assigns are attached to an enclosing function.
                     continue;
@@ -6767,9 +7484,19 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     let variant_name = node_text(source, variant_cap.node);
                     if !enum_name.is_empty() && !variant_name.is_empty() {
                         let start_line = item_cap.node.start_position().row as u32 + 1;
-                        let end_line = item_cap.node.end_position().row as u32 + 1;
+                        let end_line = crate::last_line(item_cap.node);
                         let variant_qname = format!("{file_path}::{enum_name}::{variant_name}");
                         let enum_qname = format!("{file_path}::Enum::{enum_name}");
+                        let mut properties = serde_json::json!({ "enum": enum_name });
+                        let body = item_cap.node.child_by_field_name("body");
+                        let body = body.map(|body| node_text(source, body));
+                        // As a tuple, also with one value.
+                        if let Some(values) =
+                            body.and_then(|body| body.strip_prefix('(')?.strip_suffix(')'))
+                        {
+                            let values = values.trim().trim_end_matches(',');
+                            properties["return_type"] = serde_json::json!(format!("({values},)"));
+                        }
                         result.nodes.push(ExtractedNode {
                             label: "EnumVariant".into(),
                             name: variant_name.to_string(),
@@ -6777,9 +7504,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             file_path: file_path.to_string(),
                             start_line,
                             end_line,
-                            properties: serde_json::json!({
-                                "enum": enum_name,
-                            }),
+                            properties,
                         });
                         result.edges.push(ExtractedEdge {
                             edge_type: "DEFINES".into(),
@@ -6806,14 +7531,14 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     if let Some(owner) = enclosing_impl_type(source, cap.node) {
                         let name = node_text(source, cap.node);
                         let node = cap.node;
-                        let item = node.parent().unwrap_or(node);
+                        let item = node.up().unwrap_or(node);
                         result.nodes.push(ExtractedNode {
                             label: "AssocConst".into(),
                             name: name.to_string(),
                             qualified_name: format!("{file_path}::{owner}::{name}"),
                             file_path: file_path.to_string(),
                             start_line: item.start_position().row as u32 + 1,
-                            end_line: item.end_position().row as u32 + 1,
+                            end_line: crate::last_line(item),
                             properties: serde_json::json!({
                                 "owner": owner,
                                 "kind": "associated_const",
@@ -6829,14 +7554,14 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     if let Some(owner) = enclosing_impl_type(source, cap.node) {
                         let name = node_text(source, cap.node);
                         let node = cap.node;
-                        let item = node.parent().unwrap_or(node);
+                        let item = node.up().unwrap_or(node);
                         result.nodes.push(ExtractedNode {
                             label: "AssocType".into(),
                             name: name.to_string(),
                             qualified_name: format!("{file_path}::{owner}::{name}"),
                             file_path: file_path.to_string(),
                             start_line: item.start_position().row as u32 + 1,
-                            end_line: item.end_position().row as u32 + 1,
+                            end_line: crate::last_line(item),
                             properties: serde_json::json!({
                                 "owner": owner,
                                 "kind": "associated_type",
@@ -7150,7 +7875,7 @@ fn go_base_type_text<'a>(source: &'a [u8], node: Node<'_>) -> &'a str {
 /// Returns `None` at file scope; the caller then
 /// uses the per-file `__file__` module qname.
 fn go_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         match cur.kind() {
             "function_declaration" => {
@@ -7168,9 +7893,49 @@ fn go_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Op
             }
             _ => {}
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
+}
+
+/// What an interface asks for are methods of it, as in other languages.
+fn go_interface_methods(
+    source: &[u8],
+    file_path: &str,
+    result: &mut ExtractionResult,
+) -> greppy_core::Result<()> {
+    let tree = crate::parse_once(Language::Go, source)?;
+    let root = tree.root_node();
+    let declarations = root.named_children(&mut root.walk()).collect::<Vec<_>>();
+    for declaration in declarations {
+        if declaration.kind() != "type_declaration" {
+            continue;
+        }
+        for spec in declaration.named_children(&mut declaration.walk()) {
+            let body = spec.child_by_field_name("type");
+            let body = body.filter(|body| body.kind() == "interface_type");
+            let (Some(body), Some(owner)) = (body, spec.child_by_field_name("name")) else {
+                continue;
+            };
+            let owner = node_text(source, owner);
+            for method in body.named_children(&mut body.walk()) {
+                let Some(name) = method.child_by_field_name("name") else {
+                    continue;
+                };
+                let name = node_text(source, name);
+                result.nodes.push(ExtractedNode {
+                    label: "Method".into(),
+                    name: name.to_string(),
+                    qualified_name: format!("{file_path}::{owner}::{name}"),
+                    file_path: file_path.to_string(),
+                    start_line: method.start_position().row as u32 + 1,
+                    end_line: crate::last_line(method),
+                    properties: serde_json::json!({}),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionResult> {
@@ -7208,6 +7973,8 @@ fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionR
         node.label = new_label.to_string();
     }
 
+    go_interface_methods(source, file_path, &mut result)?;
+
     // USAGE pass. For each Go reference node — `identifier`,
     // `type_identifier`, `field_identifier`, or `package_identifier` — emit a
     // `USAGE` edge from the enclosing
@@ -7224,7 +7991,7 @@ fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionR
     // it when the name is not unique project-wide (`USAGE_LABELS`), so no real
     // target qname is needed — the `<file>::__usage__::{name}` placeholder is
     // never resolved directly.
-    let tree = crate::parse(Language::Go, source)?;
+    let tree = crate::parse_once(Language::Go, source)?;
     for cq in queries.iter().filter(|cq| cq.kind == QueryKind::Usages) {
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&cq.query, tree.root_node(), source);
@@ -7245,7 +8012,7 @@ fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionR
                 // not a declaration. Other definition-name filtering is unchanged.
                 if is_definition_name(node)
                     && node
-                        .parent()
+                        .up()
                         .is_none_or(|parent| parent.kind() != "qualified_type")
                 {
                     continue;
@@ -7272,6 +8039,7 @@ fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionR
         }
     }
 
+    crate::receivers::annotate(Language::Go, source, tree.root_node(), &mut result);
     Ok(result)
 }
 
@@ -7339,7 +8107,7 @@ fn extract_ruby(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         }
     }
 
-    let tree = crate::parse(Language::Ruby, source)?;
+    let tree = crate::parse_once(Language::Ruby, source)?;
     let root = tree.root_node();
 
     // Preserve statically named receivers (`Helper.do_it`) so the indexer can
@@ -7358,6 +8126,7 @@ fn extract_ruby(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
     let file_module_qname = format!("{file_path}::__file__");
     ruby_emit_references(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Ruby, source, root, &mut result);
     Ok(result)
 }
 
@@ -7372,6 +8141,20 @@ fn ruby_annotate_receiver_calls(
     file_path: &str,
     result: &mut ExtractionResult,
 ) {
+    // The calls by line and name, the first one last.
+    let mut calls: std::collections::HashMap<(u32, String), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, edge) in result.edges.iter().enumerate().rev() {
+        let name = edge.properties.get("callee_name").and_then(|v| v.as_str());
+        if let Some(name) = name.filter(|_| edge.edge_type == "CALLS") {
+            if edge.properties.get("receiver_owner").is_none() {
+                calls
+                    .entry((edge.line, name.to_string()))
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut cursor = node.walk();
@@ -7396,18 +8179,13 @@ fn ruby_annotate_receiver_calls(
             continue;
         }
         let line = method.start_position().row as u32 + 1;
-        let Some(edge) = result.edges.iter_mut().find(|edge| {
-            edge.edge_type == "CALLS"
-                && edge.line == line
-                && edge
-                    .properties
-                    .get("callee_name")
-                    .and_then(|value| value.as_str())
-                    == Some(name)
-                && edge.properties.get("receiver_owner").is_none()
-        }) else {
+        let Some(index) = calls
+            .get_mut(&(line, name.to_string()))
+            .and_then(|indexes| indexes.pop())
+        else {
             continue;
         };
+        let edge = &mut result.edges[index];
         edge.target_qualified_name = format!("{file_path}::{owner}::{name}");
         if let Some(properties) = edge.properties.as_object_mut() {
             properties.insert(
@@ -7461,7 +8239,7 @@ fn ruby_annotate_require_imports(source: &[u8], result: &mut ExtractionResult) {
 /// (`{file}::{Owner}::{name}`) or free (`{file}::Function::{name}`). Returns
 /// `None` at file scope (the caller substitutes the file Module qname).
 fn ruby_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "method" | "singleton_method") {
             let name = cur
@@ -7469,7 +8247,7 @@ fn ruby_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Optio
                 .map(|n| node_text(source, n).to_string())?;
             // Nearest enclosing class/module (its `name:`) owns the method.
             let mut owner: Option<String> = None;
-            let mut q = cur.parent();
+            let mut q = cur.up();
             while let Some(anc) = q {
                 match anc.kind() {
                     "class" | "module" => {
@@ -7481,14 +8259,14 @@ fn ruby_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Optio
                     "method" | "singleton_method" => break,
                     _ => {}
                 }
-                q = anc.parent();
+                q = anc.up();
             }
             return Some(match owner {
                 Some(o) => format!("{file_path}::{o}::{name}"),
                 None => format!("{file_path}::Function::{name}"),
             });
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -7498,14 +8276,14 @@ fn ruby_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Optio
 /// `Function`). Used to reconstruct the Method qname and the DEFINES_METHOD
 /// endpoints so they line up with the spec-emitted nodes.
 fn ruby_def_owner_name<'a>(source: &'a [u8], def_node: Node<'_>) -> Option<&'a str> {
-    let mut p = def_node.parent();
+    let mut p = def_node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "class" | "module") {
             return cur
                 .child_by_field_name("name")
                 .map(|n| node_text(source, n));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -7542,7 +8320,7 @@ fn ruby_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut E
                             qualified_name: format!("{file_path}::Function::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                         // DEFINES_METHOD: owner class/module → the owned Method
@@ -7622,7 +8400,7 @@ fn ruby_emit_body_variables(
             qualified_name: format!("{file_path}::Variable::{vname}"),
             file_path: file_path.to_string(),
             start_line: assign.start_position().row as u32 + 1,
-            end_line: assign.end_position().row as u32 + 1,
+            end_line: crate::last_line(assign),
             properties: serde_json::json!({}),
         });
     }
@@ -7688,7 +8466,7 @@ fn ruby_emit_references(
 
 fn ruby_is_constant_declaration_name(node: Node<'_>) -> bool {
     if node
-        .parent()
+        .up()
         .is_some_and(|parent| parent.kind() == "scope_resolution")
     {
         return false;
@@ -7697,7 +8475,7 @@ fn ruby_is_constant_declaration_name(node: Node<'_>) -> bool {
 }
 
 fn ruby_is_assignment_lhs(node: Node<'_>) -> bool {
-    node.parent().is_some_and(|parent| {
+    node.up().is_some_and(|parent| {
         parent.kind() == "assignment"
             && parent.child_by_field_name("left").is_some_and(|left| {
                 left.start_byte() == node.start_byte() && left.end_byte() == node.end_byte()
@@ -7706,7 +8484,7 @@ fn ruby_is_assignment_lhs(node: Node<'_>) -> bool {
 }
 
 fn ruby_is_constant_call_receiver(node: Node<'_>) -> bool {
-    node.parent().is_some_and(|parent| {
+    node.up().is_some_and(|parent| {
         parent.kind() == "call"
             && parent
                 .child_by_field_name("receiver")
@@ -7718,7 +8496,7 @@ fn ruby_is_constant_call_receiver(node: Node<'_>) -> bool {
 }
 
 fn ruby_is_scope_owner(node: Node<'_>) -> bool {
-    node.parent().is_some_and(|parent| {
+    node.up().is_some_and(|parent| {
         parent.kind() == "scope_resolution"
             && parent.child_by_field_name("scope").is_some_and(|scope| {
                 scope.start_byte() == node.start_byte() && scope.end_byte() == node.end_byte()
@@ -7836,9 +8614,12 @@ fn extract_java(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         source,
         file_path,
     )?;
-    java_member_pass(source, file_path, &mut result)?;
-    java_usage_pass(source, file_path, &mut result)?;
+    let tree = crate::parse_once(Language::Java, source)?;
+    let root = tree.root_node();
+    java_member_pass(source, root, file_path, &mut result)?;
+    java_usage_pass(source, root, file_path, &mut result)?;
     java_collapse_imports_per_package(&mut result);
+    crate::receivers::annotate(Language::Java, source, root, &mut result);
     Ok(result)
 }
 
@@ -7962,11 +8743,11 @@ fn java_type_label(kind: &str) -> Option<&'static str> {
 /// `DEFINES_METHOD` edge from each type to its methods.
 fn java_member_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::Java, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if let Some(label) = java_type_label(node.kind()) {
             java_type_members(source, file_path, node, label, result);
@@ -8024,7 +8805,7 @@ fn java_type_members(
                     continue;
                 }
                 let start = child.start_position().row as u32 + 1;
-                let end = child.end_position().row as u32 + 1;
+                let end = crate::last_line(child);
                 let mut props = serde_json::Map::new();
                 if let Some(ty) = child.child_by_field_name("type") {
                     props.insert(
@@ -8072,7 +8853,7 @@ fn java_type_members(
                     qualified_name: format!("{type_qname}::{mname}"),
                     file_path: file_path.to_string(),
                     start_line: child.start_position().row as u32 + 1,
-                    end_line: child.end_position().row as u32 + 1,
+                    end_line: crate::last_line(child),
                     properties: serde_json::json!({}),
                 });
             }
@@ -8224,7 +9005,7 @@ fn java_is_reference_node(kind: &str) -> bool {
 /// Whether `node` sits inside a call / import node within
 /// [`JAVA_USAGE_MAX_PARENT_DEPTH`] ancestors.
 fn java_ref_inside(node: Node<'_>, kinds: &[&str]) -> bool {
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     while let Some(n) = cur {
         if depth >= JAVA_USAGE_MAX_PARENT_DEPTH {
@@ -8233,7 +9014,7 @@ fn java_ref_inside(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&n.kind()) {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -8242,7 +9023,7 @@ fn java_ref_inside(node: Node<'_>, kinds: &[&str]) -> bool {
 /// Whether `node` is the `name:` field of its own parent — i.e. it names a
 /// definition rather than referencing one.
 fn java_is_definition_name(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     parent
@@ -8258,7 +9039,7 @@ fn java_is_definition_name(node: Node<'_>) -> bool {
 /// spec pass's `owner_kinds` for Java. Used to reconstruct an owned method's
 /// `{file}::{OwnerType}::{name}` qname.
 fn java_enclosing_type_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut cur = node.parent();
+    let mut cur = node.up();
     while let Some(n) = cur {
         if matches!(
             n.kind(),
@@ -8266,7 +9047,7 @@ fn java_enclosing_type_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a 
         ) {
             return n.child_by_field_name("name").map(|c| node_text(source, c));
         }
-        cur = n.parent();
+        cur = n.up();
     }
     None
 }
@@ -8278,7 +9059,7 @@ fn java_enclosing_type_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a 
 /// constructor qname matches the spec definition pass
 /// (`{file}::{OwnerType}::{name}`) so the endpoint resolves to a real node.
 fn java_usage_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> String {
-    let mut cur = node.parent();
+    let mut cur = node.up();
     while let Some(n) = cur {
         if matches!(n.kind(), "method_declaration" | "constructor_declaration") {
             if let Some(name) = n.child_by_field_name("name").map(|c| node_text(source, c)) {
@@ -8294,7 +9075,7 @@ fn java_usage_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> St
                 };
             }
         }
-        cur = n.parent();
+        cur = n.up();
     }
     format!("{file_path}::__file__")
 }
@@ -8308,11 +9089,11 @@ fn java_usage_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> St
 /// one edge.
 fn java_usage_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::Java, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         // Push every child (named + anonymous) so the walk visits every node.
         for i in 0..node.child_count() {
@@ -8427,7 +9208,8 @@ fn extract_c_cpp(
     //   * `#define` / function-like `#define` yield "Macro" nodes
     //     (incl. header-guard `#define X_H`).
     c_cpp_relabel_and_prune(&mut result);
-    c_cpp_member_pass(language, source, file_path, &mut result)?;
+    let tree = crate::parse_once(language, source)?;
+    c_cpp_member_pass(source, tree.root_node(), file_path, &mut result)?;
 
     // USAGE — a per-language reference pass: every `identifier` /
     // `type_identifier` that is NOT inside a call, NOT inside an import, NOT a
@@ -8437,6 +9219,7 @@ fn extract_c_cpp(
     // unless unique.
     c_cpp_usage_pass(source, file_path, &mut result)?;
 
+    crate::receivers::annotate(language, source, tree.root_node(), &mut result);
     Ok(result)
 }
 
@@ -8446,10 +9229,13 @@ fn extract_c_cpp(
 /// `union` / `class` specifier folds into "Class", the resolvable type target
 /// the shared indexer expects.
 fn c_cpp_relabel_and_prune(result: &mut ExtractionResult) {
-    result
-        .nodes
-        .retain(|n| n.label != "Type" && n.label != "Namespace");
+    result.nodes.retain(|n| n.label != "Type");
     for node in &mut result.nodes {
+        if node.label == "Namespace" {
+            let lines = (node.start_line as usize - 1, node.end_line as usize - 1);
+            *node = crate::scopes::scope(&node.file_path, &node.name, lines);
+            continue;
+        }
         if node.label == "Struct" || node.label == "Union" {
             let old = format!("::{}::", node.label);
             if let Some(pos) = node.qualified_name.find(&old) {
@@ -8478,13 +9264,12 @@ fn c_cpp_type_label(kind: &str) -> Option<&'static str> {
 /// per struct/class/union field, a "Variable" per enum member, and a "Macro"
 /// per `#define`.
 fn c_cpp_member_pass(
-    language: Language,
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(language, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
             "type_definition" => {
@@ -8526,7 +9311,7 @@ fn c_cpp_macro_def(source: &[u8], file_path: &str, node: Node<'_>, result: &mut 
         qualified_name: format!("{file_path}::Macro::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -8595,7 +9380,7 @@ fn c_cpp_anonymous_compound_typedef(
             qualified_name: format!("{file_path}::{label}::{name}"),
             file_path: file_path.into(),
             start_line: typedef.start_position().row as u32 + 1,
-            end_line: typedef.end_position().row as u32 + 1,
+            end_line: crate::last_line(typedef),
             properties: serde_json::json!({}),
         });
         c_cpp_named_type_members(source, file_path, compound, label, name, result);
@@ -8673,7 +9458,7 @@ fn c_cpp_named_type_members(
                     qualified_name: format!("{owner_prefix}::{fname}"),
                     file_path: file_path.to_string(),
                     start_line: child.start_position().row as u32 + 1,
-                    end_line: child.end_position().row as u32 + 1,
+                    end_line: crate::last_line(child),
                     properties: serde_json::Value::Object(props),
                 });
             }
@@ -8698,7 +9483,7 @@ fn c_cpp_named_type_members(
                     qualified_name: format!("{owner_prefix}::{mname}"),
                     file_path: file_path.to_string(),
                     start_line: child.start_position().row as u32 + 1,
-                    end_line: child.end_position().row as u32 + 1,
+                    end_line: crate::last_line(child),
                     properties: serde_json::json!({}),
                 });
             }
@@ -8858,7 +9643,7 @@ fn c_cpp_usage_pass(
     } else {
         (Language::Cpp, CPP_CALL_KINDS, CPP_IMPORT_KINDS)
     };
-    let tree = crate::parse(usage_language, source)?;
+    let tree = crate::parse_once(usage_language, source)?;
     let mut stack = vec![tree.root_node()];
     let mut anonymous_aliases = std::collections::HashSet::new();
     while let Some(node) = stack.pop() {
@@ -8954,7 +9739,7 @@ fn c_cpp_try_emit_usage(
 /// catches parameter, return, field, and local declaration types while excluding
 /// the `name:` of a type declaration.
 fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
-    let mut current = node.parent();
+    let mut current = node.up();
     let mut depth = 0;
     while let Some(parent) = current {
         if depth >= 10 {
@@ -8971,7 +9756,7 @@ fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
         ) {
             break;
         }
-        current = parent.parent();
+        current = parent.up();
         depth += 1;
     }
     false
@@ -8981,7 +9766,7 @@ fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
 /// functions use `{file}::Function::{name}`; class-owned and out-of-line methods
 /// use `{file}::{Owner}::{name}`. File-scope type references use the Module node.
 fn c_cpp_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> String {
-    let mut current = node.parent();
+    let mut current = node.up();
     while let Some(parent) = current {
         if parent.kind() == "function_definition" {
             if let Some((name, owner)) = c_cpp_function_name(source, parent) {
@@ -8991,7 +9776,7 @@ fn c_cpp_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str) 
                 };
             }
         }
-        current = parent.parent();
+        current = parent.up();
     }
     format!("{file_path}::__file__")
 }
@@ -9012,6 +9797,9 @@ fn c_cpp_declarator_name<'a>(
 ) -> Option<(&'a str, Option<&'a str>)> {
     match declarator.kind() {
         "identifier" | "field_identifier" => Some((node_text(source, declarator), None)),
+        "operator_name" | "operator_cast" | "destructor_name" => {
+            Some((crate::spec::cpp_special_name(source, declarator)?, None))
+        }
         "qualified_identifier" => {
             let name = declarator.child_by_field_name("name")?;
             let owner = declarator
@@ -9025,14 +9813,14 @@ fn c_cpp_declarator_name<'a>(
 }
 
 fn c_cpp_enclosing_class_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut current = node.parent();
+    let mut current = node.up();
     while let Some(parent) = current {
         if matches!(parent.kind(), "class_specifier" | "struct_specifier") {
             return parent
                 .child_by_field_name("name")
                 .map(|name| node_text(source, name));
         }
-        current = parent.parent();
+        current = parent.up();
     }
     None
 }
@@ -9040,7 +9828,7 @@ fn c_cpp_enclosing_class_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'
 /// Whether any ancestor of `node` within 10 levels has a kind in `kinds`
 /// (the inside-call / inside-import test, bounded at a parent depth of 10).
 fn c_cpp_ancestor_in(node: Node<'_>, kinds: &[&str]) -> bool {
-    let mut p = node.parent();
+    let mut p = node.up();
     let mut depth = 0;
     while let Some(cur) = p {
         if depth >= 10 {
@@ -9049,7 +9837,7 @@ fn c_cpp_ancestor_in(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&cur.kind()) {
             return true;
         }
-        p = cur.parent();
+        p = cur.up();
         depth += 1;
     }
     false
@@ -9077,7 +9865,7 @@ fn c_cpp_is_definition_name(
     if c_cpp_is_anonymous_alias_declarator(node, anonymous_aliases) {
         return true;
     }
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     let byte_eq =
@@ -9135,8 +9923,11 @@ fn extract_csharp(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
         file_path,
     )?;
     csharp_relabel_types_as_class(&mut result);
-    csharp_member_pass(source, file_path, &mut result)?;
-    csharp_reference_pass(source, file_path, &mut result)?;
+    let tree = crate::parse_once(Language::CSharp, source)?;
+    let root = tree.root_node();
+    csharp_member_pass(source, root, file_path, &mut result)?;
+    csharp_reference_pass(source, root, file_path, &mut result)?;
+    crate::receivers::annotate(Language::CSharp, source, root, &mut result);
     Ok(result)
 }
 
@@ -9180,11 +9971,11 @@ fn csharp_type_label(kind: &str) -> Option<&'static str> {
 /// member nodes and a `DEFINES_METHOD` edge per owned method.
 fn csharp_member_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::CSharp, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if let Some(label) = csharp_type_label(node.kind()) {
             csharp_type_members(source, file_path, node, label, result);
@@ -9248,7 +10039,7 @@ fn csharp_type_members(
                     continue;
                 }
                 let start = child.start_position().row as u32 + 1;
-                let end = child.end_position().row as u32 + 1;
+                let end = crate::last_line(child);
                 let mut props = serde_json::Map::new();
                 if let Some(ty) = csharp_field_type(child) {
                     props.insert(
@@ -9278,7 +10069,7 @@ fn csharp_type_members(
                     qualified_name: format!("{file_path}::Variable::{fname}"),
                     file_path: file_path.to_string(),
                     start_line: fname_node.start_position().row as u32 + 1,
-                    end_line: fname_node.end_position().row as u32 + 1,
+                    end_line: crate::last_line(fname_node),
                     properties: serde_json::json!({}),
                 });
             }
@@ -9307,7 +10098,7 @@ fn csharp_type_members(
                     qualified_name: format!("{member_owner_prefix}::{pname}"),
                     file_path: file_path.to_string(),
                     start_line: child.start_position().row as u32 + 1,
-                    end_line: child.end_position().row as u32 + 1,
+                    end_line: crate::last_line(child),
                     properties: serde_json::Value::Object(props),
                 });
             }
@@ -9332,7 +10123,7 @@ fn csharp_type_members(
                     qualified_name: format!("{type_qname}::{mname}"),
                     file_path: file_path.to_string(),
                     start_line: child.start_position().row as u32 + 1,
-                    end_line: child.end_position().row as u32 + 1,
+                    end_line: crate::last_line(child),
                     properties: serde_json::json!({}),
                 });
             }
@@ -9397,11 +10188,11 @@ fn first_child_of_kind_csharp<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>
 /// excluded because their dedicated passes own those syntax positions.
 fn csharp_reference_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::CSharp, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         for i in 0..node.named_child_count() {
             if let Some(child) = node.named_child(i) {
@@ -9447,7 +10238,7 @@ fn csharp_reference_pass(
 /// uses `name:` for member-access selectors, so this must be restricted to
 /// declaration node kinds instead of applying the generic field-name check.
 fn csharp_is_declaration_name(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     if !matches!(
@@ -9475,21 +10266,21 @@ fn csharp_is_declaration_name(node: Node<'_>) -> bool {
 /// Whether `node` is contained by the `name:` field of a namespace declaration.
 /// The namespace body is deliberately not suppressed.
 fn csharp_is_namespace_name(node: Node<'_>) -> bool {
-    let mut current = node.parent();
+    let mut current = node.up();
     while let Some(parent) = current {
         if parent.kind() == "namespace_declaration" {
             return parent.child_by_field_name("name").is_some_and(|name| {
                 name.start_byte() <= node.start_byte() && name.end_byte() >= node.end_byte()
             });
         }
-        current = parent.parent();
+        current = parent.up();
     }
     false
 }
 
 /// Whether an ancestor within the bounded syntax context has one of `kinds`.
 fn csharp_inside_any(node: Node<'_>, kinds: &[&str]) -> bool {
-    let mut current = node.parent();
+    let mut current = node.up();
     let mut depth = 0;
     while let Some(parent) = current {
         if depth >= 12 {
@@ -9498,7 +10289,7 @@ fn csharp_inside_any(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&parent.kind()) {
             return true;
         }
-        current = parent.parent();
+        current = parent.up();
         depth += 1;
     }
     false
@@ -9509,7 +10300,7 @@ fn csharp_inside_any(node: Node<'_>, kinds: &[&str]) -> bool {
 /// casts, object creation, and method return types, including wrapped generic
 /// and qualified type nodes.
 fn csharp_is_type_reference(node: Node<'_>) -> bool {
-    let mut current = node.parent();
+    let mut current = node.up();
     let mut depth = 0;
     while let Some(parent) = current {
         if depth >= 12 {
@@ -9529,7 +10320,7 @@ fn csharp_is_type_reference(node: Node<'_>) -> bool {
         ) {
             break;
         }
-        current = parent.parent();
+        current = parent.up();
         depth += 1;
     }
     false
@@ -9538,7 +10329,7 @@ fn csharp_is_type_reference(node: Node<'_>) -> bool {
 /// Reconstruct the spec-emitted qname of the nearest C# method/constructor;
 /// references outside a callable attach to the per-file Module node.
 fn csharp_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> String {
-    let mut current = node.parent();
+    let mut current = node.up();
     while let Some(parent) = current {
         if matches!(
             parent.kind(),
@@ -9546,7 +10337,7 @@ fn csharp_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str)
         ) {
             if let Some(name_node) = parent.child_by_field_name("name") {
                 let name = node_text(source, name_node);
-                let mut owner = parent.parent();
+                let mut owner = parent.up();
                 while let Some(candidate) = owner {
                     if csharp_type_label(candidate.kind()).is_some() {
                         if let Some(owner_name) = candidate.child_by_field_name("name") {
@@ -9556,12 +10347,12 @@ fn csharp_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str)
                             );
                         }
                     }
-                    owner = candidate.parent();
+                    owner = candidate.up();
                 }
                 return format!("{file_path}::Method::{name}");
             }
         }
-        current = parent.parent();
+        current = parent.up();
     }
     format!("{file_path}::__file__")
 }
@@ -9600,7 +10391,7 @@ fn extract_php(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     let mut result =
         crate::spec::spec_extract(Language::Php, &crate::spec::PHP, queries, source, file_path)?;
 
-    let tree = crate::parse(Language::Php, source)?;
+    let tree = crate::parse_once(Language::Php, source)?;
     let root = tree.root_node();
     let file_module_qname = format!("{file_path}::__file__");
 
@@ -9647,16 +10438,6 @@ fn extract_php(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // TYPE_REF resolution used by the other certified providers.
     emit_php_type_references(source, root, file_path, &file_module_qname, &mut result);
 
-    // MODULE-SCOPE CALLS PASS.
-    //
-    // The shared `spec_calls` only emits a `CALLS` edge when the call has an
-    // enclosing callable. For a call at module scope, fall back to the file
-    // node, so a top-level `main();` still produces `<file>::__file__ → main`:
-    // walk calls that are NOT inside any function/method definition and emit the
-    // edge from the file Module node. The name-based resolver drops callees that
-    // don't resolve (PHP builtins like `require`/`printf`).
-    emit_php_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
-
     // IMPORTS COLLAPSE (per-namespace).
     //
     // A PHP `use` is one edge per statement, but the target resolves to the
@@ -9672,6 +10453,7 @@ fn extract_php(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // a resolver choice outside this extractor.)
     collapse_php_imports(source, root, &mut result);
 
+    crate::receivers::annotate(Language::Php, source, root, &mut result);
     Ok(result)
 }
 
@@ -9743,7 +10525,7 @@ fn php_named_type_name(node: Node<'_>) -> Option<Node<'_>> {
 
 /// Reconstruct the spec-emitted qname of the nearest PHP function or method.
 fn php_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut current = node.parent();
+    let mut current = node.up();
     while let Some(parent) = current {
         match parent.kind() {
             "function_definition" => {
@@ -9755,7 +10537,7 @@ fn php_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str) ->
             }
             "method_declaration" => {
                 let name = parent.child_by_field_name("name")?;
-                let mut owner = parent.parent();
+                let mut owner = parent.up();
                 while let Some(candidate) = owner {
                     if php_type_label(candidate.kind()).is_some() {
                         let owner_name = candidate.child_by_field_name("name")?;
@@ -9765,12 +10547,12 @@ fn php_reference_source_qname(source: &[u8], node: Node<'_>, file_path: &str) ->
                             node_text(source, name)
                         ));
                     }
-                    owner = candidate.parent();
+                    owner = candidate.up();
                 }
             }
             _ => {}
         }
-        current = parent.parent();
+        current = parent.up();
     }
     None
 }
@@ -9830,7 +10612,7 @@ fn emit_php_type_members(
                             qualified_name: format!("{file_path}::Function::{mname}"),
                             file_path: file_path.to_string(),
                             start_line: member.start_position().row as u32 + 1,
-                            end_line: member.end_position().row as u32 + 1,
+                            end_line: crate::last_line(member),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -9841,72 +10623,6 @@ fn emit_php_type_members(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         emit_php_type_members(source, child, file_path, result);
-    }
-}
-
-/// The final callee name of a PHP call for the module-scope fallback: a bare
-/// `function_call_expression` (`function: (name)`), a member call
-/// (`->m()` / `?->m()`, `name: (name)`), or a static call (`C::m()`,
-/// `name: (name)`). Returns `None` for other callee shapes (dynamic names,
-/// variable callees) — matching the shared CALLS query's capture set.
-fn php_call_callee_text<'a>(source: &'a [u8], call: Node<'_>) -> Option<&'a str> {
-    let field = match call.kind() {
-        "function_call_expression" => "function",
-        "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" => {
-            "name"
-        }
-        _ => return None,
-    };
-    let callee = call.child_by_field_name(field)?;
-    if callee.kind() == "name" {
-        Some(node_text(source, callee))
-    } else {
-        None
-    }
-}
-
-/// Emit `CALLS` edges for calls at *module scope* (not inside any
-/// `function_definition` / `method_declaration`), sourced from the file's
-/// `__file__` Module node — the file-node fallback the shared `spec_calls` omits
-/// (it only emits with an enclosing callable). Recurses but does not descend
-/// into function/method bodies — those calls already have an enclosing callable
-/// and are handled by `spec_calls`.
-fn emit_php_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    if matches!(node.kind(), "function_definition" | "method_declaration") {
-        return;
-    }
-    if matches!(
-        node.kind(),
-        "function_call_expression"
-            | "member_call_expression"
-            | "nullsafe_member_call_expression"
-            | "scoped_call_expression"
-    ) {
-        if let Some(text) = php_call_callee_text(source, node) {
-            if !text.is_empty() {
-                result.edges.push(ExtractedEdge {
-                    edge_type: "CALLS".into(),
-                    source_qualified_name: file_module_qname.to_string(),
-                    target_qualified_name: format!("{file_path}::Function::{text}"),
-                    file_path: file_path.to_string(),
-                    line: node.start_position().row as u32 + 1,
-                    properties: serde_json::json!({
-                        "callee_text": text,
-                        "callee_name": text,
-                    }),
-                });
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        emit_php_module_scope_calls(source, child, file_path, file_module_qname, result);
     }
 }
 
@@ -10038,16 +10754,11 @@ fn extract_bash(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         file_path,
     )?;
 
-    let tree = crate::parse(Language::Bash, source)?;
+    let tree = crate::parse_once(Language::Bash, source)?;
     let root = tree.root_node();
-    let file_module_qname = format!("{file_path}::__file__");
 
     // (1) module-level `variable_assignment`s → `Variable` nodes.
     bash_emit_module_variables(source, root, file_path, &mut result);
-
-    // (2) module-scope `CALLS` — commands not inside any `function_definition`,
-    //     sourced from the file Module node (the file-node fallback).
-    bash_emit_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
 
     Ok(result)
 }
@@ -10089,57 +10800,9 @@ fn bash_emit_module_variables(
             qualified_name: format!("{file_path}::Variable::{vname}"),
             file_path: file_path.to_string(),
             start_line: child.start_position().row as u32 + 1,
-            end_line: child.end_position().row as u32 + 1,
+            end_line: crate::last_line(child),
             properties: serde_json::json!({}),
         });
-    }
-}
-
-/// Emit `CALLS` edges for `command`s at *module scope* (not inside any
-/// `function_definition`), sourced from the file's `__file__` Module node — the
-/// file-node fallback the shared `spec_calls` omits (it only emits with an
-/// enclosing callable). The callee is the `command_name`'s `word` text, matching
-/// the `spec_calls` target scheme (`{file}::Function::{callee}`); `source` / `.`
-/// are skipped (owned by the imports pass) and the name-based resolver drops any
-/// callee that does not resolve to a `Function` (bash builtins like `echo` /
-/// `printf`). Recurses over the tree but never descends into a
-/// `function_definition` body — those calls already have an enclosing callable
-/// and are handled by `spec_calls`.
-fn bash_emit_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    if node.kind() == "function_definition" {
-        return;
-    }
-    if node.kind() == "command" {
-        if let Some(name_node) = node.child_by_field_name("name") {
-            // `command_name` wraps a `word` (bare command) — match the spec's
-            // callee capture, which reads the inner `word`.
-            if let Some(word) = find_child_of_kind(name_node, "word") {
-                let text = node_text(source, word);
-                if !text.is_empty() && text != "source" && text != "." {
-                    result.edges.push(ExtractedEdge {
-                        edge_type: "CALLS".into(),
-                        source_qualified_name: file_module_qname.to_string(),
-                        target_qualified_name: format!("{file_path}::Function::{text}"),
-                        file_path: file_path.to_string(),
-                        line: node.start_position().row as u32 + 1,
-                        properties: serde_json::json!({
-                            "callee_text": text,
-                            "callee_name": text,
-                        }),
-                    });
-                }
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        bash_emit_module_scope_calls(source, child, file_path, file_module_qname, result);
     }
 }
 
@@ -10181,7 +10844,7 @@ fn extract_lua(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     let mut result =
         crate::spec::spec_extract(Language::Lua, &crate::spec::LUA, queries, source, file_path)?;
 
-    let tree = crate::parse(Language::Lua, source)?;
+    let tree = crate::parse_once(Language::Lua, source)?;
     let root = tree.root_node();
     let file_module_qname = format!("{file_path}::__file__");
 
@@ -10192,13 +10855,10 @@ fn extract_lua(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     //     `Variable` nodes.
     lua_emit_module_variables(source, root, file_path, &mut result);
 
-    // (3) module-scope `CALLS` — calls not inside any function, sourced from
-    //     the file Module node (C `calls_find_source` file-node fallback).
-    lua_emit_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
-
-    // (4) `USAGE` edges for identifier references (C `pass_usages`).
+    // (3) `USAGE` edges for identifier references (C `pass_usages`).
     lua_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::lua::tables(source, root, file_path, &mut result);
     Ok(result)
 }
 
@@ -10206,55 +10866,6 @@ fn extract_lua(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
 /// containers are `function_call`). An identifier inside one of these is a
 /// call/import argument, never a `USAGE`.
 const LUA_CALL_KINDS: &[&str] = &["function_call"];
-
-/// Emit `CALLS` edges for `function_call`s at *module scope* (not inside any
-/// `function_declaration` / `function_definition`), sourced from the file's
-/// `__file__` Module node — the file-node fallback the shared `spec_calls` omits
-/// (it only emits with an enclosing callable). The callee is the `name:` field
-/// text (bare or dotted), matching the `spec_calls` target scheme
-/// (`{file}::Function::{callee}`); `require` is skipped (owned by the imports
-/// pass) and the name-based resolver drops any callee that does not resolve (Lua
-/// builtins like `print`). Recurses but does not descend into function bodies —
-/// those calls already have an enclosing callable and are handled by
-/// `spec_calls`.
-fn lua_emit_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    if matches!(node.kind(), "function_declaration" | "function_definition") {
-        return;
-    }
-    if node.kind() == "function_call" {
-        if let Some(name_node) = node.child_by_field_name("name") {
-            if matches!(
-                name_node.kind(),
-                "identifier" | "dot_index_expression" | "method_index_expression"
-            ) {
-                let text = node_text(source, name_node);
-                if !text.is_empty() && text != "require" {
-                    result.edges.push(ExtractedEdge {
-                        edge_type: "CALLS".into(),
-                        source_qualified_name: file_module_qname.to_string(),
-                        target_qualified_name: format!("{file_path}::Function::{text}"),
-                        file_path: file_path.to_string(),
-                        line: node.start_position().row as u32 + 1,
-                        properties: serde_json::json!({
-                            "callee_text": text,
-                            "callee_name": text,
-                        }),
-                    });
-                }
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        lua_emit_module_scope_calls(source, child, file_path, file_module_qname, result);
-    }
-}
 
 /// Emit a `Function` node for every anonymous `function_definition` bound to a
 /// name. Walk from the `function_definition` up through its `expression_list` to
@@ -10278,7 +10889,7 @@ fn lua_emit_anon_functions(
                     qualified_name: format!("{file_path}::Function::{name}"),
                     file_path: file_path.to_string(),
                     start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
+                    end_line: crate::last_line(node),
                     properties: serde_json::json!({}),
                 });
             }
@@ -10296,9 +10907,9 @@ fn lua_emit_anon_functions(
 /// field (or `variable_list` child) is the name. Returns `None` for an un-bound
 /// lambda (e.g. a callback passed directly as an argument).
 fn lua_anon_function_name(source: &[u8], func_def: Node<'_>) -> Option<String> {
-    let mut parent = func_def.parent()?;
+    let mut parent = func_def.up()?;
     if parent.kind() == "expression_list" {
-        parent = parent.parent()?;
+        parent = parent.up()?;
     }
     if parent.kind() != "assignment_statement" {
         return None;
@@ -10365,7 +10976,7 @@ fn lua_emit_module_variables(
             qualified_name: format!("{file_path}::Variable::{vname}"),
             file_path: file_path.to_string(),
             start_line: child.start_position().row as u32 + 1,
-            end_line: child.end_position().row as u32 + 1,
+            end_line: crate::last_line(child),
             properties: serde_json::json!({}),
         });
     }
@@ -10428,7 +11039,7 @@ fn lua_emit_usages(
 /// Module qname). An anonymous `function_definition` has no name, so the walk
 /// continues past it to the nearest *named* declaration.
 fn lua_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_declaration" {
             if let Some(nm) = cur.child_by_field_name("name") {
@@ -10438,7 +11049,7 @@ fn lua_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> O
                 }
             }
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -10462,8 +11073,7 @@ fn extract_kotlin(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // pass and the IMPORTS pass. What the uniform template does NOT model is
     // added below: `object_declaration` is relabelled "Object" → "Class"; every
     // `type_alias` → a "Type" node; every body / module-level
-    // `property_declaration` → a "Variable" node; the companion-object method is
-    // removed; the DEFINES_METHOD edges; and the USAGE walk.
+    // `property_declaration` → a "Variable" node; the DEFINES_METHOD edges; and the USAGE walk.
     let mut result = crate::spec::spec_extract(
         Language::Kotlin,
         &crate::spec::KOTLIN,
@@ -10489,7 +11099,7 @@ fn extract_kotlin(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
         }
     }
 
-    let tree = crate::parse(Language::Kotlin, source)?;
+    let tree = crate::parse_once(Language::Kotlin, source)?;
     let root = tree.root_node();
 
     kotlin_defs_pass(source, root, file_path, &mut result);
@@ -10497,6 +11107,7 @@ fn extract_kotlin(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     let file_module_qname = format!("{file_path}::__file__");
     kotlin_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Kotlin, source, root, &mut result);
     Ok(result)
 }
 
@@ -10519,25 +11130,11 @@ fn kotlin_type_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
 ///     root's direct `property_declaration` children, both label "Variable").
 ///     Constructor-parameter `val`/`var`s (`class_parameter` inside
 ///     `primary_constructor`) are NOT `property_declaration` nodes, so they are
-///     not Variables. A `companion object`'s properties are inside its own
-///     `class_body`, which is never descended into (a name-less
-///     `object_declaration`/`companion_object` is skipped before its variables
-///     are extracted), so they are skipped here too.
+///     not Variables. The members of a `companion object` count as those of
+///     the class around it.
 ///   * DEFINES_METHOD: each type → every method it owns, pointing at the
 ///     spec-emitted Method node.
-///   * removal of the companion-object method the spec pass wrongly attributed
-///     to the enclosing class: only a class body's DIRECT `function_declaration`
-///     children are Methods, and a name-less `companion_object` is never
-///     descended into, so a `fun` declared in a companion object is neither a
-///     Method nor a Function.
 fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
-    // Collect the qnames of companion-object-nested methods the spec pass
-    // emitted so they can be removed (they are owned by the nearest enclosing
-    // *named* type, since `companion_object` is not one of the spec's
-    // `owner_kinds`). Also collect Variables and DEFINES_METHOD as we go.
-    let mut drop_method_qnames: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
@@ -10552,7 +11149,7 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                             qualified_name: format!("{file_path}::Type::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -10563,7 +11160,8 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                 let owner = kotlin_type_name(source, node);
                 if let (Some(owner), Some(body)) = (owner, kotlin_class_body(node)) {
                     let mut bc = body.walk();
-                    for member in body.named_children(&mut bc) {
+                    let mut members: Vec<_> = body.named_children(&mut bc).collect();
+                    while let Some(member) = members.pop() {
                         match member.kind() {
                             "function_declaration" => {
                                 if let Some(m) = kotlin_func_name(source, member) {
@@ -10586,32 +11184,13 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                             "property_declaration" => {
                                 kotlin_emit_variable(source, member, file_path, result);
                             }
+                            // Kotlin calls the members of a companion object
+                            // on the class (`Cache.empty()`), so they belong
+                            // to it.
                             "companion_object" => {
-                                // A (name-less) companion object is never
-                                // descended into: it is skipped before its
-                                // methods / variables are extracted. The spec
-                                // query, however, captured its `fun`s and
-                                // attributed them to THIS class (the nearest
-                                // named owner). Mark those for removal.
-                                let mut cc = member.walk();
-                                for inner in member.named_children(&mut cc) {
-                                    let cb = if inner.kind() == "class_body" {
-                                        Some(inner)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(cb) = cb {
-                                        let mut cbw = cb.walk();
-                                        for cm in cb.named_children(&mut cbw) {
-                                            if cm.kind() == "function_declaration" {
-                                                if let Some(m) = kotlin_func_name(source, cm) {
-                                                    drop_method_qnames.insert(format!(
-                                                        "{file_path}::{owner}::{m}"
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    }
+                                if let Some(body) = kotlin_class_body(member) {
+                                    let mut inner = body.walk();
+                                    members.extend(body.named_children(&mut inner));
                                 }
                             }
                             _ => {}
@@ -10642,12 +11221,6 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                 }
             }
         }
-    }
-
-    if !drop_method_qnames.is_empty() {
-        result
-            .nodes
-            .retain(|n| !(n.label == "Method" && drop_method_qnames.contains(&n.qualified_name)));
     }
 }
 
@@ -10731,7 +11304,7 @@ fn kotlin_emit_variable(
         qualified_name: format!("{file_path}::Variable::{name}"),
         file_path: file_path.to_string(),
         start_line: prop.start_position().row as u32 + 1,
-        end_line: prop.end_position().row as u32 + 1,
+        end_line: crate::last_line(prop),
         properties: serde_json::json!({}),
     });
 }
@@ -10767,7 +11340,7 @@ fn kotlin_property_name<'a>(source: &'a [u8], prop: Node<'_>) -> Option<&'a str>
 /// (`{file}::{Owner}::{name}`) or free (`{file}::Function::{name}`). Returns
 /// `None` at file / type scope (the caller substitutes the file Module qname).
 fn kotlin_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_declaration" {
             let name = kotlin_func_name(source, cur)?;
@@ -10776,7 +11349,7 @@ fn kotlin_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Opt
                 None => format!("{file_path}::Function::{name}"),
             });
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -10786,12 +11359,12 @@ fn kotlin_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Opt
 /// (file scope). Mirrors the spec engine's `enclosing_owner_name` (owner_kinds =
 /// class/object declarations) so the Method qname lines up with the spec nodes.
 fn kotlin_func_owner_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<&'a str> {
-    let mut p = func.parent();
+    let mut p = func.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "class_declaration" | "object_declaration") {
             return kotlin_type_name(source, cur);
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -10855,7 +11428,7 @@ fn kotlin_emit_usages(
 /// grammar wraps parameter, return, property, and generic types in `user_type`;
 /// builtin names are filtered before this classifier is called.
 fn kotlin_is_type_reference(node: Node<'_>) -> bool {
-    let mut current = node.parent();
+    let mut current = node.up();
     let mut depth = 0;
     while let Some(parent) = current {
         if depth >= 8 {
@@ -10870,7 +11443,7 @@ fn kotlin_is_type_reference(node: Node<'_>) -> bool {
         ) {
             break;
         }
-        current = parent.parent();
+        current = parent.up();
         depth += 1;
     }
     false
@@ -10901,7 +11474,7 @@ fn kotlin_is_usage_reference(node: Node<'_>) -> bool {
     // over-suppress the class/property name tokens (which are legitimate
     // usages). Only suppress a *function/method* name here (its parent is a
     // `function_declaration`).
-    if let Some(parent) = node.parent() {
+    if let Some(parent) = node.up() {
         if is_definition_name(node) && parent.kind() == "function_declaration" {
             return false;
         }
@@ -10913,7 +11486,7 @@ fn kotlin_is_usage_reference(node: Node<'_>) -> bool {
     let mut cur = node;
     let mut child = node;
     let mut depth = 0;
-    while let Some(parent) = cur.parent() {
+    while let Some(parent) = cur.up() {
         if depth >= 12 {
             break;
         }
@@ -10986,7 +11559,7 @@ fn kotlin_under_import_or_package(node: Node<'_>) -> bool {
         if matches!(n.kind(), "import" | "package_header") {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -10998,7 +11571,7 @@ fn kotlin_under_import_or_package(node: Node<'_>) -> bool {
 /// bound name in a `variable_declaration` with no `name:` field, so the
 /// field-based `is_definition_name` misses it; catch those here.
 fn kotlin_is_decl_name(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     match parent.kind() {
@@ -11181,7 +11754,7 @@ fn extract_groovy(
     base.edges
         .retain(|e| e.edge_type == "CALLS" || e.edge_type == "IMPORTS");
 
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let file_module_qname = format!("{file_path}::__file__");
 
@@ -11216,7 +11789,7 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                     qualified_name: format!("{file_path}::Class::{name}"),
                     file_path: file_path.to_string(),
                     start_line: node.start_position().row as u32 + 1,
-                    end_line: node.end_position().row as u32 + 1,
+                    end_line: crate::last_line(node),
                     properties: serde_json::json!({}),
                 });
                 // Members: an `interface_declaration` body has only bodyless
@@ -11251,7 +11824,7 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                                 qualified_name: format!("{file_path}::Function::{name}"),
                                 file_path: file_path.to_string(),
                                 start_line: node.start_position().row as u32 + 1,
-                                end_line: node.end_position().row as u32 + 1,
+                                end_line: crate::last_line(node),
                                 properties: serde_json::json!({}),
                             });
                         }
@@ -11272,12 +11845,12 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
 /// True if `node` sits inside a class/interface declaration (used to decide
 /// whether a `function_definition` is a free Function or a class Method).
 fn groovy_inside_class(node: Node<'_>) -> bool {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if GROOVY_CLASS_KINDS.contains(&cur.kind()) {
             return true;
         }
-        p = cur.parent();
+        p = cur.up();
     }
     false
 }
@@ -11320,7 +11893,7 @@ fn groovy_class_members(
                     qualified_name: format!("{file_path}::{owner}::{name}"),
                     file_path: file_path.to_string(),
                     start_line: member.start_position().row as u32 + 1,
-                    end_line: member.end_position().row as u32 + 1,
+                    end_line: crate::last_line(member),
                     properties: serde_json::json!({}),
                 });
                 result.edges.push(ExtractedEdge {
@@ -11371,7 +11944,7 @@ fn groovy_emit_field_variables(
             qualified_name: format!("{file_path}::Variable::{name}"),
             file_path: file_path.to_string(),
             start_line: field.start_position().row as u32 + 1,
-            end_line: field.end_position().row as u32 + 1,
+            end_line: crate::last_line(field),
             properties: serde_json::json!({}),
         });
     }
@@ -11473,7 +12046,7 @@ fn groovy_emit_def_name_usages(
 /// True if `node` is the `name:` identifier of a `field_declaration`'s
 /// `variable_declarator` (a field name, already a Variable def — not a usage).
 fn groovy_is_field_name(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     if parent.kind() != "variable_declarator" {
@@ -11577,7 +12150,7 @@ fn extract_ocaml(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -11613,7 +12186,7 @@ fn ocaml_emit_compilation_unit(file_path: &str, root: Node<'_>, result: &mut Ext
         qualified_name: format!("{file_path}::Class::{name}"),
         file_path: file_path.to_string(),
         start_line: 1,
-        end_line: root.end_position().row as u32 + 1,
+        end_line: crate::last_line(root),
         properties: serde_json::json!({ "kind": "ocaml_compilation_unit" }),
     });
 }
@@ -11650,7 +12223,7 @@ fn ocaml_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
                         qualified_name: format!("{file_path}::Type::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -11667,7 +12240,7 @@ fn ocaml_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
                         qualified_name: format!("{file_path}::Function::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -11713,7 +12286,7 @@ fn ocaml_enclosing_callable_qname(
     node: Node<'_>,
     file_path: &str,
 ) -> Option<String> {
-    let mut parent = node.parent();
+    let mut parent = node.up();
     while let Some(candidate) = parent {
         if OCAML_FUNC_KINDS.contains(&candidate.kind())
             && !ocaml_is_nested_callable_definition(candidate)
@@ -11723,7 +12296,7 @@ fn ocaml_enclosing_callable_qname(
                 return Some(format!("{file_path}::Function::{name}"));
             }
         }
-        parent = candidate.parent();
+        parent = candidate.up();
     }
     None
 }
@@ -11731,12 +12304,12 @@ fn ocaml_enclosing_callable_qname(
 /// The defs walk stops after emitting a callable, so a callable-shaped node
 /// nested inside another callable is not a graph node and cannot own edges.
 fn ocaml_is_nested_callable_definition(node: Node<'_>) -> bool {
-    let mut parent = node.parent();
+    let mut parent = node.up();
     while let Some(candidate) = parent {
         if OCAML_FUNC_KINDS.contains(&candidate.kind()) {
             return true;
         }
-        parent = candidate.parent();
+        parent = candidate.up();
     }
     false
 }
@@ -11876,7 +12449,7 @@ fn ocaml_type_refs_pass(
     while let Some(node) = stack.pop() {
         let is_path = node.kind() == "type_constructor_path";
         let is_bare = node.kind() == "type_constructor"
-            && node.parent().map(|parent| parent.kind()) != Some("type_constructor_path");
+            && node.up().map(|parent| parent.kind()) != Some("type_constructor_path");
         if (is_path || is_bare) && !is_definition_name(node) {
             let path = node_text(source, node);
             let type_name = path.rsplit('.').next().unwrap_or(path);
@@ -11947,7 +12520,7 @@ fn ocaml_usages_pass(
 /// 10-parent depth bound.
 fn ocaml_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
     const MAX_PARENT_DEPTH: usize = 10;
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     while let Some(n) = cur {
         if depth >= MAX_PARENT_DEPTH {
@@ -11956,7 +12529,7 @@ fn ocaml_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&n.kind()) {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -12052,7 +12625,7 @@ fn extract_crystal(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -12074,12 +12647,12 @@ fn crystal_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
 /// The `name:` of the nearest ancestor class-type of `node` (its owner), or
 /// `None` when `node` is not inside any class/struct/module/enum.
 fn crystal_owner_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if CRYSTAL_CLASS_KINDS.contains(&cur.kind()) {
             return crystal_name(source, cur);
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -12107,7 +12680,7 @@ fn crystal_defs_pass(
                         qualified_name: format!("{file_path}::Class::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -12116,7 +12689,7 @@ fn crystal_defs_pass(
             if let Some(name) = crystal_name(source, node) {
                 if !name.is_empty() {
                     let start = node.start_position().row as u32 + 1;
-                    let end = node.end_position().row as u32 + 1;
+                    let end = crate::last_line(node);
                     // Owned method → "Method" (scoped) + DEFINES_METHOD.
                     if let Some(owner) = crystal_owner_name(source, node) {
                         result.nodes.push(ExtractedNode {
@@ -12208,14 +12781,14 @@ fn crystal_enclosing_callable_qname(
     node: Node<'_>,
     file_path: &str,
 ) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "method_def" {
             let name = crystal_name(source, cur)?;
             let owner = crystal_owner_name(source, cur)?;
             return Some(format!("{file_path}::{owner}::{name}"));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -12369,7 +12942,7 @@ fn extract_solidity(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -12401,12 +12974,12 @@ fn solidity_type_label(kind: &str) -> &'static str {
 /// The nearest ancestor owner (contract/interface/library) name of `node`, or
 /// `None` when `node` is not inside one (a free / file-level function).
 fn solidity_owner_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if SOLIDITY_OWNER_KINDS.contains(&cur.kind()) {
             return solidity_name(source, cur);
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -12420,14 +12993,14 @@ fn solidity_enclosing_callable_qname(
     node: Node<'_>,
     file_path: &str,
 ) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "function_definition" | "modifier_definition") {
             let name = solidity_name(source, cur)?;
             let owner = solidity_owner_name(source, cur)?;
             return Some(format!("{file_path}::{owner}::{name}"));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -12457,7 +13030,7 @@ fn solidity_defs_pass(
                         qualified_name: format!("{file_path}::{label}::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -12475,7 +13048,7 @@ fn solidity_defs_pass(
                         qualified_name: format!("{file_path}::{owner}::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -12485,7 +13058,7 @@ fn solidity_defs_pass(
                 // (file-level twin), a double-count.
                 if let Some(name) = solidity_name(source, node) {
                     let start = node.start_position().row as u32 + 1;
-                    let end = node.end_position().row as u32 + 1;
+                    let end = crate::last_line(node);
                     if let Some(owner) = solidity_owner_name(source, node) {
                         result.nodes.push(ExtractedNode {
                             label: "Field".into(),
@@ -12511,7 +13084,7 @@ fn solidity_defs_pass(
             "function_definition" | "modifier_definition" => {
                 if let Some(name) = solidity_name(source, node) {
                     let start = node.start_position().row as u32 + 1;
-                    let end = node.end_position().row as u32 + 1;
+                    let end = crate::last_line(node);
                     // Owned function/modifier → "Method" + DEFINES_METHOD.
                     if let Some(owner) = solidity_owner_name(source, node) {
                         result.nodes.push(ExtractedNode {
@@ -12559,12 +13132,12 @@ fn solidity_defs_pass(
 
 /// The nearest enclosing `struct_declaration` name of a `struct_member`.
 fn solidity_owner_struct_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "struct_declaration" {
             return solidity_name(source, cur);
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -12572,12 +13145,12 @@ fn solidity_owner_struct_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'
 /// The label of the nearest owner (Interface for `interface_declaration`, else
 /// Class) — used to source DEFINES_METHOD from the correct def-node qname.
 fn solidity_owner_label(node: Node<'_>) -> &'static str {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if SOLIDITY_OWNER_KINDS.contains(&cur.kind()) {
             return solidity_type_label(cur.kind());
         }
-        p = cur.parent();
+        p = cur.up();
     }
     "Class"
 }
@@ -12660,38 +13233,10 @@ fn solidity_callee_name<'a>(source: &'a [u8], call: Node<'_>) -> Option<&'a str>
     }
 }
 
-/// Names of every `enum_declaration` in the file (its `name:` identifier).
-/// References to these are excluded from the USAGE pass (a Solidity usage is
-/// never resolved to an Enum node).
-fn solidity_enum_names(source: &[u8], root: Node<'_>) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "enum_declaration" {
-            if let Some(name) = solidity_name(source, node) {
-                names.insert(name.to_string());
-            }
-        }
-        let mut c = node.walk();
-        for child in node.named_children(&mut c) {
-            stack.push(child);
-        }
-    }
-    names
-}
-
 /// USAGE pass. Every `identifier` reference not inside a call / import / using
 /// directive / inheritance / definition name / type position, and not a
 /// keyword. Source = enclosing callable, else per-file Module; resolved by
 /// `ref_name`.
-///
-/// One deviation from the naive walk: a reference to an ENUM type name (e.g.
-/// `Status` in `Status.Frozen`, `Role` in `Role.Admin` or a `Role role` param
-/// type) is NOT a USAGE. A Solidity usage is never resolved to an `Enum` node
-/// (Enum is absent from the usage-target label set), so those edges must not be
-/// emitted. We collect the enum names declared in the file and skip identifiers
-/// that match one — every enum referenced on this fixture is declared in the
-/// same file it is used in.
 fn solidity_usages_pass(
     source: &[u8],
     root: Node<'_>,
@@ -12699,7 +13244,6 @@ fn solidity_usages_pass(
     file_path: &str,
     result: &mut ExtractionResult,
 ) {
-    let enum_names = solidity_enum_names(source, root);
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "identifier"
@@ -12710,7 +13254,7 @@ fn solidity_usages_pass(
             && !is_definition_name(node)
         {
             let name = node_text(source, node);
-            if !name.is_empty() && !solidity_is_keyword(name) && !enum_names.contains(name) {
+            if !name.is_empty() && !solidity_is_keyword(name) {
                 let src = solidity_enclosing_callable_qname(source, node, file_path)
                     .unwrap_or_else(|| file_module_qname.to_string());
                 result.edges.push(ExtractedEdge {
@@ -12823,7 +13367,7 @@ fn extract_erlang(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -12866,7 +13410,7 @@ fn erlang_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                             qualified_name: format!("{file_path}::Function::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -12887,7 +13431,7 @@ fn erlang_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                             qualified_name: format!("{file_path}::Type::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -12920,7 +13464,7 @@ fn erlang_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
             qualified_name: format!("{file_path}::Variable::{name}"),
             file_path: file_path.to_string(),
             start_line: child.start_position().row as u32 + 1,
-            end_line: child.end_position().row as u32 + 1,
+            end_line: crate::last_line(child),
             properties: serde_json::json!({}),
         });
     }
@@ -12979,13 +13523,8 @@ fn erlang_imports_pass(
     }
 }
 
-/// CALLS + THROWS pass. For every `call` node the callee is the text of its
-/// FIRST child (the `expr:` atom). We emit a CALLS edge (and an identical THROWS
-/// edge) whose target is the same-file `{file}::Function::{callee}` qname and —
-/// crucially — WITHOUT a `callee_name` property, so the indexer resolves ONLY
-/// the direct same-file qname match and never the cross-file name fallback
-/// (remote `mod:fun(...)` calls are not linked). Source = the enclosing
-/// `function_clause` qname. The store upsert dedups by (source, target, type).
+/// CALLS pass. A name alone is a function of this file or of the language;
+/// `lists:map(F, L)` is one of the module `lists` and of nothing else.
 fn erlang_calls_pass(
     source: &[u8],
     root: Node<'_>,
@@ -12995,23 +13534,24 @@ fn erlang_calls_pass(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "call" {
-            if let Some(callee) = erlang_callee_name(source, node) {
-                if !callee.is_empty() && !erlang_is_keyword(callee) {
+            if let Some((module, callee)) = erlang_callee(source, node) {
+                if !erlang_is_keyword(callee) {
                     if let Some(src_qn) = erlang_enclosing_func_qname(source, node, file_path) {
-                        let target = format!("{file_path}::Function::{callee}");
-                        // CALLS and THROWS are the same resolvable set for
-                        // Erlang ({call}).
-                        for edge_type in ["CALLS", "THROWS"] {
-                            result.edges.push(ExtractedEdge {
-                                edge_type: edge_type.into(),
-                                source_qualified_name: src_qn.clone(),
-                                target_qualified_name: target.clone(),
-                                file_path: file_path.to_string(),
-                                line: node.start_position().row as u32 + 1,
-                                // No `callee_name`: same-file direct target only.
-                                properties: serde_json::json!({}),
-                            });
-                        }
+                        let module = module.unwrap_or_else(|| {
+                            let file = file_path.rsplit('/').next().unwrap_or(file_path);
+                            file.split('.').next().unwrap_or(file)
+                        });
+                        result.edges.push(ExtractedEdge {
+                            edge_type: "CALLS".into(),
+                            source_qualified_name: src_qn,
+                            target_qualified_name: format!("{file_path}::__callee__::{callee}"),
+                            file_path: file_path.to_string(),
+                            line: node.start_position().row as u32 + 1,
+                            properties: serde_json::json!({
+                                "callee_name": callee,
+                                "member": { "module": module },
+                            }),
+                        });
                     }
                 }
             }
@@ -13023,22 +13563,20 @@ fn erlang_calls_pass(
     }
 }
 
-/// The callee NAME of an Erlang `call` node: the text of its first child, which
-/// is the `expr:` atom (`log`, `system_time`, ...). Returns `None` when the call
-/// has no children or the first child is not an atom-like name.
-fn erlang_callee_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    // The `expr:` field of a `call` is an `atom` for a resolvable local callee
-    // (`helper(X)`). A remote `mod:fun(X)` has `expr: (remote …)` and is left
-    // unresolved here so it cannot false-link a same-named local.
-    let expr = node.child_by_field_name("expr")?;
-    if expr.kind() != "atom" {
-        return None;
-    }
-    let text = node_text(source, expr);
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
+/// The module, where one is written, and the name of the function an Erlang
+/// `call` calls. `None` for a computed one such as `F(X)` or `Mod:run(X)`.
+fn erlang_callee<'a>(source: &'a [u8], node: Node<'_>) -> Option<(Option<&'a str>, &'a str)> {
+    let atom = |node: Node<'_>| (node.kind() == "atom").then(|| node_text(source, node));
+    let name = atom(node.child_by_field_name("expr")?)?;
+    let Some(remote) = node.up().filter(|parent| parent.kind() == "remote") else {
+        return Some((None, name));
+    };
+    let module = remote
+        .child_by_field_name("module")?
+        .child_by_field_name("module")?;
+    match atom(module) {
+        Some(module) => Some((Some(module), name)),
+        None => (node_text(source, module) == "?MODULE").then_some((None, name)),
     }
 }
 
@@ -13046,7 +13584,7 @@ fn erlang_callee_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
 /// (`{file}::Function::{name}`), using the func kind set {function_clause}.
 /// `None` at file scope.
 fn erlang_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_clause" {
             let name = cur.child_by_field_name("name")?;
@@ -13056,7 +13594,7 @@ fn erlang_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -
             }
             return Some(format!("{file_path}::Function::{name}"));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -13190,30 +13728,14 @@ fn extract_fsharp(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
 
     fsharp_defs_pass(source, root, file_path, &mut result);
-    // Names of the "Type"-labeled defs this file emitted. A reference to one of
-    // these never becomes a USAGE edge (the usage registry indexes only
-    // Function/Method/Class/Interface), so the usage pass skips them.
-    let type_names: std::collections::HashSet<String> = result
-        .nodes
-        .iter()
-        .filter(|n| n.label == "Type")
-        .map(|n| n.name.clone())
-        .collect();
     fsharp_calls_pass(source, root, &file_module_qname, file_path, &mut result);
-    fsharp_usages_pass(
-        source,
-        root,
-        &file_module_qname,
-        file_path,
-        &type_names,
-        &mut result,
-    );
+    fsharp_usages_pass(source, root, &file_module_qname, file_path, &mut result);
     fsharp_inherits_pass(source, root, file_path, &mut result);
 
     Ok(result)
@@ -13275,8 +13797,7 @@ fn fsharp_simple_type_leaf(source: &[u8], node: Node<'_>) -> String {
 
 /// Emit one Function / Type / Class node per F# definition node. Functions are
 /// matched FIRST, and a function body is NOT descended into, so nested `let`
-/// bindings are not defs. Class/type bodies ARE descended into, but F# members
-/// (`member_defn`) are not in any def-type set, so no Method nodes are emitted.
+/// bindings are not defs. The members of a type are its Methods.
 fn fsharp_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -13290,7 +13811,7 @@ fn fsharp_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                         qualified_name: format!("{file_path}::Function::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -13298,6 +13819,20 @@ fn fsharp_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
             // Stop after a func match (F# not in the descend-into-func set) —
             // a local `let .. in ..` binding inside a function body is therefore
             // NOT a definition.
+            continue;
+        }
+        if kind == "member_defn" {
+            if let Some((owner, name)) = fsharp_member_name(source, node) {
+                result.nodes.push(ExtractedNode {
+                    label: "Method".into(),
+                    name: name.to_string(),
+                    qualified_name: format!("{file_path}::{owner}::{name}"),
+                    file_path: file_path.to_string(),
+                    start_line: node.start_position().row as u32 + 1,
+                    end_line: crate::last_line(node),
+                    properties: serde_json::json!({}),
+                });
+            }
             continue;
         }
         if FSHARP_CLASS_KINDS.contains(&kind) {
@@ -13309,7 +13844,7 @@ fn fsharp_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                         qualified_name: format!("{file_path}::{label}::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -13322,6 +13857,23 @@ fn fsharp_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
             stack.push(child);
         }
     }
+}
+
+/// The type and the name of `member this.Run a = …` or `static member Make()`.
+fn fsharp_member_name<'a>(source: &'a [u8], member: Node<'_>) -> Option<(String, &'a str)> {
+    let name = first_descendant_of_kind(member, "property_or_ident")?;
+    let name = name
+        .child_by_field_name("method")
+        .or_else(|| first_child_of_kind(name, "identifier"))?;
+    let mut parent = member.up();
+    while let Some(node) = parent {
+        if FSHARP_CLASS_KINDS.contains(&node.kind()) {
+            let (owner, _) = fsharp_type_name_and_label(source, node)?;
+            return Some((owner, node_text(source, name)));
+        }
+        parent = node.up();
+    }
+    None
 }
 
 /// The definition NAME for one F# `function_or_value_defn`: find the
@@ -13432,23 +13984,11 @@ fn fsharp_ident_leaf(source: &[u8], node: Node<'_>) -> String {
 /// Emit USAGE edges for F# (the generic reference walk): every `identifier`
 /// reference that is NOT inside a call / import, and is not a definition name.
 /// The source is the per-file `Module`; the reference resolves by name.
-///
-/// The usage resolver only registers Function/Method/Class/Interface labels, so
-/// a reference to a plain "Type"-labeled definition (record / union / interface
-/// / type-alias without a primary constructor or `inherit`) must never resolve
-/// to an edge — including that definition's own name self-reference, a
-/// same-named module, a field/annotation type, or a union case type. greppy's
-/// shared resolver additionally accepts "Type" (its `USAGE_LABELS` is a
-/// superset), and that resolver is off-limits here — so we apply the same screen
-/// at the extraction site: skip any identifier whose text names a "Type"-labeled
-/// definition of this file. "Class"-labeled names (Counter / Box / BaseShape)
-/// are NOT in `type_names`, so their name usage is kept.
 fn fsharp_usages_pass(
     source: &[u8],
     root: Node<'_>,
     file_module_qname: &str,
     file_path: &str,
-    type_names: &std::collections::HashSet<String>,
     result: &mut ExtractionResult,
 ) {
     let mut stack = vec![root];
@@ -13459,7 +13999,7 @@ fn fsharp_usages_pass(
             && !is_definition_name(node)
         {
             let refname = node_text(source, node);
-            if !refname.is_empty() && !fsharp_is_keyword(refname) && !type_names.contains(refname) {
+            if !refname.is_empty() && !fsharp_is_keyword(refname) {
                 result.edges.push(ExtractedEdge {
                     edge_type: "USAGE".into(),
                     source_qualified_name: file_module_qname.to_string(),
@@ -13598,7 +14138,7 @@ fn extract_scala(source: &[u8], file_path: &str) -> greppy_core::Result<Extracti
         file_path,
     )?;
 
-    let tree = crate::parse(Language::Scala, source)?;
+    let tree = crate::parse_once(Language::Scala, source)?;
     let root = tree.root_node();
 
     scala_defs_pass(source, root, file_path, &mut result);
@@ -13606,6 +14146,7 @@ fn extract_scala(source: &[u8], file_path: &str) -> greppy_core::Result<Extracti
     let file_module_qname = format!("{file_path}::__file__");
     scala_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Scala, source, root, &mut result);
     Ok(result)
 }
 
@@ -13687,7 +14228,7 @@ fn scala_emit_type(source: &[u8], node: Node<'_>, file_path: &str, result: &mut 
         qualified_name: format!("{file_path}::{label}::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 
@@ -13727,7 +14268,7 @@ fn scala_emit_type(source: &[u8], node: Node<'_>, file_path: &str, result: &mut 
                         qualified_name: format!("{file_path}::{name}::{m}"),
                         file_path: file_path.to_string(),
                         start_line: member.start_position().row as u32 + 1,
-                        end_line: member.end_position().row as u32 + 1,
+                        end_line: crate::last_line(member),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -13750,7 +14291,7 @@ fn scala_emit_type(source: &[u8], node: Node<'_>, file_path: &str, result: &mut 
                     qualified_name: format!("{file_path}::Function::{m}"),
                     file_path: file_path.to_string(),
                     start_line: member.start_position().row as u32 + 1,
-                    end_line: member.end_position().row as u32 + 1,
+                    end_line: crate::last_line(member),
                     properties: serde_json::json!({}),
                 });
             }
@@ -13789,7 +14330,7 @@ fn scala_emit_variable(
         qualified_name: format!("{file_path}::Variable::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -13854,7 +14395,7 @@ fn scala_emit_usages(
 /// (`{file}::{Owner}::{name}`) or free (`{file}::Function::{name}`). Returns
 /// `None` at file / type scope (the caller substitutes the file Module qname).
 fn scala_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         // Both a concrete `function_definition` and an abstract
         // `function_declaration` are callables, so a reference inside an
@@ -13868,7 +14409,7 @@ fn scala_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Opti
                 None => format!("{file_path}::Function::{name}"),
             });
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -13879,7 +14420,7 @@ fn scala_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Opti
 /// engine's `enclosing_owner_name` (the same `owner_kinds`) so the Method qname
 /// used as the USAGE source matches the spec-emitted Method node.
 fn scala_owner_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<&'a str> {
-    let mut p = func.parent();
+    let mut p = func.up();
     while let Some(cur) = p {
         if matches!(
             cur.kind(),
@@ -13887,7 +14428,7 @@ fn scala_owner_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<&'a str> {
         ) {
             return scala_name(source, cur);
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -13938,7 +14479,7 @@ fn extract_julia(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -14001,14 +14542,19 @@ fn julia_first_identifier<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a st
 
 /// DEFINITIONS pass: emit "Function" for each long-form `function_definition`
 /// and "Class" for each struct/abstract/primitive definition, walking the whole
-/// tree (nested defs are reached too). Short-form `f(x)=…`
-/// (`assignment`) and module-level `const`/`assignment` emit nothing on
-/// this grammar.
+/// tree (nested defs are reached too). Module-level `const` and `x = 1` emit
+/// nothing on this grammar.
 fn julia_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "function_definition" => {
+            // `area(r) = pi * r^2` is the same function as the long form.
+            "function_definition" | "assignment"
+                if node.kind() == "function_definition"
+                    || node.named_child(0).is_some_and(|left| {
+                        matches!(left.kind(), "call_expression" | "where_expression")
+                    }) =>
+            {
                 if let Some(name) = julia_func_name(source, node) {
                     if !name.is_empty() {
                         result.nodes.push(ExtractedNode {
@@ -14017,7 +14563,7 @@ fn julia_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
                             qualified_name: format!("{file_path}::Function::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -14032,7 +14578,7 @@ fn julia_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
                             qualified_name: format!("{file_path}::Class::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -14137,13 +14683,13 @@ fn julia_usages_pass(
 /// (`<file>::Function::<name>`). `None` at
 /// module / struct scope (the caller substitutes the file Module qname).
 fn julia_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_definition" {
             let name = julia_func_name(source, cur)?;
             return Some(format!("{file_path}::Function::{name}"));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -14341,7 +14887,7 @@ fn extract_haskell(
     //     name; LHS constructor patterns are included.
     // The Module/File/Folder/Project structural nodes and the File→DEFINES /
     // CONTAINS edges are added by the indexer's shared structural pass.
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
 
@@ -14425,7 +14971,7 @@ fn haskell_emit_function(
         qualified_name: format!("{file_path}::Function::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -14529,7 +15075,7 @@ fn haskell_is_function_lhs_pattern(node: Node<'_>) -> bool {
                     .is_some_and(|field| field.id() == pattern_node.id())
             });
         }
-        current = candidate.parent();
+        current = candidate.up();
     }
     false
 }
@@ -14556,7 +15102,7 @@ fn haskell_emit_type(
         qualified_name: format!("{file_path}::Class::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -14673,7 +15219,7 @@ fn haskell_emit_usages(
 fn haskell_is_direct_callee(node: Node<'_>) -> bool {
     let mut current = node;
     for _ in 0..8 {
-        let Some(parent) = current.parent() else {
+        let Some(parent) = current.up() else {
             return false;
         };
         match parent.kind() {
@@ -14702,7 +15248,7 @@ fn haskell_is_direct_callee(node: Node<'_>) -> bool {
 /// USAGE count is stable.
 fn haskell_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
     const MAX_PARENT_DEPTH: usize = 10;
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     while let Some(n) = cur {
         if depth >= MAX_PARENT_DEPTH {
@@ -14711,7 +15257,7 @@ fn haskell_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&n.kind()) {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -14739,20 +15285,20 @@ fn haskell_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
 fn haskell_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
     // The nearest `function` / `bind` ancestor.
     let mut def: Option<Node<'_>> = None;
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "function" | "bind") {
             def = Some(cur);
             break;
         }
-        p = cur.parent();
+        p = cur.up();
     }
     let def = def?;
     // Only a TOP-LEVEL def (direct child of `declarations`) is an enclosing
     // scope; a `where`/`let`-bound def (parent `local_binds`) or a class/
     // instance-body method (parent `class_declarations`/`instance_declarations`)
     // attributes to the module instead.
-    if def.parent().map(|p| p.kind()) != Some("declarations") {
+    if def.up().map(|p| p.kind()) != Some("declarations") {
         return None;
     }
     let name_node = def
@@ -14775,9 +15321,8 @@ fn is_haskell_usage_keyword(name: &str) -> bool {
 // ===========================================================================
 // Dart — registry language with a bespoke pass.
 //
-// The base spec engine (`DART_SPEC` in `langs/dart.rs`) captures only the
-// `function_signature` def-nodes, so it emits `Method` (class members) and
-// `Function` (free) nodes plus the per-file `Module`. It does NOT emit the
+// The base spec engine (`DART_SPEC` in `langs/dart.rs`) emits `Method` (class
+// members) and `Function` (free) nodes. It does NOT emit the
 // `Class` / `Enum` type nodes, the enum-constant `Variable`s, the
 // `DEFINES_METHOD` edges, correctly attributed `CALLS` / `USAGE` edges, or
 // relative-file `IMPORTS` edges. `extract_dart` runs the base pass and adds
@@ -14787,14 +15332,11 @@ fn is_haskell_usage_keyword(name: &str) -> bool {
 // `class_declaration` node. The emitted *counts / labels* are grammar-independent,
 // reached with THIS grammar's kinds.
 
-/// Dart type-declaration kinds and their labels. In
-/// this grammar a class is `class_declaration` and an enum is
-/// `enum_declaration`. A `mixin_declaration` is NOT counted
-/// (its members are not extracted either), and a `type_alias` (typedef) does
-/// not surface as a node, so both are excluded here.
+/// Dart type-declaration kinds and their labels. A `type_alias` (typedef) does
+/// not surface as a node.
 fn dart_type_label(kind: &str) -> Option<&'static str> {
     match kind {
-        "class_declaration" => Some("Class"),
+        "class_declaration" | "mixin_declaration" | "extension_declaration" => Some("Class"),
         "enum_declaration" => Some("Enum"),
         _ => None,
     }
@@ -14821,20 +15363,8 @@ fn extract_dart(
         .map_err(|e| greppy_core::Error::Parse(format!("compile {} queries: {e}", d.name)))?;
     let mut result = crate::spec::spec_extract(language, d.spec, queries, source, file_path)?;
 
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
-
-    // (a) Drop the Method nodes the base pass created for `mixin_declaration`
-    // members — C does not extract mixin members. We identify them by their
-    // owner: the base pass qualifies a mixin method as `{file}::{Mixin}::{m}`.
-    // Rather than string-match owners, re-walk the tree and collect the set of
-    // mixin-member method qnames to remove.
-    let mixin_method_qnames = dart_mixin_method_qnames(source, root, file_path);
-    if !mixin_method_qnames.is_empty() {
-        result
-            .nodes
-            .retain(|n| !(n.label == "Method" && mixin_method_qnames.contains(&n.qualified_name)));
-    }
 
     // (b) Type nodes (Class/Enum) + enum-constant Variables + DEFINES_METHOD.
     dart_defs_pass(source, root, file_path, &mut result);
@@ -14845,89 +15375,63 @@ fn extract_dart(
     dart_emit_calls(source, root, file_path, &mut result);
     dart_emit_relative_imports(source, root, file_path, &mut result);
 
-    // The enum names declared in this file. A USAGE never resolves
-    // to an `Enum` node (every usage resolves to
-    // Class / Method / Function / Variable, none to
-    // `Enum:Category` / `Enum:Severity`). A reference to a *same-file* enum is
-    // the one such case the parser can recognise without cross-file knowledge,
-    // so it is filtered out of the USAGE walk below.
-    let local_enums: Vec<String> = result
-        .nodes
-        .iter()
-        .filter(|n| n.label == "Enum")
-        .map(|n| n.name.clone())
-        .collect();
-
     // (d) USAGE walk for Dart.
     let file_module_qname = format!("{file_path}::__file__");
-    dart_emit_usages(
-        source,
-        root,
-        file_path,
-        &file_module_qname,
-        &local_enums,
-        &mut result,
-    );
+    dart_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(language, source, root, &mut result);
     Ok(result)
 }
 
-/// Collect the qnames the base spec pass assigned to methods that are members
-/// of a `mixin_declaration` (so they can be removed — C does not extract mixin
-/// members). The base pass qualifies such a method as `{file}::{Mixin}::{m}`.
-fn dart_mixin_method_qnames(source: &[u8], root: Node<'_>, file_path: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "mixin_declaration" {
-            let Some(mixin_name) = dart_name(source, node) else {
-                continue;
-            };
-            if let Some(body) = node.child_by_field_name("body") {
-                let mut bc = body.walk();
-                for member in body.named_children(&mut bc) {
-                    if member.kind() != "class_member" {
-                        continue;
-                    }
-                    // class_member > method_declaration > method_signature >
-                    // function_signature name: identifier
-                    if let Some(m) = dart_member_method_name(source, member) {
-                        out.push(format!("{file_path}::{mixin_name}::{m}"));
-                    }
-                }
-            }
-            continue;
-        }
-        let mut c = node.walk();
-        for child in node.named_children(&mut c) {
-            stack.push(child);
-        }
-    }
-    out
+/// The name of the method, getter, setter or named constructor that a
+/// `class_member` declares.
+fn dart_member_method_name<'a>(source: &'a [u8], class_member: Node<'_>) -> Option<&'a str> {
+    let mut cursor = class_member.walk();
+    let declaration = class_member
+        .named_children(&mut cursor)
+        .find(|child| matches!(child.kind(), "method_declaration" | "declaration"))?;
+    let name = dart_signature_name(dart_signature(declaration)?)?;
+    Some(node_text(source, name))
 }
 
-/// The method name of a `class_member` that wraps a `method_declaration` whose
-/// signature carries a plain `function_signature` (i.e. what the base spec pass
-/// counts as a Method). Getter/setter/operator/constructor members carry a
-/// different signature kind and yield `None`.
-fn dart_member_method_name<'a>(source: &'a [u8], class_member: Node<'_>) -> Option<&'a str> {
-    let mut mc = class_member.walk();
-    for md in class_member.named_children(&mut mc) {
-        if md.kind() != "method_declaration" {
-            continue;
+const DART_SIGNATURES: &[&str] = &[
+    "function_signature",
+    "getter_signature",
+    "setter_signature",
+    "constructor_signature",
+    "constant_constructor_signature",
+    "factory_constructor_signature",
+    "redirecting_factory_constructor_signature",
+];
+
+/// The signature that names what `declaration` declares.
+fn dart_signature(declaration: Node<'_>) -> Option<Node<'_>> {
+    let signature = declaration.child_by_field_name("signature");
+    let mut node = signature.unwrap_or(declaration);
+    for _ in 0..2 {
+        if DART_SIGNATURES.contains(&node.kind()) {
+            return Some(node);
         }
-        let sig = md.child_by_field_name("signature")?;
-        // method_signature > function_signature name: identifier
-        let mut sc = sig.walk();
-        for fs in sig.named_children(&mut sc) {
-            if fs.kind() == "function_signature" {
-                if let Some(nm) = fs.child_by_field_name("name") {
-                    return Some(node_text(source, nm));
-                }
-            }
-        }
+        let mut cursor = node.walk();
+        let inner = node
+            .named_children(&mut cursor)
+            .find(|child| DART_SIGNATURES.contains(&child.kind()));
+        node = inner?;
     }
     None
+}
+
+/// `make` of `Box.make(…)`; a constructor without a name has none.
+fn dart_signature_name(signature: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = signature.walk();
+    let names: Vec<_> = signature
+        .children_by_field_name("name", &mut cursor)
+        .collect();
+    match names.as_slice() {
+        [_] if signature.kind().contains("constructor") => None,
+        [.., name] => Some(*name),
+        [] => None,
+    }
 }
 
 /// Second definitions pass: emit `Class`/`Enum` type nodes,
@@ -14962,7 +15466,9 @@ fn dart_emit_top_level_variables(
     while let Some(node) = stack.pop() {
         if matches!(
             node.kind(),
-            "initialized_variable_definition" | "static_final_declaration"
+            "initialized_variable_definition"
+                | "initialized_identifier"
+                | "static_final_declaration"
         ) {
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = node_text(source, name_node);
@@ -14973,7 +15479,7 @@ fn dart_emit_top_level_variables(
                         qualified_name: format!("{file_path}::Variable::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -15011,7 +15517,7 @@ fn dart_emit_type(
         qualified_name: type_qname.clone(),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 
@@ -15038,14 +15544,13 @@ fn dart_emit_type(
                 qualified_name: format!("{file_path}::{name}::{cname}"),
                 file_path: file_path.to_string(),
                 start_line: member.start_position().row as u32 + 1,
-                end_line: member.end_position().row as u32 + 1,
+                end_line: crate::last_line(member),
                 properties: serde_json::json!({}),
             });
         }
-        return;
     }
 
-    // Class: DEFINES_METHOD → each direct-member method (matching the base
+    // DEFINES_METHOD → each direct-member method (matching the base
     // pass's Method qname `{file}::{Class}::{method}`).
     let mut bc = body.walk();
     for member in body.named_children(&mut bc) {
@@ -15069,6 +15574,11 @@ fn dart_emit_type(
 /// declaration. The grammar makes `function_signature` and `function_body`
 /// siblings, so the shared spec walk sees the callee but cannot find its caller.
 fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut seen: std::collections::HashSet<usize> = result
+        .edges
+        .iter()
+        .filter_map(|edge| Some(edge.properties.get("at")?.as_u64()? as usize))
+        .collect();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut cursor = node.walk();
@@ -15091,16 +15601,7 @@ fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
         let Some(source_qname) = dart_enclosing_qname(source, node, file_path) else {
             continue;
         };
-        if result.edges.iter().any(|edge| {
-            edge.edge_type == "CALLS"
-                && edge.line == callee.start_position().row as u32 + 1
-                && edge.source_qualified_name == source_qname
-                && edge
-                    .properties
-                    .get("callee_name")
-                    .and_then(|value| value.as_str())
-                    == Some(name)
-        }) {
+        if !seen.insert(callee.start_byte()) {
             continue;
         }
         result.edges.push(ExtractedEdge {
@@ -15112,6 +15613,7 @@ fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
             properties: serde_json::json!({
                 "callee_text": name,
                 "callee_name": name,
+                "at": callee.start_byte(),
             }),
         });
     }
@@ -15197,7 +15699,6 @@ fn dart_emit_usages(
     node: Node<'_>,
     file_path: &str,
     file_module_qname: &str,
-    local_enums: &[String],
     result: &mut ExtractionResult,
 ) {
     let kind = node.kind();
@@ -15208,10 +15709,7 @@ fn dart_emit_usages(
         && !dart_is_pattern_type_qualifier(node)
     {
         let text = node_text(source, node);
-        if !text.is_empty()
-            && !is_dart_usage_keyword(text)
-            && !local_enums.iter().any(|e| e == text)
-        {
+        if !text.is_empty() && !is_dart_usage_keyword(text) {
             let source_qname = dart_enclosing_qname(source, node, file_path)
                 .unwrap_or_else(|| file_module_qname.to_string());
             result.edges.push(ExtractedEdge {
@@ -15226,14 +15724,7 @@ fn dart_emit_usages(
     }
     let mut c = node.walk();
     for child in node.named_children(&mut c) {
-        dart_emit_usages(
-            source,
-            child,
-            file_path,
-            file_module_qname,
-            local_enums,
-            result,
-        );
+        dart_emit_usages(source, child, file_path, file_module_qname, result);
     }
 }
 
@@ -15246,7 +15737,11 @@ fn dart_emit_usages(
 /// A bare direct call `foo()` leaves its callee `foo` as a plain `identifier`
 /// under `call_expression` (NOT inside either wrapper), so direct-call callees
 /// still count as usages while `obj.method()` selectors do not.
-const DART_CALL_SKIP_KINDS: &[&str] = &["member_expression", "new_expression"];
+const DART_CALL_SKIP_KINDS: &[&str] = &[
+    "member_expression",
+    "null_aware_member_expression",
+    "new_expression",
+];
 
 /// True if `node` is the *type qualifier* of a `constant_pattern` — the `X` in a
 /// `case X.member:` enum-value pattern (`constant_pattern > identifier(X) . name`).
@@ -15255,7 +15750,7 @@ const DART_CALL_SKIP_KINDS: &[&str] = &["member_expression", "new_expression"];
 /// for the qualifier. (In this grammar a `constant_pattern` is a flat sequence
 /// `identifier '.' identifier`; the qualifier is the first named child.)
 fn dart_is_pattern_type_qualifier(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
+    let Some(parent) = node.up() else {
         return false;
     };
     if parent.kind() != "constant_pattern" {
@@ -15269,58 +15764,50 @@ fn dart_is_pattern_type_qualifier(node: Node<'_>) -> bool {
 /// Import node kinds a Dart reference must not be inside.
 const DART_IMPORT_KINDS: &[&str] = &["import_or_export", "import_specification", "library_import"];
 
-/// The nearest enclosing Dart callable qname for `node`: the closest
-/// `function_signature` (owned by its enclosing class → `{file}::{Class}::{m}`,
-/// or free → `{file}::Function::{name}`). Returns `None` at file / type scope
-/// (the caller substitutes the file Module qname).
+/// The qname of the nearest function, method, getter or constructor around
+/// `node`, or `None` outside of them.
 fn dart_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut current = node.parent();
+    let mut current = node.up();
     while let Some(candidate) = current {
-        let signature = match candidate.kind() {
-            "function_signature" => Some(candidate),
-            "function_declaration" => candidate.child_by_field_name("signature"),
-            "method_declaration" => candidate
-                .child_by_field_name("signature")
-                .and_then(dart_function_signature_child),
-            _ => None,
-        };
-        if let Some(signature) = signature {
-            let name = signature
-                .child_by_field_name("name")
-                .map(|name| node_text(source, name))?;
-            return Some(match dart_owner_type_name(source, candidate) {
-                Some(owner) => format!("{file_path}::{owner}::{name}"),
-                None => format!("{file_path}::Function::{name}"),
-            });
+        if matches!(
+            candidate.kind(),
+            "function_declaration"
+                | "getter_declaration"
+                | "setter_declaration"
+                | "local_function_declaration"
+                | "method_declaration"
+                | "declaration"
+        ) {
+            if let Some(signature) = dart_signature(candidate) {
+                let owner = dart_owner_type_name(source, signature);
+                let name = dart_signature_name(signature).map(|name| node_text(source, name));
+                return Some(match (owner, name) {
+                    (Some(owner), Some(name)) => format!("{file_path}::{owner}::{name}"),
+                    (Some(owner), None) => format!("{file_path}::Class::{owner}"),
+                    (None, name) => format!("{file_path}::Function::{}", name?),
+                });
+            }
         }
-        current = candidate.parent();
+        current = candidate.up();
     }
     None
-}
-
-fn dart_function_signature_child(node: Node<'_>) -> Option<Node<'_>> {
-    if node.kind() == "function_signature" {
-        return Some(node);
-    }
-    let mut cursor = node.walk();
-    let signature = node
-        .named_children(&mut cursor)
-        .find(|child| child.kind() == "function_signature");
-    signature
 }
 
 /// The owning type *name* for a `function_signature` (its nearest enclosing
 /// `class_declaration`), or `None` when free or inside a mixin (mixin members
 /// are not extracted, so a reference in one attributes to the file Module).
 fn dart_owner_type_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<&'a str> {
-    let mut p = func.parent();
+    let mut p = func.up();
     while let Some(cur) = p {
         match cur.kind() {
-            "class_declaration" => return dart_name(source, cur),
-            "mixin_declaration" => return None,
+            "class_declaration"
+            | "mixin_declaration"
+            | "extension_declaration"
+            | "enum_declaration" => return dart_name(source, cur),
+            "local_function_declaration" => return None,
             _ => {}
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -15405,7 +15892,7 @@ fn extract_swift(source: &[u8], file_path: &str) -> greppy_core::Result<Extracti
         file_path,
     )?;
 
-    let tree = crate::parse(Language::Swift, source)?;
+    let tree = crate::parse_once(Language::Swift, source)?;
     let root = tree.root_node();
 
     swift_defs_pass(source, root, file_path, &mut result);
@@ -15413,6 +15900,7 @@ fn extract_swift(source: &[u8], file_path: &str) -> greppy_core::Result<Extracti
     let file_module_qname = format!("{file_path}::__file__");
     swift_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Swift, source, root, &mut result);
     Ok(result)
 }
 
@@ -15441,12 +15929,12 @@ fn swift_type_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
 /// the spec engine's `enclosing_owner_name` so the Method qname and the
 /// DEFINES_METHOD endpoints line up with the spec-emitted nodes.
 fn swift_func_owner_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<&'a str> {
-    let mut p = func.parent();
+    let mut p = func.up();
     while let Some(cur) = p {
         if cur.kind() == "class_declaration" {
             return swift_type_name(source, cur);
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -15457,7 +15945,7 @@ fn swift_func_owner_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<&'a str
 /// (`{file}::Function::{name}`). Returns `None` at file / type scope (the caller
 /// substitutes the file Module qname).
 fn swift_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if cur.kind() == "function_declaration" {
             let name = swift_type_name(source, cur)?; // `name:` field on the func
@@ -15466,7 +15954,7 @@ fn swift_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Opti
                 None => format!("{file_path}::Function::{name}"),
             });
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -15521,7 +16009,7 @@ fn swift_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
                             qualified_name: format!("{file_path}::Interface::{name}"),
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -15572,7 +16060,7 @@ fn swift_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
                                                 ),
                                                 file_path: file_path.to_string(),
                                                 start_line: member.start_position().row as u32 + 1,
-                                                end_line: member.end_position().row as u32 + 1,
+                                                end_line: crate::last_line(member),
                                                 properties: serde_json::json!({}),
                                             });
                                         }
@@ -15656,7 +16144,7 @@ fn swift_emit_variable(
         qualified_name: format!("{file_path}::Variable::{name}"),
         file_path: file_path.to_string(),
         start_line: prop.start_position().row as u32 + 1,
-        end_line: prop.end_position().row as u32 + 1,
+        end_line: crate::last_line(prop),
         properties: serde_json::json!({}),
     });
 }
@@ -15924,7 +16412,7 @@ fn elixir_enclosing_callable_qname(
     node: Node<'_>,
     file_path: &str,
 ) -> Option<String> {
-    let mut parent = node.parent();
+    let mut parent = node.up();
     while let Some(candidate) = parent {
         if candidate.kind() == "call" {
             if let Some(head) = elixir_call_head(candidate) {
@@ -15937,7 +16425,7 @@ fn elixir_enclosing_callable_qname(
                 }
             }
         }
-        parent = candidate.parent();
+        parent = candidate.up();
     }
     None
 }
@@ -15945,13 +16433,13 @@ fn elixir_enclosing_callable_qname(
 /// True when `node` is the function-head `call` nested inside a `def name(...)`
 /// macro. It is syntax for the definition, not a runtime self-call.
 fn elixir_is_definition_head_call(source: &[u8], node: Node<'_>) -> bool {
-    let Some(args) = node.parent().filter(|parent| parent.kind() == "arguments") else {
+    let Some(args) = node.up().filter(|parent| parent.kind() == "arguments") else {
         return false;
     };
     if args.child(0).map(|first| first.id()) != Some(node.id()) {
         return false;
     }
-    let Some(def_call) = args.parent().filter(|parent| parent.kind() == "call") else {
+    let Some(def_call) = args.up().filter(|parent| parent.kind() == "call") else {
         return false;
     };
     elixir_call_head(def_call)
@@ -15969,6 +16457,16 @@ fn elixir_callee_name<'a>(source: &'a [u8], head: Node<'_>) -> Option<&'a str> {
     match head.kind() {
         "identifier" => Some(node_text(source, head)),
         "dot" => {
+            // `user.name` reads a field; `user.name()` and `User.name` call.
+            let calls = head
+                .up()
+                .is_some_and(|call| elixir_call_args(call).is_some())
+                || head
+                    .named_child(0)
+                    .is_some_and(|left| matches!(left.kind(), "alias" | "atom"));
+            if !calls {
+                return None;
+            }
             // `dot` children: <operand> '.' identifier — take the last identifier.
             let mut last: Option<Node<'_>> = None;
             let mut c = head.walk();
@@ -16015,7 +16513,7 @@ fn elixir_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                         qualified_name: format!("{file_path}::Function::{name}"),
                         file_path: file_path.to_string(),
                         start_line: cur.start_position().row as u32 + 1,
-                        end_line: cur.end_position().row as u32 + 1,
+                        end_line: crate::last_line(cur),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -16032,7 +16530,7 @@ fn elixir_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                         qualified_name: format!("{file_path}::Class::{name}"),
                         file_path: file_path.to_string(),
                         start_line: cur.start_position().row as u32 + 1,
-                        end_line: cur.end_position().row as u32 + 1,
+                        end_line: crate::last_line(cur),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -16321,7 +16819,7 @@ fn extract_clojure(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -16392,7 +16890,7 @@ fn clojure_defs_pass(
                                     qualified_name: format!("{file_path}::{label}::{name}"),
                                     file_path: file_path.to_string(),
                                     start_line: node.start_position().row as u32 + 1,
-                                    end_line: node.end_position().row as u32 + 1,
+                                    end_line: crate::last_line(node),
                                     properties: serde_json::json!({}),
                                 });
                             }
@@ -16623,12 +17121,7 @@ fn is_clojure_keyword(name: &str) -> bool {
 //       `signature` that exposes a bound `name` in a value position, which the
 //       PureScript `signature` does not — zero Variables here).
 //
-//   CALLS: **zero**. PureScript's call node is `exp_apply`, whose head is an
-//     `exp_name` wrapper (not a bare `identifier`/`variable`/`constructor`/
-//     `value_path`). Since PureScript is not in the FP callee branch, the
-//     callee lookup finds no `function:`/`name:`/`method:` field and no
-//     `identifier` first child, so no FP callee is reached and the
-//     generic fallback fails → NULL for every `exp_apply`. No CALLS are emitted.
+//   CALLS and USAGE: see `crate::references`.
 //
 //   IMPORTS: one edge per top-level `import` declaration, keyed by the LAST
 //     segment of the imported module path (the `module:` field, so
@@ -16637,12 +17130,6 @@ fn is_clojure_keyword(name: &str) -> bool {
 //     `IMPORTABLE_LABELS`; unresolved segments (`Prelude`, `Geometry`, …) are
 //     dropped. On the fixture this yields: `Data.Shape`
 //     (imported ×4) → Class `Shape`, `Data.Color` (×2) → Class `Color`.
-//
-//   USAGE: **zero**. The reference-node predicate for PureScript hits only the
-//     common `identifier`/`simple_identifier`/`type_identifier` kinds (there is
-//     no PureScript arm), which the tree-sitter-purescript grammar never uses
-//     for references (`variable` / `qualified_variable` / `constructor` / …).
-//     No USAGE edges are emitted.
 //
 // The Module/File/Folder/Project structural nodes and the File→DEFINES /
 // CONTAINS edges are added by the indexer's shared structural pass.
@@ -16656,7 +17143,7 @@ fn extract_purescript(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
 
@@ -16737,7 +17224,7 @@ fn purescript_emit_function(
         qualified_name: format!("{file_path}::Function::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -16766,7 +17253,7 @@ fn purescript_emit_type(
         qualified_name: format!("{file_path}::{label}::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -16952,7 +17439,7 @@ fn extract_objc(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -17030,7 +17517,20 @@ fn objc_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut E
                         qualified_name: format!("{file_path}::Interface::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
+                        properties: serde_json::json!({}),
+                    });
+                }
+            }
+            "function_definition" => {
+                if let Some((name, _)) = c_cpp_function_name(source, node) {
+                    result.nodes.push(ExtractedNode {
+                        label: "Function".into(),
+                        name: name.to_string(),
+                        qualified_name: format!("{file_path}::Function::{name}"),
+                        file_path: file_path.to_string(),
+                        start_line: node.start_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -17045,7 +17545,7 @@ fn objc_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut E
                             qualified_name: qname,
                             file_path: file_path.to_string(),
                             start_line: node.start_position().row as u32 + 1,
-                            end_line: node.end_position().row as u32 + 1,
+                            end_line: crate::last_line(node),
                             properties: serde_json::json!({}),
                         });
                     }
@@ -17098,7 +17598,7 @@ fn objc_emit_impl_methods(
                 qualified_name: method_qname.clone(),
                 file_path: file_path.to_string(),
                 start_line: m.start_position().row as u32 + 1,
-                end_line: m.end_position().row as u32 + 1,
+                end_line: crate::last_line(m),
                 properties: serde_json::json!({}),
             });
             result.edges.push(ExtractedEdge {
@@ -17127,14 +17627,22 @@ fn objc_calls_pass(
 ) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "message_expression" {
-            if let Some(sel) = node.child_by_field_name("method") {
+        let called = match node.kind() {
+            "message_expression" => node.child_by_field_name("method").map(|n| (n, "Method")),
+            "call_expression" => node
+                .child_by_field_name("function")
+                .filter(|n| n.kind() == "identifier")
+                .map(|n| (n, "Function")),
+            _ => None,
+        };
+        if let Some((sel, kind)) = called {
+            {
                 let callee = node_text(source, sel);
                 if !callee.is_empty() && !OBJC_KEYWORDS.contains(&callee) {
                     result.edges.push(ExtractedEdge {
                         edge_type: "CALLS".into(),
                         source_qualified_name: file_module_qname.to_string(),
-                        target_qualified_name: format!("{file_path}::Method::{callee}"),
+                        target_qualified_name: format!("{file_path}::{kind}::{callee}"),
                         file_path: file_path.to_string(),
                         line: node.start_position().row as u32 + 1,
                         properties: serde_json::json!({
@@ -17303,7 +17811,7 @@ fn extract_fortran(
     result.nodes.retain(|n| n.label == "Function");
     result.edges.clear();
 
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let file_module_qname = format!("{file_path}::__file__");
 
@@ -17415,13 +17923,13 @@ fn fortran_usages_pass(
 /// containing `node`, or `None` at file / module scope. The procedure's name
 /// lives on its header statement, not on a `name:` field of the container.
 fn fortran_enclosing_proc_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "function" | "subroutine" | "module_procedure") {
             let name = fortran_procedure_name(source, cur)?;
             return Some(format!("{file_path}::Function::{name}"));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -17448,7 +17956,7 @@ fn extract_racket(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -17500,7 +18008,7 @@ fn racket_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                                     qualified_name: format!("{file_path}::{label}::{name}"),
                                     file_path: file_path.to_string(),
                                     start_line: node.start_position().row as u32 + 1,
-                                    end_line: node.end_position().row as u32 + 1,
+                                    end_line: crate::last_line(node),
                                     properties: serde_json::json!({}),
                                 });
                             }
@@ -17608,7 +18116,7 @@ fn extract_scheme(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
@@ -17784,22 +18292,12 @@ fn extract_d(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(Language::Registered(d), source)?;
+    let tree = crate::parse_once(Language::Registered(d), source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_module_qname = format!("{file_path}::__file__");
 
     d_defs_pass(source, root, file_path, &mut result);
-    // An enum-name reference should not produce a USAGE edge (only
-    // Function/Method/Class/Interface are USAGE targets). The shared USAGE
-    // resolver DOES resolve to Enum labels, so the names of enums
-    // defined in this file are collected and skipped in the USAGE pass.
-    let enum_names: std::collections::HashSet<String> = result
-        .nodes
-        .iter()
-        .filter(|n| n.label == "Enum")
-        .map(|n| n.name.clone())
-        .collect();
     // A same-file `name → label` map so a `class C : Base` base can be routed
     // to IMPLEMENTS (Base is an Interface) or INHERITS (Base is a Class),
     // keying on the resolved base label.
@@ -17810,14 +18308,7 @@ fn extract_d(
         .map(|n| (n.name.clone(), n.label.clone()))
         .collect();
     d_calls_pass(source, root, &file_module_qname, file_path, &mut result);
-    d_usages_pass(
-        source,
-        root,
-        &file_module_qname,
-        file_path,
-        &enum_names,
-        &mut result,
-    );
+    d_usages_pass(source, root, &file_module_qname, file_path, &mut result);
     d_imports_pass(source, root, &file_module_qname, file_path, &mut result);
     d_inherits_pass(source, root, file_path, &type_labels, &mut result);
 
@@ -17904,7 +18395,7 @@ fn d_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut Extr
                         qualified_name: format!("{file_path}::{label}::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -17918,7 +18409,7 @@ fn d_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut Extr
                         qualified_name: format!("{file_path}::Function::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -18038,7 +18529,6 @@ fn d_usages_pass(
     root: Node<'_>,
     file_module_qname: &str,
     file_path: &str,
-    enum_names: &std::collections::HashSet<String>,
     result: &mut ExtractionResult,
 ) {
     let mut stack = vec![root];
@@ -18048,7 +18538,7 @@ fn d_usages_pass(
             && !d_is_inside(node, &["import_declaration", "module_declaration"])
         {
             let refname = node_text(source, node);
-            if !refname.is_empty() && !d_is_keyword(refname) && !enum_names.contains(refname) {
+            if !refname.is_empty() && !d_is_keyword(refname) {
                 result.edges.push(ExtractedEdge {
                     edge_type: "USAGE".into(),
                     source_qualified_name: file_module_qname.to_string(),
@@ -18126,7 +18616,7 @@ fn d_find_descendant<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
 /// 10-ancestor depth bound.
 fn d_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
     const MAX_PARENT_DEPTH: usize = 10;
-    let mut cur = node.parent();
+    let mut cur = node.up();
     let mut depth = 0;
     while let Some(n) = cur {
         if depth >= MAX_PARENT_DEPTH {
@@ -18135,7 +18625,7 @@ fn d_is_inside(node: Node<'_>, kinds: &[&str]) -> bool {
         if kinds.contains(&n.kind()) {
             return true;
         }
-        cur = n.parent();
+        cur = n.up();
         depth += 1;
     }
     false
@@ -18225,7 +18715,7 @@ fn extract_zig(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     let mut result =
         crate::spec::spec_extract(Language::Zig, &crate::spec::ZIG, queries, source, file_path)?;
 
-    let tree = crate::parse(Language::Zig, source)?;
+    let tree = crate::parse_once(Language::Zig, source)?;
     let root = tree.root_node();
     let file_module_qname = format!("{file_path}::__file__");
 
@@ -18248,6 +18738,7 @@ fn extract_zig(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // they are named from the test string). Emit one
     // "Function" per `test_declaration`, named by its string literal.
     emit_zig_test_functions(source, root, file_path, &mut result);
+    name_zig_methods(source, root, file_path, &mut result);
 
     // VARIABLE PASS.
     //
@@ -18293,6 +18784,7 @@ fn extract_zig(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // registry lookup. Source = enclosing function qname, else Module.
     emit_zig_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Zig, source, root, &mut result);
     Ok(result)
 }
 
@@ -18318,7 +18810,7 @@ fn emit_zig_file_namespace(root: Node<'_>, file_path: &str, result: &mut Extract
         qualified_name: format!("{file_path}::Class::{module_name}"),
         file_path: file_path.to_string(),
         start_line: 1,
-        end_line: root.end_position().row as u32 + 1,
+        end_line: crate::last_line(root),
         properties: serde_json::json!({ "kind": "zig_file_namespace" }),
     });
 }
@@ -18368,38 +18860,155 @@ fn normalize_zig_imports(file_path: &str, result: &mut ExtractionResult) {
     }
 }
 
-/// The nearest enclosing Zig callable qname for `node`, keyed on the func kinds
-/// {function_declaration,
-/// test_declaration}: the closest such ancestor, named by its `name:` field
-/// (`function_declaration`) or its test string (`test_declaration`). Because the
-/// class-qn branch cannot name tree-sitter-zig's unnamed container nodes, EVERY
-/// Zig function — free or a struct/enum/union method — is qualified as
-/// `{file}::Function::{name}`, matching the flattened Function nodes. Returns
-/// `None` at file / container scope (the caller substitutes the file Module
-/// qname), which is the source of those CALLS / USAGE edges.
+/// The nearest function around `node`, named as its definition is. A test is
+/// left to [`name_users`].
 fn zig_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         match cur.kind() {
-            "function_declaration" => {
-                let name = cur
-                    .child_by_field_name("name")
-                    .map(|n| node_text(source, n))?;
-                return Some(format!("{file_path}::Function::{name}"));
-            }
-            // A `test_declaration` IS an enclosing-func kind, but the qname is
-            // read from the `name:` FIELD — a `test_declaration` has none (its
-            // DEF name is derived separately from the test string). So the
-            // name lookup returns nothing and the enclosing scope falls back to
-            // the file Module node. Return `None` (→ Module) once the
-            // nearest enclosing callable is a test: a call / usage inside a test
-            // body is sourced from the Module, not the test Function.
+            "function_declaration" => return zig_function_qname(source, cur, file_path),
             "test_declaration" => return None,
             _ => {}
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
+}
+
+/// `a.zig::Box::area` for a function in `const Box = struct { … }`.
+fn zig_function_qname(source: &[u8], function: Node<'_>, file_path: &str) -> Option<String> {
+    let name = node_text(source, function.child_by_field_name("name")?);
+    let owner = zig_owner(source, function, file_path);
+    let owner = owner.unwrap_or_else(|| "Function".into());
+    Some(format!("{file_path}::{owner}::{name}"))
+}
+
+fn is_zig_container(kind: &str) -> bool {
+    matches!(
+        kind,
+        "struct_declaration" | "enum_declaration" | "union_declaration" | "opaque_declaration"
+    )
+}
+
+/// The name of a struct, enum or union: that of the constant which holds it,
+/// or of the function which returns it, as in `fn List(comptime T: type) type`.
+pub(crate) fn zig_container_name<'a>(source: &'a [u8], container: Node<'_>) -> Option<&'a str> {
+    let mut around = container.up()?;
+    if around.kind() == "variable_declaration" {
+        let name = find_child_of_kind(around, "identifier")?;
+        return Some(node_text(source, name));
+    }
+    while matches!(
+        around.kind(),
+        "return_expression" | "expression_statement" | "block"
+    ) {
+        around = around.up()?;
+    }
+    let is_function = around.kind() == "function_declaration";
+    let name = around.child_by_field_name("name").filter(|_| is_function)?;
+    Some(node_text(source, name))
+}
+
+/// Whether the file itself is a struct: its fields stand outside of any other.
+pub(crate) fn zig_file_is_struct(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    let mut parts = root.named_children(&mut cursor);
+    parts.any(|part| part.kind() == "container_field")
+}
+
+/// The path of the types that `node` stands in: `Outer.Inner`.
+fn zig_owner(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
+    let mut path = Vec::new();
+    let mut at = node.up();
+    while let Some(around) = at {
+        if is_zig_container(around.kind()) {
+            path.extend(zig_container_name(source, around));
+        }
+        if around.up().is_none() && path.is_empty() && zig_file_is_struct(around) {
+            path.push(zig_module_basename(file_path));
+        }
+        at = around.up();
+    }
+    path.reverse();
+    (!path.is_empty()).then(|| path.join("."))
+}
+
+/// The types in `const Box = struct { … }`, their functions as methods, their
+/// constants, and the members of enums.
+fn name_zig_methods(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut functions = std::collections::HashMap::new();
+    let mut open = vec![root];
+    while let Some(node) = open.pop() {
+        open.extend(node.named_children(&mut node.walk()));
+        let line = node.start_position().row as u32 + 1;
+        let mut add = |label: &str, name: &str, qualified_name: String, line: Node<'_>| {
+            result.nodes.push(ExtractedNode {
+                label: label.into(),
+                name: name.to_string(),
+                qualified_name,
+                file_path: file_path.to_string(),
+                start_line: line.start_position().row as u32 + 1,
+                end_line: crate::last_line(line),
+                properties: serde_json::json!({}),
+            });
+        };
+        let owner = || zig_owner(source, node, file_path);
+        let within = |kind: &str| node.up().is_some_and(|around| around.kind() == kind);
+        match node.kind() {
+            "function_declaration" => {
+                if let (Some(name), Some(owner)) = (node.child_by_field_name("name"), owner()) {
+                    let name = node_text(source, name);
+                    functions.insert((line, name.to_string()), owner);
+                }
+            }
+            "variable_declaration" => {
+                let Some(name) = find_child_of_kind(node, "identifier") else {
+                    continue;
+                };
+                let name = node_text(source, name);
+                let value = node.named_child(node.named_child_count().saturating_sub(1));
+                let value = value.map_or("", |value| value.kind());
+                let owner = owner();
+                if is_zig_container(value) {
+                    let label = match value {
+                        "enum_declaration" => "Enum",
+                        _ => "Class",
+                    };
+                    let place = owner.unwrap_or_else(|| label.to_string());
+                    add(label, name, format!("{file_path}::{place}::{name}"), node);
+                } else if node
+                    .up()
+                    .is_some_and(|around| is_zig_container(around.kind()))
+                    && value != "builtin_function"
+                {
+                    if let Some(owner) = owner {
+                        add("Field", name, format!("{file_path}::{owner}::{name}"), node);
+                    }
+                }
+            }
+            "container_field" if within("enum_declaration") => {
+                if let (Some(name), Some(owner)) = (node.child_by_field_name("name"), owner()) {
+                    let name = node_text(source, name);
+                    add(
+                        "Variable",
+                        name,
+                        format!("{file_path}::{owner}::{name}"),
+                        node,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    for node in &mut result.nodes {
+        if node.label != "Function" {
+            continue;
+        }
+        if let Some(owner) = functions.get(&(node.start_line, node.name.clone())) {
+            node.label = "Method".into();
+            node.qualified_name = format!("{file_path}::{owner}::{}", node.name);
+        }
+    }
 }
 
 /// The name of a `test_declaration` — its string literal's `string_content`.
@@ -18433,7 +19042,7 @@ fn emit_zig_test_functions(
                         qualified_name: format!("{file_path}::Function::{name}"),
                         file_path: file_path.to_string(),
                         start_line: node.start_position().row as u32 + 1,
-                        end_line: node.end_position().row as u32 + 1,
+                        end_line: crate::last_line(node),
                         properties: serde_json::json!({}),
                     });
                 }
@@ -18463,10 +19072,19 @@ fn emit_zig_variables(
         if child.kind() != "variable_declaration" {
             continue;
         }
+        let last = child.named_child(child.named_child_count().saturating_sub(1));
+        if last.is_some_and(|value| is_zig_container(value.kind())) {
+            continue; // a type, see `name_zig_methods`
+        }
         let Some(name_node) = find_child_of_kind(child, "identifier") else {
             continue;
         };
         let vname = node_text(source, name_node);
+        // `const Box = shapes.Box;` only makes the name visible here.
+        let same = last.and_then(|value| value.child_by_field_name("member"));
+        if same.is_some_and(|same| node_text(source, same) == vname) {
+            continue;
+        }
         if vname.is_empty() || vname == "_" {
             continue;
         }
@@ -18476,7 +19094,7 @@ fn emit_zig_variables(
             qualified_name: format!("{file_path}::Variable::{vname}"),
             file_path: file_path.to_string(),
             start_line: child.start_position().row as u32 + 1,
-            end_line: child.end_position().row as u32 + 1,
+            end_line: crate::last_line(child),
             properties: serde_json::json!({}),
         });
     }
@@ -18519,10 +19137,7 @@ fn zig_callee_name<'a>(source: &'a [u8], call: Node<'_>) -> Option<(&'a str, &'a
 /// Emit `CALLS` edges for every Zig `call_expression`:
 /// the source is the enclosing function/test qname or the file Module node; the
 /// callee name is the trailing identifier of the `function:` callee (bare or
-/// member). Generic keywords are skipped. The call graph is deduplicated by
-/// (caller, callee), so two
-/// call sites to the same callee from the same enclosing scope collapse to one
-/// edge — via the per-`(source, callee)` dedup below.
+/// member). Generic keywords are skipped.
 fn emit_zig_calls(
     source: &[u8],
     root: Node<'_>,
@@ -18530,7 +19145,6 @@ fn emit_zig_calls(
     file_module_qname: &str,
     result: &mut ExtractionResult,
 ) {
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "call_expression" {
@@ -18541,20 +19155,18 @@ fn emit_zig_calls(
                 if !full.is_empty() && !callee.is_empty() && !is_zig_keyword(full) {
                     let source_qname = zig_enclosing_qname(source, node, file_path)
                         .unwrap_or_else(|| file_module_qname.to_string());
-                    // Dedup by (caller, callee) — the resolvable trailing name.
-                    if seen.insert((source_qname.clone(), callee.to_string())) {
-                        result.edges.push(ExtractedEdge {
-                            edge_type: "CALLS".into(),
-                            source_qualified_name: source_qname,
-                            target_qualified_name: format!("{file_path}::Function::{callee}"),
-                            file_path: file_path.to_string(),
-                            line: node.start_position().row as u32 + 1,
-                            properties: serde_json::json!({
-                                "callee_text": full,
-                                "callee_name": callee,
-                            }),
-                        });
-                    }
+                    result.edges.push(ExtractedEdge {
+                        edge_type: "CALLS".into(),
+                        source_qualified_name: source_qname,
+                        target_qualified_name: format!("{file_path}::Function::{callee}"),
+                        file_path: file_path.to_string(),
+                        line: node.start_position().row as u32 + 1,
+                        properties: serde_json::json!({
+                            "callee_text": full,
+                            "callee_name": callee,
+                            "at": node.end_byte(),
+                        }),
+                    });
                 }
             }
         }
@@ -18608,70 +19220,11 @@ fn emit_zig_usages(
     }
 }
 
-/// Zig keyword / literal filter — Zig runs through the generic
-/// keyword table. A reference or callee whose
-/// text is one of these never emits a usage / call.
+/// The words of Zig that name nothing, and `self`, which is always a parameter.
 fn is_zig_keyword(name: &str) -> bool {
     matches!(
         name,
-        "true"
-            | "false"
-            | "null"
-            | "nil"
-            | "None"
-            | "undefined"
-            | "void"
-            | "if"
-            | "else"
-            | "for"
-            | "while"
-            | "do"
-            | "switch"
-            | "case"
-            | "default"
-            | "break"
-            | "continue"
-            | "return"
-            | "throw"
-            | "try"
-            | "catch"
-            | "finally"
-            | "class"
-            | "struct"
-            | "enum"
-            | "interface"
-            | "trait"
-            | "impl"
-            | "import"
-            | "export"
-            | "package"
-            | "module"
-            | "use"
-            | "require"
-            | "include"
-            | "new"
-            | "delete"
-            | "this"
-            | "self"
-            | "super"
-            | "public"
-            | "private"
-            | "protected"
-            | "static"
-            | "const"
-            | "var"
-            | "let"
-            | "function"
-            | "def"
-            | "fn"
-            | "func"
-            | "fun"
-            | "proc"
-            | "sub"
-            | "method"
-            | "async"
-            | "await"
-            | "yield"
+        "true" | "false" | "null" | "undefined" | "unreachable" | "void" | "type" | "self"
     )
 }
 
@@ -18723,7 +19276,7 @@ fn extract_elm(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
 
@@ -18802,7 +19355,7 @@ fn elm_emit_function(
         qualified_name: format!("{file_path}::Function::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -18868,7 +19421,7 @@ fn elm_last_lower(node: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn elm_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if ELM_FUNC_KINDS.contains(&cur.kind()) {
             let name_node = elm_func_name_node(cur)?;
@@ -18878,7 +19431,7 @@ fn elm_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> O
             }
             return Some(format!("{file_path}::Function::{name}"));
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -18918,7 +19471,7 @@ fn elm_emit_type(
         qualified_name: format!("{file_path}::{label}::{name}"),
         file_path: file_path.to_string(),
         start_line: node.start_position().row as u32 + 1,
-        end_line: node.end_position().row as u32 + 1,
+        end_line: crate::last_line(node),
         properties: serde_json::json!({}),
     });
 }
@@ -18998,7 +19551,7 @@ fn extract_gleam(
     // IMPORTS — one edge per `import <local module>` clause (see the module
     // doc-comment). The generic import query is empty, so `result` carries no
     // IMPORTS yet; we add them here.
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     gleam_imports_pass(source, tree.root_node(), file_path, &mut result);
 
     Ok(result)
@@ -19091,7 +19644,7 @@ fn extract_r(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionRe
     let mut result =
         crate::spec::spec_extract(Language::R, &crate::spec::R, queries, source, file_path)?;
 
-    let tree = crate::parse(Language::R, source)?;
+    let tree = crate::parse_once(Language::R, source)?;
     let root = tree.root_node();
     let file_module_qname = format!("{file_path}::__file__");
 
@@ -19205,7 +19758,7 @@ fn emit_r_variables(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
             qualified_name: format!("{file_path}::Variable::{vname}"),
             file_path: file_path.to_string(),
             start_line: child.start_position().row as u32 + 1,
-            end_line: child.end_position().row as u32 + 1,
+            end_line: crate::last_line(child),
             properties: serde_json::json!({}),
         });
     }
@@ -19215,10 +19768,6 @@ fn emit_r_variables(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
 /// source is the enclosing function qname or the file Module node;
 /// `library`/`require`/`requireNamespace` callees (imports) and generic keywords
 /// are skipped.
-///
-/// The call graph is **deduplicated by (caller, callee)**, so two call sites to
-/// the same callee from the same enclosing function collapse to a single edge.
-/// Collect per-file, dedup on `(source_qname, callee_text)`, then push.
 fn emit_r_calls(
     source: &[u8],
     root: Node<'_>,
@@ -19229,11 +19778,7 @@ fn emit_r_calls(
     let mut collected: Vec<(String, String, u32)> = Vec::new();
     collect_r_calls(source, root, file_module_qname, &mut collected);
 
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (source_qname, text, line) in collected {
-        if !seen.insert((source_qname.clone(), text.clone())) {
-            continue;
-        }
         result.edges.push(ExtractedEdge {
             edge_type: "CALLS".into(),
             source_qualified_name: source_qname,
@@ -19249,7 +19794,7 @@ fn emit_r_calls(
 }
 
 /// Recursively collect `(source_qname, callee_text, line)` for every R `call`
-/// with a bare-identifier callee (before dedup). Every call is sourced from
+/// with a bare-identifier callee. Every call is sourced from
 /// `file_module_qname` (see `extract_r`): enclosing-function resolution never
 /// recovers an R function name, so all calls fall back to the file node.
 fn collect_r_calls(
@@ -19950,6 +20495,100 @@ fn f(manifest: Manifest) {
                     assert!(limits.contains(marker), "{source}: {limits}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn js_functions_of_one_name_in_two_scopes_stay_two() {
+        let source = b"const api = { load() { first(); }, other: { load() { second(); } } };\n\
+function first() {} function second() {}\n\
+function outerA() { function inner() { first(); } inner(); }\n\
+function outerB() { const inner = () => second(); inner(); api.load(); }\n\
+function inner() {}\n\
+inner();\n";
+        for language in [Language::JavaScript, Language::TypeScript { tsx: false }] {
+            let result = extract(language, source, "m.ts").unwrap();
+            let names: Vec<_> = result
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.name.as_str(), "load" | "inner"))
+                .map(|node| (node.start_line, node.qualified_name.as_str()))
+                .collect();
+            for expected in [
+                (1, "m.ts::api::load"),
+                (1, "m.ts::other::load"),
+                (3, "m.ts::outerA::inner"),
+                (4, "m.ts::outerB::inner"),
+                (5, "m.ts::Function::inner"),
+            ] {
+                assert!(names.contains(&expected), "{expected:?} in {names:?}");
+            }
+            assert_eq!(names.len(), 5, "{names:?}");
+            for (caller, callee) in [
+                ("m.ts::api::load", "m.ts::Function::first"),
+                ("m.ts::other::load", "m.ts::Function::second"),
+                ("m.ts::outerA::inner", "m.ts::Function::first"),
+                ("m.ts::outerB::inner", "m.ts::Function::second"),
+                ("m.ts::Function::outerA", "m.ts::outerA::inner"),
+                ("m.ts::Function::outerB", "m.ts::outerB::inner"),
+                ("m.ts::Function::outerB", "m.ts::api::load"),
+                ("m.ts::__file__", "m.ts::Function::inner"),
+            ] {
+                assert!(
+                    result.edges.iter().any(|edge| edge.edge_type == "CALLS"
+                        && edge.source_qualified_name == caller
+                        && edge.target_qualified_name == callee),
+                    "{caller} -> {callee}"
+                );
+            }
+        }
+        // Overloads and a getter with its setter are one definition each.
+        let overloads = b"function f(a: string): void;\nfunction f(a: any) {}\n\
+class C { get x() { return 1; } set x(v) {} }\n";
+        let result = extract(Language::TypeScript { tsx: false }, overloads, "o.ts").unwrap();
+        assert!(result
+            .nodes
+            .iter()
+            .all(|node| !node.qualified_name.contains('#')));
+    }
+
+    #[test]
+    fn rust_option_fields_of_self_name_their_payload() {
+        let fact = |body: &str, head: &str| {
+            let source = format!("struct Holder {{ store: Option<Store> }} {head} {{ {body} }}");
+            extract(Language::Rust, source.as_bytes(), "src/lib.rs")
+                .unwrap()
+                .edges
+                .into_iter()
+                .find(|edge| edge.properties["callee_name"] == "load")
+                .unwrap()
+                .properties
+                .get("receiver_provenance")
+                .cloned()
+        };
+        for body in [
+            "fn f(&self) { if let Some(s) = self.store.as_ref() { s.load() } }",
+            "fn f(&self) { if let Some(s) = &self.store { s.load() } }",
+            "fn f(&mut self) { if let Some(s) = &mut self.store { s.load() } }",
+            "fn f(&mut self) { while let Some(s) = self.store.take() { s.load() } }",
+            "fn f(&self) { match &self.store { Some(s) => s.load(), None => {} } }",
+            "fn f(&self) { let Some(s) = self.store.as_ref() else { return }; s.load() }",
+            "fn f(self) { let Some(s) = self.store else { return }; s.load() }",
+        ] {
+            for head in ["impl Holder", "impl Drop for Holder"] {
+                let fact = fact(body, head).unwrap_or_else(|| panic!("{head} {body}"));
+                assert_eq!(fact["base_type"], "Holder", "{body}");
+                assert_eq!(fact["field"], "store", "{body}");
+            }
+        }
+        for (body, head) in [
+            ("fn f(&self) { if let Some(s) = self.store.map(g) { s.load() } }", "impl Holder"),
+            ("fn f(&self) { if let Some(s) = self.store.as_ref() { let s = g(); s.load() } }", "impl Holder"),
+            ("fn f(&self) { let Some(s) = self.store.as_ref() else { return }; let s = g(); s.load() }", "impl Holder"),
+            ("fn f(&self) { if let Some(s) = self.store.as_ref() { s.load() } }", "impl<T> Tr for T"),
+            ("fn f(&self) { if let Some(s) = self.store.as_ref() { s.load() } }", "trait Tr"),
+        ] {
+            assert!(fact(body, head).is_none(), "{head} {body}");
         }
     }
 
@@ -22161,8 +22800,8 @@ export const make = Effect.gen(function* PreviewManagerMake() { return Boundary;
 export const exposed = function Internal() { return Boundary; };
 export const task = Effect.fn("task")(function* InternalTask() { return Boundary; });
 function outer() { return wrap(function InternalCallback() { return Boundary; }); }
-function* UnsupportedDeclaration() { yield Boundary; }
-const unsupportedBinding = function* InternalGenerator() { yield Boundary; };
+function* GeneratorDeclaration() { yield Boundary; }
+const generatorBinding = function* InternalGenerator() { yield Boundary; };
 module.exports = function ExportedInternal() { return Boundary; };
 "#;
         for language in [Language::JavaScript, Language::TypeScript { tsx: false }] {
@@ -22182,6 +22821,8 @@ module.exports = function ExportedInternal() { return Boundary; };
                 "Function::exposed",
                 "Function::task",
                 "Function::outer",
+                "Function::GeneratorDeclaration",
+                "Function::generatorBinding",
             ];
             for suffix in expected {
                 let qname = format!("src/app.ts::{suffix}");
@@ -22202,7 +22843,7 @@ module.exports = function ExportedInternal() { return Boundary; };
                     .iter()
                     .filter(|edge| edge.source_qualified_name == "src/app.ts::__file__")
                     .count(),
-                3
+                1
             );
             assert!(usages
                 .iter()
@@ -22988,7 +23629,7 @@ end
     #[test]
     fn ruby_classifies_constant_receiver_type_refs_and_identifier_uses() {
         let r = rb(
-            "def render(input)\n  widget = Widget.new\n  widget\nend\n",
+            "def render(input)\n  widget = Widget.new\n  widget\n  layout\nend\n",
             "app.rb",
         );
         let has_ref = |kind: &str, property: &str, name: &str| {
@@ -23013,8 +23654,13 @@ end
             r.edges
         );
         assert!(
-            has_ref("USES", "ref_name", "widget"),
-            "returned local must classify as USES: {:?}",
+            has_ref("USES", "ref_name", "layout"),
+            "a name that is not local must classify as USES: {:?}",
+            r.edges
+        );
+        assert!(
+            !has_ref("USES", "ref_name", "widget"),
+            "a local variable is no use of a definition: {:?}",
             r.edges
         );
         assert!(
@@ -23495,13 +24141,11 @@ typedef int MyInt;
         // struct / union body fields become `Field` nodes.
         assert!(by("x", "Field"), "missing Field Point.x: {:?}", r.nodes);
         assert!(by("i", "Field"), "missing Field U.i: {:?}", r.nodes);
-        // A typedef emits NO `Type` node — the UNIQUE(qname) store collapses
-        // it, so zero standalone Type nodes are emitted.
-        assert!(
-            !r.nodes.iter().any(|x| x.label == "Type"),
-            "typedef must not emit a Type node: {:?}",
-            r.nodes
-        );
+        // A typedef of a struct, union or enum is that one, and no second type.
+        for name in ["Point", "U", "E"] {
+            let count = r.nodes.iter().filter(|x| x.name == name).count();
+            assert_eq!(count, 1, "{name}: {:?}", r.nodes);
+        }
     }
 
     #[test]
@@ -23544,10 +24188,11 @@ typedef int MyInt;
                 1,
                 "tagged typedef must keep its single existing definition"
             );
-            assert!(!result
-                .nodes
-                .iter()
-                .any(|n| n.label == "Type" || n.name == "Scalar" || n.name == "WorkspacePtr"));
+            for alias in ["Scalar", "WorkspacePtr"] {
+                let nodes: Vec<_> = result.nodes.iter().filter(|n| n.name == alias).collect();
+                assert_eq!(nodes.len(), 1, "{path}::{alias}");
+                assert_eq!(nodes[0].label, "Type");
+            }
             for (name, declaration_line) in [
                 ("Workspace", 4),
                 ("WorkspaceAlias", 4),
@@ -24117,10 +24762,8 @@ using IO = System.IO;
     #[test]
     fn csharp_fields_variables_and_enum_members() {
         // The member model:
-        //   * a `field_declaration` → one Field (owned by the type) + one
-        //     module-scoped Variable;
-        //   * a `property_declaration` → one Field only (properties are not in
-        //     `cs_var_types`, so no Variable);
+        //   * a `field_declaration` or `property_declaration` → one Field,
+        //     owned by the type, and no variable of the same name beside it;
         //   * an `enum_member_declaration` → one Variable (owned by the enum).
         const SRC: &str = r#"
 class C {
@@ -24139,11 +24782,9 @@ enum E { A, B }
             node("Variable", "Score").is_none(),
             "no Variable for a property"
         );
-        // Field → Field + Variable.
         let label_field = node("Field", "_label").expect("field Field");
         assert_eq!(label_field.qualified_name, "c.cs::C::_label");
-        let label_var = node("Variable", "_label").expect("field Variable");
-        assert_eq!(label_var.qualified_name, "c.cs::Variable::_label");
+        assert!(node("Variable", "_label").is_none(), "one entry per field");
         // Enum members → Variable owned by the enum.
         let a = node("Variable", "A").expect("enum member A");
         assert_eq!(a.qualified_name, "c.cs::Enum::E::A");
@@ -24378,7 +25019,7 @@ class C {
     }
 
     #[test]
-    fn php_enum_methods_double_as_functions_and_module_calls() {
+    fn php_enum_methods_are_methods_only_and_module_calls() {
         // A backed enum with a static factory + an instance method, and a
         // top-level call at module scope.
         const SRC: &str = r#"<?php
@@ -24406,14 +25047,11 @@ boot();
             |label: &str, name: &str| r.nodes.iter().find(|n| n.label == label && n.name == name);
         // The enum itself is an Enum.
         assert!(node("Enum", "Severity").is_some(), "enum node");
-        // Each enum method is BOTH a Method (owned by the enum) and a file-scoped
-        // free Function — C double-emits these because a PHP `enum_declaration`
-        // body is re-walked as top-level functions.
+        // Each enum method is one definition: a Method owned by the enum.
         for m in ["fromScore", "label"] {
             let meth = node("Method", m).unwrap_or_else(|| panic!("Method {m}"));
             assert_eq!(meth.qualified_name, format!("e.php::Severity::{m}"));
-            let func = node("Function", m).unwrap_or_else(|| panic!("Function {m}"));
-            assert_eq!(func.qualified_name, format!("e.php::Function::{m}"));
+            assert!(node("Function", m).is_none(), "{m} is no free function");
         }
         // DEFINES_METHOD from the enum type node to each enum method.
         for m in ["fromScore", "label"] {
@@ -24679,12 +25317,10 @@ contract C is IThing {
             .nodes
             .iter()
             .any(|n| n.label == "Variable" && n.name == "amount"));
-        // contract state variable → Field + Variable twin.
-        assert!(has("Field", "total"));
-        assert!(has("Variable", "total"));
-        // owned function/modifier → Method + Function twin + DEFINES_METHOD.
-        assert!(has("Method", "go") && has("Function", "go"));
-        assert!(has("Method", "guard") && has("Function", "guard"));
+        assert!(has("Field", "total") && !has("Variable", "total"));
+        // owned function/modifier → one Method + DEFINES_METHOD.
+        assert!(has("Method", "go") && !has("Function", "go"));
+        assert!(has("Method", "guard") && !has("Function", "guard"));
         assert!(r
             .edges
             .iter()
@@ -24718,7 +25354,7 @@ function freeHelper(uint256 x) pure returns (uint256) { return x; }
     }
 
     #[test]
-    fn solidity_enum_type_reference_is_not_a_usage() {
+    fn solidity_enum_type_reference_is_a_usage() {
         let src = r#"
 contract C {
     enum State { On, Off }
@@ -24727,10 +25363,17 @@ contract C {
 }
 "#;
         let r = solidity(src, "a.sol");
-        // `State` (enum type name) is never a USAGE ref — Solidity usages
-        // are not resolved to Enum nodes.
-        assert!(!r.edges.iter().any(|e| e.edge_type == "USAGE"
-            && e.properties.get("ref_name").and_then(|v| v.as_str()) == Some("State")));
+        let mut lines: Vec<u32> = r
+            .edges
+            .iter()
+            .filter(|e| {
+                e.edge_type == "USAGE"
+                    && e.properties.get("ref_name").and_then(|v| v.as_str()) == Some("State")
+            })
+            .map(|e| e.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, [4, 5]);
     }
 
     /// The `callee_name` of the first CALLS edge in `r`, for cross-file tests.
@@ -24757,7 +25400,7 @@ contract C {
         // `@interface`/`@implementation` for the same class collapse to ONE
         // Class node (via `UNIQUE(qualified_name)`); `@protocol` → Interface; only
         // `@implementation`-body `method_definition`s become Method nodes (+
-        // DEFINES_METHOD); a free C `function_definition` emits NO node.
+        // DEFINES_METHOD); a free C `function_definition` → Function.
         let src = r#"
 #import <Foundation/Foundation.h>
 
@@ -24791,9 +25434,7 @@ double helper(double v) { return v; }
         assert!(has("Interface", "Drawable"));
         // impl-body methods → Method; the class-name identifier is NOT a def.
         assert!(has("Method", "area") && has("Method", "describe"));
-        // free C function → NO node (C emits zero Function for objc).
-        assert!(!r.nodes.iter().any(|n| n.name == "helper"));
-        assert!(!r.nodes.iter().any(|n| n.label == "Function"));
+        assert!(has("Function", "helper"));
         // no Field/Variable nodes for objc properties/ivars.
         assert!(!r
             .nodes
@@ -24827,9 +25468,46 @@ double helper(double v) { return v; }
         let r2 = objc(src2, "Circle.m");
         assert!(r2.edges.iter().any(|e| e.edge_type == "IMPORTS"
             && e.properties.get("imported_name").and_then(|v| v.as_str()) == Some("Shape.m")));
-        // A bare reference identifier (the same-file method name) → USAGE.
-        assert!(r2.edges.iter().any(|e| e.edge_type == "USAGE"
-            && e.properties.get("ref_name").and_then(|v| v.as_str()) == Some("area")));
+        // The name in a definition is no use of it.
+        assert!(!r2
+            .edges
+            .iter()
+            .any(|e| e.edge_type == "USAGE" && e.properties["ref_name"] == "area"));
+        // The caller is the method around the call.
+        assert!(r
+            .edges
+            .iter()
+            .any(|e| e.edge_type == "CALLS" && e.source_qualified_name == "Shape.m::Shape::twice"));
+    }
+
+    #[test]
+    fn erlang_calls_carry_the_module_they_go_to() {
+        let source = "-module(b).\ngo(L, M) -> a:half(1), half(2), ?MODULE:half(3), M:half(4).\n";
+        let language = crate::language::language_for_path(std::path::Path::new("src/b.erl"));
+        let result = extract(language, source.as_bytes(), "src/b.erl").unwrap();
+        let mut modules: Vec<_> = result
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == "CALLS")
+            .map(|edge| edge.properties["member"]["module"].as_str().unwrap())
+            .collect();
+        modules.sort_unstable();
+        assert_eq!(modules, ["a", "b", "b"]);
+    }
+
+    #[test]
+    fn objc_functions_call_and_are_called() {
+        let r = objc(
+            "int half(int a) { return a / 2; }\nint quarter(int a) { return half(half(a)); }\n",
+            "math.m",
+        );
+        assert!(r
+            .nodes
+            .iter()
+            .any(|n| n.label == "Function" && n.qualified_name == "math.m::Function::half"));
+        assert!(r.edges.iter().any(|e| e.edge_type == "CALLS"
+            && e.source_qualified_name == "math.m::Function::quarter"
+            && e.target_qualified_name == "math.m::Function::half"));
     }
 
     #[test]
@@ -25126,14 +25804,14 @@ String labelOfMode(Mode mode) {
                 .count()
         };
 
-        // class_declaration → Class; enum_declaration → Enum; the mixin is NOT a
-        // Class node (mixins are not modelled).
+        // class_declaration and mixin_declaration → Class; enum_declaration →
+        // Enum.
         assert_eq!(
             by("Class", "Token").expect("class Token").qualified_name,
             "app.dart::Class::Token"
         );
         assert!(by("Class", "Runner").is_some(), "class is a Class");
-        assert!(by("Class", "Logging").is_none(), "mixin is NOT a Class");
+        assert!(by("Class", "Logging").is_some(), "mixin is a Class");
         assert_eq!(
             by("Enum", "Mode").expect("enum Mode").qualified_name,
             "app.dart::Enum::Mode"
@@ -25149,17 +25827,13 @@ String labelOfMode(Mode mode) {
             );
         }
 
-        // Methods: class methods only. The mixin's `logInfo` is NOT a Method (or
-        // a Function), and the getter `channel` is not extracted either.
-        assert_eq!(count("Method", "widthOfToken"), 1);
-        assert_eq!(count("Method", "drive"), 1);
-        assert_eq!(count("Method", "logInfo"), 0, "mixin member not extracted");
-        assert_eq!(
-            count("Function", "logInfo"),
-            0,
-            "mixin member not a Function"
-        );
-        assert_eq!(count("Method", "channel"), 0, "getter not extracted");
+        // Methods of classes and mixins, and getters, to the end of their body.
+        for method in ["widthOfToken", "drive", "logInfo", "channel"] {
+            assert!(count("Method", method) > 0, "{method}");
+            assert_eq!(count("Function", method), 0, "{method}");
+        }
+        let width = by("Method", "widthOfToken").unwrap();
+        assert_eq!(width.end_line, width.start_line + 2);
         // Free function → Function (not Method).
         assert_eq!(
             by("Function", "labelOfMode")
@@ -25194,10 +25868,7 @@ String labelOfMode(Mode mode) {
             )),
             "{defm:?}"
         );
-        assert!(
-            !defm.iter().any(|(s, _)| s.contains("Logging")),
-            "no DEFINES_METHOD from the mixin: {defm:?}"
-        );
+        assert!(defm.iter().any(|(s, _)| s.contains("Logging")), "{defm:?}");
 
         // USAGE. Collect (source, ref_name).
         let usages: Vec<(&str, &str)> = r
@@ -25223,12 +25894,9 @@ String labelOfMode(Mode mode) {
             !usages.iter().any(|(_, rn)| *rn == "widthOfToken"),
             "member-call selector must not emit USAGE: {usages:?}"
         );
-        // A same-file enum reference never emits a USAGE (C emits none that
-        // resolve to an Enum): neither the `Mode` param type nor the
-        // `Mode.fast` pattern qualifiers.
         assert!(
-            !usages.iter().any(|(_, rn)| *rn == "Mode"),
-            "same-file enum reference must not emit USAGE: {usages:?}"
+            usages.iter().any(|(_, rn)| *rn == "Mode"),
+            "an enum is used by its name: {usages:?}"
         );
         // Keywords never emit a USAGE.
         assert!(
@@ -25432,19 +26100,13 @@ object Helper { def run(): Unit = {} }
             by("Class", "Helper").expect("object").qualified_name,
             "app/Widget.scala::Class::Helper"
         );
-        // A class-body `val` is a "Variable" (qname carries no owner segment).
+        // A class-body `val` is a "Variable" of the class.
         assert_eq!(
             by("Variable", "threshold").expect("val").qualified_name,
-            "app/Widget.scala::Variable::threshold"
+            "app/Widget.scala::Widget::threshold"
         );
-        // Every method is ALSO double-counted as a free "Function" (the defs
-        // walk re-walks the `template_body`), qname without the owner segment.
-        assert_eq!(
-            by("Function", "compute")
-                .expect("free fn twin")
-                .qualified_name,
-            "app/Widget.scala::Function::compute"
-        );
+        // A method is one definition and no free function besides.
+        assert!(by("Function", "compute").is_none());
         // DEFINES_METHOD: the owning type → each Method it defines.
         let defmeth: Vec<(String, String)> = r
             .edges
@@ -25510,10 +26172,7 @@ trait Sink {
                 .qualified_name,
             "app/Sink.scala::Sink::emit"
         );
-        assert!(
-            by("Function", "emit").is_some(),
-            "abstract method double-counted as free Function"
-        );
+        assert!(by("Function", "emit").is_none());
         let defmeth = r.edges.iter().any(|e| {
             e.edge_type == "DEFINES_METHOD"
                 && e.source_qualified_name == "app/Sink.scala::Interface::Sink"
@@ -25750,12 +26409,12 @@ class Printer: Greeter {
         // `greeting` appears once — the class property (not the protocol req).
         assert_eq!(count("Variable", "greeting"), 1);
 
-        // Enum method double-count: Method AND free Function.
+        // An enum method is a Method and no free function.
         assert_eq!(count("Method", "labelOfMode"), 1, "enum method as Method");
         assert_eq!(
             count("Function", "labelOfMode"),
-            1,
-            "enum method ALSO as Function (C double-count)"
+            0,
+            "an enum method is one definition"
         );
         // A struct/class method is a Method only (its body is a recognised
         // `class_body`, so it is NOT re-walked as a Function).
@@ -26186,19 +26845,17 @@ class Cache(val capacity: Int) : Store {
             by("Variable", "capacity").is_none(),
             "constructor-param val is not a property_declaration → no Variable"
         );
-        // The companion object's `const val MISS` is inside a name-less
-        // companion that is never descended into.
-        assert!(by("Variable", "MISS").is_none(), "companion const skipped");
+        // The members of a companion object are used as those of its class.
+        assert!(by("Variable", "MISS").is_some(), "companion const");
 
-        // Methods owned by their type; the companion `fun empty` is neither a
-        // Method nor a Function (the companion is never descended into).
+        // Methods owned by their type, those of the companion by its class.
         assert_eq!(
             by("Method", "make").expect("object method").qualified_name,
             "app/App.kt::Registry::make"
         );
         assert_eq!(count("Method", "peek"), 1);
         assert_eq!(count("Method", "put"), 2, "interface put + override put");
-        assert_eq!(count("Method", "empty"), 0, "companion fun is not a Method");
+        assert_eq!(count("Method", "empty"), 1, "companion fun");
         assert_eq!(count("Function", "empty"), 0, "…nor a free Function");
 
         // DEFINES_METHOD: owner Class node → its Method (including the object's).
@@ -26228,8 +26885,8 @@ class Cache(val capacity: Int) : Store {
             "{defm:?}"
         );
         assert!(
-            !defm.iter().any(|(_, t)| t == "app/App.kt::Cache::empty"),
-            "no DEFINES_METHOD for a companion fun: {defm:?}"
+            defm.iter().any(|(_, t)| t == "app/App.kt::Cache::empty"),
+            "DEFINES_METHOD for a companion fun: {defm:?}"
         );
 
         // IMPORTS: the final path segment is the imported name.
@@ -26313,15 +26970,25 @@ fn greet(name: i32) i32 {
     }
 
     #[test]
+    fn data_sets_and_minified_files_have_no_definitions() {
+        let names = |file: &str, source: &str| {
+            let language = crate::language_for_path(std::path::Path::new(file));
+            let result = extract(language, source.as_bytes(), file).unwrap();
+            result.nodes.len()
+        };
+        let row = "\"key\": {\"other\": \"text\", \"third\": 3},\n";
+        let data = |rows: usize| format!("{{\n{}\"last\": 1}}\n", row.repeat(rows));
+        assert!(names("a.json", &data(10)) > 0);
+        assert_eq!(names("a.json", &data(40_000)), 0);
+        let code = "function f(a) { return a; }\n".repeat(4_000);
+        assert!(names("a.js", &code) > 0);
+        assert_eq!(names("a.js", &code.replace('\n', "")), 0);
+    }
+
+    #[test]
     fn zig_variables_members_member_calls_test_and_usages() {
-        // Exercises every pass `extract_zig` adds on top of the uniform
-        // spec path: every top-level `variable_declaration` → Variable (INCLUDING
-        // `const P = struct{…}`, `const std = @import(…)`, `var`); a
-        // `struct`-nested `function_declaration` flattened to a free Function
-        // (tree-sitter-zig's unnamed container nodes cannot be named); a
-        // `test_declaration` → a Function named by its string; member/qualified
-        // CALLS (`recv.method()` / `mod.func()`, resolved by the trailing name);
-        // and the USAGE walk (identifiers not in a call/import/def-name/keyword).
+        // A struct is a class with its functions as methods, every other
+        // constant and variable of the file a Variable, a test a Function.
         const SRC: &str = r#"
 const std = @import("std");
 const other = @import("other.zig");
@@ -26350,32 +27017,27 @@ test "builds a point" {
         let by =
             |label: &str, name: &str| r.nodes.iter().find(|n| n.label == label && n.name == name);
 
-        // Top-level `variable_declaration`s are Variables — struct binding,
-        // import bindings, `var`, and typed `const` alike.
-        for v in ["std", "other", "Point", "counter", "MAX"] {
+        for v in ["std", "other", "counter", "MAX"] {
             let n = by("Variable", v).unwrap_or_else(|| panic!("Variable {v} missing"));
             assert_eq!(n.qualified_name, format!("geo.zig::Variable::{v}"));
         }
-        // A `container_field` (`x` / `y`) is NEVER a node (class-def name
-        // resolution fails, so fields are never extracted).
-        assert!(by("Field", "x").is_none() && by("Variable", "x").is_none());
-        // The struct method flattens to a free Function (no Class/Method nodes).
         assert_eq!(
-            by("Function", "magnitude")
+            by("Method", "magnitude")
                 .expect("magnitude fn")
                 .qualified_name,
-            "geo.zig::Function::magnitude"
+            "geo.zig::Point::magnitude"
         );
-        assert!(by("Class", "Point").is_none() && by("Method", "magnitude").is_none());
+        assert!(by("Class", "Point").is_some() && by("Variable", "Point").is_none());
+        assert!(by("Function", "magnitude").is_none());
         // The test becomes a Function named by its string.
         assert!(by("Function", "builds a point").is_some(), "test fn");
 
         // Member/qualified CALLS resolve by the trailing segment; the source is
-        // the enclosing (flattened) Function; a call inside the test sources from
-        // the file Module (`__file__`) — a test cannot be named as the source.
+        // the enclosing function; a call inside the test sources from
+        // that test.
         let calls = calls_edges(&r);
         assert!(
-            calls.contains(&("geo.zig::Function::magnitude".into(), "absValue".into())),
+            calls.contains(&("geo.zig::Point::magnitude".into(), "absValue".into())),
             "member/qualified call other.absValue: {calls:?}"
         );
         assert!(
@@ -26383,8 +27045,8 @@ test "builds a point" {
             "member call p.magnitude: {calls:?}"
         );
         assert!(
-            calls.contains(&("geo.zig::__file__".into(), "build".into())),
-            "test-body call sources from Module: {calls:?}"
+            calls.contains(&("geo.zig::Function::builds a point".into(), "build".into())),
+            "a call in a test comes from the test: {calls:?}"
         );
 
         // USAGE: a type reference in a signature (`p: Point`) emits a USAGE for
@@ -26437,12 +27099,8 @@ greet <- function(name) {
             Some("a greeter")
         );
         let edges = calls_edges(&r);
-        // Every R call is sourced from the file node — the enclosing-function
-        // resolver never recovers an R function name (it reads the anonymous
-        // `function` keyword, not the assigned symbol), so both module-scope and
-        // in-function calls fall back to the file module (`greet.r::__file__`).
         assert!(
-            edges.contains(&("greet.r::__file__".into(), "helper".into())),
+            edges.contains(&("greet.r::Function::greet".into(), "helper".into())),
             "{edges:?}"
         );
         // `library` must not be counted as a call.
@@ -26461,8 +27119,8 @@ greet <- function(name) {
     fn r_top_level_variables_and_usages() {
         // A top-level assignment whose RHS is NOT a function is a `Variable`;
         // one whose RHS IS a function is a `Function`. Bare identifier
-        // references (outside a call) emit `USAGE` edges sourced from the file
-        // module; identifiers inside a call are suppressed (they are the CALLS
+        // references (outside a call) emit `USAGE` edges sourced from the
+        // function around them; identifiers inside a call are suppressed (they are the CALLS
         // edge or its arguments).
         const SRC: &str = r#"
 threshold <- 10
@@ -26486,7 +27144,6 @@ scale <- function(x) {
             "{:?}",
             r.nodes
         );
-        // USAGE edges are all sourced from the file module node.
         let usages: Vec<(String, String)> = r
             .edges
             .iter()
@@ -26503,8 +27160,10 @@ scale <- function(x) {
             })
             .collect();
         assert!(
-            usages.iter().all(|(src, _)| src == "vars.r::__file__"),
-            "all R usages source from the file module: {usages:?}"
+            usages
+                .iter()
+                .all(|(src, _)| src == "vars.r::Function::scale"),
+            "the assignment itself is no use: {usages:?}"
         );
         // The in-function reference `threshold` emits a usage.
         assert!(usages.iter().any(|(_, n)| n == "threshold"), "{usages:?}");
@@ -26596,7 +27255,7 @@ enum Color { RED, GREEN }
 "#;
         let r = extract(Language::Java, SRC.as_bytes(), "N.java").unwrap();
 
-        // Each of the two class-body fields → one Field + one Variable.
+        // Each of the two class-body fields → one Field and nothing else.
         for f in ["score", "checksum"] {
             assert!(
                 r.nodes.iter().any(|n| n.label == "Field"
@@ -26609,10 +27268,8 @@ enum Color { RED, GREEN }
                     .collect::<Vec<_>>()
             );
             assert!(
-                r.nodes.iter().any(|n| n.label == "Variable"
-                    && n.name == f
-                    && n.qualified_name == format!("N.java::Variable::{f}")),
-                "expected Variable {f}"
+                !r.nodes.iter().any(|n| n.label == "Variable" && n.name == f),
+                "unexpected Variable {f}"
             );
         }
         assert_eq!(

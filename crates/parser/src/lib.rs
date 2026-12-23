@@ -17,16 +17,32 @@
 #![allow(clippy::doc_overindented_list_items)]
 #![allow(clippy::doc_lazy_continuation)]
 
+mod alias;
 pub mod extract;
 pub mod grounded_hint;
+mod header;
+pub mod imports;
 pub mod langs;
 pub mod language;
+mod lua;
+pub mod members;
 pub mod provider;
+pub mod qualified;
 pub mod query;
+pub mod receivers;
+pub(crate) mod references;
 pub mod registry;
+mod rust_elements;
+pub mod scopes;
+pub mod script;
 pub mod spec;
+mod types;
+mod up;
+mod values;
+pub mod visible;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
+pub use header::language_of;
 pub use language::{language_for_path, Language, SUPPORTED_LANGUAGES};
 pub use provider::{
     manifest_for_language, EdgeClass, ProviderContractError, ProviderEdge, ProviderManifest,
@@ -41,9 +57,18 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
-        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v2",
-        Language::C | Language::Cpp => "greppy-extractor-c-cpp-v3",
-        Language::Rust => "greppy-extractor-rust-v3",
+        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v3",
+        Language::C => "greppy-extractor-c-cpp-v5",
+        Language::Cpp => "greppy-extractor-cpp-v6",
+        Language::Rust => "greppy-extractor-rust-v4",
+        _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
+        // Calls name the function they stand in, more file names belong to
+        // these, and several definitions of a name have names of their own.
+        // Keys have none of that.
+        Language::Bash | Language::Lua | Language::R | Language::Zig => {
+            "greppy-extractor-registry-v2"
+        }
+        Language::Registered(d) if d.name != "json" => "greppy-extractor-registry-v2",
         _ => LEGACY_EXTRACTION_REVISION,
     }
 }
@@ -58,17 +83,28 @@ pub fn extraction_revision_matches(path: &std::path::Path, revision: &str) -> bo
 /// A freshness TTL proof must not survive a change in extraction compatibility.
 pub fn extraction_revision_policy_key() -> String {
     format!(
-        "default={};c={};cpp={};rust={};js_ts={}",
+        "default={};c={};cpp={};rust={};js_ts={};receivers={};registry={}",
         LEGACY_EXTRACTION_REVISION,
         extraction_revision(Language::C),
         extraction_revision(Language::Cpp),
         extraction_revision(Language::Rust),
-        extraction_revision(Language::JavaScript)
+        extraction_revision(Language::JavaScript),
+        extraction_revision(Language::Python),
+        extraction_revision(Language::Bash)
     )
 }
 
 use greppy_core::Result;
+pub use tree_sitter::{Node as SyntaxNode, Tree as SyntaxTree};
 use tree_sitter::{Parser, Tree};
+
+/// The last line with text of `node`. Fortran, Make and Scala nodes end with
+/// the line break, which is at the start of the next definition.
+pub(crate) fn last_line(node: SyntaxNode<'_>) -> u32 {
+    let (start, end) = (node.start_position(), node.end_position());
+    let within = end.column > 0 || end.row == start.row;
+    end.row as u32 + u32::from(within)
+}
 
 /// Parse `source` as `language`. Returns the parse tree.
 ///
@@ -76,6 +112,38 @@ use tree_sitter::{Parser, Tree};
 /// `greppy_core::Error::Store(format!("tree-sitter: ..."))`.
 pub fn parse(language: Language, source: &[u8]) -> Result<Tree> {
     parse_impl(language, source, false)
+}
+
+thread_local! {
+    /// The tree of the source that is extracted, by its address and length.
+    static LAST_TREE: std::cell::RefCell<Option<(Language, usize, usize, Tree)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The tree of `source`, made once for all passes over it. Between two calls
+/// of [`forget_tree`] only for sources that are neither dropped nor changed.
+pub(crate) fn parse_once(language: Language, source: &[u8]) -> Result<Tree> {
+    let place = (source.as_ptr() as usize, source.len());
+    let known = LAST_TREE.with(|last| {
+        let last = last.borrow();
+        let (of, at, len, tree) = last.as_ref()?;
+        (*of == language && (*at, *len) == place).then(|| tree.clone())
+    });
+    if let Some(tree) = known {
+        return Ok(tree);
+    }
+    let tree = parse_impl(language, source, false)?;
+    up::remember(&tree);
+    LAST_TREE.with(|last| {
+        *last.borrow_mut() = Some((language, place.0, place.1, tree.clone()));
+    });
+    Ok(tree)
+}
+
+/// Forget the tree of an earlier source, whose memory may be used again.
+pub(crate) fn forget_tree() {
+    LAST_TREE.with(|last| last.borrow_mut().take());
+    up::forget();
 }
 
 /// Parse a compatibility view solely for edit syntax checks. This may replace
@@ -93,6 +161,16 @@ fn parse_impl(language: Language, source: &[u8], validation: bool) -> Result<Tre
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| greppy_core::Error::Parse("tree-sitter parse returned None".into()))?;
+    if matches!(language, Language::Cpp) {
+        if let Some(view) = cpp_module_view(source) {
+            return parser.parse(&view, None).ok_or_else(|| {
+                greppy_core::Error::Parse("tree-sitter parse returned None".into())
+            });
+        }
+    }
+    if matches!(language, Language::Kotlin) {
+        return Ok(parse_kotlin_one_liners(&mut parser, source, tree));
+    }
     if !matches!(language, Language::C)
         || !source.windows(13).any(|token| token == b"_Thread_local")
     {
@@ -168,6 +246,132 @@ fn parse_impl(language: Language, source: &[u8], validation: bool) -> Result<Tre
             }
         }
     }
+}
+
+/// The C++ grammar knows no modules: `import fmt;` declares a variable `fmt`,
+/// and an exported function ends in an error. Give it blanks in place of the
+/// lines that name modules and of the word `export`, which moves nothing.
+fn cpp_module_view(source: &[u8]) -> Option<Vec<u8>> {
+    let word = |text: &[u8], word: &[u8]| -> Option<usize> {
+        let rest = text.strip_prefix(word)?;
+        let ends = rest
+            .first()
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
+        ends.then_some(word.len())
+    };
+    let blanks = |text: &[u8]| text.iter().take_while(|b| b" \t".contains(b)).count();
+    let mut view = None;
+    let mut start = 0;
+    for line in source.split_inclusive(|byte| *byte == b'\n') {
+        let mut at = blanks(line);
+        let mut hidden = at..at;
+        if let Some(length) = word(&line[at..], b"export") {
+            hidden.end = at + length;
+            at = hidden.end + blanks(&line[hidden.end..]);
+        }
+        let named = word(&line[at..], b"module").or_else(|| word(&line[at..], b"import"));
+        if let Some(length) = named {
+            // `module;`, `module a.b:c;`, `import <map>;`, never `import = 1;`.
+            let rest = &line[at + length..];
+            let end = rest.iter().position(|byte| *byte == b';');
+            if let Some(end) = end.filter(|end| {
+                rest[..*end]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b" \t._:<>\"/-+".contains(byte))
+            }) {
+                hidden.end = at + length + end + 1;
+            }
+        }
+        if !hidden.is_empty() {
+            let view = view.get_or_insert_with(|| source.to_vec());
+            view[start + hidden.start..start + hidden.end].fill(b' ');
+        }
+        start += line.len();
+    }
+    view
+}
+
+/// The Kotlin grammar wants a line break or `;` after the last member of a
+/// class: `class A { fun f() {} }` ends in an error, and `A` is lost. Give it
+/// the `;` in place of the space before the brace, which moves nothing.
+fn parse_kotlin_one_liners(parser: &mut Parser, source: &[u8], tree: Tree) -> Tree {
+    if !tree.root_node().has_error() {
+        return tree;
+    }
+    let mut view = source.to_vec();
+    // Whether each open brace is that of a class.
+    let mut open = Vec::new();
+    let mut header = 0;
+    let mut at = 0;
+    while at < source.len() {
+        let rest = &source[at..];
+        let skip_to = |start: usize, end: &[u8]| {
+            rest.get(start..)
+                .and_then(|rest| rest.windows(end.len()).position(|bytes| bytes == end))
+                .map_or(rest.len(), |found| start + found + end.len())
+        };
+        at += match rest[0] {
+            b'/' if rest.starts_with(b"//") => skip_to(2, b"\n"),
+            b'/' if rest.starts_with(b"/*") => skip_to(2, b"*/"),
+            b'"' if rest.starts_with(b"\"\"\"") => skip_to(3, b"\"\"\""),
+            quote @ (b'"' | b'\'') => {
+                let mut end = 1;
+                while end < rest.len() && rest[end] != quote && rest[end] != b'\n' {
+                    end += 1 + usize::from(rest[end] == b'\\');
+                }
+                end + 1
+            }
+            b'{' => {
+                open.push(kotlin_declares_type(&source[header..at]));
+                header = at + 1;
+                1
+            }
+            b'}' => {
+                let before = source[..at]
+                    .iter()
+                    .rposition(|byte| !matches!(byte, b' ' | b'\t'));
+                let last = before.map_or(b'{', |before| source[before]);
+                if open.pop() == Some(true)
+                    && matches!(source[at - 1], b' ' | b'\t')
+                    && !matches!(last, b'{' | b';' | b',' | b'\n' | b'\r')
+                {
+                    view[at - 1] = b';';
+                }
+                header = at + 1;
+                1
+            }
+            b';' => {
+                header = at + 1;
+                1
+            }
+            _ => 1,
+        };
+    }
+    let errors = |tree: &Tree| {
+        let mut count = 0;
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            count += usize::from(node.is_error() || node.is_missing());
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor).filter(|child| child.has_error()));
+        }
+        count
+    };
+    if view == source {
+        return tree;
+    }
+    match parser.parse(&view, None) {
+        Some(better) if errors(&better) < errors(&tree) => better,
+        _ => tree,
+    }
+}
+
+/// Whether what stands before a brace is `class A : B`, `object : C` or alike.
+fn kotlin_declares_type(header: &[u8]) -> bool {
+    String::from_utf8_lossy(header)
+        .replace("::class", "")
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| matches!(word, "class" | "interface" | "object"))
 }
 
 /// The C grammar treats all call operands as expressions. Validate the standard

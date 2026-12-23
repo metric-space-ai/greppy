@@ -84,8 +84,8 @@ const DEFINITIONS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "dockerfile",
-        extensions: &["dockerfile"],
-        filenames: &[],
+        extensions: &["dockerfile", "containerfile"],
+        filenames: &["Dockerfile", "Containerfile"],
         grammar: || tree_sitter_containerfile::LANGUAGE.into(),
         spec: &DOCKERFILE_SPEC,
         def_query: DEFINITIONS,

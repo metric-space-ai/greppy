@@ -189,6 +189,7 @@ fn goto_url(
     if url.trim().is_empty() {
         return emit_error(json, invalid("web goto requires a URL"));
     }
+    let named = names_session(&session);
     let session = match resolve_or_create_session(root, session, json, create) {
         Ok(session) => session,
         Err(code) => return Ok(code),
@@ -207,10 +208,12 @@ fn goto_url(
     let (session, response) = match response {
         Ok(ref answer)
             if create
-                && answer.error.as_ref().is_some_and(is_missing_session)
-                && forget_current_session(root, &session) =>
+                && answer.error.as_ref().is_some_and(|error| {
+                    ended_session_is_replaceable(root, &session, named, error)
+                }) =>
         {
-            let fresh = match resolve_or_create_session(root, None, json, true) {
+            let spawn = SupervisorSpawn::default();
+            let fresh = match replace_ended_session(root, &session, json, &spawn, "project") {
                 Ok(fresh) => fresh,
                 Err(code) => return Ok(code),
             };
@@ -282,6 +285,23 @@ pub(super) fn resolve_or_create_session_with_spawn(
             let code = emit_error(json, error).unwrap_or(EXIT_WEB_INVALID);
             Err(code)
         }
+    }
+}
+
+/// The session that takes the place of one that has ended: the one another
+/// command has opened meanwhile, or a new one.
+pub(super) fn replace_ended_session(
+    root: Option<&str>,
+    ended: &str,
+    json: bool,
+    spawn: &SupervisorSpawn,
+    profile: &str,
+) -> std::result::Result<String, i32> {
+    forget_current_session(root, ended);
+    remove_session_route(root, ended);
+    match read_current_scope(root).session {
+        Some(session) if session != ended => Ok(session),
+        _ => create_session(root, json, spawn, profile),
     }
 }
 

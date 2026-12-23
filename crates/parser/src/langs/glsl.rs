@@ -105,7 +105,7 @@ const CALLS: &str = r#"
 inventory::submit! {
     LangDef {
         name: "glsl",
-        extensions: &["glsl", "frag", "vert"],
+        extensions: &["glsl", "frag", "vert", "geom", "comp", "tesc", "tese"],
         filenames: &[],
         grammar: || tree_sitter_glsl::LANGUAGE_GLSL.into(),
         spec: &GLSL_SPEC,
