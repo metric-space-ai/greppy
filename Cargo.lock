@@ -1614,9 +1614,9 @@ dependencies = [
 name = "greppy-parser"
 version = "0.4.10"
 dependencies = [
- "foldhash",
  "bca-tree-sitter-tcl",
  "codebook-tree-sitter-latex",
+ "foldhash",
  "greppy-core",
  "greppy-store",
  "inventory",
