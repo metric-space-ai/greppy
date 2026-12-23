@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
 use tree_sitter::Node;
+use crate::up::Up;
 
 use crate::extract::{node_text, ExtractedEdge, ExtractedNode, ExtractionResult};
 
@@ -188,7 +189,7 @@ fn only_name(left: Node<'_>) -> Option<Node<'_>> {
 /// How a use of the name `node` is entered, if it is one of a type here.
 fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) -> Option<Use> {
     let kind = node.kind();
-    let parent = node.parent()?;
+    let parent = node.up()?;
     let around = parent.kind();
     let is_field = |field: &str| parent.child_by_field_name(field) == Some(node);
     let is_later = || parent.named_child(0) != Some(node);
@@ -228,7 +229,7 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
         }
         ("haskell", "name") => !around.contains("import"),
         ("elm", "upper_case_identifier") => {
-            parent.parent().is_some_and(|of| of.kind() == "type_ref")
+            parent.up().is_some_and(|of| of.kind() == "type_ref")
                 && node.next_named_sibling().is_none()
         }
         ("crystal", "constant") => true,
@@ -239,7 +240,7 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
     }
     let of_name = match (language, kind) {
         ("elixir", "alias") => {
-            let call = parent.parent().filter(|_| around == "arguments");
+            let call = parent.up().filter(|_| around == "arguments");
             let target = call.and_then(|call| call.child_by_field_name("target"));
             let target = target.map_or("", |target| node_text(source, target));
             !matches!(target, "defmodule" | "alias" | "import" | "require" | "use")
@@ -253,7 +254,7 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
         ("prisma", "identifier") => around == "column_type",
         ("vhdl", "identifier") => {
             around == "name"
-                && parent.parent().is_some_and(|of| {
+                && parent.up().is_some_and(|of| {
                     ["entity", "component"]
                         .iter()
                         .any(|field| of.child_by_field_name(field) == Some(parent))

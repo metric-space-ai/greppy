@@ -29,6 +29,7 @@
 //! path (type-refs, usages, type-assigns, inheritance) which the uniform
 //! template does not express.
 
+use crate::up::Up;
 use serde_json::json;
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
@@ -587,7 +588,7 @@ pub fn spec_extract(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
-    let tree = crate::parse(language, source)?;
+    let tree = crate::parse_once(language, source)?;
     let root = tree.root_node();
     let mut result = ExtractionResult::default();
     let file_qname = format!("{file_path}::__file__");
@@ -602,16 +603,19 @@ pub fn spec_extract(
         &mut spans,
         &mut result,
     );
-    spec_calls(
-        language,
-        spec,
-        queries,
-        root,
-        source,
-        file_path,
-        &spans,
-        &mut result,
-    );
+    // JavaScript and TypeScript have a pass of their own for calls.
+    if !language.is_js_family() {
+        spec_calls(
+            language,
+            spec,
+            queries,
+            root,
+            source,
+            file_path,
+            &spans,
+            &mut result,
+        );
+    }
     spec_imports(
         spec,
         queries,
@@ -717,7 +721,7 @@ fn spec_definitions(
                 let (def_node, name): (Node<'_>, String) = match spec.name {
                     NameStrategy::Capture => {
                         let node = m.captures[index].node;
-                        let parent = node.parent().unwrap_or(node);
+                        let parent = node.up().unwrap_or(node);
                         let explicit = explicit_def_ancestor(cq, m.captures, parent);
                         let Some(def_node) = choose_capture_def(spec, parent, explicit) else {
                             continue;
@@ -766,7 +770,7 @@ fn spec_definitions(
 
                 // `template <typename T>` belongs to what it stands before.
                 let head = def_node
-                    .parent()
+                    .up()
                     .filter(|parent| parent.kind() == "template_declaration")
                     .unwrap_or(def_node);
                 result.nodes.push(ExtractedNode {
@@ -905,9 +909,7 @@ fn spec_calls(
                                 props["at"] = json!(node.start_byte());
                             }
                             if matches!(spec.imports, ImportStrategy::Cpp)
-                                && node
-                                    .parent()
-                                    .is_some_and(|p| p.kind() == "field_expression")
+                                && node.up().is_some_and(|p| p.kind() == "field_expression")
                             {
                                 // A receiver miss cannot name an unrelated method.
                                 props["callee_form"] = json!("receiver");
@@ -933,17 +935,17 @@ fn cpp_member_receiver(
     callee: Node<'_>,
     bindings: &mut std::collections::HashMap<usize, std::collections::HashSet<String>>,
 ) -> Option<serde_json::Value> {
-    let receiver = callee.parent()?.child_by_field_name("argument")?;
+    let receiver = callee.up()?.child_by_field_name("argument")?;
     if receiver.kind() != "identifier" {
         return None;
     }
     let field = node_text(source, receiver);
-    let mut function = callee.parent()?;
+    let mut function = callee.up()?;
     while function.kind() != "function_definition" {
         if function.kind() == "lambda_expression" {
             return None;
         }
-        function = function.parent()?;
+        function = function.up()?;
     }
     let owner = cpp_function_owner(source, function)?;
     if !owner.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -1046,7 +1048,7 @@ fn spec_imports(
 
 /// The `name:` of the nearest ancestor of `node` whose kind is in `kinds`.
 fn enclosing_owner_name<'a>(source: &'a [u8], node: Node<'_>, kinds: &[&str]) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if kinds.contains(&cur.kind()) {
             if cur.kind() == "class" && kinds.contains(&"class_declaration") {
@@ -1072,7 +1074,7 @@ fn enclosing_owner_name<'a>(source: &'a [u8], node: Node<'_>, kinds: &[&str]) ->
         ) {
             return None;
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -1087,7 +1089,7 @@ fn enclosing_callable_qname(
     file_path: &str,
     spans: &[CallableSpan],
 ) -> Option<String> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if let Some(rule) = rule_for(spec, cur.kind()) {
             if rule.callable {
@@ -1105,7 +1107,7 @@ fn enclosing_callable_qname(
                 return span_qname_for_node(spans, cur);
             }
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -1275,14 +1277,14 @@ fn c_function_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<(&'a str, Opt
 
 /// The name of the nearest enclosing C++ `class_specifier` / `struct_specifier`.
 fn cpp_enclosing_class<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
-    let mut p = node.parent();
+    let mut p = node.up();
     while let Some(cur) = p {
         if matches!(cur.kind(), "class_specifier" | "struct_specifier") {
             if let Some(name) = cur.child_by_field_name("name") {
                 return Some(node_text(source, name));
             }
         }
-        p = cur.parent();
+        p = cur.up();
     }
     None
 }
@@ -1343,7 +1345,7 @@ fn doc_anchor(def_node: Node<'_>) -> Node<'_> {
     // Go: a lone `type_spec` is wrapped in a `type_declaration` that carries the
     // leading comment.
     if def_node.kind() == "type_spec" {
-        if let Some(parent) = def_node.parent() {
+        if let Some(parent) = def_node.up() {
             if parent.kind() == "type_declaration" {
                 return parent;
             }
@@ -1351,7 +1353,7 @@ fn doc_anchor(def_node: Node<'_>) -> Node<'_> {
     }
     // JS/TS: the JSDoc of `export function f()` precedes the export
     // statement, not the declaration inside it.
-    if let Some(parent) = def_node.parent() {
+    if let Some(parent) = def_node.up() {
         if parent.kind() == "export_statement" {
             return parent;
         }
@@ -1359,7 +1361,7 @@ fn doc_anchor(def_node: Node<'_>) -> Node<'_> {
     // Ruby: a method/class with no prev sibling sits first in a wrapping
     // `body_statement`; the comment is a sibling of that body_statement.
     if def_node.prev_sibling().is_none() {
-        if let Some(parent) = def_node.parent() {
+        if let Some(parent) = def_node.up() {
             if parent.kind() == "body_statement" {
                 return parent;
             }

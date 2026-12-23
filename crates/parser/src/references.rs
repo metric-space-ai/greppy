@@ -2,6 +2,7 @@
 //! rules, tables, hardware modules, Terraform blocks and PureScript.
 
 use crate::extract::{ExtractedEdge, ExtractedNode, ExtractionResult};
+use crate::up::Up;
 use tree_sitter::Node;
 
 pub(crate) fn covers(language: &str) -> bool {
@@ -83,7 +84,7 @@ impl<'a> Pass<'a, '_> {
     fn prerequisites(&mut self, node: Node<'_>) {
         // `.PHONY: test` only says what `test` is.
         if node
-            .parent()
+            .up()
             .is_some_and(|rule| self.text(rule).starts_with('.'))
         {
             return;
@@ -98,7 +99,7 @@ impl<'a> Pass<'a, '_> {
     /// A table or view named anywhere but where it is created; a function that
     /// is called has its own query.
     fn table(&mut self, node: Node<'_>) {
-        let Some(parent) = node.parent() else { return };
+        let Some(parent) = node.up() else { return };
         let first = parent
             .named_children(&mut parent.walk())
             .find(|child| child.kind() == "object_reference");
@@ -129,8 +130,8 @@ impl<'a> Pass<'a, '_> {
     /// block are settings of it.
     fn block(&mut self, node: Node<'_>) {
         let nested = node
-            .parent()
-            .and_then(|body| body.parent())
+            .up()
+            .and_then(|body| body.up())
             .is_some_and(|around| around.kind() == "block");
         let Some(kind) = node.named_child(0).filter(|_| !nested) else {
             return;
@@ -203,7 +204,7 @@ impl<'a> Pass<'a, '_> {
         else {
             return;
         };
-        let applied = node.parent().is_some_and(|parent| {
+        let applied = node.up().is_some_and(|parent| {
             parent.kind() == "exp_apply" && parent.named_child(0) == Some(node)
         });
         if applied {

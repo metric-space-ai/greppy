@@ -2032,28 +2032,7 @@ fn resolve_edges_in(
         let src_id = src.id;
 
         let member = index.member_call(src_id, edge);
-        let target_id = match edge.edge_type.as_str() {
-            "CALLS" => index.resolve_call_target_as(edge, &member),
-            "TYPE_REF" if index.own_target(edge).is_some() => index.own_target(edge),
-            "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
-            "USES" if index.named_member(edge).is_some() => index.named_member(edge).flatten(),
-            "USES" if index.own_target(edge).is_some() => index.own_target(edge),
-            "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
-                // No real direct-target node exists for the `__ref__`
-                // guess qname; go straight to the name-based resolver.
-                Some(name) if !name.is_empty() => {
-                    index.resolve_unique_with_imports(&DEF_LABELS, name, src_id)
-                }
-                _ => None,
-            },
-            // Any other edge type: direct qname target only.
-            // USAGE — a per-language usages pass emits a reference by name;
-            // resolve it to any registered symbol (callable, type, or value)
-            // via the symbol registry. No direct target qname exists, so this
-            // is name-based only.
-            "USAGE" => index.resolve_usage_target(edge, src_id),
-            _ => index.by_qname(&edge.target_qualified_name).map(|n| n.id),
-        };
+        let target_id = index.target_of(edge, src_id, &member);
 
         let Some(target_id) = target_id else {
             clear_option_field_unresolved();
@@ -4214,25 +4193,7 @@ fn resolve_edges_incremental(
         };
         let src_id = src.id;
         let member = index.member_call(src_id, edge);
-        let target_id = match edge.edge_type.as_str() {
-            "CALLS" => index.resolve_call_target_as(edge, &member),
-            "TYPE_REF" if index.own_target(edge).is_some() => index.own_target(edge),
-            "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
-            "USES" if index.named_member(edge).is_some() => index.named_member(edge).flatten(),
-            "USES" if index.own_target(edge).is_some() => index.own_target(edge),
-            "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
-                Some(name) if !name.is_empty() => {
-                    index.resolve_unique_with_imports(&DEF_LABELS, name, src_id)
-                }
-                _ => None,
-            },
-            // USAGE — a per-language usages pass emits a reference by name;
-            // resolve it to any registered symbol (callable, type, or value)
-            // via the symbol registry. No direct target qname exists, so this
-            // is name-based only.
-            "USAGE" => index.resolve_usage_target(edge, src_id),
-            _ => index.by_qname(&edge.target_qualified_name).map(|n| n.id),
-        };
+        let target_id = index.target_of(edge, src_id, &member);
         let Some(target_id) = target_id else {
             clear_option_field_unresolved();
             push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
@@ -4868,8 +4829,8 @@ fn merge_edge_sites(edges: &[NewEdge]) -> Vec<std::borrow::Cow<'_, NewEdge>> {
     };
     // The last row of a pair carries its facts (as the upsert it replaces
     // kept the last row); only pairs with several rows collect their lines.
-    let mut last: std::collections::HashMap<(i64, i64, &str), usize> =
-        std::collections::HashMap::with_capacity(edges.len());
+    let mut last: Map<(i64, i64, &str), usize> =
+        Map::with_capacity_and_hasher(edges.len(), Default::default());
     let mut repeated = std::collections::HashSet::new();
     for (index, edge) in edges.iter().enumerate() {
         let key = (edge.source_id, edge.target_id, edge.edge_type.as_str());
@@ -4877,8 +4838,8 @@ fn merge_edge_sites(edges: &[NewEdge]) -> Vec<std::borrow::Cow<'_, NewEdge>> {
             repeated.insert(key);
         }
     }
-    let mut sites: std::collections::HashMap<(i64, i64, &str), Vec<u64>> =
-        std::collections::HashMap::with_capacity(repeated.len());
+    let mut sites: Map<(i64, i64, &str), Vec<u64>> =
+        Map::with_capacity_and_hasher(repeated.len(), Default::default());
     for edge in edges {
         let key = (edge.source_id, edge.target_id, edge.edge_type.as_str());
         if repeated.contains(&key) {
@@ -5326,12 +5287,28 @@ fn navigation_label_rank(label: &str) -> u8 {
 /// More methods than this in question say nothing about a call.
 const MAX_POSSIBLE: usize = 8;
 
+/// Resolution looks names up millions of times; the keys are names and ids of
+/// one project.
+type Map<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+
+/// The types that a name can mean in a file, by file and name.
+#[derive(Default)]
+struct TypesMemo {
+    by_file: Map<String, Map<String, std::sync::Arc<[i64]>>>,
+    len: usize,
+}
+
+impl TypesMemo {
+    /// Files are resolved one after another; what the early ones asked for is
+    /// not needed for long.
+    const MOST: usize = 20_000;
+}
+
 /// `(type, method, file)` → the method and what overrides it.
-type MethodMemo =
-    std::collections::HashMap<(String, String, String), Option<(i64, std::sync::Arc<[i64]>)>>;
+type MethodMemo = Map<(String, String, String), Option<(i64, std::sync::Arc<[i64]>)>>;
 
 /// `(file, deferred owner)` → `(type name, file that spells it)`.
-type ReturnOwnerMemo = std::collections::HashMap<(String, String), Option<(String, String)>>;
+type ReturnOwnerMemo = Map<(String, String), Option<(String, String)>>;
 
 /// In-memory mirror of the project's node graph, built **once** per index
 /// run so edge resolution issues no per-edge SQLite queries. It replicates
@@ -5347,31 +5324,25 @@ type ReturnOwnerMemo = std::collections::HashMap<(String, String), Option<(Strin
 ///   disambiguation (was the persisted IMPORTS edges read via
 ///   `Store::outgoing_edges`).
 struct GraphIndex {
-    by_qname: std::collections::HashMap<String, NodeLite>,
-    by_id: std::collections::HashMap<i64, NodeLite>,
+    by_qname: Map<String, NodeLite>,
+    by_id: Map<i64, NodeLite>,
     /// `name → nodes sharing that name`, each inner vec sorted by
     /// `qualified_name` so the candidate order matches the old
     /// `list_nodes_by_name` ordering (resolution depends only on the
     /// set + same-file count, but we keep order stable for determinism).
-    by_name: std::collections::HashMap<String, Vec<NodeLite>>,
+    by_name: Map<String, Vec<NodeLite>>,
     /// `file_path → resolved IMPORTS target ids` for this file. Filled by
     /// [`record_import`](GraphIndex::record_import) during the IMPORTS
     /// pass; consulted by [`resolve_unique_with_imports`].
-    imports_by_file: std::collections::HashMap<String, std::collections::HashSet<i64>>,
-    import_aliases_by_file: std::collections::HashMap<
-        String,
-        std::collections::HashMap<String, std::collections::HashSet<i64>>,
-    >,
-    import_alias_sources_by_file:
-        std::collections::HashMap<String, std::collections::HashMap<String, Vec<(String, String)>>>,
-    import_module_files_by_file:
-        std::collections::HashMap<String, std::collections::HashSet<String>>,
-    import_globs_by_file: std::collections::HashMap<String, Vec<String>>,
+    imports_by_file: Map<String, std::collections::HashSet<i64>>,
+    import_aliases_by_file: Map<String, Map<String, std::collections::HashSet<i64>>>,
+    import_alias_sources_by_file: Map<String, Map<String, Vec<(String, String)>>>,
+    import_module_files_by_file: Map<String, std::collections::HashSet<String>>,
+    import_globs_by_file: Map<String, Vec<String>>,
     /// Rust namespace aliases imported into a file (`channels` in
     /// `use crate::core::mission::channels`). Values are exact candidate
     /// module files, never global basename matches.
-    rust_namespaces_by_file:
-        std::collections::HashMap<String, std::collections::HashMap<String, Vec<String>>>,
+    rust_namespaces_by_file: Map<String, Map<String, Vec<String>>>,
     /// Declared Cargo target files for this project. `None` means no readable
     /// Cargo manifest was available. Uncovered files retain the conventional
     /// source-layout fallback because target discovery is intentionally bounded.
@@ -5383,59 +5354,58 @@ struct GraphIndex {
     rust_libraries: Vec<RustPackage>,
     /// `node id → file_path`, so a referrer's file (needed for the
     /// same-file preference) is an O(1) lookup from its id.
-    id_to_file: std::collections::HashMap<i64, String>,
+    id_to_file: Map<i64, String>,
     /// `node id → qualified_name`, used to persist cross-database Delta
     /// edges by logical identity rather than connection-local ids.
-    id_to_qname: std::collections::HashMap<i64, String>,
+    id_to_qname: Map<i64, String>,
     /// The other definitions of a function by the first of that name. Names are
     /// looked up among the first only: a call does not tell them apart, and so
     /// is one of each.
-    overloads: std::collections::HashMap<i64, Vec<i64>>,
+    overloads: Map<i64, Vec<i64>>,
     /// `file basename stem → File node ids`. Backs the `require`/`import`→File
     /// IMPORTS pass (Ruby `require 'record'`, Clojure `(:require ..)`, Elm/
     /// Erlang/Zig/Dart module imports). Populated at load; only usable AFTER
     /// the structural pass has created the File nodes.
-    files_by_stem: std::collections::HashMap<String, Vec<i64>>,
+    files_by_stem: Map<String, Vec<i64>>,
     known_files: std::collections::HashSet<String>,
     /// What the files can be imported as.
     module_stems: std::collections::HashSet<String>,
     /// What the files import, by the paths they write.
     modules: modules::Modules,
     /// The files whose names a Python file imports by `*`.
-    import_stars_by_file: std::collections::HashMap<String, Vec<String>>,
+    import_stars_by_file: Map<String, Vec<String>>,
     /// Rust defs that live in an inline `mod` (no `mod.rs` / `name.rs`).
     /// Keyed by node id. Absent for file-module items.
-    rust_inline_scopes: std::collections::HashMap<i64, RustInlineScope>,
+    rust_inline_scopes: Map<i64, RustInlineScope>,
     /// `file::Trait::as_ref` → the method's self parameter text. Used only to
     /// reject a by-value adapter that can hide Option::as_ref.
-    as_ref_receivers: std::collections::HashMap<String, String>,
+    as_ref_receivers: Map<String, String>,
     open_traits: std::collections::HashSet<i64>,
     /// Rust methods of `impl Trait for Type`, by node id → trait name.
-    rust_trait_impl_methods: std::collections::HashMap<i64, String>,
+    rust_trait_impl_methods: Map<i64, String>,
     /// What `greppy_parser::receivers` found out about types, by node id.
-    type_facts: std::collections::HashMap<i64, TypeFacts>,
+    type_facts: Map<i64, TypeFacts>,
     /// Declared result types of functions outside Rust, by node id.
-    result_types: std::collections::HashMap<i64, String>,
+    result_types: Map<i64, String>,
     /// Methods by the name of their type and their own, outside of Rust.
-    methods_by_owner:
-        std::collections::HashMap<String, std::collections::HashMap<String, Vec<i64>>>,
+    methods_by_owner: Map<String, Map<String, Vec<i64>>>,
     /// What `method_with_overrides` found, by type, method and file.
     method_memo: std::sync::Mutex<MethodMemo>,
+    /// What `types_named` found, by file and name.
+    types_memo: std::sync::Mutex<TypesMemo>,
     /// Extension functions by (extended type, name).
-    extensions: std::collections::HashMap<(String, String), Vec<i64>>,
+    extensions: Map<(String, String), Vec<i64>>,
     /// Types by the name of a base they declare.
-    subtypes: std::collections::HashMap<String, Vec<i64>>,
+    subtypes: Map<String, Vec<i64>>,
     /// Declared return types of Rust functions and methods, by node id.
-    rust_return_types: std::collections::HashMap<i64, String>,
+    rust_return_types: Map<i64, String>,
     /// Rust fields by name, and by (owner type, name).
-    rust_fields_by_name: std::collections::HashMap<String, Vec<i64>>,
-    rust_fields_by_owner: std::collections::HashMap<(String, String), Vec<i64>>,
+    rust_fields_by_name: Map<String, Vec<i64>>,
+    rust_fields_by_owner: Map<(String, String), Vec<i64>>,
     /// Names a Rust file imports from the standard library (`use std::…`).
-    std_imported_names_by_file:
-        std::collections::HashMap<String, std::collections::HashSet<String>>,
+    std_imported_names_by_file: Map<String, std::collections::HashSet<String>>,
     /// Every name a Rust file imports by `use`, with its path.
-    rust_imported_paths_by_file:
-        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    rust_imported_paths_by_file: Map<String, Map<String, String>>,
     /// The repository root, to read the project's own Cargo manifests.
     repo_root: Option<std::path::PathBuf>,
     /// `resolve_return_owner` answers by (file, deferred owner): every
@@ -5443,7 +5413,7 @@ struct GraphIndex {
     return_owner_memo: std::sync::Mutex<ReturnOwnerMemo>,
     /// Package and library names (`_` for `-`) of every `Cargo.toml` in the
     /// project, with the package directory; read on first use.
-    project_crates: std::sync::OnceLock<std::collections::HashMap<String, String>>,
+    project_crates: std::sync::OnceLock<Map<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5468,8 +5438,8 @@ fn resolution_language_family(path: &str) -> &'static str {
     // Resolution asks this for every candidate of every edge. Classifying a
     // path walks its components; a workspace has far fewer files than edges.
     thread_local! {
-        static FAMILIES: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
+        static FAMILIES: std::cell::RefCell<Map<String, &'static str>> =
+            std::cell::RefCell::new(Map::default());
     }
     FAMILIES.with(|families| {
         if let Some(family) = families.borrow().get(path) {
@@ -6281,10 +6251,8 @@ fn rust_extern_crate_name(key: &str, item: &toml_edit::Item, library_name: &str)
     }
 }
 
-fn workspace_path_dep_dirs(
-    repository_root: &std::path::Path,
-) -> std::collections::HashMap<String, String> {
-    let mut dirs = std::collections::HashMap::new();
+fn workspace_path_dep_dirs(repository_root: &std::path::Path) -> Map<String, String> {
+    let mut dirs = Map::default();
     let Ok(text) = std::fs::read_to_string(repository_root.join("Cargo.toml")) else {
         return dirs;
     };
@@ -6611,40 +6579,27 @@ impl GraphIndex {
     /// lookup maps. `qualified_name` order from SQL gives a deterministic
     /// per-name candidate order.
     fn load(store: &Store, project: &str) -> Result<Self> {
-        let mut by_qname: std::collections::HashMap<String, NodeLite> =
-            std::collections::HashMap::new();
-        let mut by_name: std::collections::HashMap<String, Vec<NodeLite>> =
-            std::collections::HashMap::new();
-        let mut by_id: std::collections::HashMap<i64, NodeLite> = std::collections::HashMap::new();
-        let mut id_to_file: std::collections::HashMap<i64, String> =
-            std::collections::HashMap::new();
-        let mut overloads: std::collections::HashMap<i64, Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut id_to_qname: std::collections::HashMap<i64, String> =
-            std::collections::HashMap::new();
-        let mut files_by_stem: std::collections::HashMap<String, Vec<i64>> =
-            std::collections::HashMap::new();
+        let mut by_qname: Map<String, NodeLite> = Map::default();
+        let mut by_name: Map<String, Vec<NodeLite>> = Map::default();
+        let mut by_id: Map<i64, NodeLite> = Map::default();
+        let mut id_to_file: Map<i64, String> = Map::default();
+        let mut overloads: Map<i64, Vec<i64>> = Map::default();
+        let mut id_to_qname: Map<i64, String> = Map::default();
+        let mut files_by_stem: Map<String, Vec<i64>> = Map::default();
         let mut known_files = std::collections::HashSet::new();
-        let mut rust_inline_scopes = std::collections::HashMap::new();
-        let mut as_ref_receivers = std::collections::HashMap::new();
+        let mut rust_inline_scopes = Map::default();
+        let mut as_ref_receivers = Map::default();
         let mut open_traits = std::collections::HashSet::new();
-        let mut rust_trait_impl_methods = std::collections::HashMap::new();
-        let mut rust_return_types = std::collections::HashMap::new();
-        let mut type_facts = std::collections::HashMap::new();
-        let mut imports = std::collections::HashMap::new();
-        let mut methods_by_owner: std::collections::HashMap<
-            String,
-            std::collections::HashMap<String, Vec<i64>>,
-        > = std::collections::HashMap::new();
-        let mut result_types = std::collections::HashMap::new();
-        let mut extensions: std::collections::HashMap<(String, String), Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut subtypes: std::collections::HashMap<String, Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut rust_fields_by_name: std::collections::HashMap<String, Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut rust_fields_by_owner: std::collections::HashMap<(String, String), Vec<i64>> =
-            std::collections::HashMap::new();
+        let mut rust_trait_impl_methods = Map::default();
+        let mut rust_return_types = Map::default();
+        let mut type_facts = Map::default();
+        let mut imports = Map::default();
+        let mut methods_by_owner: Map<String, Map<String, Vec<i64>>> = Map::default();
+        let mut result_types = Map::default();
+        let mut extensions: Map<(String, String), Vec<i64>> = Map::default();
+        let mut subtypes: Map<String, Vec<i64>> = Map::default();
+        let mut rust_fields_by_name: Map<String, Vec<i64>> = Map::default();
+        let mut rust_fields_by_owner: Map<(String, String), Vec<i64>> = Map::default();
         {
             let conn = store.conn();
             let mut stmt = conn
@@ -7006,12 +6961,12 @@ impl GraphIndex {
             by_qname,
             by_id,
             by_name,
-            imports_by_file: std::collections::HashMap::new(),
-            import_aliases_by_file: std::collections::HashMap::new(),
-            import_alias_sources_by_file: std::collections::HashMap::new(),
-            import_module_files_by_file: std::collections::HashMap::new(),
-            import_globs_by_file: std::collections::HashMap::new(),
-            rust_namespaces_by_file: std::collections::HashMap::new(),
+            imports_by_file: Map::default(),
+            import_aliases_by_file: Map::default(),
+            import_alias_sources_by_file: Map::default(),
+            import_module_files_by_file: Map::default(),
+            import_globs_by_file: Map::default(),
+            rust_namespaces_by_file: Map::default(),
             rust_crate_roots,
             anyhow_factory_files,
             anyhow_dependency_binding,
@@ -7023,7 +6978,7 @@ impl GraphIndex {
             overloads,
             files_by_stem,
             modules: modules::Modules::new(imports, &known_files),
-            import_stars_by_file: std::collections::HashMap::new(),
+            import_stars_by_file: Map::default(),
             module_stems: known_files
                 .iter()
                 .flat_map(|path| module_names(path))
@@ -7039,15 +6994,16 @@ impl GraphIndex {
             result_types,
             methods_by_owner,
             method_memo: std::sync::Mutex::default(),
+            types_memo: std::sync::Mutex::default(),
             extensions,
             subtypes,
             rust_return_types,
             rust_fields_by_name,
             rust_fields_by_owner,
-            std_imported_names_by_file: std::collections::HashMap::new(),
-            rust_imported_paths_by_file: std::collections::HashMap::new(),
+            std_imported_names_by_file: Map::default(),
+            rust_imported_paths_by_file: Map::default(),
             repo_root,
-            return_owner_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
+            return_owner_memo: std::sync::Mutex::new(Map::default()),
             project_crates: std::sync::OnceLock::new(),
         };
         index.bind_imports();
@@ -7067,6 +7023,9 @@ impl GraphIndex {
     /// Record a resolved IMPORTS target for `file` so the reference
     /// resolver can read the file's imports back for disambiguation.
     fn record_import(&mut self, file: &str, target_id: i64) {
+        if let Ok(memo) = self.types_memo.get_mut() {
+            *memo = TypesMemo::default();
+        }
         self.imports_by_file
             .entry(file.to_string())
             .or_default()
@@ -7729,6 +7688,29 @@ impl GraphIndex {
 
     /// The definition that `greppy_parser::scopes` found for a name that means
     /// different ones in different places of the file.
+    /// What a reference names, if the project tells it without a guess.
+    fn target_of(&self, edge: &ExtractedEdge, src_id: i64, member: &MemberCall) -> Option<i64> {
+        match edge.edge_type.as_str() {
+            "CALLS" => self.resolve_call_target_as(edge, member),
+            "TYPE_REF" => self
+                .own_target(edge)
+                .or_else(|| self.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS)),
+            // No node exists for the `__ref__` guess of these two, so they go
+            // by the name.
+            "USES" => match self.named_member(edge) {
+                Some(target) => target,
+                None => self.own_target(edge).or_else(|| {
+                    let name = edge.properties.get("ref_name")?.as_str()?;
+                    let name = Some(name).filter(|name| !name.is_empty())?;
+                    self.resolve_unique_with_imports(&DEF_LABELS, name, src_id)
+                }),
+            },
+            "USAGE" => self.resolve_usage_target(edge, src_id),
+            // Any other edge type: direct qname target only.
+            _ => self.by_qname(&edge.target_qualified_name).map(|n| n.id),
+        }
+    }
+
     /// What `Conf.LIMIT` or `conf.MAX` names. Nothing, if the edge says no such
     /// thing, or if the type or module is not of this project and the name
     /// alone may still tell.
@@ -8236,7 +8218,25 @@ impl GraphIndex {
     /// The types called `name` that `file` most likely means: those it
     /// declares or imports, else those next to it, else all.
     fn types_named(&self, name: &str, file: &str) -> Vec<&NodeLite> {
-        self.types_named_except(name, file, 0)
+        let known = self
+            .types_memo
+            .lock()
+            .ok()
+            .and_then(|memo| memo.by_file.get(file)?.get(name).cloned());
+        if let Some(ids) = known {
+            return ids.iter().filter_map(|id| self.by_id.get(id)).collect();
+        }
+        let types = self.types_named_except(name, file, 0);
+        if let Ok(mut memo) = self.types_memo.lock() {
+            if memo.len == TypesMemo::MOST {
+                *memo = TypesMemo::default();
+            }
+            memo.len += 1;
+            let ids = types.iter().map(|node| node.id).collect();
+            let names = memo.by_file.entry(file.to_string()).or_default();
+            names.insert(name.to_string(), ids);
+        }
+        types
     }
 
     fn types_named_except(&self, name: &str, file: &str, except: i64) -> Vec<&NodeLite> {
@@ -8310,7 +8310,10 @@ impl GraphIndex {
         // What an interface only declares, a base class may define.
         let mut declared = None;
         while let Some((owner, file, except)) = queue.pop_front() {
-            let types = self.types_named_except(&owner, &file, except);
+            let types = match except {
+                0 => self.types_named(&owner, &file),
+                _ => self.types_named_except(&owner, &file, except),
+            };
             let known = types.first().map_or(0, |ty| ty.id);
             if seen.len() > 32 || !seen.insert((owner.clone(), known)) {
                 continue;
@@ -9613,9 +9616,9 @@ impl GraphIndex {
     /// package directory: every `Cargo.toml` in the repository (any
     /// workspace) names its package and library. A `use` from any other crate
     /// imports a dependency's type.
-    fn project_crates(&self) -> &std::collections::HashMap<String, String> {
+    fn project_crates(&self) -> &Map<String, String> {
         self.project_crates.get_or_init(|| {
-            let mut names = std::collections::HashMap::<String, String>::new();
+            let mut names = Map::<String, String>::default();
             let mut shared = std::collections::HashSet::new();
             let Some(root) = self.repo_root.as_ref() else {
                 return names;

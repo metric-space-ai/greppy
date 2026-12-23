@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::up::Up;
 use serde_json::json;
 use tree_sitter::Node;
 
@@ -93,9 +94,9 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
                 .child_by_field_name("left")
                 .filter(|name| name.kind() == "identifier");
             let class = node
-                .parent()
-                .and_then(|statement| statement.parent())
-                .and_then(|block| block.parent())
+                .up()
+                .and_then(|statement| statement.up())
+                .and_then(|block| block.up())
                 .filter(|class| class.kind() == "class_definition");
             let is_enum = class
                 .and_then(|class| class.child_by_field_name("superclasses"))
@@ -312,7 +313,7 @@ pub(crate) fn add_uses(
         let Some((owner, member)) = access(node) else {
             return;
         };
-        let called = node.parent().is_some_and(|call| {
+        let called = node.up().is_some_and(|call| {
             (call.kind().contains("call") || call.kind().contains("invocation"))
                 && call.named_child(0) == Some(node)
         });

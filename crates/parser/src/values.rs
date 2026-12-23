@@ -11,6 +11,7 @@ use std::ops::Range;
 
 use serde_json::json;
 use tree_sitter::Node;
+use crate::up::Up;
 
 use crate::extract::{ExtractedEdge, ExtractionResult};
 
@@ -475,7 +476,7 @@ impl Pass<'_> {
     fn is_the_same(&self, name: Node<'_>) -> bool {
         let mut node = Some(name);
         for _ in 0..4 {
-            node = node.and_then(|node| node.parent());
+            node = node.and_then(|node| node.up());
             let right = node.and_then(|node| {
                 node.child_by_field_name("value")
                     .or_else(|| node.child_by_field_name("right"))
@@ -503,14 +504,14 @@ impl Pass<'_> {
             return false;
         }
         let list = parameter
-            .parent()
+            .up()
             .filter(|list| list.kind() == "parameters");
-        let Some(function) = list.and_then(|list| list.parent()) else {
+        let Some(function) = list.and_then(|list| list.up()) else {
             return false;
         };
         let name = function.child_by_field_name("name");
         let decorated = function
-            .parent()
+            .up()
             .filter(|around| around.kind() == "decorated_definition")
             .and_then(|around| around.named_child(0));
         name.is_some_and(|name| self.text(name).starts_with("test_"))
@@ -526,7 +527,7 @@ impl Pass<'_> {
         let mut child = own;
         // `half.size()`: the name is a value whatever is done with the member.
         let mut owner = false;
-        let has_receiver = node.parent().is_some_and(|call| {
+        let has_receiver = node.up().is_some_and(|call| {
             ["object", "receiver"]
                 .iter()
                 .any(|field| call.child_by_field_name(field).is_some())
@@ -743,7 +744,7 @@ impl Pass<'_> {
 
     /// Ruby's `method(:half)`, and Rails' `before_action :login`.
     fn names_a_method(&self, node: Node<'_>) -> bool {
-        let Some(call) = node.parent().and_then(|arguments| arguments.parent()) else {
+        let Some(call) = node.up().and_then(|arguments| arguments.up()) else {
             return false;
         };
         let Some(called) = call.child_by_field_name("method") else {
@@ -976,7 +977,7 @@ impl Pass<'_> {
 fn child_has_sibling(node: Node<'_>, depth: usize) -> bool {
     let mut part = node;
     for _ in 0..depth {
-        let Some(parent) = part.parent() else {
+        let Some(parent) = part.up() else {
             return false;
         };
         part = parent;

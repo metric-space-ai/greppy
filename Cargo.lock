@@ -1593,6 +1593,7 @@ dependencies = [
 name = "greppy-indexer"
 version = "0.4.9"
 dependencies = [
+ "foldhash",
  "greppy-core",
  "greppy-discover",
  "greppy-embed-native",
@@ -1613,6 +1614,7 @@ dependencies = [
 name = "greppy-parser"
 version = "0.4.9"
 dependencies = [
+ "foldhash",
  "bca-tree-sitter-tcl",
  "codebook-tree-sitter-latex",
  "greppy-core",

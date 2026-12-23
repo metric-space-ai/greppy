@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::up::Up;
 use serde_json::{json, Value as Json};
 use tree_sitter::Node;
 
@@ -311,9 +312,7 @@ impl<'t> Pass<'t, '_> {
             // `import shop.cart`: `shop.cart.total()` is a function of `cart`.
             if self.lang == Lang::Python
                 && node.kind() == "dotted_name"
-                && node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "import_statement")
+                && node.up().is_some_and(|p| p.kind() == "import_statement")
                 && node.named_child_count() > 1
             {
                 let last = node.named_child(node.named_child_count() - 1);
@@ -346,7 +345,7 @@ impl<'t> Pass<'t, '_> {
             (Lang::Python, "aliased_import") => (field("alias")?, field("name")?),
             (Lang::Js, "import_specifier") => (field("alias")?, field("name")?),
             (Lang::Js, "namespace_import") => {
-                let statement = node.parent()?.parent()?;
+                let statement = node.up()?.up()?;
                 (
                     node.named_child(0)?,
                     statement.child_by_field_name("source")?,
@@ -428,7 +427,7 @@ impl<'t> Pass<'t, '_> {
             | "companion_object"
             | "module"
             | "type_spec"
-                if node.parent().is_some() =>
+                if node.up().is_some() =>
             {
                 self.enter_type(node, outer)
             }
@@ -830,12 +829,12 @@ impl<'t> Pass<'t, '_> {
     }
 
     fn lambda_argument(&self, lambda: Node<'t>, scope: usize) -> Option<(Node<'t>, usize, From)> {
-        let mut call = lambda.parent()?;
+        let mut call = lambda.up()?;
         for _ in 0..4 {
             if self.callee(call).is_some() {
                 break;
             }
-            call = call.parent()?;
+            call = call.up()?;
         }
         let (name, receiver) = self.callee(call)?;
         let Receiver::Value { node, .. } = receiver else {
@@ -987,7 +986,7 @@ impl<'t> Pass<'t, '_> {
                 let children = named(node);
                 for child in &children {
                     let child = *child;
-                    let only = node.parent().filter(|_| children.len() == 1);
+                    let only = node.up().filter(|_| children.len() == 1);
                     match (child.kind(), only) {
                         ("identifier", Some(lambda)) => {
                             self.declare_lambda_parameter(outer, child, lambda);
@@ -1057,9 +1056,9 @@ impl<'t> Pass<'t, '_> {
             "required_parameter" | "optional_parameter" if field("pattern").is_some() => {
                 let pattern = field("pattern").unwrap_or(node);
                 let lambda = node
-                    .parent()
+                    .up()
                     .filter(|list| list.named_child_count() == 1)
-                    .and_then(|list| list.parent())
+                    .and_then(|list| list.up())
                     .filter(|around| around.kind() == "arrow_function");
                 if let (Some(lambda), "identifier", None, None) =
                     (lambda, pattern.kind(), field("type"), field("value"))
@@ -1191,7 +1190,7 @@ impl<'t> Pass<'t, '_> {
                     return;
                 }
                 let declared = field("type").or_else(|| {
-                    node.parent()
+                    node.up()
                         .and_then(|parent| parent.child_by_field_name("type"))
                 });
                 let found = field("value").or_else(|| {
@@ -1242,7 +1241,7 @@ impl<'t> Pass<'t, '_> {
                     if declared.is_some() {
                         break;
                     }
-                    match holder.parent() {
+                    match holder.up() {
                         Some(parent) => holder = parent,
                         None => break,
                     }
@@ -1668,7 +1667,7 @@ impl<'t> Pass<'t, '_> {
                 self.access(node).map(|(receiver, name)| (name, receiver))
             }
             "cascade_call_expression" => {
-                let section = node.parent()?;
+                let section = node.up()?;
                 let mut before = section.prev_named_sibling()?;
                 while before.kind() == "cascade_section" {
                     before = before.prev_named_sibling()?;
@@ -1687,9 +1686,9 @@ impl<'t> Pass<'t, '_> {
                 }
                 match function.kind() {
                     "member_binding_expression" => {
-                        let mut around = node.parent()?;
+                        let mut around = node.up()?;
                         while around.kind() != "conditional_access_expression" {
-                            around = around.parent()?;
+                            around = around.up()?;
                         }
                         let object = around.child_by_field_name("condition");
                         let name = function.child_by_field_name("name")?;

@@ -33,6 +33,7 @@ pub mod scopes;
 pub mod script;
 pub mod spec;
 mod types;
+mod up;
 mod values;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
@@ -106,32 +107,39 @@ pub(crate) fn last_line(node: SyntaxNode<'_>) -> u32 {
 /// On any tree-sitter error, returns
 /// `greppy_core::Error::Store(format!("tree-sitter: ..."))`.
 pub fn parse(language: Language, source: &[u8]) -> Result<Tree> {
-    let tree = parse_impl(language, source, false)?;
-    LAST_TREE.with(|last| {
-        *last.borrow_mut() = Some((source.as_ptr() as usize, source.len(), tree.clone()))
-    });
-    Ok(tree)
+    parse_impl(language, source, false)
 }
 
 thread_local! {
-    /// The tree of the last source, for a second pass over the same one.
-    static LAST_TREE: std::cell::RefCell<Option<(usize, usize, Tree)>> =
+    /// The tree of the source that is extracted, by its address and length.
+    static LAST_TREE: std::cell::RefCell<Option<(Language, usize, usize, Tree)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The tree of `source`, which [`parse`] has most likely just made. Only for a
-/// source that was not dropped or changed in between.
-pub(crate) fn parse_again(language: Language, source: &[u8]) -> Result<Tree> {
-    let last = LAST_TREE.with(|last| last.borrow_mut().take());
-    match last {
-        Some((at, len, tree)) if at == source.as_ptr() as usize && len == source.len() => Ok(tree),
-        _ => parse_impl(language, source, false),
+/// The tree of `source`, made once for all passes over it. Between two calls
+/// of [`forget_tree`] only for sources that are neither dropped nor changed.
+pub(crate) fn parse_once(language: Language, source: &[u8]) -> Result<Tree> {
+    let place = (source.as_ptr() as usize, source.len());
+    let known = LAST_TREE.with(|last| {
+        let last = last.borrow();
+        let (of, at, len, tree) = last.as_ref()?;
+        (*of == language && (*at, *len) == place).then(|| tree.clone())
+    });
+    if let Some(tree) = known {
+        return Ok(tree);
     }
+    let tree = parse_impl(language, source, false)?;
+    up::remember(&tree);
+    LAST_TREE.with(|last| {
+        *last.borrow_mut() = Some((language, place.0, place.1, tree.clone()));
+    });
+    Ok(tree)
 }
 
 /// Forget the tree of an earlier source, whose memory may be used again.
 pub(crate) fn forget_tree() {
     LAST_TREE.with(|last| last.borrow_mut().take());
+    up::forget();
 }
 
 /// Parse a compatibility view solely for edit syntax checks. This may replace

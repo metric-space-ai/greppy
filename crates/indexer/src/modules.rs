@@ -1,12 +1,12 @@
 //! Which file an import of Python, JavaScript or TypeScript means, and which
 //! definition an imported name is, through `index` files and `__init__.py`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use greppy_parser::imports::{Imports, Row};
 use greppy_parser::Language;
 
-use super::{navigation_label_rank, GraphIndex};
+use super::{navigation_label_rank, GraphIndex, Map};
 
 /// How far a name is followed from one file that hands it on to the next.
 const MAX_HOPS: usize = 8;
@@ -28,17 +28,17 @@ const LABELS: [&str; 9] = [
 
 #[derive(Default)]
 pub(super) struct Modules {
-    by_file: HashMap<String, Imports>,
+    by_file: Map<String, Imports>,
     /// Module paths by their last part: `lib/api` of `lib/api.ts`, and `lib`
     /// of `lib/index.ts`.
-    by_name: HashMap<String, Vec<(String, String)>>,
+    by_name: Map<String, Vec<(String, String)>>,
     /// Folders and files that a Python import can start with.
     python_names: HashSet<String>,
     /// What `module_file` answered, by importer and module.
     found: std::sync::Mutex<Found>,
 }
 
-type Found = HashMap<String, HashMap<String, Option<String>>>;
+type Found = Map<String, Map<String, Option<String>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
@@ -101,7 +101,7 @@ fn without_extension(file: &str) -> &str {
 }
 
 impl Modules {
-    pub(super) fn new(by_file: HashMap<String, Imports>, files: &HashSet<String>) -> Self {
+    pub(super) fn new(by_file: Map<String, Imports>, files: &HashSet<String>) -> Self {
         let mut modules = Self {
             by_file,
             ..Self::default()
