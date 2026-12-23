@@ -38,10 +38,13 @@ mod response_tests {
         use clap::Parser;
         let pause_of = |args: &[&str]| {
             let parsed = TestCli::try_parse_from([&["test", "wait"], args].concat()).unwrap();
-            let ExpectCommand::Wait { condition, .. } = parsed.command else {
+            let ExpectCommand::Wait {
+                condition, timeout, ..
+            } = parsed.command
+            else {
                 panic!("wait")
             };
-            pause(&condition)
+            pause(&or_any_change(condition, timeout))
         };
         assert_eq!(pause_of(&["5s"]), Some(Duration::from_secs(5)));
         assert_eq!(pause_of(&["500ms"]), Some(Duration::from_millis(500)));
@@ -49,6 +52,12 @@ mod response_tests {
             assert_eq!(pause_of(&[other]), None, "{other}");
         }
         assert_eq!(pause_of(&["5s", "--absent"]), None);
+        assert_eq!(
+            pause_of(&["--timeout", "3000"]),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(pause_of(&["--timeout", "3000", "css=#late"]), None);
+        assert!(is_load_state(&or_any_change(Condition::default(), None)));
     }
 
     #[test]
@@ -346,6 +355,9 @@ pub struct Condition {
     pub json: bool,
 }
 
+/// How long `wait` lasts at most.
+pub(super) const TIMEOUT: u64 = 10_000;
+
 #[derive(Debug, Subcommand)]
 pub enum ExpectCommand {
     /// Wait until a condition holds, or fail at the deadline.
@@ -357,9 +369,9 @@ pub enum ExpectCommand {
     Wait {
         #[command(flatten)]
         condition: Condition,
-        /// Deadline in milliseconds.
-        #[arg(long, default_value_t = 10_000)]
-        timeout: u64,
+        /// Deadline in milliseconds, 10000 unless given.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Poll interval in milliseconds for the legacy backend.
         #[arg(long, default_value_t = 120, conflicts_with = "native")]
         interval: u64,
@@ -394,6 +406,8 @@ pub(super) fn dispatch(command: ExpectCommand, root: Option<&str>) -> Result<i32
             interval,
             native,
         } => {
+            let condition = or_any_change(condition, timeout);
+            let timeout = timeout.unwrap_or(TIMEOUT);
             if native {
                 wait_native(root, condition, timeout)
             } else {
@@ -903,6 +917,18 @@ fn wait_native(root: Option<&str>, condition: Condition, timeout: u64) -> Result
         Ok(response) => emit_response(condition.json, response),
         Err(error) => emit_error(condition.json, error),
     }
+}
+
+/// `wait --timeout 3000` is a pause, `wait` alone lasts until the page is quiet.
+fn or_any_change(mut condition: Condition, timeout: Option<u64>) -> Condition {
+    let given = [&condition.query, &condition.url, &condition.title];
+    if !condition.absent && given.iter().all(|given| given.is_none()) {
+        condition.query = Some(match timeout {
+            Some(time) => format!("{time}ms"),
+            None => "networkidle".into(),
+        });
+    }
+    condition
 }
 
 /// `wait 5s` and `wait 500ms` mean a pause, not a text to look for.

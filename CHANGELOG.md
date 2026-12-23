@@ -13,6 +13,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   greppy's own source 9,133 calls and uses have a certain target now, and 2,083
   possible ones that were wrong are gone.
 
+### Browser
+
+- `web network api/search` lists the requests with these words in the address.
+- `web wait --timeout 3000` pauses, and `web wait` alone lasts until the page is
+  quiet. Both were refused.
+- A list box shows the chosen option as its text, not all options in a row.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

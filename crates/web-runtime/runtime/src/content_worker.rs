@@ -7377,7 +7377,10 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
     const sensitive = type === 'password' || type === 'file' || autocomplete.some(function(token) {
       return ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc'].includes(token);
     });
-    const text = sensitive ? '' : ((node.innerText || node.textContent || node.value || '') + '').trim().slice(0, 160);
+    const shown = tag === 'select'
+      ? Array.from(node.selectedOptions || []).map(option => option.label).join(', ')
+      : node.innerText || node.textContent || node.value;
+    const text = sensitive ? '' : ((shown || '') + '').trim().slice(0, 160);
     const name = accessibleName(node, tag, type);
     const hasValue = tag === 'input' || tag === 'select' || tag === 'textarea';
     const rawValue = hasValue && !sensitive ? String(node.value || '') : null;
