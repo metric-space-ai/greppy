@@ -109,6 +109,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod embedding;
+mod modules;
 mod structural;
 
 use std::path::Path;
@@ -508,9 +509,12 @@ pub fn index_with_options_and_progress(
                 )
                 .map_err(sqlite_err)?;
         }
-        let raw_edges = load_all_raw_edges(store, project_name)?;
-        report.edges_extracted =
-            resolve_and_persist_edges_with_progress(store, project_name, &raw_edges, progress)?;
+        report.edges_extracted = resolve_and_persist_edges_with_progress(
+            store,
+            project_name,
+            RawEdges::Stored,
+            progress,
+        )?;
     } else if incremental {
         // Capture the project's **definition fingerprint** before we touch
         // any node (PHASE A deletes/re-inserts changed files' nodes). The
@@ -567,13 +571,12 @@ pub fn index_with_options_and_progress(
         // PHASE B (full). Resolve over the WHOLE project's freshly-persisted
         // raw edges — the first run has no prior graph to preserve.
         let t = std::time::Instant::now();
-        let raw_edges = load_all_raw_edges(store, project_name)?;
-        if profile {
-            eprintln!("[profile] load_all_raw_edges {:?}", t.elapsed());
-        }
-        let t = std::time::Instant::now();
-        report.edges_extracted =
-            resolve_and_persist_edges_with_progress(store, project_name, &raw_edges, progress)?;
+        report.edges_extracted = resolve_and_persist_edges_with_progress(
+            store,
+            project_name,
+            RawEdges::Stored,
+            progress,
+        )?;
         if profile {
             eprintln!("[profile] resolve_and_persist_edges {:?}", t.elapsed());
         }
@@ -597,6 +600,7 @@ pub fn index_with_options_and_progress(
     // File→DEFINES targets are resolvable. Node/edge upserts make it
     // idempotent across incremental re-indexes; a deleted file's File node is
     // removed by the per-file node cascade in `run_incremental`.
+    let step = std::time::Instant::now();
     structural::build_structural(
         store,
         project_name,
@@ -605,6 +609,7 @@ pub fn index_with_options_and_progress(
             progress(IndexBuildProgress::new(phase, completed, total));
         },
     )?;
+    greppy_core::profile::step("index: folders and files", step);
 
     // `require`/`import`→File IMPORTS. A path-style import
     // (Ruby `require 'record'`, Clojure `(:require ..)`, Elm/Erlang/Zig/Dart
@@ -616,7 +621,9 @@ pub fn index_with_options_and_progress(
     // to that File. Symbol-resolving imports (rust/python/java — already at
     // parity) are re-checked and skipped, so nothing is double-counted.
     progress(IndexBuildProgress::new("resolving_file_imports", 0, 1));
+    let step = std::time::Instant::now();
     resolve_file_imports(store, project_name)?;
+    greppy_core::profile::step("index: imports of files", step);
     progress(IndexBuildProgress::new("resolving_file_imports", 1, 1));
 
     record_control_skips(store, project_name, &controlled_entries.skipped, generation)?;
@@ -667,7 +674,12 @@ pub fn index_with_options_and_progress(
     if store.is_overlay() {
         recover_visible_effect_fn_bindings(store, project_name, &abs_root)?;
     }
+    let step = std::time::Instant::now();
+    if !incremental {
+        certify_js_ts_usages(store)?;
+    }
     recover_persisted_js_ts_usages(store, project_name, &abs_root)?;
+    greppy_core::profile::step("index: usage repair", step);
     progress(IndexBuildProgress::new("finalizing_graph", 1, 1));
     Ok(report)
 }
@@ -783,114 +795,139 @@ fn run_full(
         entries.len(),
     ));
 
-    // ── PHASE A1 — parallel extract (CPU-bound, no store) ───────────
-    let profile = std::env::var("GREPPY_PROFILE").is_ok();
-    let t_a1 = std::time::Instant::now();
-    let mut extraction_progress = |completed, total| {
-        progress(IndexBuildProgress::new(
-            "extracting_files",
-            completed,
-            total,
-        ));
-    };
-    let (extractions, throttled) =
-        parallel_extract(&supported, worker_count, &mut extraction_progress);
-    report.throttled_for_memory = throttled;
-    if profile {
-        eprintln!(
-            "[profile]   A1 parallel_extract (parse+extract) {:?}",
-            t_a1.elapsed()
-        );
-    }
+    extract_and_write(
+        store,
+        project_name,
+        &supported,
+        generation,
+        worker_count,
+        report,
+        progress,
+    )
+}
 
-    // ── PHASE A2 — serial store writes (single-writer) ──────────────
-    let t_a2 = std::time::Instant::now();
-    // Content rows are collected here and written in ONE batched transaction
-    // after the loop (see insert_file_content_batch) — content-FTS was the
-    // dominant cold-index cost and one-commit-per-file was much of it.
-    let mut content_batch: Vec<(String, Vec<greppy_store::ContentRow>)> = Vec::new();
-    let extraction_count = extractions.len();
-    progress(IndexBuildProgress::new(
-        "writing_graph",
-        0,
-        extraction_count,
-    ));
-    for (position, outcome) in extractions.into_iter().enumerate() {
-        match outcome {
-            FileOutcome::Extracted {
+/// Extract the files in parallel and write them in inventory order, one
+/// window of files at a time: what a window extracted is written in one
+/// transaction and freed before the next window is read, so memory does not
+/// grow with the number of files.
+fn extract_and_write(
+    store: &mut Store,
+    project_name: &str,
+    files: &[(usize, &InventoryEntry, Language)],
+    generation: u64,
+    worker_count: usize,
+    report: &mut IndexReport,
+    progress: &mut dyn FnMut(IndexBuildProgress),
+) -> Result<()> {
+    let total = files.len();
+    let content = content_indexing_enabled();
+    let (mut reading, mut writing) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut since = std::time::Instant::now();
+    let mut written = 0;
+    progress(IndexBuildProgress::new("extracting_files", 0, total));
+    let throttled = extract_in_windows(files, worker_count, &mut |outcomes| {
+        reading += since.elapsed();
+        since = std::time::Instant::now();
+        if written == 0 {
+            // From here on the one phase of reading and writing in turns.
+            progress(IndexBuildProgress::new(
+                "extracting_files",
+                outcomes.len(),
+                total,
+            ));
+            progress(IndexBuildProgress::new("writing_graph", 0, total));
+        }
+        let before = (written, report.clone());
+        let mut write = |store: &mut Store, report: &mut IndexReport, done: &mut usize| {
+            for outcome in &outcomes {
+                write_extracted(store, project_name, outcome, generation, content, report)?;
+                *done += 1;
+                progress(IndexBuildProgress::new("writing_graph", *done, total));
+            }
+            Ok::<_, greppy_core::Error>(())
+        };
+        if store
+            .in_one_transaction(|store| write(store, report, &mut written))
+            .is_err()
+        {
+            // One file that cannot be written must not cost the others.
+            (written, *report) = before;
+            write(store, report, &mut written)?;
+        }
+        writing += since.elapsed();
+        since = std::time::Instant::now();
+        Ok(())
+    })?;
+    report.throttled_for_memory = throttled;
+    if total == 0 {
+        progress(IndexBuildProgress::new("writing_graph", 0, 0));
+    }
+    greppy_core::profile::took("  index: read and parse", reading);
+    greppy_core::profile::took("  index: write nodes and raw edges", writing);
+    Ok(())
+}
+
+fn write_extracted(
+    store: &mut Store,
+    project_name: &str,
+    outcome: &FileOutcome,
+    generation: u64,
+    content: bool,
+    report: &mut IndexReport,
+) -> Result<()> {
+    match outcome {
+        FileOutcome::Extracted {
+            rel_path,
+            abs_path,
+            bytes,
+            metadata,
+            nodes,
+            edges,
+            imports,
+        } => {
+            // Full source text is not duplicated into SQLite by default.
+            // Exact code search reads the authoritative worktree through real
+            // grep; graph spans and vectors remain indexed. `content` is a
+            // private opt-in for store/FTS regression and comparison runs.
+            match apply_file_nodes(
+                store,
+                project_name,
                 rel_path,
                 abs_path,
                 bytes,
-                metadata,
+                *metadata,
                 nodes,
-                edges,
-            } => {
-                match apply_file_nodes(
-                    store,
-                    project_name,
-                    &rel_path,
-                    &abs_path,
-                    &bytes,
-                    metadata,
-                    &nodes,
-                    generation,
-                    false, // content batched below
-                ) {
-                    Ok(()) => {
-                        store.delete_index_skip(project_name, &rel_path)?;
-                        report.files_indexed += 1;
-                        report.nodes_extracted += nodes.len();
-                        // Full source text is not duplicated into SQLite by
-                        // default. Exact code search reads the authoritative
-                        // worktree through real grep; graph spans and vectors
-                        // remain indexed. A private opt-in exists only for
-                        // store/FTS regression and comparison runs.
-                        if content_indexing_enabled() {
-                            let rows = content_rows_from_bytes(&bytes);
-                            if !rows.is_empty() {
-                                content_batch.push((rel_path.clone(), rows));
-                            }
-                        }
-                        // Persist this file's raw edges for incremental
-                        // re-resolution on the next run.
-                        persist_raw_edges_for_file(store, project_name, &rel_path, &edges)?;
-                    }
-                    Err(_) => report.files_unreadable += 1,
+                imports,
+                generation,
+                content,
+            ) {
+                Ok(()) => {
+                    store.delete_index_skip(project_name, rel_path)?;
+                    report.files_indexed += 1;
+                    report.nodes_extracted += nodes.len();
+                    // Raw edges are what the next incremental run resolves.
+                    persist_raw_edges_for_file(store, project_name, rel_path, edges)?;
                 }
-            }
-            FileOutcome::Unreadable {
-                entry,
-                language,
-                reason,
-                detail,
-            } => {
-                report.files_unreadable += 1;
-                record_index_skip(
-                    store,
-                    project_name,
-                    &entry,
-                    language.name(),
-                    reason,
-                    &detail,
-                    generation,
-                )?;
+                Err(_) => report.files_unreadable += 1,
             }
         }
-        progress(IndexBuildProgress::new(
-            "writing_graph",
-            position + 1,
-            extraction_count,
-        ));
-    }
-    // One transaction for ALL files' content (vs one per file before).
-    if !content_batch.is_empty() {
-        store.insert_file_content_batch(project_name, &content_batch)?;
-    }
-    if profile {
-        eprintln!(
-            "[profile]   A2 serial store writes (nodes+optional-content+raw_edges) {:?}",
-            t_a2.elapsed()
-        );
+        FileOutcome::Unreadable {
+            entry,
+            language,
+            reason,
+            detail,
+        } => {
+            report.files_unreadable += 1;
+            record_index_skip(
+                store,
+                project_name,
+                entry,
+                language.name(),
+                reason,
+                detail,
+                generation,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1009,76 +1046,15 @@ fn run_incremental(
 
     // Re-extract the changed files in parallel, then apply writes serially
     // in inventory order (same determinism contract as the full path).
-    let mut extraction_progress = |completed, total| {
-        progress(IndexBuildProgress::new(
-            "extracting_files",
-            completed,
-            total,
-        ));
-    };
-    let (extractions, throttled) =
-        parallel_extract(&changed, worker_count, &mut extraction_progress);
-    report.throttled_for_memory = throttled;
-    let extraction_count = extractions.len();
-    progress(IndexBuildProgress::new(
-        "writing_graph",
-        0,
-        extraction_count,
-    ));
-    for (position, outcome) in extractions.into_iter().enumerate() {
-        match outcome {
-            FileOutcome::Extracted {
-                rel_path,
-                abs_path,
-                bytes,
-                metadata,
-                nodes,
-                edges,
-            } => {
-                match apply_file_nodes(
-                    store,
-                    project_name,
-                    &rel_path,
-                    &abs_path,
-                    &bytes,
-                    metadata,
-                    &nodes,
-                    generation,
-                    content_indexing_enabled(), // incremental per-file content
-                ) {
-                    Ok(()) => {
-                        store.delete_index_skip(project_name, &rel_path)?;
-                        report.files_indexed += 1;
-                        report.nodes_extracted += nodes.len();
-                        persist_raw_edges_for_file(store, project_name, &rel_path, &edges)?;
-                    }
-                    Err(_) => report.files_unreadable += 1,
-                }
-            }
-            FileOutcome::Unreadable {
-                entry,
-                language,
-                reason,
-                detail,
-            } => {
-                report.files_unreadable += 1;
-                record_index_skip(
-                    store,
-                    project_name,
-                    &entry,
-                    language.name(),
-                    reason,
-                    &detail,
-                    generation,
-                )?;
-            }
-        }
-        progress(IndexBuildProgress::new(
-            "writing_graph",
-            position + 1,
-            extraction_count,
-        ));
-    }
+    extract_and_write(
+        store,
+        project_name,
+        &changed,
+        generation,
+        worker_count,
+        report,
+        progress,
+    )?;
 
     // Every persisted file or skip row that survived this run reflects the
     // run that confirmed it, even when we did not rewrite its content. We
@@ -1208,6 +1184,7 @@ enum FileOutcome {
         metadata: StableFileMetadata,
         nodes: Vec<ExtractedNode>,
         edges: Vec<ExtractedEdge>,
+        imports: greppy_parser::imports::Imports,
     },
     /// The file could not be read or parsed; counted as `files_unreadable`.
     Unreadable {
@@ -1261,6 +1238,7 @@ fn extract_one(entry: &InventoryEntry, lang: Language) -> FileOutcome {
                                 metadata,
                                 nodes: cpp_extraction.nodes,
                                 edges: cpp_extraction.edges,
+                                imports: cpp_extraction.imports,
                             };
                         }
                     }
@@ -1284,6 +1262,7 @@ fn extract_one(entry: &InventoryEntry, lang: Language) -> FileOutcome {
                 metadata,
                 nodes: extraction.nodes,
                 edges: extraction.edges,
+                imports: extraction.imports,
             }
         }
         Err(e) => FileOutcome::Unreadable {
@@ -1358,115 +1337,76 @@ fn validate_or_degrade(
 /// - A private `rayon::ThreadPool` bounds the worker threads to
 ///   `worker_count` (cgroup-aware via [`greppy_core::default_worker_count`])
 ///   regardless of the size of the global pool.
-/// - The file list is processed in bounded chunks. Before each chunk we
+/// - The file list is processed in bounded windows. Before each window we
 ///   check [`greppy_core::mem_over_budget`]; once it trips we stop
-///   fanning out and drain the remaining files one at a time (still
-///   in order), so a memory-constrained run degrades to sequential
-///   instead of allocating every file's bytes + tree at once.
-/// - Output order is independent of completion order: results are
-///   written back into a pre-sized vector by inventory index, so the
-///   graph is deterministic.
+///   fanning out and extract the remaining files one at a time (still
+///   in order), so a memory-constrained run degrades to sequential.
+/// - Output order is independent of completion order, so the graph is
+///   deterministic.
 fn parallel_extract(
     supported: &[(usize, &InventoryEntry, Language)],
     worker_count: usize,
     progress: &mut dyn FnMut(usize, usize),
 ) -> (Vec<FileOutcome>, bool) {
-    let n = supported.len();
-    progress(0, n);
-    if n == 0 {
-        return (Vec::new(), false);
-    }
+    let mut out = Vec::with_capacity(supported.len());
+    progress(0, supported.len());
+    let throttled = extract_in_windows(supported, worker_count, &mut |outcomes| {
+        out.extend(outcomes);
+        progress(out.len(), supported.len());
+        Ok(())
+    });
+    // The closure above never fails.
+    (out, throttled.unwrap_or(false))
+}
 
-    // Single core / single worker → just go sequential; the parallel
-    // machinery would only add overhead and the result is identical.
-    if worker_count <= 1 || n == 1 {
-        let out = supported
-            .iter()
-            .enumerate()
-            .map(|(position, (_, entry, lang))| {
-                let outcome = extract_one(entry, *lang);
-                progress(position + 1, n);
-                outcome
-            })
-            .collect();
-        return (out, false);
-    }
-
-    let pool = match rayon::ThreadPoolBuilder::new()
-        .num_threads(worker_count)
-        .thread_name(|i| format!("greppy-index-{i}"))
-        .build()
-    {
-        Ok(p) => p,
-        // If we cannot build a pool, never fail the index — fall back to
-        // a correct sequential extract.
-        Err(_) => {
-            let out = supported
-                .iter()
-                .enumerate()
-                .map(|(position, (_, entry, lang))| {
-                    let outcome = extract_one(entry, *lang);
-                    progress(position + 1, n);
-                    outcome
-                })
-                .collect();
-            return (out, false);
-        }
-    };
-
-    // Pre-size the output so we can place results by position. `None`
-    // marks a not-yet-filled slot; every slot is filled before return.
-    let mut slots: Vec<Option<FileOutcome>> = (0..n).map(|_| None).collect();
-    let mut throttled = false;
-
+/// Extract the files window by window, each window in parallel, and hand
+/// every window over in inventory order before the next one is read.
+/// Returns whether the memory budget forced one file at a time.
+fn extract_in_windows(
+    supported: &[(usize, &InventoryEntry, Language)],
+    worker_count: usize,
+    on_window: &mut dyn FnMut(Vec<FileOutcome>) -> Result<()>,
+) -> Result<bool> {
     // Use a wider work-stealing window than the worker count. A four-file
     // barrier on a four-P-core Mac serialized repositories containing one
     // very large source file beside three tiny files: three workers went idle
     // until the large parse completed before the next wave could start. Rayon
     // still executes at most `worker_count` parses simultaneously; the wider
-    // window only gives idle workers enough queued files to steal. We retain
-    // periodic memory-budget checks between bounded windows.
+    // window only gives idle workers enough queued files to steal.
     const WORK_STEALING_WINDOW_MULTIPLIER: usize = 16;
-    let chunk = worker_count
-        .saturating_mul(WORK_STEALING_WINDOW_MULTIPLIER)
-        .max(worker_count)
-        .max(1);
-    let mut pos = 0usize;
-    while pos < n {
-        // Memory throttle: once over budget, finish the remaining
-        // files sequentially so we never hold the whole repo's bytes +
-        // parse trees in memory at once.
-        if greppy_core::mem_over_budget() {
-            throttled = true;
-            for (offset, (slot, (_, entry, lang))) in
-                slots[pos..].iter_mut().zip(&supported[pos..]).enumerate()
-            {
-                *slot = Some(extract_one(entry, *lang));
-                progress(pos + offset + 1, n);
-            }
-            break;
+    let window = worker_count
+        .max(1)
+        .saturating_mul(WORK_STEALING_WINDOW_MULTIPLIER);
+    // Without a pool — one worker, one file, or none to be had — the files
+    // are extracted in turn, with an identical result.
+    let pool = (worker_count > 1 && supported.len() > 1)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(worker_count)
+                .thread_name(|i| format!("greppy-index-{i}"))
+                .build()
+                .ok()
+        })
+        .flatten();
+    let mut throttled = false;
+    for files in supported.chunks(window) {
+        throttled |= pool.is_some() && greppy_core::mem_over_budget();
+        match &pool {
+            Some(pool) if !throttled => on_window(pool.install(|| {
+                files
+                    .par_iter()
+                    .map(|(_, entry, lang)| extract_one(entry, *lang))
+                    .collect()
+            }))?,
+            _ => on_window(
+                files
+                    .iter()
+                    .map(|(_, entry, lang)| extract_one(entry, *lang))
+                    .collect(),
+            )?,
         }
-
-        let end = (pos + chunk).min(n);
-        let window = &supported[pos..end];
-        let results: Vec<FileOutcome> = pool.install(|| {
-            window
-                .par_iter()
-                .map(|(_, entry, lang)| extract_one(entry, *lang))
-                .collect()
-        });
-        for (slot, res) in slots[pos..end].iter_mut().zip(results) {
-            *slot = Some(res);
-        }
-        pos = end;
-        progress(pos, n);
     }
-
-    let out = slots
-        .into_iter()
-        .map(|s| s.expect("every slot is filled before return"))
-        .collect();
-    (out, throttled)
+    Ok(throttled)
 }
 
 /// The serial write for one file: delete any prior rows for that file,
@@ -1499,6 +1439,7 @@ fn apply_file_nodes(
     bytes: &[u8],
     metadata: StableFileMetadata,
     nodes: &[ExtractedNode],
+    imports: &greppy_parser::imports::Imports,
     generation: u64,
     // When false, this file's content rows are NOT written here — the caller
     // (the full-index path) batches every file's content into ONE transaction
@@ -1541,6 +1482,12 @@ fn apply_file_nodes(
     // writes, and the insertion order are identical to a straightforward
     // per-node `insert_node` loop, so determinism (delete-then-insert is
     // still done above) and the generation stamp are unchanged.
+    let mut properties = serde_json::json!({ "kind": "module", "synthetic": true });
+    for (key, rows) in [("imports", &imports.imports), ("exports", &imports.exports)] {
+        if !rows.is_empty() {
+            properties[key] = serde_json::json!(rows);
+        }
+    }
     let module_node = ExtractedNode {
         label: "Module".into(),
         name: module_name_for(rel_path),
@@ -1548,7 +1495,7 @@ fn apply_file_nodes(
         file_path: rel_path.into(),
         start_line: 1,
         end_line: 1,
-        properties: serde_json::json!({ "kind": "module", "synthetic": true }),
+        properties,
     };
     let mut new_nodes: Vec<NewNode> = Vec::with_capacity(nodes.len() + 1);
     new_nodes.push(new_node_for(project, rel_path, module_node));
@@ -1762,13 +1709,13 @@ fn resolve_and_persist_edges(
     project: &str,
     edges: &[ExtractedEdge],
 ) -> Result<usize> {
-    resolve_and_persist_edges_with_progress_and_preserved(store, project, edges, &mut |_| {}, &[])
+    resolve_and_persist_edges_with_progress(store, project, RawEdges::Listed(edges), &mut |_| {})
 }
 
 fn resolve_and_persist_edges_with_progress(
     store: &mut Store,
     project: &str,
-    edges: &[ExtractedEdge],
+    edges: RawEdges<'_>,
     progress: &mut dyn FnMut(IndexBuildProgress),
 ) -> Result<usize> {
     resolve_and_persist_edges_with_progress_and_preserved(store, project, edges, progress, &[])
@@ -1777,7 +1724,7 @@ fn resolve_and_persist_edges_with_progress(
 fn resolve_and_persist_edges_with_progress_and_preserved(
     store: &mut Store,
     project: &str,
-    edges: &[ExtractedEdge],
+    edges: RawEdges<'_>,
     progress: &mut dyn FnMut(IndexBuildProgress),
     preserved_overlay_edges: &[NewOverlayEdge],
 ) -> Result<usize> {
@@ -1789,6 +1736,43 @@ fn resolve_and_persist_edges_with_progress_and_preserved(
         preserved_overlay_edges,
         EdgePersistence::Insert,
     )
+}
+
+/// The raw edges that a run resolves.
+#[derive(Clone, Copy)]
+enum RawEdges<'a> {
+    Listed(&'a [ExtractedEdge]),
+    /// All that the store holds of its own, read one by one: as a list they
+    /// were most of the memory that an index run takes.
+    Stored,
+}
+
+impl RawEdges<'_> {
+    fn count(self, store: &Store, project: &str) -> Result<usize> {
+        match self {
+            Self::Listed(edges) => Ok(edges.len()),
+            Self::Stored => Ok(store.count_own_raw_edges(project)?),
+        }
+    }
+
+    /// The import edges or all others, by file and as the parser found them.
+    fn each(
+        self,
+        store: &Store,
+        project: &str,
+        imports: bool,
+        edge: &mut dyn FnMut(&ExtractedEdge) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Listed(edges) => edges
+                .iter()
+                .filter(|listed| (listed.edge_type == "IMPORTS") == imports)
+                .try_for_each(edge),
+            Self::Stored => {
+                store.each_own_raw_edge(project, imports, |raw| edge(&extracted_edge_from_raw(raw)))
+            }
+        }
+    }
 }
 
 /// How the resolved edges of a run reach the store.
@@ -1806,7 +1790,37 @@ enum EdgePersistence {
 fn resolve_edges_with_replacement(
     store: &mut Store,
     project: &str,
-    edges: &[ExtractedEdge],
+    edges: RawEdges<'_>,
+    progress: &mut dyn FnMut(IndexBuildProgress),
+    preserved_overlay_edges: &[NewOverlayEdge],
+    persistence: EdgePersistence,
+) -> Result<usize> {
+    if persistence == EdgePersistence::Insert && !store.is_overlay() {
+        return store.in_one_transaction(|store| {
+            resolve_edges_in(
+                store,
+                project,
+                edges,
+                progress,
+                preserved_overlay_edges,
+                persistence,
+            )
+        });
+    }
+    resolve_edges_in(
+        store,
+        project,
+        edges,
+        progress,
+        preserved_overlay_edges,
+        persistence,
+    )
+}
+
+fn resolve_edges_in(
+    store: &mut Store,
+    project: &str,
+    edges: RawEdges<'_>,
     progress: &mut dyn FnMut(IndexBuildProgress),
     preserved_overlay_edges: &[NewOverlayEdge],
     persistence: EdgePersistence,
@@ -1826,21 +1840,18 @@ fn resolve_edges_with_replacement(
     // only the relative order of the two edge-type groups changes, and an
     // IMPORTS edge and a reference edge never share endpoints, so no
     // edge's resolution is affected by the reordering.
-    let mut resolved: Vec<NewEdge> = Vec::with_capacity(edges.len());
+    let total = edges.count(store, project)?;
+    let mut resolved: Vec<NewEdge> = Vec::new();
     let mut examined = 0usize;
-    progress(IndexBuildProgress::new("resolving_edges", 0, edges.len()));
+    progress(IndexBuildProgress::new("resolving_edges", 0, total));
 
     // PASS 1 — IMPORTS. Record each resolved target into the index so the
     // reference pass can read a file's imports back.
-    for edge in edges.iter().filter(|e| e.edge_type == "IMPORTS") {
+    edges.each(store, project, true, &mut |edge| {
         examined += 1;
-        progress(IndexBuildProgress::new(
-            "resolving_edges",
-            examined,
-            edges.len(),
-        ));
+        progress(IndexBuildProgress::new("resolving_edges", examined, total));
         let Some(src) = index.by_qname(&edge.source_qualified_name) else {
-            continue;
+            return Ok(());
         };
         let src_id = src.id;
         let src_file = src.file_path.clone();
@@ -1867,15 +1878,18 @@ fn resolve_edges_with_replacement(
             // a future expansion pass owns those.
             _ => None,
         };
-        let Some(target_id) = target_id else { continue };
+        let Some(target_id) = target_id else {
+            return Ok(());
+        };
         // IMPORTS drops self-loops (only CALLS keeps them).
         if target_id == src_id {
-            continue;
+            return Ok(());
         }
         // Record the import so the reference resolver can disambiguate.
         index.record_import(&src_file, target_id);
         resolved.push(new_edge(project, src_id, target_id, edge));
-    }
+        Ok(())
+    })?;
 
     // A Store-CoW Delta resolves only its own raw edges, but a qualified Rust
     // reference can depend on reexports in the immutable Base. Hydrate import
@@ -1977,20 +1991,40 @@ fn resolve_edges_with_replacement(
     let step = std::time::Instant::now();
 
     // PASS 2 — reference edges (CALLS / TYPE_REF / USES / other).
-    for edge in edges.iter().filter(|e| e.edge_type != "IMPORTS") {
+    // An empty store takes them as they come. All edges with one source are
+    // in one file, so that the sites of a pair are never parted.
+    const WRITTEN_AT_ONCE: usize = 8192;
+    let in_turns = persistence == EdgePersistence::Insert && !store.is_overlay();
+    let (mut count, mut writing) = (0, std::time::Duration::ZERO);
+    let mut write = |resolved: &mut Vec<NewEdge>| -> Result<()> {
+        let step = std::time::Instant::now();
+        insert_resolved_edges(store.conn(), resolved)?;
+        count += resolved.len();
+        resolved.clear();
+        writing += step.elapsed();
+        Ok(())
+    };
+    if in_turns {
+        write(&mut resolved)?;
+    }
+    let mut file = String::new();
+    edges.each(store, project, false, &mut |edge| {
+        if in_turns && edge.file_path != file {
+            if resolved.len() >= WRITTEN_AT_ONCE {
+                write(&mut resolved)?;
+            }
+            file.clone_from(&edge.file_path);
+        }
         examined += 1;
-        progress(IndexBuildProgress::new(
-            "resolving_edges",
-            examined,
-            edges.len(),
-        ));
+        progress(IndexBuildProgress::new("resolving_edges", examined, total));
         let Some(src) = index.by_qname(&edge.source_qualified_name) else {
-            continue;
+            return Ok(());
         };
         let src_id = src.id;
 
+        let member = index.member_call(src_id, edge);
         let target_id = match edge.edge_type.as_str() {
-            "CALLS" => index.resolve_call_target(edge),
+            "CALLS" => index.resolve_call_target_as(edge, &member),
             "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
             "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
                 // No real direct-target node exists for the `__ref__`
@@ -2011,8 +2045,8 @@ fn resolve_edges_with_replacement(
 
         let Some(target_id) = target_id else {
             clear_option_field_unresolved();
-            push_unproven_receiver_edges(&index, project, src_id, edge, &mut resolved);
-            continue;
+            push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
+            return Ok(());
         };
 
         // An edge must connect two DISTINCT nodes; a self-loop here is
@@ -2022,16 +2056,21 @@ fn resolve_edges_with_replacement(
         // drop them.
         if target_id == src_id && edge.edge_type != "CALLS" {
             clear_option_field_unresolved();
-            continue;
+            return Ok(());
         }
         resolved.push(new_edge(project, src_id, target_id, edge));
         push_rust_enum_owner_usage(&index, project, src_id, target_id, edge, &mut resolved);
         if edge.properties.get("member").is_some() {
-            push_unproven_receiver_edges(&index, project, src_id, edge, &mut resolved);
+            push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
         }
+        Ok(())
+    })?;
+    if in_turns {
+        write(&mut resolved)?;
     }
 
-    greppy_core::profile::step("resolve: reference pass", step);
+    greppy_core::profile::took("resolve: reference pass", step.elapsed() - writing);
+    greppy_core::profile::took("resolve: write edges in turns", writing);
     let step = std::time::Instant::now();
 
     // Persist every resolved edge in a SINGLE transaction (was: one
@@ -2075,7 +2114,7 @@ fn resolve_edges_with_replacement(
         store.replace_overlay_edges(project, &logical)?;
     } else if persistence == EdgePersistence::Reconcile {
         reconcile_resolved_edges(store, project, &resolved)?;
-    } else {
+    } else if !in_turns {
         persist_edges_batched(
             store,
             &resolved,
@@ -2086,7 +2125,7 @@ fn resolve_edges_with_replacement(
     store.conn().execute("INSERT INTO main.schema_meta(key,value) VALUES(?1,'complete') ON CONFLICT(key) DO UPDATE SET value=excluded.value", [format!("{DIRECT_SELF_FIELD_REPAIR_KEY}.{project}")]).map_err(sqlite_err)?;
     progress(IndexBuildProgress::new("writing_resolved_edges", 1, 1));
     greppy_core::profile::step("resolve: persist edges", step);
-    Ok(resolved.len())
+    Ok(count + resolved.len())
 }
 
 /// Map a raw `rusqlite::Error` into the indexer's `greppy_core::Error`.
@@ -2980,6 +3019,37 @@ pub fn js_ts_usages_repaired(store: &Store) -> Result<bool> {
         .map_err(sqlite_err)
 }
 
+/// This run read every file of the store, so none has uses that an earlier
+/// version recorded. What a Delta shows of its Base must have been repaired.
+fn certify_js_ts_usages(store: &Store) -> Result<()> {
+    if store.is_overlay() {
+        let base_repaired: bool = store
+            .conn()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM greppy_base.schema_meta WHERE key=?1 AND value='complete')",
+                [JS_TS_USAGE_REPAIR_KEY],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if !base_repaired {
+            return Ok(());
+        }
+    }
+    store
+        .conn()
+        .execute(
+            "INSERT INTO main.schema_meta(key,value) VALUES(?1,'complete'),(?2,?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![
+                JS_TS_USAGE_REPAIR_KEY,
+                JS_TS_USAGE_REPAIR_SKIPS_KEY,
+                js_ts_usage_repair_skip_json(&[])
+            ],
+        )
+        .map_err(sqlite_err)?;
+    Ok(())
+}
+
 fn js_ts_usage_repair_skip_json(paths: &[String]) -> String {
     let mut ordered = paths.to_vec();
     ordered.sort();
@@ -3620,7 +3690,7 @@ pub fn rebuild_single_store_rust_edges(store: &mut Store, project: &str) -> Resu
     resolve_edges_with_replacement(
         store,
         project,
-        &rust_edges,
+        RawEdges::Listed(&rust_edges),
         &mut |_| {},
         &[],
         EdgePersistence::ReplaceRust,
@@ -3640,12 +3710,11 @@ pub fn rebuild_overlay_edges(store: &mut Store, project: &str) -> Result<usize> 
             "rebuild_overlay_edges requires an overlay Store".into(),
         ));
     }
-    let raw_edges = load_all_raw_edges(store, project)?;
     let preserved = repaired_base_overlay_edges(store, project)?;
     resolve_and_persist_edges_with_progress_and_preserved(
         store,
         project,
-        &raw_edges,
+        RawEdges::Stored,
         &mut |_| {},
         &preserved,
     )
@@ -3819,6 +3888,24 @@ fn note_reresolved(_n: usize) {}
 #[inline]
 fn note_edge_resolution_work(_n: usize) {}
 
+/// Marks the rows of [`def_fingerprint`] for names a file hands on.
+const HANDED_ON: &str = "\u{1f}import\u{1f}";
+
+/// The names that changed files hand on differently, if no definition changed.
+/// `None` if definitions changed too, or a star import, which names nothing.
+fn names_handed_on(
+    before: &std::collections::BTreeSet<String>,
+    after: &std::collections::BTreeSet<String>,
+) -> Option<std::collections::HashSet<String>> {
+    before
+        .symmetric_difference(after)
+        .map(|row| {
+            let name = row.strip_prefix(HANDED_ON)?.split('\u{1f}').next()?;
+            (name != "*").then(|| name.to_string())
+        })
+        .collect()
+}
+
 /// The project's **definition fingerprint**: the sorted set of node
 /// identity tuples that cross-file edge resolution actually consults —
 /// `qualified_name`, `name`, `label`, `file_path`, Field declared types and
@@ -3898,6 +3985,29 @@ fn def_fingerprint(store: &Store, project: &str) -> Result<std::collections::BTr
     for row in rows {
         set.insert(row.map_err(sqlite_err)?);
     }
+    // What a file hands on to those who import from it: in Python everything
+    // that it imports itself.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT nodes.file_path, json_extract(row.value, '$[0]'), row.value
+             FROM nodes, json_each(nodes.properties,
+                 CASE WHEN nodes.file_path LIKE '%.py' THEN '$.imports' ELSE '$.exports' END) AS row
+             WHERE nodes.project = ?1 AND nodes.label = 'Module'",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(rusqlite::params![project], |r| {
+            Ok(format!(
+                "{HANDED_ON}{}\u{1f}{}\u{1f}{}",
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+    for row in rows {
+        set.insert(row.map_err(sqlite_err)?);
+    }
     Ok(set)
 }
 
@@ -3963,18 +4073,17 @@ fn resolve_edges_incremental(
     // edges are already supplied by the composed view and must never be
     // copied into the Delta merely because a definition changed.
     if store.is_overlay() {
-        let raw_edges = load_all_raw_edges(store, project)?;
         // A persisted Delta may also contain the bounded Base-edge repairs
         // published by `rebuild_visible_overlay_edges`. Replacing the
         // Delta's resolved edges from its own raw rows must carry those
         // explicitly marked rows forward; otherwise the structural index
         // pass erases them before the caller can rebuild the composed view.
         let repaired_base_edges = repaired_base_overlay_edges(store, project)?;
-        note_reresolved(raw_edges.len());
+        note_reresolved(RawEdges::Stored.count(store, project)?);
         return resolve_and_persist_edges_with_progress_and_preserved(
             store,
             project,
-            &raw_edges,
+            RawEdges::Stored,
             progress,
             &repaired_base_edges,
         );
@@ -3986,7 +4095,7 @@ fn resolve_edges_incremental(
     let step = std::time::Instant::now();
     let def_fp_after = def_fingerprint(store, project)?;
     greppy_core::profile::step("incremental: definition fingerprint", step);
-    if &def_fp_after != def_fp_before {
+    let Some(handed_on) = names_handed_on(def_fp_before, &def_fp_after) else {
         // The resolvable def set changed: a name referenced by an UNCHANGED
         // file may now be ambiguous (or newly resolvable), so its SURVIVING
         // resolved edge could be stale. Resolve every raw edge again — the
@@ -3994,19 +4103,16 @@ fn resolve_edges_incremental(
         // only what differs from the stored edges. Deleting and re-inserting
         // a million unchanged rows (and the structural edges with them) cost
         // more than the resolution itself.
-        let step = std::time::Instant::now();
-        let raw_edges = load_all_raw_edges(store, project)?;
-        greppy_core::profile::step("incremental: load all raw edges", step);
-        note_reresolved(raw_edges.len());
+        note_reresolved(RawEdges::Stored.count(store, project)?);
         return resolve_edges_with_replacement(
             store,
             project,
-            &raw_edges,
+            RawEdges::Stored,
             progress,
             &[],
             EdgePersistence::Reconcile,
         );
-    }
+    };
 
     // ── Pure body edit(s): def set unchanged. Re-resolve only the cascaded
     //    edges. Build the index once, then resolve the candidate subset. ──
@@ -4016,38 +4122,36 @@ fn resolve_edges_incremental(
     // been cascaded (via its *target*) if it resolved into a changed file,
     // which means it named one of these. (Source-in-changed edges are caught
     // by the owner-file filter below regardless of the name they reference.)
-    let changed_def_names = index.names_in_files(changed_files);
+    let mut changed_def_names = index.names_in_files(changed_files);
+    changed_def_names.extend(index.modules.renamed(handed_on));
 
-    // Load the whole raw-edge set once (a single indexed read; no per-edge
-    // resolution). We then resolve ONLY the candidate subset.
-    let all_raw = load_all_raw_edges(store, project)?;
+    // Read every raw edge (indexed; no per-edge resolution) and resolve ONLY
+    // the candidate subset.
+    let total = RawEdges::Stored.count(store, project)?;
     let mut examined = 0usize;
-    progress(IndexBuildProgress::new("resolving_edges", 0, all_raw.len()));
+    progress(IndexBuildProgress::new("resolving_edges", 0, total));
 
     let owned_by_changed = |e: &ExtractedEdge| changed_files.contains(source_file_of(e));
     let names_changed_def = |e: &ExtractedEdge| edge_references_name(e, &changed_def_names);
     let is_candidate = |e: &ExtractedEdge| owned_by_changed(e) || names_changed_def(e);
 
     // Instrumentation: how many raw edges this cheap path actually resolves.
-    note_reresolved(all_raw.iter().filter(|e| is_candidate(e)).count());
+    let mut candidates = 0usize;
 
     // PASS 1 — IMPORTS. Resolve all import signals so grouped reexports and
     // parent-module globs can disambiguate candidate references exactly as in
     // the full resolver. Only candidate IMPORTS edges are persisted again.
     let mut resolved: Vec<NewEdge> = Vec::new();
-    for edge in all_raw.iter().filter(|e| e.edge_type == "IMPORTS") {
+    RawEdges::Stored.each(store, project, true, &mut |edge| {
         examined += 1;
-        progress(IndexBuildProgress::new(
-            "resolving_edges",
-            examined,
-            all_raw.len(),
-        ));
+        progress(IndexBuildProgress::new("resolving_edges", examined, total));
         let Some(src) = index.by_qname(&edge.source_qualified_name) else {
-            continue;
+            return Ok(());
         };
         let src_id = src.id;
         let src_file = src.file_path.clone();
         let is_cand_import = is_candidate(edge);
+        candidates += usize::from(is_cand_import);
         index.record_import_items(edge, &src_file);
         let target_id = match edge
             .properties
@@ -4069,9 +4173,11 @@ fn resolve_edges_incremental(
             }
             _ => None,
         };
-        let Some(target_id) = target_id else { continue };
+        let Some(target_id) = target_id else {
+            return Ok(());
+        };
         if target_id == src_id {
-            continue;
+            return Ok(());
         }
         index.record_import(&src_file, target_id);
         // Only persist the import edge if it was actually cascaded (it is a
@@ -4080,25 +4186,24 @@ fn resolve_edges_incremental(
         if is_cand_import {
             resolved.push(new_edge(project, src_id, target_id, edge));
         }
-    }
+        Ok(())
+    })?;
 
     // PASS 2 — reference edges. Resolve only candidates.
-    for edge in all_raw.iter().filter(|e| e.edge_type != "IMPORTS") {
+    RawEdges::Stored.each(store, project, false, &mut |edge| {
         examined += 1;
-        progress(IndexBuildProgress::new(
-            "resolving_edges",
-            examined,
-            all_raw.len(),
-        ));
+        progress(IndexBuildProgress::new("resolving_edges", examined, total));
         if !is_candidate(edge) {
-            continue;
+            return Ok(());
         }
+        candidates += 1;
         let Some(src) = index.by_qname(&edge.source_qualified_name) else {
-            continue;
+            return Ok(());
         };
         let src_id = src.id;
+        let member = index.member_call(src_id, edge);
         let target_id = match edge.edge_type.as_str() {
-            "CALLS" => index.resolve_call_target(edge),
+            "CALLS" => index.resolve_call_target_as(edge, &member),
             "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
             "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
                 Some(name) if !name.is_empty() => {
@@ -4115,19 +4220,21 @@ fn resolve_edges_incremental(
         };
         let Some(target_id) = target_id else {
             clear_option_field_unresolved();
-            push_unproven_receiver_edges(&index, project, src_id, edge, &mut resolved);
-            continue;
+            push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
+            return Ok(());
         };
         if target_id == src_id && edge.edge_type != "CALLS" {
             clear_option_field_unresolved();
-            continue;
+            return Ok(());
         }
         resolved.push(new_edge(project, src_id, target_id, edge));
         push_rust_enum_owner_usage(&index, project, src_id, target_id, edge, &mut resolved);
         if edge.properties.get("member").is_some() {
-            push_unproven_receiver_edges(&index, project, src_id, edge, &mut resolved);
+            push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
         }
-    }
+        Ok(())
+    })?;
+    note_reresolved(candidates);
 
     progress(IndexBuildProgress::new("writing_resolved_edges", 0, 1));
     insert_edges_batched(store, &resolved)?;
@@ -4282,17 +4389,15 @@ fn push_unproven_receiver_edges(
     project: &str,
     src_id: i64,
     edge: &ExtractedEdge,
+    member: &MemberCall,
     resolved: &mut Vec<NewEdge>,
 ) {
     let (targets, reason) = match edge.edge_type.as_str() {
-        "CALLS" if edge.properties.get("member").is_some() => {
-            let name = edge.properties.get("callee_name").and_then(|v| v.as_str());
-            match index.resolve_member_call(src_id, edge, name.unwrap_or("")) {
-                MemberCall::Method { overrides, .. } => (overrides, "receiver_subtype"),
-                MemberCall::Possible(targets) => (targets, "receiver_type_unproven"),
-                MemberCall::Outside | MemberCall::ByName => return,
-            }
-        }
+        "CALLS" if edge.properties.get("member").is_some() => match member {
+            MemberCall::Method { overrides, .. } => (overrides.to_vec(), "receiver_subtype"),
+            MemberCall::Possible(targets) => (targets.clone(), "receiver_type_unproven"),
+            MemberCall::Outside | MemberCall::ByName => return,
+        },
         "CALLS" => (
             index.unproven_receiver_candidates(src_id, edge),
             "receiver_type_unproven",
@@ -4332,6 +4437,7 @@ fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge)
     if let Some(map) = props.as_object_mut() {
         // Only the raw edge needs it, which every later run resolves again.
         map.remove("member");
+        map.remove("bare");
     }
     if edge_type == "CALLS" {
         if let Some(reasons) = take_option_field_unresolved_for(edge) {
@@ -4936,60 +5042,54 @@ fn persist_edges_batched(
         store.insert_overlay_edges(&overlay_edges)?;
         return Ok(());
     }
-    // The store's `Transaction` does not expose its raw connection to other
-    // crates, so we drive one explicit transaction on the public
-    // `conn()` borrow instead: BEGIN, reuse a single cached prepared
-    // statement for every insert, then COMMIT (rolling back on any error).
-    // The `ON CONFLICT` clause and column order are byte-for-byte those of
-    // `Store::insert_edge`, so the persisted rows are identical — only the
-    // transaction boundary moves from per-edge to once-per-run.
-    let conn = store.conn();
-    conn.execute_batch("BEGIN").map_err(sqlite_err)?;
-    let result = (|| -> Result<()> {
+    store.in_one_transaction(|store| {
         if let Some(project) = replace_rust_project {
-            conn.execute(
+            store.conn().execute(
                 "DELETE FROM main.edges WHERE project = ?1
                  AND edge_type NOT IN ('CONTAINS_FOLDER', 'CONTAINS_FILE', 'DEFINES')
                  AND source_id IN (SELECT id FROM nodes WHERE project = ?1 AND file_path LIKE '%.rs')",
                 [project],
             ).map_err(sqlite_err)?;
         }
-        let mut stmt = conn
-            .prepare_cached(
-                "INSERT INTO main.edges (project, source_id, target_id, edge_type, properties)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(source_id, target_id, edge_type) DO UPDATE SET
-                   properties = excluded.properties",
-            )
-            .map_err(sqlite_err)?;
-        for e in edges {
-            let props_str = serde_json::to_string(&e.properties)
-                .map_err(|err| greppy_core::Error::Store(format!("json: {err}")))?;
-            stmt.execute(rusqlite::params![
-                e.project,
-                e.source_id,
-                e.target_id,
-                e.edge_type,
-                props_str,
-            ])
-            .map_err(sqlite_err)?;
-        }
+        insert_merged_edges(store.conn(), edges)?;
         if replace_rust_project.is_some() {
             mark_rust_caller_edges_repaired(store)?;
         }
         Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            conn.execute_batch("COMMIT").map_err(sqlite_err)?;
-            Ok(())
-        }
-        Err(e) => {
-            // Best-effort rollback; surface the original error.
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
+    })
+}
+
+/// Insert resolved edges in the transaction that is open: one row per
+/// (source, target, type), as `Store::insert_edge` writes it.
+fn insert_resolved_edges(conn: &rusqlite::Connection, edges: &[NewEdge]) -> Result<()> {
+    insert_merged_edges(conn, &merge_edge_sites(edges))
+}
+
+fn insert_merged_edges(
+    conn: &rusqlite::Connection,
+    edges: &[std::borrow::Cow<'_, NewEdge>],
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO main.edges (project, source_id, target_id, edge_type, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source_id, target_id, edge_type) DO UPDATE SET
+               properties = excluded.properties",
+        )
+        .map_err(sqlite_err)?;
+    for e in edges {
+        let props_str = serde_json::to_string(&e.properties)
+            .map_err(|err| greppy_core::Error::Store(format!("json: {err}")))?;
+        stmt.execute(rusqlite::params![
+            e.project,
+            e.source_id,
+            e.target_id,
+            e.edge_type,
+            props_str,
+        ])
+        .map_err(sqlite_err)?;
     }
+    Ok(())
 }
 
 /// A node, reduced to the fields cross-file resolution actually consults.
@@ -5000,7 +5100,17 @@ struct NodeLite {
     id: i64,
     label: String,
     file_path: String,
+    /// See [`resolution_language_family`].
+    family: &'static str,
     declared_type: Option<String>,
+}
+
+impl NodeLite {
+    /// Whether the node is in a language that the file can name.
+    fn seen_from(file: &str) -> impl Fn(&&Self) -> bool {
+        let family = resolution_language_family(file);
+        move |node| node.family == family
+    }
 }
 
 /// What a type declares about its members' types; see
@@ -5014,7 +5124,10 @@ struct TypeFacts {
 /// Where a member call goes.
 enum MemberCall {
     /// A method of the receiver's type, and those that override it.
-    Method { target: i64, overrides: Vec<i64> },
+    Method {
+        target: i64,
+        overrides: std::sync::Arc<[i64]>,
+    },
     /// The receiver's type is not known: any of these.
     Possible(Vec<i64>),
     /// Not a call of anything in this project.
@@ -5027,7 +5140,7 @@ impl MemberCall {
     fn method(target: i64) -> Self {
         Self::Method {
             target,
-            overrides: Vec::new(),
+            overrides: std::sync::Arc::default(),
         }
     }
 }
@@ -5147,6 +5260,13 @@ fn navigation_label_rank(label: &str) -> u8 {
     }
 }
 
+/// More methods than this in question say nothing about a call.
+const MAX_POSSIBLE: usize = 8;
+
+/// `(type, method, file)` → the method and what overrides it.
+type MethodMemo =
+    std::collections::HashMap<(String, String, String), Option<(i64, std::sync::Arc<[i64]>)>>;
+
 /// `(file, deferred owner)` → `(type name, file that spells it)`.
 type ReturnOwnerMemo = std::collections::HashMap<(String, String), Option<(String, String)>>;
 
@@ -5211,7 +5331,11 @@ struct GraphIndex {
     files_by_stem: std::collections::HashMap<String, Vec<i64>>,
     known_files: std::collections::HashSet<String>,
     /// What the files can be imported as.
-    modules: std::collections::HashSet<String>,
+    module_stems: std::collections::HashSet<String>,
+    /// What the files import, by the paths they write.
+    modules: modules::Modules,
+    /// The files whose names a Python file imports by `*`.
+    import_stars_by_file: std::collections::HashMap<String, Vec<String>>,
     /// Rust defs that live in an inline `mod` (no `mod.rs` / `name.rs`).
     /// Keyed by node id. Absent for file-module items.
     rust_inline_scopes: std::collections::HashMap<i64, RustInlineScope>,
@@ -5225,6 +5349,11 @@ struct GraphIndex {
     type_facts: std::collections::HashMap<i64, TypeFacts>,
     /// Declared result types of functions outside Rust, by node id.
     result_types: std::collections::HashMap<i64, String>,
+    /// Methods by the name of their type and their own, outside of Rust.
+    methods_by_owner:
+        std::collections::HashMap<String, std::collections::HashMap<String, Vec<i64>>>,
+    /// What `method_with_overrides` found, by type, method and file.
+    method_memo: std::sync::Mutex<MethodMemo>,
     /// Extension functions by (extended type, name).
     extensions: std::collections::HashMap<(String, String), Vec<i64>>,
     /// Types by the name of a base they declare.
@@ -6277,9 +6406,21 @@ impl GraphIndex {
         path: &str,
         imported_items: Option<&serde_json::Value>,
     ) -> Option<i64> {
+        if let Some(target) = self.imported(file, name) {
+            return Some(target);
+        }
+        // The file binds the name to something that this project does not have.
+        if !file.ends_with(".rs")
+            && self
+                .import_alias_sources_by_file
+                .get(file)
+                .is_some_and(|names| names.contains_key(name))
+        {
+            return None;
+        }
         if greppy_parser::language_for_path(Path::new(file)).is_js_family() && path.starts_with('.')
         {
-            return self.resolve_relative_js_import(file, name, path);
+            return None;
         }
         if !file.ends_with(".rs") {
             return self.unique_def_named_with_path(
@@ -6327,66 +6468,6 @@ impl GraphIndex {
         let files = self.rust_module_files_for_path(file, path, name);
         let targets =
             self.rust_module_export_targets(&files, name, &greppy_resolver::IMPORTABLE_LABELS);
-        match targets.as_slice() {
-            [target] => Some(*target),
-            _ => None,
-        }
-    }
-
-    fn resolve_relative_js_import(&self, file: &str, name: &str, path: &str) -> Option<i64> {
-        if !path.starts_with("./") && !path.starts_with("../") {
-            return None;
-        }
-        let parent = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
-        let mut base = std::path::PathBuf::new();
-        for part in parent.join(path).components() {
-            match part {
-                std::path::Component::Normal(part) => base.push(part),
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    if !base.pop() {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        let mut files = Vec::new();
-        if base.extension().is_some() {
-            files.push(base.to_string_lossy().replace('\\', "/"));
-        } else {
-            for extension in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
-                files.push(
-                    base.with_extension(extension)
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
-                files.push(
-                    base.join(format!("index.{extension}"))
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
-            }
-        }
-        let visible = files
-            .iter()
-            .filter(|file| self.known_files.contains(*file))
-            .collect::<Vec<_>>();
-        let [file] = visible.as_slice() else {
-            return None;
-        };
-        // ES modules import value bindings as well as types and functions.
-        // Keep this language-specific and fenced to the exact visible module.
-        let labels = greppy_resolver::IMPORTABLE_LABELS
-            .into_iter()
-            .chain(["Variable"])
-            .collect::<Vec<_>>();
-        let targets = self
-            .defs_named(&labels, name)
-            .into_iter()
-            .filter(|node| &node.file_path == *file)
-            .map(|node| node.id)
-            .collect::<Vec<_>>();
         match targets.as_slice() {
             [target] => Some(*target),
             _ => None,
@@ -6481,6 +6562,11 @@ impl GraphIndex {
         let mut rust_trait_impl_methods = std::collections::HashMap::new();
         let mut rust_return_types = std::collections::HashMap::new();
         let mut type_facts = std::collections::HashMap::new();
+        let mut imports = std::collections::HashMap::new();
+        let mut methods_by_owner: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, Vec<i64>>,
+        > = std::collections::HashMap::new();
         let mut result_types = std::collections::HashMap::new();
         let mut extensions: std::collections::HashMap<(String, String), Vec<i64>> =
             std::collections::HashMap::new();
@@ -6519,12 +6605,14 @@ impl GraphIndex {
                                 WHEN label IN ('Method', 'Function')
                                     THEN json_extract(properties, '$.returns')
                                 WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
-                                    THEN json_extract(properties, '$.bases') END,
+                                    THEN json_extract(properties, '$.bases')
+                                WHEN label = 'Module' THEN json_extract(properties, '$.imports') END,
                             CASE WHEN file_path LIKE '%.rs' THEN NULL
                                 WHEN label IN ('Method', 'Function')
                                     THEN json_extract(properties, '$.extends')
                                 WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
-                                    THEN json_extract(properties, '$.members') END
+                                    THEN json_extract(properties, '$.members')
+                                WHEN label = 'Module' THEN json_extract(properties, '$.exports') END
                      FROM nodes WHERE project = ?1 ORDER BY qualified_name",
                 )
                 .map_err(sqlite_err)?;
@@ -6569,7 +6657,19 @@ impl GraphIndex {
                     result_or_bases,
                     extended_or_members,
                 ) = row.map_err(sqlite_err)?;
-                if matches!(label.as_str(), "Method" | "Function") {
+                if label == "Module" {
+                    let rows = |json: Option<String>| {
+                        json.and_then(|json| serde_json::from_str(&json).ok())
+                            .unwrap_or_default()
+                    };
+                    let found = greppy_parser::imports::Imports {
+                        imports: rows(result_or_bases),
+                        exports: rows(extended_or_members),
+                    };
+                    if !found.is_empty() {
+                        imports.insert(file_path.clone(), found);
+                    }
+                } else if matches!(label.as_str(), "Method" | "Function") {
                     if let Some(result) = result_or_bases {
                         result_types.insert(id, result);
                     }
@@ -6598,6 +6698,17 @@ impl GraphIndex {
                 }
                 if let Some(return_type) = rust_return_type.filter(|ty| !ty.is_empty()) {
                     rust_return_types.insert(id, return_type);
+                }
+                if label == "Method" && !file_path.ends_with(".rs") {
+                    let owner = qname.rsplit("::").nth(1);
+                    if let Some(owner) = owner.and_then(|owner| owner.rsplit('.').next()) {
+                        methods_by_owner
+                            .entry(owner.to_string())
+                            .or_default()
+                            .entry(name.clone())
+                            .or_default()
+                            .push(id);
+                    }
                 }
                 if label == "Field" && file_path.ends_with(".rs") {
                     let mut segments = qname.rsplit("::");
@@ -6658,6 +6769,7 @@ impl GraphIndex {
                 let node = NodeLite {
                     id,
                     label,
+                    family: resolution_language_family(&file_path),
                     file_path: file_path.clone(),
                     declared_type,
                 };
@@ -6799,7 +6911,7 @@ impl GraphIndex {
             rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()
                 .map_err(sqlite_err)?
         };
-        Ok(GraphIndex {
+        let mut index = GraphIndex {
             by_qname,
             by_id,
             by_name,
@@ -6818,7 +6930,9 @@ impl GraphIndex {
             id_to_file,
             id_to_qname,
             files_by_stem,
-            modules: known_files
+            modules: modules::Modules::new(imports, &known_files),
+            import_stars_by_file: std::collections::HashMap::new(),
+            module_stems: known_files
                 .iter()
                 .flat_map(|path| module_names(path))
                 .flatten()
@@ -6831,6 +6945,8 @@ impl GraphIndex {
             rust_trait_impl_methods,
             type_facts,
             result_types,
+            methods_by_owner,
+            method_memo: std::sync::Mutex::default(),
             extensions,
             subtypes,
             rust_return_types,
@@ -6841,7 +6957,9 @@ impl GraphIndex {
             repo_root,
             return_owner_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
             project_crates: std::sync::OnceLock::new(),
-        })
+        };
+        index.bind_imports();
+        Ok(index)
     }
 
     /// `(qname) → node` lookup (mirrors `Store::get_node_by_qname`).
@@ -6927,15 +7045,6 @@ impl GraphIndex {
                     .entry(alias.to_string())
                     .or_default()
                     .push((path.to_string(), name.to_string()));
-                if let Some(target) = self.resolve_relative_js_import(file, name, path) {
-                    self.record_import(file, target);
-                    self.import_aliases_by_file
-                        .entry(file.to_string())
-                        .or_default()
-                        .entry(alias.to_string())
-                        .or_default()
-                        .insert(target);
-                }
             }
             return;
         }
@@ -7232,7 +7341,7 @@ impl GraphIndex {
         let candidates = self
             .defs_named(labels, name)
             .into_iter()
-            .filter(|node| resolution_language_family(&node.file_path) == referrer_family)
+            .filter(|node| node.family == referrer_family)
             .collect::<Vec<_>>();
         let local = candidates
             .iter()
@@ -7281,6 +7390,9 @@ impl GraphIndex {
             if let [target] = exported.as_slice() {
                 return UniqueResolution::Unique(*target);
             }
+        }
+        if let Some(id) = self.starred(referrer_file, name, labels) {
+            return UniqueResolution::Unique(id);
         }
         if let Some(id) = Self::resolve_unique(&candidates, referrer_file) {
             return UniqueResolution::Unique(id);
@@ -7458,6 +7570,11 @@ impl GraphIndex {
     /// is worse than leaving the edge unresolved. Other calls retain the
     /// direct-qname, callable-name, then constructable fallback sequence.
     fn resolve_call_target(&self, edge: &ExtractedEdge) -> Option<i64> {
+        let src = self.by_qname(&edge.source_qualified_name)?.id;
+        self.resolve_call_target_as(edge, &self.member_call(src, edge))
+    }
+
+    fn resolve_call_target_as(&self, edge: &ExtractedEdge, member: &MemberCall) -> Option<i64> {
         clear_option_field_unresolved();
         if edge
             .properties
@@ -7496,8 +7613,8 @@ impl GraphIndex {
         if name.is_empty() {
             return None;
         }
-        match self.resolve_member_call(src_id, edge, name) {
-            MemberCall::Method { target, .. } => return Some(target),
+        match member {
+            MemberCall::Method { target, .. } => return Some(*target),
             MemberCall::Possible(_) | MemberCall::Outside => return None,
             MemberCall::ByName => {}
         }
@@ -7718,13 +7835,67 @@ impl GraphIndex {
         }
     }
 
+    /// The method `name` of `owner`, and what overrides it in subtypes unless
+    /// that is too much to say anything. Test classes ask for the same method
+    /// of the same base again and again.
+    fn method_with_overrides(
+        &self,
+        owner: &str,
+        name: &str,
+        file: &str,
+    ) -> Option<(i64, std::sync::Arc<[i64]>)> {
+        let key = (owner.to_string(), name.to_string(), file.to_string());
+        if let Some(known) = self
+            .method_memo
+            .lock()
+            .ok()
+            .and_then(|memo| memo.get(&key).cloned())
+        {
+            return known;
+        }
+        let found = self.method_of(owner, name, file).map(|target| {
+            let mut overrides = self.overrides_of(owner, name, file);
+            overrides.retain(|id| *id != target);
+            if overrides.len() > MAX_POSSIBLE {
+                overrides.clear();
+            }
+            (target, overrides.into())
+        });
+        if let Ok(mut memo) = self.method_memo.lock() {
+            memo.insert(key, found.clone());
+        }
+        found
+    }
+
     /// Resolve a call by what `greppy_parser::receivers` wrote about its
     /// receiver.
-    fn resolve_member_call(&self, src_id: i64, edge: &ExtractedEdge, name: &str) -> MemberCall {
-        const MAX_POSSIBLE: usize = 8;
-        let Some(member) = edge.properties.get("member") else {
-            return MemberCall::ByName;
+    fn member_call(&self, src_id: i64, edge: &ExtractedEdge) -> MemberCall {
+        let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let Some(member) = edge
+            .properties
+            .get("member")
+            .filter(|_| edge.edge_type == "CALLS")
+        else {
+            // `[box half]` in Objective-C is no call of the function `half`.
+            let message = [".m", ".mm"]
+                .iter()
+                .any(|end| edge.file_path.ends_with(end))
+                && edge.target_qualified_name.contains("::Method::");
+            return match text("callee_name") {
+                Some(name) if message => {
+                    let methods = self.defs_named(&["Method"], name);
+                    let mut near = methods
+                        .into_iter()
+                        .filter(NodeLite::seen_from(&edge.file_path));
+                    match near.next() {
+                        Some(_) => MemberCall::ByName,
+                        None => MemberCall::Outside,
+                    }
+                }
+                _ => MemberCall::ByName,
+            };
         };
+        let name = text("callee_name").unwrap_or("");
         let file = edge.file_path.as_str();
         let text = |key: &str| member.get(key).and_then(|value| value.as_str());
         // The receiver's type and the file whose names it is written in, and
@@ -7732,10 +7903,14 @@ impl GraphIndex {
         let mut start = None;
         let mut foreign = false;
         if let Some(module) = text("module") {
+            let local = text("as").unwrap_or(module);
+            if let Some(target) = self.member_of_module(file, local, name) {
+                return MemberCall::method(target);
+            }
             let functions = self
                 .defs_named(&["Function", "Class", "Struct"], name)
                 .into_iter()
-                .filter(|node| self.same_family(&node.file_path, file))
+                .filter(NodeLite::seen_from(file))
                 .collect::<Vec<_>>();
             let in_module = functions
                 .iter()
@@ -7754,7 +7929,9 @@ impl GraphIndex {
                 return MemberCall::ByName;
             }
             // Every name in a Python or Go file is bound there or imported.
-            if (file.ends_with(".py") || file.ends_with(".go")) && !self.modules.contains(module) {
+            if (file.ends_with(".py") || file.ends_with(".go"))
+                && !self.module_stems.contains(module)
+            {
                 return MemberCall::Outside;
             }
         } else if let Some(owner) = text("of") {
@@ -7790,12 +7967,7 @@ impl GraphIndex {
         }
         let mut free = false;
         if let Some((owner, file)) = &owner {
-            if let Some(target) = self.method_of(owner, name, file) {
-                let mut overrides = self.overrides_of(owner, name, file);
-                overrides.retain(|id| *id != target);
-                if overrides.len() > MAX_POSSIBLE {
-                    overrides.clear();
-                }
+            if let Some((target, overrides)) = self.method_with_overrides(owner, name, file) {
                 return MemberCall::Method { target, overrides };
             }
             if let Some(ty) = self.nested_type(owner, name, file) {
@@ -7829,7 +8001,7 @@ impl GraphIndex {
         let methods = self
             .defs_named(&CALLABLE_LABELS, name)
             .into_iter()
-            .filter(|node| self.same_family(&node.file_path, file))
+            .filter(NodeLite::seen_from(file))
             .collect::<Vec<_>>();
         // One symbol may be stored as a method and as a function.
         let owned = methods
@@ -7862,10 +8034,6 @@ impl GraphIndex {
         }
     }
 
-    fn same_family(&self, one: &str, other: &str) -> bool {
-        resolution_language_family(one) == resolution_language_family(other)
-    }
-
     /// The types called `name` that `file` most likely means: those it
     /// declares or imports, else those next to it, else all.
     fn types_named(&self, name: &str, file: &str) -> Vec<&NodeLite> {
@@ -7881,7 +8049,8 @@ impl GraphIndex {
             return self.types_named_except(inner, file, except);
         }
         let mut types = self.defs_named(&TYPE_LABELS, name);
-        types.retain(|node| node.id != except && self.same_family(&node.file_path, file));
+        let seen = NodeLite::seen_from(file);
+        types.retain(|node| node.id != except && seen(node));
         if types.len() < 2 {
             return types;
         }
@@ -7946,7 +8115,7 @@ impl GraphIndex {
                 let nodes = extensions
                     .iter()
                     .filter_map(|id| self.by_id.get(id))
-                    .filter(|node| self.same_family(&node.file_path, &file))
+                    .filter(NodeLite::seen_from(&file))
                     .collect::<Vec<_>>();
                 if let Some(found) = self.nearest(&nodes, &[], &file) {
                     return Some(found);
@@ -7967,17 +8136,14 @@ impl GraphIndex {
     }
 
     fn methods_declared_by(&self, owner: &str, name: &str, file: &str) -> Vec<&NodeLite> {
-        self.defs_named(&["Method"], name)
+        self.methods_by_owner
+            .get(owner)
+            .and_then(|methods| methods.get(name))
             .into_iter()
-            .filter(|node| self.owner_of(node.id) == Some(owner))
-            .filter(|node| self.same_family(&node.file_path, file))
+            .flatten()
+            .filter_map(|id| self.by_id.get(id))
+            .filter(NodeLite::seen_from(file))
             .collect()
-    }
-
-    fn owner_of(&self, id: i64) -> Option<&str> {
-        let mut segments = self.qname_for_id(id)?.rsplit("::");
-        segments.next()?;
-        segments.next()?.rsplit('.').next()
     }
 
     /// One of several methods of equal name and owner: in a file of the type
@@ -8025,6 +8191,7 @@ impl GraphIndex {
     /// The methods `name` of the types below `owner`.
     fn overrides_of(&self, owner: &str, name: &str, file: &str) -> Vec<i64> {
         let owner = simple_type_name(owner);
+        let family = resolution_language_family(file);
         let mut seen = std::collections::HashSet::from([owner.to_string()]);
         let mut queue = vec![owner.to_string()];
         let mut found = Vec::new();
@@ -8033,7 +8200,7 @@ impl GraphIndex {
                 let Some(ty) = self.by_id.get(id) else {
                     continue;
                 };
-                if !self.same_family(&ty.file_path, file) {
+                if ty.family != family {
                     continue;
                 }
                 let Some(sub) = self.qname_for_id(*id).and_then(|q| q.rsplit("::").next()) else {
@@ -8285,7 +8452,7 @@ impl GraphIndex {
             let owners = self
                 .defs_named(&["Class"], name)
                 .into_iter()
-                .filter(|n| resolution_language_family(&n.file_path) == "c")
+                .filter(|n| n.family == "c")
                 .collect::<Vec<_>>();
             match owners.as_slice() {
                 [owner] => Some(owner.id),
@@ -8750,6 +8917,8 @@ impl GraphIndex {
             == Some(true)
         {
             &TYPE_LABELS[..]
+        } else if edge.properties.get("ref_function").is_some() {
+            &["Function", "Method"][..]
         } else {
             &USAGE_LABELS[..]
         };
@@ -8798,7 +8967,37 @@ impl GraphIndex {
             // unqualified same-file/import lookup.
             return None;
         }
+        if edge.properties.get("bare").is_some() {
+            return self.resolve_bare_name(labels, name, src_id);
+        }
         self.resolve_unique_with_imports(labels, name, src_id)
+    }
+
+    /// A name alone, in a language that names a member only with its owner. In
+    /// a module it is bound there or imported; it is not what another file
+    /// happens to call the same.
+    fn resolve_bare_name(&self, labels: &[&str], name: &str, src_id: i64) -> Option<i64> {
+        let user = self.by_id.get(&src_id)?;
+        let file = user.file_path.as_str();
+        // `area = property(get_area)` stands in the class itself.
+        let in_function = CALLABLE_LABELS.contains(&user.label.as_str());
+        let labels = labels
+            .iter()
+            .filter(|label| !matches!(**label, "Method" | "Field") || !in_function)
+            .copied()
+            .collect::<Vec<_>>();
+        let target = self.resolve_unique_with_imports(&labels, name, src_id)?;
+        let found = self.by_id.get(&target)?;
+        let certain = found.file_path == file
+            || self.imported(file, name) == Some(target)
+            || !self.modules.is_module(file)
+            || self.starred(file, name, &labels) == Some(target);
+        let possible = match self.imports_unknown(file, name) {
+            Some(true) => !matches!(&*found.label, "Variable" | "Method" | "Field"),
+            Some(false) => false,
+            None => found.label != "Variable",
+        };
+        (certain || possible).then_some(target)
     }
 
     /// Methods a Rust receiver call whose receiver type the syntax does not
@@ -8837,7 +9036,7 @@ impl GraphIndex {
         let methods = self
             .defs_named(&["Method"], name)
             .into_iter()
-            .filter(|node| resolution_language_family(&node.file_path) == family)
+            .filter(|node| node.family == family)
             .map(|node| node.id)
             .collect::<Vec<_>>();
         // A name every other type defines is no evidence at all; stop before
@@ -9184,7 +9383,7 @@ impl GraphIndex {
         let matches = candidates
             .into_iter()
             .filter(|node| {
-                resolution_language_family(&node.file_path) == family
+                node.family == family
                     && self
                         .qname_for_id(node.id)
                         .is_some_and(|qname| qname.ends_with(&suffix))
@@ -9600,16 +9799,34 @@ struct ControlSkip {
     detail: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A limit that a test sets for its own index runs. The environment is one
+    /// for the whole process: the other tests would index fewer files.
+    static TEST_LIMIT: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn limit_from_env(name: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some((_, value)) = TEST_LIMIT.with_borrow(|limit| {
+        limit
+            .clone()
+            .filter(|(limited, _)| limited.as_str() == name)
+    }) {
+        return Some(value);
+    }
+    std::env::var(name).ok()
+}
+
 fn parse_positive_usize_env(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
+    limit_from_env(name)
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n > 0)
 }
 
 fn parse_duration_ms_env(name: &str) -> Option<std::time::Duration> {
-    std::env::var(name)
-        .ok()
+    limit_from_env(name)
         .and_then(|s| s.parse::<u64>().ok())
         .map(std::time::Duration::from_millis)
 }
@@ -15170,7 +15387,7 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
         assert_eq!(full.files_indexed, 3, "baseline must index every file");
         assert!(store.count_nodes("p", "", "src/c.rs").unwrap() > 0);
 
-        let limited = with_env_var("GREPPY_MAX_FILES", "1", || {
+        let limited = with_limit("GREPPY_MAX_FILES", "1", || {
             index(&mut store, &repo, "p").unwrap()
         });
         assert_eq!(limited.files_considered, 3);
@@ -15192,7 +15409,7 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     fn zero_ms_time_budget_persists_time_budget_skips() {
         let repo = setup_three_rust_files("time-budget");
         let mut store = Store::open_memory().unwrap();
-        let report = with_env_var("GREPPY_INDEX_TIME_BUDGET_MS", "0", || {
+        let report = with_limit("GREPPY_INDEX_TIME_BUDGET_MS", "0", || {
             index(&mut store, &repo, "p").unwrap()
         });
 
@@ -15479,21 +15696,10 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     // global and several tests below toggle it.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn with_env_var<T>(name: &str, value: &str, f: impl FnOnce() -> T) -> T {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let prev = std::env::var(name).ok();
-        // SAFETY: serialized by ENV_LOCK and restored before return.
-        unsafe {
-            std::env::set_var(name, value);
-        }
+    fn with_limit<T>(name: &str, value: &str, f: impl FnOnce() -> T) -> T {
+        TEST_LIMIT.set(Some((name.into(), value.into())));
         let out = f();
-        // SAFETY: serialized by ENV_LOCK and restored before return.
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(name, v),
-                None => std::env::remove_var(name),
-            }
-        }
+        TEST_LIMIT.set(None);
         out
     }
 
@@ -15576,7 +15782,7 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     fn incremental_matches_full_reindex_across_a_sequence_of_edits() {
         // Hold ENV_LOCK for the whole test (via the env-clearing wrapper):
         // sibling tests mutate GREPPY_MAX_FILES / GREPPY_INDEX_TIME_BUDGET_MS
-        // through with_env_var, and any index() run that reads them mid-window is
+        // through with_limit, and any index() run that reads them mid-window is
         // silently truncated (release-flaky: the full-reindex reference snapshot
         // collapsed to a single file under a leaked GREPPY_MAX_FILES=1).
         with_index_control_env_cleared(|| {
@@ -15703,7 +15909,7 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     fn unchanged_reindex_skips_all_files_and_keeps_graph() {
         // Hold ENV_LOCK for the whole test (via the env-clearing wrapper):
         // sibling tests mutate GREPPY_MAX_FILES / GREPPY_INDEX_TIME_BUDGET_MS
-        // through with_env_var, and any index() run that reads them mid-window is
+        // through with_limit, and any index() run that reads them mid-window is
         // silently truncated (release-flaky: the full-reindex reference snapshot
         // collapsed to a single file under a leaked GREPPY_MAX_FILES=1).
         with_index_control_env_cleared(|| {
@@ -15736,7 +15942,7 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     fn incremental_modify_only_reprocesses_the_changed_file() {
         // Hold ENV_LOCK for the whole test (via the env-clearing wrapper):
         // sibling tests mutate GREPPY_MAX_FILES / GREPPY_INDEX_TIME_BUDGET_MS
-        // through with_env_var, and any index() run that reads them mid-window is
+        // through with_limit, and any index() run that reads them mid-window is
         // silently truncated (release-flaky: the full-reindex reference snapshot
         // collapsed to a single file under a leaked GREPPY_MAX_FILES=1).
         with_index_control_env_cleared(|| {
@@ -17104,7 +17310,7 @@ pub fn load_scene() {
         resolve_edges_with_replacement(
             &mut store,
             "test",
-            &raw,
+            RawEdges::Listed(&raw),
             &mut |_| {},
             &[],
             EdgePersistence::ReplaceRust,

@@ -1118,7 +1118,7 @@ fn call_callee_sites(
     def_range: (usize, usize),
     name: &[u8],
 ) -> Option<Vec<(usize, usize)>> {
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut out = Vec::new();
     let mut cursor = tree.walk();
     let mut reached_root = false;
@@ -1192,7 +1192,7 @@ fn identifier_sites(
     def_range: (usize, usize),
     name: &[u8],
 ) -> Option<Vec<(usize, usize)>> {
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut out = Vec::new();
     let mut cursor = tree.walk();
     let mut reached_root = false;
@@ -1220,6 +1220,20 @@ fn identifier_sites(
                 reached_root = true;
                 break;
             }
+        }
+    }
+    if language.holds_script() {
+        if let Some(script) = greppy_parser::script::component_script(content) {
+            out.extend(
+                script
+                    .names_in_markup(content)
+                    .into_iter()
+                    .map(|(at, found)| (at, at + found.len(), found))
+                    .filter(|(start, end, found)| {
+                        found.as_bytes() == name && *start >= def_range.0 && *end <= def_range.1
+                    })
+                    .map(|(start, end, _)| (start, end)),
+            );
         }
     }
     Some(out)
@@ -1256,16 +1270,22 @@ pub fn rename_definition_sites(
     name: &str,
 ) -> Option<Vec<(usize, usize)>> {
     let language = greppy_parser::language_for_path(path);
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut sites = Vec::new();
     let mut cursor = tree.walk();
     let mut reached_root = false;
     while !reached_root {
         let node = cursor.node();
         let is_definition_name = node.parent().is_some_and(|parent| {
-            parent.child_by_field_name("name").is_some_and(|field| {
-                field.start_byte() == node.start_byte() && field.end_byte() == node.end_byte()
-            })
+            // What an import or a call names is defined elsewhere.
+            let kind = parent.kind();
+            let names_another = matches!(kind, "import_specifier" | "export_specifier")
+                || kind.contains("invocation")
+                || kind.contains("call");
+            !names_another
+                && parent.child_by_field_name("name").is_some_and(|field| {
+                    field.start_byte() == node.start_byte() && field.end_byte() == node.end_byte()
+                })
         });
         if node.start_byte() >= range.0
             && node.end_byte() <= range.1.min(content.len())
@@ -1799,7 +1819,7 @@ fn call_argument_sites(
     scopes: &[(usize, usize)],
     name: &[u8],
 ) -> Option<Vec<(usize, usize)>> {
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut out = Vec::new();
     let mut cursor = tree.walk();
     let mut reached_root = false;
@@ -1954,7 +1974,7 @@ fn parameters_range_within(
     content: &[u8],
     def_range: (usize, usize),
 ) -> Option<(usize, usize)> {
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut node = tree.root_node().descendant_for_byte_range(
         padded_range_query_start(content, def_range),
         def_range.1.saturating_sub(1),
@@ -1978,7 +1998,7 @@ pub fn signature_fingerprint(
     content: &[u8],
     def_range: (usize, usize),
 ) -> Option<String> {
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut node = tree.root_node().descendant_for_byte_range(
         padded_range_query_start(content, def_range),
         def_range.1.saturating_sub(1),
@@ -2245,6 +2265,7 @@ fn count_rename_scope_residuals(
     name: &str,
     replacement_name: &str,
     projected: &[crate::journal::FilePublication],
+    kept_keys: &[(&str, usize)],
 ) -> Result<usize> {
     let projected = projected
         .iter()
@@ -2273,8 +2294,12 @@ fn count_rename_scope_residuals(
         let mut projected_spans = Vec::with_capacity(scope.spans.len());
         let mut ordered = scope.spans.clone();
         ordered.sort_unstable();
+        let mut keys = 0;
         for (index, (start, _)) in ordered.into_iter().enumerate() {
-            let mapped_start = start.saturating_add_signed(replacement_delta * index as isize);
+            // `{ load }` became `{ load: fetchAll }`.
+            keys += usize::from(kept_keys.contains(&(scope.rel_path.as_str(), start)));
+            let mapped_start = start.saturating_add_signed(replacement_delta * index as isize)
+                + keys * (name.len() + ": ".len());
             let mapped_end = mapped_start.saturating_add(name.len());
             projected_spans.push((mapped_start, mapped_end));
         }
@@ -2363,11 +2388,13 @@ fn rename_symbol_files_with_residual_scope(
         ));
     }
 
+    let keys_follow = keys_follow_the_name(workspace_root, scopes, from);
     let mut reports = Vec::with_capacity(scopes.len());
     let mut publications = Vec::new();
     let mut missing_scope = false;
     let mut already_renamed = true;
     let mut all_valid = true;
+    let mut kept_keys = Vec::new();
     for scope in scopes {
         let abs = workspace_root.join(&scope.rel_path);
         let snapshot = Snapshot::read(&abs)?;
@@ -2396,13 +2423,23 @@ fn rename_symbol_files_with_residual_scope(
         replacement_sites.dedup();
         missing_scope |= sites.is_empty();
         already_renamed &= sites.is_empty() && !replacement_sites.is_empty();
+        let keys = if keys_follow {
+            Vec::new()
+        } else {
+            shorthand_keys(language, &snapshot.content, &sites)
+        };
+        kept_keys.extend(keys.iter().map(|start| (scope.rel_path.as_str(), *start)));
         let ops: Vec<PlannedOp> = sites
             .iter()
             .enumerate()
             .map(|(index, &(start, end))| PlannedOp {
                 id: format!("rename-{}-{index}", scope.rel_path),
                 range: (start, end),
-                replacement: to.as_bytes().to_vec(),
+                replacement: if keys.contains(&start) {
+                    format!("{from}: {to}").into_bytes()
+                } else {
+                    to.as_bytes().to_vec()
+                },
             })
             .collect();
         let plan = plan_semantic_file(
@@ -2440,6 +2477,7 @@ fn rename_symbol_files_with_residual_scope(
                     from,
                     to,
                     publications.as_slice(),
+                    &kept_keys,
                 )?
             } else {
                 count_workspace_residuals(
@@ -2448,6 +2486,7 @@ fn rename_symbol_files_with_residual_scope(
                     from,
                     Some(publications.as_slice()),
                 )?
+                .saturating_sub(kept_keys.len())
             };
             let passed = residual_occurrences == expected;
             for report in &mut reports {
@@ -2505,6 +2544,89 @@ fn rename_symbol_files_with_residual_scope(
     })
 }
 
+/// The sites that are a value and a key at once, as in `start({ load })`.
+/// What a module exports is no such key: its importers name it.
+fn shorthand_keys(language: Language, content: &[u8], sites: &[(usize, usize)]) -> Vec<usize> {
+    if !language.is_js_family() && !language.holds_script() {
+        return Vec::new();
+    }
+    let Some((_, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return Vec::new();
+    };
+    let exported = |object: greppy_parser::SyntaxNode| {
+        let Some(parent) = object.parent() else {
+            return false;
+        };
+        let left = parent.child_by_field_name("left");
+        parent.kind() == "export_statement"
+            || left.is_some_and(|left| {
+                matches!(&content[left.byte_range()], b"module.exports" | b"exports")
+            })
+    };
+    sites
+        .iter()
+        .filter(|(start, end)| {
+            tree.root_node()
+                .descendant_for_byte_range(*start, *end)
+                .is_some_and(|node| {
+                    node.kind() == "shorthand_property_identifier"
+                        && !node.parent().is_some_and(exported)
+                })
+        })
+        .map(|(start, _)| *start)
+        .collect()
+}
+
+/// Whether a renaming also changes `options.load()` or `const { load } =
+/// options`: then the object that `{ load }` makes must get the new name for
+/// its key, too. What a module is asked for is not meant.
+fn keys_follow_the_name(workspace_root: &Path, scopes: &[RenameFileScope], from: &str) -> bool {
+    scopes.iter().any(|scope| {
+        let path = workspace_root.join(&scope.rel_path);
+        let language = greppy_parser::language_for_path(&path);
+        if !language.is_js_family() && !language.holds_script() {
+            return false;
+        }
+        let Ok(content) = std::fs::read(&path) else {
+            return false;
+        };
+        let (Some((_, tree)), Some(sites)) = (
+            greppy_parser::script::code_tree(language, &content),
+            rename_identifier_sites(&path, &content, &scope.spans, from),
+        ) else {
+            return false;
+        };
+        let imported = greppy_parser::imports::javascript(tree.root_node(), &content).imports;
+        let of_an_object = |value: greppy_parser::SyntaxNode| {
+            let text = &content[value.byte_range()];
+            match value.kind() {
+                "identifier" => !imported.iter().any(|row| row[0].as_bytes() == text),
+                "await_expression" | "call_expression" => {
+                    let text = text.strip_prefix(b"await ").unwrap_or(text);
+                    !text.starts_with(b"import(") && !text.starts_with(b"require(")
+                }
+                _ => true,
+            }
+        };
+        sites.iter().any(|(start, end)| {
+            let Some(node) = tree.root_node().descendant_for_byte_range(*start, *end) else {
+                return false;
+            };
+            let holder = match node.kind() {
+                "property_identifier" => node
+                    .parent()
+                    .and_then(|parent| parent.child_by_field_name("object")),
+                "shorthand_property_identifier_pattern" => node
+                    .parent()
+                    .and_then(|pattern| pattern.parent())
+                    .and_then(|declarator| declarator.child_by_field_name("value")),
+                _ => None,
+            };
+            holder.is_some_and(of_an_object)
+        })
+    })
+}
+
 /// Locate the byte range of the `body` field of the smallest named node
 /// covering `def_range`. None when the language has no tree-sitter grammar
 /// or the node has no body field (e.g. a struct without one).
@@ -2513,7 +2635,7 @@ pub fn body_range_within(
     content: &[u8],
     def_range: (usize, usize),
 ) -> Option<(usize, usize)> {
-    let tree = greppy_parser::parse(language, content).ok()?;
+    let (language, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut node = tree.root_node().descendant_for_byte_range(
         padded_range_query_start(content, def_range),
         def_range.1.saturating_sub(1),

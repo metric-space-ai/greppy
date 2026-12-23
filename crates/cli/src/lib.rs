@@ -9394,17 +9394,17 @@ fn nav_rows_for_target(
 ) -> Result<Vec<NavRow>> {
     let out = match kind {
         NavKind::WhoCalls => {
-            // Same evidence as the single-symbol path: every CALLS and USAGE
-            // site line, with CALLS winning, and a file anchor kept only when
-            // it is the source of a real module-scope CALLS edge.
+            // Same evidence as the single-symbol path: every site line, with
+            // CALLS winning, and a file anchor kept only for a call or use
+            // outside of every definition.
             let mut nodes = std::collections::BTreeMap::new();
             let mut sites: std::collections::HashMap<i64, Vec<u32>> =
                 std::collections::HashMap::new();
             let mut call_sites: std::collections::HashMap<i64, Vec<u32>> =
                 std::collections::HashMap::new();
-            let mut module_callers = std::collections::HashSet::new();
+            let mut edges = Vec::new();
             for id in ids {
-                for edge_type in ["CALLS", "USAGE"] {
+                for edge_type in CALLER_EDGE_TYPES {
                     for edge in store.incoming_edges(*id, Some(edge_type), 1024)? {
                         if let Some(line) = edge.properties.get("line").and_then(|v| v.as_u64()) {
                             sites.entry(edge.source_id).or_default().push(line as u32);
@@ -9415,9 +9415,6 @@ fn nav_rows_for_target(
                                     .push(line as u32);
                             }
                         }
-                        if edge.edge_type == "CALLS" {
-                            module_callers.insert(edge.source_id);
-                        }
                         if let std::collections::btree_map::Entry::Vacant(slot) =
                             nodes.entry(edge.source_id)
                         {
@@ -9425,9 +9422,11 @@ fn nav_rows_for_target(
                                 slot.insert(node);
                             }
                         }
+                        edges.push(edge);
                     }
                 }
             }
+            let module_callers = module_callers(store, ids, &edges)?;
             nodes
                 .into_iter()
                 .filter(|(_, node)| {

@@ -84,15 +84,31 @@ fn language_of_line(line: &[u8]) -> Option<Language> {
     })
 }
 
-/// The `<script>` parts of a component, everything else blanked out: every line
-/// and column stays where it is in the file.
-pub(crate) struct ComponentScript {
-    pub language: Language,
-    pub code: Vec<u8>,
-    markup_ends: Vec<std::ops::Range<usize>>,
+/// The tree that holds the definitions of a file, and its language: in a
+/// component that of the script, whose bytes stand where they do in the file.
+pub fn code_tree(language: Language, source: &[u8]) -> Option<(Language, tree_sitter::Tree)> {
+    let script = language
+        .holds_script()
+        .then(|| component_script(source))
+        .flatten();
+    match script {
+        Some(script) => {
+            let tree = crate::parse(script.language, &script.code).ok()?;
+            Some((script.language, tree))
+        }
+        None => Some((language, crate::parse(language, source).ok()?)),
+    }
 }
 
-pub(crate) fn component_script(source: &[u8]) -> Option<ComponentScript> {
+/// The `<script>` parts of a component, everything else blanked out: every line
+/// and column stays where it is in the file.
+pub struct ComponentScript {
+    pub language: Language,
+    pub code: Vec<u8>,
+    outside_markup: Vec<std::ops::Range<usize>>,
+}
+
+pub fn component_script(source: &[u8]) -> Option<ComponentScript> {
     let find = |from: usize, text: &[u8]| {
         source[from..]
             .windows(text.len())
@@ -128,29 +144,33 @@ pub(crate) fn component_script(source: &[u8]) -> Option<ComponentScript> {
     for part in &parts {
         code[part.clone()].copy_from_slice(&source[part.clone()]);
     }
+    // CSS has names and braces of its own.
+    let mut at = 0;
+    while let Some(open) = find(at, b"<style") {
+        at = find(open, b"</style").unwrap_or(source.len());
+        parts.push(open..at);
+    }
     Some(ComponentScript {
         language,
         code,
-        markup_ends: parts,
+        outside_markup: parts,
     })
 }
 
 impl ComponentScript {
-    /// Names in the expressions of the markup, with their line: `{{ total }}`,
+    /// Names in the expressions of the markup, with the byte each starts at: `{{ total }}`,
     /// `@click="save"`, `:items="rows"`, `{total}` and `on:click={save}`.
-    pub fn names_in_markup<'a>(&self, source: &'a [u8]) -> Vec<(u32, &'a str)> {
+    pub fn names_in_markup<'a>(&self, source: &'a [u8]) -> Vec<(usize, &'a str)> {
         let mut names = Vec::new();
-        let (mut line, mut depth, mut quoted) = (1, 0usize, None);
+        let (mut depth, mut quoted) = (0usize, None);
         let mut at = 0;
         while at < source.len() {
-            if let Some(part) = self.markup_ends.iter().find(|part| part.contains(&at)) {
-                line += source[part.clone()].iter().filter(|b| **b == b'\n').count() as u32;
+            if let Some(part) = self.outside_markup.iter().find(|part| part.contains(&at)) {
                 (at, depth, quoted) = (part.end, 0, None);
                 continue;
             }
             let byte = source[at];
             match byte {
-                b'\n' => line += 1,
                 b'{' => depth += 1,
                 b'}' => depth = depth.saturating_sub(1),
                 // A bound attribute: its value is an expression.
@@ -166,6 +186,12 @@ impl ComponentScript {
                     }
                 }
                 _ if quoted == Some(byte) => quoted = None,
+                // A text in an expression: `t('total')`.
+                b'"' | b'\'' | b'`' if depth > 0 || quoted.is_some() => {
+                    let text = source[at + 1..].iter().position(|b| *b == byte);
+                    at = text.map_or(source.len(), |length| at + length + 2);
+                    continue;
+                }
                 _ if (byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$'))
                     && (depth > 0 || quoted.is_some()) =>
                 {
@@ -173,11 +199,13 @@ impl ComponentScript {
                         .iter()
                         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
                         .count();
-                    // `row.total` is another total.
-                    if at == 0 || source[at - 1] != b'.' {
-                        names.extend(
-                            std::str::from_utf8(&source[at..at + length]).map(|n| (line, n)),
-                        );
+                    // `row.total` and the key in `{ total: 1 }` are other totals.
+                    let before = source[..at].trim_ascii_end();
+                    let key = source.get(at + length) == Some(&b':')
+                        && (before.ends_with(b"{") || before.ends_with(b","));
+                    if !before.ends_with(b".") && !key {
+                        names
+                            .extend(std::str::from_utf8(&source[at..at + length]).map(|n| (at, n)));
                     }
                     at += length;
                     continue;
@@ -240,8 +268,12 @@ function save(a: number) {}
         let script = component_script(vue.as_bytes()).unwrap();
         assert_eq!(script.language, Language::TypeScript { tsx: false });
         let names = script.names_in_markup(vue.as_bytes());
-        let expected = [(2, "save"), (2, "rows"), (2, "total"), (2, "row")];
-        assert_eq!(&names[..4], expected);
+        let expected = ["save", "rows", "total", "row"];
+        assert_eq!(
+            names[..4].iter().map(|(_, n)| *n).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(names.iter().all(|(at, name)| vue[*at..].starts_with(name)));
         assert!(component_script(b"<p>{total}</p>").is_none());
     }
 
@@ -256,5 +288,15 @@ function save(a: number) {}
         assert_eq!(name("LICENSE"), "no file extension");
         assert_eq!(name("absent"), "no file extension");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn styles_texts_and_keys_are_no_names_of_the_markup() {
+        let vue = "<p :class=\"{ total: total }\">{{ t('total') + row.total + total }}</p>\n\
+                   <script>function total() {}</script>\n<style>p { total: 1 }</style>\n";
+        let script = component_script(vue.as_bytes()).unwrap();
+        let names = script.names_in_markup(vue.as_bytes());
+        let uses: Vec<_> = names.iter().filter(|(_, name)| *name == "total").collect();
+        assert_eq!(uses.len(), 2, "{names:?}");
     }
 }

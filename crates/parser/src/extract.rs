@@ -52,6 +52,8 @@ pub struct ExtractedEdge {
 pub struct ExtractionResult {
     pub nodes: Vec<ExtractedNode>,
     pub edges: Vec<ExtractedEdge>,
+    /// What the names that the file imports stand for.
+    pub imports: crate::imports::Imports,
 }
 
 impl ExtractionResult {
@@ -62,6 +64,8 @@ impl ExtractionResult {
     pub fn extend(&mut self, other: ExtractionResult) {
         self.nodes.extend(other.nodes);
         self.edges.extend(other.edges);
+        self.imports.imports.extend(other.imports.imports);
+        self.imports.exports.extend(other.imports.exports);
     }
 }
 
@@ -71,7 +75,13 @@ pub fn extract(
     source: &[u8],
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
+    crate::forget_tree();
     let mut result = extract_language(language, source, file_path)?;
+    if !language.holds_script() {
+        let tree = crate::parse_again(language, source)?;
+        let root = tree.root_node();
+        crate::values::add(language.name(), source, root, file_path, &mut result);
+    }
     if crate::references::covers(language.name()) {
         let tree = crate::parse(language, source)?;
         crate::references::add(
@@ -82,16 +92,21 @@ pub fn extract(
             &mut result,
         );
     }
-    if matches!(language, Language::Registered(_) | Language::R) {
-        name_users(&mut result, file_path);
+    if matches!(
+        language,
+        Language::Registered(_) | Language::R | Language::C | Language::Cpp
+    ) {
+        let types_apart = matches!(language, Language::C | Language::Cpp);
+        name_users(&mut result, file_path, types_apart);
     }
     Ok(result)
 }
 
 /// Several passes note every call and use as one of the file. Who calls is the
 /// definition around that line; the file remains the answer only outside of
-/// every definition.
-fn name_users(result: &mut ExtractionResult, file_path: &str) {
+/// every definition. With `types_apart` a type may have the name of what it
+/// defines: `typedef struct Point Point`.
+fn name_users(result: &mut ExtractionResult, file_path: &str, types_apart: bool) {
     let file = format!("{file_path}::__file__");
     if !result
         .edges
@@ -131,6 +146,7 @@ fn name_users(result: &mut ExtractionResult, file_path: &str) {
         }
         // The name in `function f()` is no use of `f`.
         if edge.edge_type == "USAGE"
+            && !types_apart
             && edge.properties["ref_name"]
                 .as_str()
                 .is_some_and(|name| named_here.contains(&(edge.line, name)))
@@ -3624,12 +3640,26 @@ fn extract_component(
     let Some(script) = crate::script::component_script(source) else {
         return Ok(result);
     };
-    let code = extract_js_ts(script.language, &script.code, file_path)?;
+    crate::forget_tree();
+    let mut code = extract_js_ts(script.language, &script.code, file_path)?;
+    let tree = crate::parse_again(script.language, &script.code)?;
+    let root = tree.root_node();
+    crate::values::add(
+        script.language.name(),
+        &script.code,
+        root,
+        file_path,
+        &mut code,
+    );
     let names: std::collections::HashSet<_> =
         code.nodes.iter().map(|node| node.name.clone()).collect();
     result.extend(code);
     let mut seen = std::collections::HashSet::new();
-    for (line, name) in script.names_in_markup(source) {
+    let (mut line, mut counted) = (1, 0);
+    for (at, name) in script.names_in_markup(source) {
+        let between = &source[counted..at];
+        line += between.iter().filter(|byte| **byte == b'\n').count() as u32;
+        counted = at;
         if names.contains(name) && seen.insert((line, name)) {
             result.edges.push(ExtractedEdge {
                 edge_type: "USAGE".into(),
@@ -3680,6 +3710,23 @@ fn extract_js_ts(
     let mut result = crate::spec::spec_extract(language, spec, queries, source, file_path)?;
     let tree = crate::parse(language, source)?;
     let root = tree.root_node();
+    result.imports = crate::imports::javascript(root, source);
+    for (line, [here, module, name]) in crate::imports::reexports(root, source) {
+        result.edges.push(ExtractedEdge {
+            edge_type: "IMPORTS".into(),
+            source_qualified_name: format!("{file_path}::__file__"),
+            target_qualified_name: format!("{file_path}::Import::{module}::{name}"),
+            file_path: file_path.to_string(),
+            line,
+            properties: serde_json::json!({
+                "glob": false,
+                "imported_name": here,
+                "original_name": name,
+                "path": module,
+                "reexport": true,
+            }),
+        });
+    }
     let effect_import = js_ts_has_effect_import(root, source);
     extract_js_ts_variables(root, source, file_path, effect_import, &mut result);
     let twins = JsTwins::separate(root, source, file_path, &mut result);
@@ -5231,6 +5278,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // imports (the overwhelming majority) and multi-*module* `import a, b`
     // statements are unaffected because their module prefixes differ.
     collapse_python_imports(source, root, &mut result);
+    result.imports = crate::imports::python(root, source);
 
     // USAGE PASS.
     //
@@ -14369,14 +14417,19 @@ fn julia_first_identifier<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a st
 
 /// DEFINITIONS pass: emit "Function" for each long-form `function_definition`
 /// and "Class" for each struct/abstract/primitive definition, walking the whole
-/// tree (nested defs are reached too). Short-form `f(x)=…`
-/// (`assignment`) and module-level `const`/`assignment` emit nothing on
-/// this grammar.
+/// tree (nested defs are reached too). Module-level `const` and `x = 1` emit
+/// nothing on this grammar.
 fn julia_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "function_definition" => {
+            // `area(r) = pi * r^2` is the same function as the long form.
+            "function_definition" | "assignment"
+                if node.kind() == "function_definition"
+                    || node.named_child(0).is_some_and(|left| {
+                        matches!(left.kind(), "call_expression" | "where_expression")
+                    }) =>
+            {
                 if let Some(name) = julia_func_name(source, node) {
                     if !name.is_empty() {
                         result.nodes.push(ExtractedNode {
@@ -16340,6 +16393,16 @@ fn elixir_callee_name<'a>(source: &'a [u8], head: Node<'_>) -> Option<&'a str> {
     match head.kind() {
         "identifier" => Some(node_text(source, head)),
         "dot" => {
+            // `user.name` reads a field; `user.name()` and `User.name` call.
+            let calls = head
+                .parent()
+                .is_some_and(|call| elixir_call_args(call).is_some())
+                || head
+                    .named_child(0)
+                    .is_some_and(|left| matches!(left.kind(), "alias" | "atom"));
+            if !calls {
+                return None;
+            }
             // `dot` children: <operand> '.' identifier — take the last identifier.
             let mut last: Option<Node<'_>> = None;
             let mut c = head.walk();
@@ -23463,7 +23526,7 @@ end
     #[test]
     fn ruby_classifies_constant_receiver_type_refs_and_identifier_uses() {
         let r = rb(
-            "def render(input)\n  widget = Widget.new\n  widget\nend\n",
+            "def render(input)\n  widget = Widget.new\n  widget\n  layout\nend\n",
             "app.rb",
         );
         let has_ref = |kind: &str, property: &str, name: &str| {
@@ -23488,8 +23551,13 @@ end
             r.edges
         );
         assert!(
-            has_ref("USES", "ref_name", "widget"),
-            "returned local must classify as USES: {:?}",
+            has_ref("USES", "ref_name", "layout"),
+            "a name that is not local must classify as USES: {:?}",
+            r.edges
+        );
+        assert!(
+            !has_ref("USES", "ref_name", "widget"),
+            "a local variable is no use of a definition: {:?}",
             r.edges
         );
         assert!(
@@ -25202,10 +25270,17 @@ contract C {
 }
 "#;
         let r = solidity(src, "a.sol");
-        // `State` (enum type name) is never a USAGE ref — Solidity usages
-        // are not resolved to Enum nodes.
-        assert!(!r.edges.iter().any(|e| e.edge_type == "USAGE"
-            && e.properties.get("ref_name").and_then(|v| v.as_str()) == Some("State")));
+        // The type in `State public s` is no USAGE; the value `State.On` is.
+        let lines: Vec<u32> = r
+            .edges
+            .iter()
+            .filter(|e| {
+                e.edge_type == "USAGE"
+                    && e.properties.get("ref_name").and_then(|v| v.as_str()) == Some("State")
+            })
+            .map(|e| e.line)
+            .collect();
+        assert_eq!(lines, [5]);
     }
 
     /// The `callee_name` of the first CALLS edge in `r`, for cross-file tests.

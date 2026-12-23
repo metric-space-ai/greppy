@@ -57,6 +57,7 @@ pub struct Store {
     // non-workspace test databases legitimately have no lease.
     _lifecycle: Option<greppy_core::cache::FileLock>,
     overlay: Option<OverlayInfo>,
+    joined: std::cell::Cell<Option<Joined>>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +155,7 @@ impl Store {
         let s = Self {
             conn,
             _lifecycle: lifecycle,
+            joined: std::cell::Cell::new(None),
             overlay: None,
         };
         // Verify integrity on WRITE opens (i.e. `greppy index`) only.
@@ -360,10 +362,45 @@ impl Store {
             .as_ref()
     }
 
+    /// Run `write` in one transaction that every transaction in it joins.
+    /// If one of them does not commit, or `write` fails, nothing is kept and
+    /// the result is an error.
+    pub fn in_one_transaction<T, E: From<Error>>(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        if !self.conn.is_autocommit() {
+            return write(self);
+        }
+        let run = |store: &Self, sql| store.conn.execute_batch(sql).map_err(Error::from);
+        run(self, "BEGIN")?;
+        self.joined.set(Some(Joined::Whole));
+        let written = write(self).and_then(|value| {
+            if self.joined.get() == Some(Joined::Broken) {
+                return Err(Error::Store("a part of the transaction failed".into()).into());
+            }
+            run(self, "COMMIT")?;
+            Ok(value)
+        });
+        self.joined.set(None);
+        if written.is_err() && !self.conn.is_autocommit() {
+            run(self, "ROLLBACK")?;
+        }
+        written
+    }
+
     /// Begin a write transaction. Rolls back on drop if neither
     /// `commit()` nor `rollback()` is called explicitly.
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
-        let tx = if self.conn.is_autocommit() {
+        let tx = if self.joined.get().is_some() {
+            // A savepoint per call would cost more than what is written: the
+            // journal of all statements in it is walked after each of them.
+            WriteScope::Part(Part {
+                conn: &self.conn,
+                joined: &self.joined,
+                complete: false,
+            })
+        } else if self.conn.is_autocommit() {
             WriteScope::Transaction(self.conn.transaction()?)
         } else {
             WriteScope::Savepoint(self.conn.savepoint()?)
@@ -655,6 +692,29 @@ pub struct Transaction<'a> {
 enum WriteScope<'a> {
     Transaction(rusqlite::Transaction<'a>),
     Savepoint(rusqlite::Savepoint<'a>),
+    Part(Part<'a>),
+}
+
+/// What [`Store::in_one_transaction`] knows about the transactions in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Joined {
+    Whole,
+    Broken,
+}
+
+/// A transaction that is part of a larger one.
+struct Part<'a> {
+    conn: &'a Connection,
+    joined: &'a std::cell::Cell<Option<Joined>>,
+    complete: bool,
+}
+
+impl Drop for Part<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.joined.set(Some(Joined::Broken));
+        }
+    }
 }
 
 impl<'a> Transaction<'a> {
@@ -662,6 +722,10 @@ impl<'a> Transaction<'a> {
         match self.tx {
             WriteScope::Transaction(tx) => tx.commit(),
             WriteScope::Savepoint(tx) => tx.commit(),
+            WriteScope::Part(mut part) => {
+                part.complete = true;
+                Ok(())
+            }
         }
         .map_err(Error::Sqlite)
     }
@@ -670,6 +734,7 @@ impl<'a> Transaction<'a> {
         match self.tx {
             WriteScope::Transaction(tx) => tx.rollback(),
             WriteScope::Savepoint(mut tx) => tx.rollback(),
+            WriteScope::Part(_) => Ok(()),
         }
         .map_err(Error::Sqlite)
     }
@@ -679,6 +744,7 @@ impl<'a> Transaction<'a> {
         match &self.tx {
             WriteScope::Transaction(tx) => tx,
             WriteScope::Savepoint(tx) => tx,
+            WriteScope::Part(part) => part.conn,
         }
     }
 }
@@ -686,6 +752,53 @@ impl<'a> Transaction<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transactions_join_one_and_fail_as_one() {
+        let mut store = Store::open_memory().unwrap();
+        let write = |store: &mut Store, name: &str, commit: bool| {
+            let tx = store.transaction().unwrap();
+            tx.raw()
+                .execute(
+                    "INSERT INTO projects(name,indexed_at,root_path) VALUES(?1,'','')",
+                    [name],
+                )
+                .unwrap();
+            if commit {
+                tx.commit().unwrap();
+            }
+        };
+        let projects = |store: &Store| -> i64 {
+            store
+                .conn()
+                .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        store
+            .in_one_transaction(|store| -> Result<()> {
+                write(store, "a", true);
+                write(store, "b", true);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(projects(&store), 2);
+
+        // A part that was dropped fails the whole, also when nobody said so.
+        let failed = store.in_one_transaction(|store| -> Result<()> {
+            write(store, "c", true);
+            write(store, "d", false);
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(projects(&store), 2);
+
+        // And the store is as usable as before.
+        write(&mut store, "e", false);
+        assert_eq!(projects(&store), 2);
+        write(&mut store, "e", true);
+        assert_eq!(projects(&store), 3);
+    }
 
     #[test]
     fn a_read_only_uri_keeps_every_letter_of_the_path() {

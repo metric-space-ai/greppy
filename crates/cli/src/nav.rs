@@ -3723,6 +3723,49 @@ pub(crate) fn trait_dispatch_declarations(
     Ok(declarations)
 }
 
+/// What `who-calls` answers with. Kotlin and Ruby keep a use of a value and one
+/// of a type apart.
+pub(crate) const CALLER_EDGE_TYPES: [&str; 4] = ["CALLS", "USAGE", "USES", "TYPE_REF"];
+
+/// The files that call or use one of `targets` outside of every definition, as
+/// in `route("/", index)`. Without them the answer would be a false `no
+/// callers`; a file that only defines the target is not one.
+pub(crate) fn module_callers(
+    store: &greppy_store::Store,
+    targets: &[i64],
+    edges: &[greppy_store::Edge],
+) -> Result<std::collections::HashSet<i64>> {
+    let mut defined_at = Vec::new();
+    for target in targets {
+        if let Some(node) = store.get_node(*target)? {
+            defined_at.push((node.file_path, node.start_line));
+        }
+    }
+    let mut callers = std::collections::HashSet::new();
+    for edge in edges {
+        if callers.contains(&edge.source_id) {
+            continue;
+        }
+        let property = |name: &str| edge.properties.get(name);
+        let lines = match property("lines").and_then(|lines| lines.as_array()) {
+            Some(lines) => lines.iter().filter_map(|line| line.as_i64()).collect(),
+            None => Vec::from_iter(property("line").and_then(|line| line.as_i64())),
+        };
+        let elsewhere = edge.edge_type == "CALLS"
+            || store.get_node(edge.source_id)?.is_some_and(|source| {
+                lines.iter().any(|line| {
+                    !defined_at
+                        .iter()
+                        .any(|(file, start)| file == &source.file_path && start == line)
+                })
+            });
+        if elsewhere {
+            callers.insert(edge.source_id);
+        }
+    }
+    Ok(callers)
+}
+
 pub(crate) fn dispatch_who_calls(
     symbol: Option<&str>,
     paths: &[String],
@@ -3817,7 +3860,7 @@ pub(crate) fn dispatch_who_calls(
     edge_targets.dedup();
     let mut edges = Vec::new();
     for target in &edge_targets {
-        for edge_type in ["CALLS", "USAGE"] {
+        for edge_type in CALLER_EDGE_TYPES {
             edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
         }
     }
@@ -3908,16 +3951,7 @@ pub(crate) fn dispatch_who_calls(
             nodes.push(n);
         }
     }
-    // A file anchor reached only through a bookkeeping USAGE edge (notably the
-    // C++ extractor's definition edge) is not a caller. A CALLS edge sourced
-    // from the anchor is different: it is a real module-scope call and must
-    // remain visible, or we would turn source evidence into a false
-    // authoritative `no callers` answer.
-    let module_callers = edges
-        .iter()
-        .filter(|edge| edge.edge_type == "CALLS")
-        .map(|edge| edge.source_id)
-        .collect::<std::collections::HashSet<_>>();
+    let module_callers = module_callers(&store, &edge_targets, &edges)?;
     nodes.retain(|node| {
         !is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
             || module_callers.contains(&node.id)

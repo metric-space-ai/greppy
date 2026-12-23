@@ -411,24 +411,20 @@ pub(crate) fn split_path_qualified(query: &str) -> Option<(&str, &str)> {
     let head = &query[..idx];
     // `tg.Client::Method` (Go package), `pkg.mod::f` and `Owner.Inner::m` are
     // qualified names, not files: a bare head only counts as a file when its
-    // extension is a source-file extension.
+    // name is that of a source file.
     let looks_like_path = head.contains('/')
+        || greppy_parser::language_for_path(std::path::Path::new(head)).is_supported()
         || std::path::Path::new(head)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(is_source_file_extension);
+            .is_some_and(is_text_file_extension);
     looks_like_path.then(|| (head, &query[idx + 2..]))
 }
 
-fn is_source_file_extension(extension: &str) -> bool {
+/// Files that agents name and no grammar reads.
+fn is_text_file_extension(extension: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
-        "rs", "py", "pyi", "go", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "java",
-        "kt", "kts", "scala", "rb", "php", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "cs",
-        "fs", "swift", "m", "mm", "lua", "sh", "bash", "zsh", "ex", "exs", "erl", "hs", "ml",
-        "mli", "zig", "dart", "vue", "svelte", "sql", "proto", "toml", "yaml", "yml", "json",
-        "jsonc", "md", "r", "jl", "clj", "groovy", "gradle", "pl", "pm", "nim", "v", "sol", "bzl",
-        "bazel", "nix", "tf", "hcl", "css", "scss", "html", "xml", "graphql", "gql", "astro",
-        "elm", "gleam", "cr", "d", "f90", "ini", "cfg",
+        "astro", "bazel", "cfg", "html", "ini", "jsonc", "nim", "pl", "pm", "scss", "v", "xml",
     ];
     EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
 }
@@ -494,7 +490,7 @@ pub(crate) fn resolve_symbol_nodes(
                 .unwrap_or(owner)
         });
         let rows = symbol_candidate_rows(store, Some(name))?;
-        let in_path: Vec<&greppy_search::graph::SearchGraphRow> = rows
+        let mut in_path: Vec<&greppy_search::graph::SearchGraphRow> = rows
             .iter()
             .filter(|r| {
                 r.name.eq_ignore_ascii_case(name)
@@ -502,6 +498,11 @@ pub(crate) fn resolve_symbol_nodes(
                     && indexed_path_matches_query(&r.file_path, path)
             })
             .collect();
+        // `a.py` is that file, also when there is a `pkg/a.py`.
+        let whole = path.strip_prefix("./").unwrap_or(path);
+        if in_path.iter().any(|r| r.file_path == whole) {
+            in_path.retain(|r| r.file_path == whole);
+        }
         // If a middle segment was given (Kind label or owner), prefer the
         // subset it disambiguates to; otherwise take all name+path matches.
         let mut ids: Vec<i64> = match middle {

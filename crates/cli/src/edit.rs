@@ -4216,8 +4216,20 @@ pub(crate) fn run_trained_rename(
         match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
             Some(Ok(plan)) => Some(plan),
             Some(Err(refusal)) => return Ok(Err(refusal)),
-            None => None,
+            None => match crate::member_rename::plan_free(
+                &store,
+                root_path,
+                &def_nodes,
+                &short_name,
+                symbol,
+                false,
+            )? {
+                Some(Ok(plan)) => Some(plan),
+                Some(Err(refusal)) => return Ok(Err(refusal)),
+                None => None,
+            },
         };
+    let selected = def_nodes.clone();
     let first_owner = def_nodes[0].qualified_name.rsplit("::").nth(1);
     let rust_method_inventory_eligible = first_owner.is_some()
         && def_nodes.iter().all(|def| {
@@ -4238,7 +4250,7 @@ pub(crate) fn run_trained_rename(
         .map(|def| def.file_path.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let exact = rust_inventory_eligible || members.is_some();
-    let notes = members.map_or_else(Vec::new, |plan| {
+    let mut notes = members.map_or_else(Vec::new, |plan| {
         scopes = plan.scopes;
         def_nodes.clear();
         plan.notes
@@ -4260,6 +4272,11 @@ pub(crate) fn run_trained_rename(
                 let Ok(content) = std::fs::read(root_path.join(&source.file_path)) else {
                     continue;
                 };
+                // An import stands outside of what the file defines.
+                scopes.entry(source.file_path.clone()).or_default().extend(
+                    crate::member_rename::lines_of(&edge.properties)
+                        .map(|line| line_range_to_bytes(&content, line, line)),
+                );
                 let Some(span) = read_span_with_meta(
                     root_path,
                     &source.file_path,
@@ -4481,44 +4498,53 @@ pub(crate) fn run_trained_rename(
             return Ok(Err(refusal));
         }
     }
-    let scope_vec: Vec<greppy_edit::verbs::RenameFileScope> = scopes
-        .into_iter()
-        .map(|(rel_path, mut spans)| {
-            spans.sort_unstable();
-            spans.dedup();
-            greppy_edit::verbs::RenameFileScope { rel_path, spans }
-        })
-        .collect();
-    let before: Vec<UndoBefore> = scope_vec
-        .iter()
-        .map(|scope| UndoBefore {
-            rel: scope.rel_path.clone(),
-            content: std::fs::read(root_path.join(&scope.rel_path)).ok(),
-        })
-        .collect();
     let options = greppy_edit::verbs::VerbOptions {
         dry_run,
         with_diff: true,
         expect_residual: Some(0),
         ..Default::default()
     };
-    let certificate = if exact {
-        greppy_edit::verbs::rename_symbol_files_scoped(
-            root_path,
-            &scope_vec,
-            &short_name,
-            new_name,
-            &options,
-        )?
-    } else {
-        greppy_edit::verbs::rename_symbol_files(
-            root_path,
-            &scope_vec,
-            &short_name,
-            new_name,
-            &options,
-        )?
+    let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>, exact: bool| {
+        let scopes: Vec<greppy_edit::verbs::RenameFileScope> = scopes
+            .into_iter()
+            .map(|(rel_path, mut spans)| {
+                spans.sort_unstable();
+                spans.dedup();
+                greppy_edit::verbs::RenameFileScope { rel_path, spans }
+            })
+            .collect();
+        let before: Vec<UndoBefore> = scopes
+            .iter()
+            .map(|scope| UndoBefore {
+                rel: scope.rel_path.clone(),
+                content: std::fs::read(root_path.join(&scope.rel_path)).ok(),
+            })
+            .collect();
+        let rename = if exact {
+            greppy_edit::verbs::rename_symbol_files_scoped
+        } else {
+            greppy_edit::verbs::rename_symbol_files
+        };
+        rename(root_path, &scopes, &short_name, new_name, &options)
+            .map(|certificate| (before, certificate))
     };
+    let (mut before, mut certificate) = publish(scopes, exact)?;
+    // The old name stays somewhere: change what is proven and report the rest.
+    if !exact && certificate.exit_code() != 0 {
+        if let Some(Ok(plan)) = crate::member_rename::plan_free(
+            &store,
+            root_path,
+            &selected,
+            &short_name,
+            symbol,
+            true,
+        )? {
+            let (again, proven) = publish(plan.scopes, true)?;
+            if proven.exit_code() == 0 {
+                (before, certificate, notes) = (again, proven, plan.notes);
+            }
+        }
+    }
     if certificate.exit_code() != 0 {
         let message = certificate.compact_failure_diagnosis().unwrap_or_else(|| {
             format!(

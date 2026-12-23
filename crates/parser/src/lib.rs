@@ -19,6 +19,7 @@
 
 pub mod extract;
 pub mod grounded_hint;
+pub mod imports;
 pub mod langs;
 pub mod language;
 pub mod provider;
@@ -28,6 +29,7 @@ pub(crate) mod references;
 pub mod registry;
 pub mod script;
 pub mod spec;
+mod values;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
 pub use language::{language_for_path, Language, SUPPORTED_LANGUAGES};
@@ -45,9 +47,9 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
         Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v3",
-        Language::C => "greppy-extractor-c-cpp-v3",
-        Language::Cpp => "greppy-extractor-cpp-v4",
-        Language::Rust => "greppy-extractor-rust-v3",
+        Language::C => "greppy-extractor-c-cpp-v4",
+        Language::Cpp => "greppy-extractor-cpp-v5",
+        Language::Rust => "greppy-extractor-rust-v4",
         _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
         // Calls name the function they stand in, and more file names belong to
         // these. Data formats have neither.
@@ -86,6 +88,7 @@ pub fn extraction_revision_policy_key() -> String {
 }
 
 use greppy_core::Result;
+pub use tree_sitter::Node as SyntaxNode;
 use tree_sitter::{Parser, Tree};
 
 /// Parse `source` as `language`. Returns the parse tree.
@@ -93,7 +96,32 @@ use tree_sitter::{Parser, Tree};
 /// On any tree-sitter error, returns
 /// `greppy_core::Error::Store(format!("tree-sitter: ..."))`.
 pub fn parse(language: Language, source: &[u8]) -> Result<Tree> {
-    parse_impl(language, source, false)
+    let tree = parse_impl(language, source, false)?;
+    LAST_TREE.with(|last| {
+        *last.borrow_mut() = Some((source.as_ptr() as usize, source.len(), tree.clone()))
+    });
+    Ok(tree)
+}
+
+thread_local! {
+    /// The tree of the last source, for a second pass over the same one.
+    static LAST_TREE: std::cell::RefCell<Option<(usize, usize, Tree)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The tree of `source`, which [`parse`] has most likely just made. Only for a
+/// source that was not dropped or changed in between.
+pub(crate) fn parse_again(language: Language, source: &[u8]) -> Result<Tree> {
+    let last = LAST_TREE.with(|last| last.borrow_mut().take());
+    match last {
+        Some((at, len, tree)) if at == source.as_ptr() as usize && len == source.len() => Ok(tree),
+        _ => parse_impl(language, source, false),
+    }
+}
+
+/// Forget the tree of an earlier source, whose memory may be used again.
+pub(crate) fn forget_tree() {
+    LAST_TREE.with(|last| last.borrow_mut().take());
 }
 
 /// Parse a compatibility view solely for edit syntax checks. This may replace

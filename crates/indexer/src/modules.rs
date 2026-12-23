@@ -1,0 +1,515 @@
+//! Which file an import of Python, JavaScript or TypeScript means, and which
+//! definition an imported name is, through `index` files and `__init__.py`.
+
+use std::collections::{HashMap, HashSet};
+
+use greppy_parser::imports::{Imports, Row};
+use greppy_parser::Language;
+
+use super::{navigation_label_rank, GraphIndex};
+
+/// How far a name is followed from one file that hands it on to the next.
+const MAX_HOPS: usize = 8;
+const JS_EXTENSIONS: [&str; 11] = [
+    "ts", "tsx", "d.ts", "js", "jsx", "mts", "cts", "mjs", "cjs", "vue", "svelte",
+];
+/// What an import can bind: definitions, and values such as `export const`.
+const LABELS: [&str; 9] = [
+    "Function",
+    "Class",
+    "Interface",
+    "Type",
+    "Enum",
+    "Struct",
+    "Trait",
+    "TypeAlias",
+    "Variable",
+];
+
+#[derive(Default)]
+pub(super) struct Modules {
+    by_file: HashMap<String, Imports>,
+    /// Module paths by their last part: `lib/api` of `lib/api.ts`, and `lib`
+    /// of `lib/index.ts`.
+    by_name: HashMap<String, Vec<(String, String)>>,
+    /// Folders and files that a Python import can start with.
+    python_names: HashSet<String>,
+    /// What `module_file` answered, by importer and module.
+    found: std::sync::Mutex<Found>,
+}
+
+type Found = HashMap<String, HashMap<String, Option<String>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Python,
+    Js,
+}
+
+fn family(file: &str) -> Option<Family> {
+    match greppy_parser::language_for_path(std::path::Path::new(file)) {
+        Language::Python => Some(Family::Python),
+        language if language.is_js_family() => Some(Family::Js),
+        _ => None,
+    }
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn join(folder: &str, rest: &str) -> String {
+    match (folder, rest) {
+        ("", rest) => rest.to_string(),
+        (folder, "") => folder.to_string(),
+        (folder, rest) => format!("{folder}/{rest}"),
+    }
+}
+
+/// `./a/../b` seen from `folder`; `None` above the project.
+fn relative(folder: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn without_extension(file: &str) -> &str {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let extension = JS_EXTENSIONS
+        .iter()
+        .chain(&["py", "pyi"])
+        .filter(|extension| {
+            name.strip_suffix(**extension)
+                .is_some_and(|stem| stem.ends_with('.'))
+        })
+        .map(|extension| extension.len() + 1)
+        .max();
+    &file[..file.len() - extension.unwrap_or(0)]
+}
+
+impl Modules {
+    pub(super) fn new(by_file: HashMap<String, Imports>, files: &HashSet<String>) -> Self {
+        let mut modules = Self {
+            by_file,
+            ..Self::default()
+        };
+        // Without an import there is nothing to look up.
+        if modules.by_file.is_empty() {
+            return modules;
+        }
+        for file in files {
+            let Some(family) = family(file) else { continue };
+            let mut path = without_extension(file);
+            if family == Family::Python {
+                let parts = path.split('/').map(str::to_owned);
+                modules.python_names.extend(parts);
+                path = path.strip_suffix("/__init__").unwrap_or(path);
+                modules.name(path, file);
+                continue;
+            }
+            modules.name(path, file);
+            // `lib/index.ts` is `lib`, and `ui/src/index.ts` the package `ui`.
+            for folder in ["/index", "/src"] {
+                let Some(shorter) = path.strip_suffix(folder) else {
+                    break;
+                };
+                path = shorter;
+                modules.name(path, file);
+            }
+        }
+        for named in modules.by_name.values_mut() {
+            named.sort_unstable();
+        }
+        modules
+    }
+
+    fn name(&mut self, path: &str, file: &str) {
+        let last = path.rsplit('/').next().unwrap_or(path);
+        self.by_name
+            .entry(last.to_string())
+            .or_default()
+            .push((path.to_string(), file.to_string()));
+    }
+
+    /// The one file whose module path ends with `path`, or of several the one
+    /// that shares most folders with `importer`.
+    fn ending_with(
+        &self,
+        path: &str,
+        importer: &str,
+        accept: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let last = path.rsplit('/').next()?;
+        let shared = |file: &str| {
+            let theirs = folder(file).split('/');
+            theirs
+                .zip(folder(importer).split('/'))
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let mut best: Option<(usize, &str)> = None;
+        let mut tie = false;
+        for (module, file) in self.by_name.get(last)? {
+            let ends = module
+                .strip_suffix(path)
+                .is_some_and(|start| start.is_empty() || start.ends_with('/'));
+            if !ends || !accept(&module[..module.len() - path.len()]) {
+                continue;
+            }
+            let near = shared(file);
+            match best {
+                Some((other, _)) if other > near => {}
+                Some((other, _)) if other == near => tie = true,
+                _ => (best, tie) = (Some((near, file.as_str())), false),
+            }
+        }
+        best.filter(|_| !tie).map(|(_, file)| file.to_string())
+    }
+
+    /// The names that `file` itself uses for what it imports.
+    fn row(&self, file: &str, name: &str) -> Option<&Row> {
+        let mut rows = self
+            .by_file
+            .get(file)?
+            .imports
+            .iter()
+            .filter(|row| row[0] == name);
+        let row = rows.next()?;
+        // `try: from a import x` / `except ImportError: from b import x`.
+        rows.all(|other| other == row).then_some(row)
+    }
+
+    /// Whether every name of `file` is bound in it or imported.
+    pub(super) fn is_module(&self, file: &str) -> bool {
+        match family(file) {
+            Some(Family::Python) => true,
+            Some(Family::Js) => self.by_file.contains_key(file),
+            None => false,
+        }
+    }
+
+    /// The names, of those in `changed`, and what other files call them.
+    pub(super) fn renamed(&self, mut changed: HashSet<String>) -> HashSet<String> {
+        loop {
+            let more: Vec<String> = self
+                .by_file
+                .values()
+                .flat_map(|file| file.imports.iter().chain(&file.exports))
+                .filter(|row| changed.contains(&row[2]) && !changed.contains(&row[0]))
+                .map(|row| row[0].clone())
+                .collect();
+            if more.is_empty() {
+                return changed;
+            }
+            changed.extend(more);
+        }
+    }
+}
+
+impl GraphIndex {
+    /// The file that `module` means in an import of `importer`.
+    fn module_file(&self, importer: &str, module: &str) -> Option<String> {
+        // Every call through a module asks again.
+        let known = |files: &Found| files.get(importer)?.get(module).cloned();
+        if let Some(file) = self
+            .modules
+            .found
+            .lock()
+            .ok()
+            .and_then(|files| known(&files))
+        {
+            return file;
+        }
+        let file = match family(importer)? {
+            Family::Python => self.python_module(importer, module),
+            Family::Js => self.js_module(importer, module),
+        };
+        if let Ok(mut files) = self.modules.found.lock() {
+            files
+                .entry(importer.to_string())
+                .or_default()
+                .insert(module.to_string(), file.clone());
+        }
+        file
+    }
+
+    fn js_module(&self, importer: &str, module: &str) -> Option<String> {
+        let module = module.split('?').next()?;
+        if !module.starts_with('.') {
+            // `@/lib/api`, `~/lib/api` and `$lib/api` are set up in some
+            // configuration, `@org/ui` in a package file, and `lib/api` is a
+            // path from a base folder. A bare name is a foreign package.
+            let (first, rest) = module.split_once('/')?;
+            let path = without_js_extension(match first.chars().next()? {
+                '@' | '~' | '#' => rest,
+                '$' => &module[1..],
+                _ => module,
+            });
+            return self.modules.ending_with(path, importer, |_| true);
+        }
+        let base = relative(folder(importer), module)?;
+        // The project's files include its folders.
+        if family(&base) == Some(Family::Js) && self.known_files.contains(&base) {
+            return Some(base);
+        }
+        // Of `api.ts` and `api.tsx` nothing here says which one is meant.
+        let one = |path: &str| {
+            let mut files = JS_EXTENSIONS
+                .iter()
+                .map(|extension| format!("{path}.{extension}"))
+                .filter(|file| self.known_files.contains(file));
+            let file = files.next()?;
+            Some(files.next().is_none().then_some(file))
+        };
+        // TypeScript writes the name of the file that it compiles to.
+        let compiled = without_js_extension(&base);
+        one(&base)
+            .or_else(|| one(compiled).filter(|_| compiled != base))
+            .or_else(|| one(&join(&base, "index")))
+            .flatten()
+    }
+
+    fn python_module(&self, importer: &str, module: &str) -> Option<String> {
+        let name = module.trim_start_matches('.');
+        let path = name.replace('.', "/");
+        let known = |folder: &str| {
+            let base = join(folder, &path);
+            [
+                format!("{base}.py"),
+                join(&base, "__init__.py"),
+                format!("{base}.pyi"),
+                join(&base, "__init__.pyi"),
+            ]
+            .into_iter()
+            .find(|file| self.known_files.contains(file))
+        };
+        let mut from = folder(importer);
+        let dots = module.len() - name.len();
+        if dots > 0 {
+            for _ in 1..dots {
+                from = (!from.is_empty()).then(|| folder(from))?;
+            }
+            return known(from);
+        }
+        // Python looks in the folders it starts from. Those are no packages.
+        let starts = |folder: &str| {
+            !["__init__.py", "__init__.pyi"]
+                .iter()
+                .any(|init| self.known_files.contains(&join(folder, init)))
+        };
+        loop {
+            if starts(from) {
+                if let Some(file) = known(from) {
+                    return Some(file);
+                }
+            }
+            if from.is_empty() {
+                break;
+            }
+            from = folder(from);
+        }
+        self.modules
+            .ending_with(&path, importer, |start| starts(start.trim_end_matches('/')))
+    }
+
+    /// The definition that `name` is for those who import it from `file`.
+    fn exported(
+        &self,
+        file: &str,
+        name: &str,
+        labels: &[&str],
+        hops: usize,
+        seen: &mut HashSet<(String, String)>,
+    ) -> Option<i64> {
+        if hops > MAX_HOPS || !seen.insert((file.to_string(), name.to_string())) {
+            return None;
+        }
+        let own = self
+            .defs_named(labels, name)
+            .into_iter()
+            .filter(|node| node.file_path == file)
+            .min_by_key(|node| (navigation_label_rank(&node.label), node.id));
+        if let Some(own) = own {
+            return Some(own.id);
+        }
+        let imports = self.modules.by_file.get(file)?;
+        let rows = match family(file)? {
+            Family::Python => &imports.imports,
+            Family::Js => &imports.exports,
+        };
+        let mut found = HashSet::new();
+        for [local, module, there] in rows {
+            let there = match (local.as_str(), there.as_str()) {
+                ("*", _) if name != "default" => name,
+                (local, there) if local == name && !there.is_empty() => there,
+                _ => continue,
+            };
+            let from = if module.is_empty() {
+                Some(file.to_string())
+            } else {
+                self.module_file(file, module)
+            };
+            if let Some(target) =
+                from.and_then(|from| self.exported(&from, there, labels, hops + 1, seen))
+            {
+                found.insert(target);
+            }
+        }
+        let mut found = found.into_iter();
+        found.next().filter(|_| found.next().is_none())
+    }
+
+    /// Binds what the files import to definitions, before any edge is resolved.
+    pub(super) fn bind_imports(&mut self) {
+        let mut bound = Vec::new();
+        let mut foreign = Vec::new();
+        for (file, imports) in &self.modules.by_file {
+            let python = family(file) == Some(Family::Python);
+            for [local, module, there] in &imports.imports {
+                if local == "*" {
+                    continue;
+                }
+                let Some(from) = self.module_file(file, module) else {
+                    let first = module.split('.').next().unwrap_or("");
+                    if python && !first.is_empty() && !self.modules.python_names.contains(first) {
+                        foreign.push((file.clone(), local.clone()));
+                    }
+                    continue;
+                };
+                // `const load = require("./load")` is its default export.
+                let names: &[&str] = match there.as_str() {
+                    "" if python => continue,
+                    "" => &["default"],
+                    "default" => &["default", local],
+                    there => &[there],
+                };
+                let target = names
+                    .iter()
+                    .find_map(|name| self.exported(&from, name, &LABELS, 0, &mut HashSet::new()));
+                // A definition of its own is what the file means by the name.
+                let own = || {
+                    self.defs_named(&LABELS, local)
+                        .iter()
+                        .any(|node| python && &node.file_path == file)
+                };
+                if let Some(target) = target.filter(|_| !own()) {
+                    bound.push((file.clone(), local.clone(), target));
+                }
+            }
+            if !python {
+                // `export { load } from "./api"` names `load` and binds nothing.
+                let names = |name: &String| imports.imports.iter().any(|row| &row[0] == name);
+                for [_, module, there] in &imports.exports {
+                    if module.is_empty() || there == "*" || there == "default" || names(there) {
+                        continue;
+                    }
+                    let target = self.module_file(file, module).and_then(|from| {
+                        self.exported(&from, there, &LABELS, 0, &mut HashSet::new())
+                    });
+                    if let Some(target) = target {
+                        bound.push((file.clone(), there.clone(), target));
+                    }
+                }
+                continue;
+            }
+            // `from .a import *` binds names that no row lists.
+            for row in imports.imports.iter().filter(|row| row[0] == "*") {
+                if let Some(from) = self.module_file(file, &row[1]) {
+                    self.import_stars_by_file
+                        .entry(file.clone())
+                        .or_default()
+                        .push(from);
+                }
+            }
+        }
+        for (file, local, target) in bound {
+            self.record_import(&file, target);
+            self.import_aliases_by_file
+                .entry(file)
+                .or_default()
+                .entry(local)
+                .or_default()
+                .insert(target);
+        }
+        for (file, local) in foreign {
+            self.import_alias_sources_by_file
+                .entry(file)
+                .or_default()
+                .entry(local)
+                .or_default();
+        }
+    }
+
+    /// The definition that a star import of `file` binds to `name`.
+    pub(super) fn starred(&self, file: &str, name: &str, labels: &[&str]) -> Option<i64> {
+        let mut found: Vec<i64> = self
+            .import_stars_by_file
+            .get(file)?
+            .iter()
+            .filter_map(|from| self.exported(from, name, labels, 0, &mut HashSet::new()))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        match found.as_slice() {
+            [target] => Some(*target),
+            _ => None,
+        }
+    }
+
+    /// Whether `file` imports `name` from a module that is not in the project
+    /// or not found; `None` if `from x import *` may do so.
+    pub(super) fn imports_unknown(&self, file: &str, name: &str) -> Option<bool> {
+        let rows = self
+            .modules
+            .by_file
+            .get(file)
+            .map_or(&[][..], |own| &own.imports);
+        if let Some(row) = rows.iter().find(|row| row[0] == name) {
+            return Some(self.module_file(file, &row[1]).is_none());
+        }
+        (!rows.iter().any(|row| row[0] == "*")).then_some(false)
+    }
+
+    /// The one definition that `file` imports as `name`.
+    pub(super) fn imported(&self, file: &str, name: &str) -> Option<i64> {
+        let targets = self.import_aliases_by_file.get(file)?.get(name)?;
+        let mut targets = targets.iter();
+        targets.next().copied().filter(|_| targets.next().is_none())
+    }
+
+    /// What `name` is in the module that `file` calls `local`.
+    pub(super) fn member_of_module(&self, file: &str, local: &str, name: &str) -> Option<i64> {
+        let [_, module, there] = self.modules.row(file, local)?;
+        let from = match (family(file)?, there.as_str()) {
+            (_, "") | (Family::Js, "default") => self.module_file(file, module)?,
+            (Family::Python, there) => {
+                let dot = if module.ends_with('.') { "" } else { "." };
+                self.module_file(file, &format!("{module}{dot}{there}"))?
+            }
+            // `export * as api from "./api"` in the file it comes from.
+            (Family::Js, there) => {
+                let through = self.module_file(file, module)?;
+                let exports = &self.modules.by_file.get(&through)?.exports;
+                let row = exports.iter().find(|row| row[0] == there)?;
+                (row[2].is_empty() && !row[1].is_empty())
+                    .then(|| self.module_file(&through, &row[1]))??
+            }
+        };
+        self.exported(&from, name, &LABELS, 0, &mut HashSet::new())
+    }
+}
+
+fn without_js_extension(path: &str) -> &str {
+    ["js", "jsx", "mjs", "cjs", "ts", "tsx"]
+        .iter()
+        .find_map(|extension| path.strip_suffix(extension)?.strip_suffix('.'))
+        .unwrap_or(path)
+}

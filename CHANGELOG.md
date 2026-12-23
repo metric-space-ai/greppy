@@ -45,22 +45,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `fill @12 Turck GmbH :: click @14`.
 - An empty answer with the type of a file, as consent pages send before they lead
   on, is not reported as a download, and the click waits for the next page.
-- Files that no command found before are now in the index: scripts without an
-  extension by their first line (`#!/usr/bin/env python3`), `Dockerfile`,
-  `CMakeLists.txt`, `Rakefile`, `Gemfile`, `Jenkinsfile`, and the extensions
-  `.pyi`, `.mts`, `.cts`, `.hxx`, `.inl`, `.tpp`, `.zsh`, `.bats`, `.rake`,
-  `.sbt`, `.bzl`, `.phtml` and others. Extensions count in any case.
-- Vue and Svelte components: the functions in their `<script>` are found, with
-  their callers, and so is their use in the markup.
-- `who-calls` names the function around a call in Clojure, Crystal, D, F#,
-  Julia, Objective-C, PureScript, R, Racket and Scheme, where it named the file
-  or nothing. Erlang calls reach other modules, Objective-C knows plain
-  functions and `.mm` files.
-- Makefile targets, SQL tables and views, Verilog modules and Terraform blocks
-  name who uses them. A Terraform resource is found by its own name; all of them
-  were called `resource`.
-- C++ modules (`.cppm`, `.ixx`): exported functions and types are found, and
-  `import fmt;` is no longer a variable.
 - `web read` shows a long page to its end: every part names the command for the
   next one. It used to stop after 4,096 characters without a word about the
   rest. Parts of a long answer now end with a whole line.
@@ -106,6 +90,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   subclasses and the calls on objects of these. It used to rename the methods of
   the same name of other classes in the file and their calls as well. Calls on
   objects of unknown type stay and are listed.
+- `rename` of a function follows the uses the index knows: the one of several
+  functions of a name that is meant, its imports and re-exports, and its uses as
+  an argument. `{ load }` becomes `{ load: fetchAll }`, so that whoever reads the
+  object still finds its key.
+- Functions in the `<script>` of Vue and Svelte components can be read,
+  replaced, renamed and deleted by name.
+- `a.py::work` means the file `a.py` where `lib/a.py` has a `work` as well.
 
 ### Navigation
 
@@ -131,6 +122,39 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - A call whose object has no known type is listed as a possible caller.
 - A call in a chain over several lines is listed with its own line.
 - Abstract classes in TypeScript and one-line classes in Kotlin are classes.
+- Files that no command found before are now in the index: scripts without an
+  extension by their first line (`#!/usr/bin/env python3`), `Dockerfile`,
+  `CMakeLists.txt`, `Rakefile`, `Gemfile`, `Jenkinsfile`, and the extensions
+  `.pyi`, `.mts`, `.cts`, `.hxx`, `.inl`, `.tpp`, `.zsh`, `.bats`, `.rake`,
+  `.sbt`, `.bzl`, `.phtml` and others. Extensions count in any case.
+- Vue and Svelte components: the functions in their `<script>` are found, with
+  their callers, and so is their use in the markup.
+- `who-calls` names the function around a call in Clojure, Crystal, D, F#,
+  Julia, Objective-C, PureScript, R, Racket and Scheme, where it named the file
+  or nothing. Erlang calls reach other modules, Objective-C knows plain
+  functions and `.mm` files.
+- Makefile targets, SQL tables and views, Verilog modules and Terraform blocks
+  name who uses them. A Terraform resource is found by its own name; all of them
+  were called `resource`.
+- C++ modules (`.cppm`, `.ixx`): exported functions and types are found, and
+  `import fmt;` is no longer a variable.
+- Imports of Python, JavaScript and TypeScript lead to the file they name:
+  relative ones, packages of a workspace, `index` files, `__init__.py`,
+  `import *`, renamed names and re-exports. A function that several files define
+  under one name now has the callers that import it.
+- `who-calls` lists where a function is passed on and not called:
+  `items.map(half)`, `route("/", half)`, `{ half }`, `method(:half)`, `&half/1`,
+  in every language. Uses outside of any function appear as `<module>`; it used
+  to answer "no callers" for a function used only there.
+- A local variable, a parameter or a label is no longer a use of the function or
+  method that happens to have its name.
+- Short definitions in Julia (`f(x) = …`) are functions, local variables in
+  GDScript are not definitions, and a field access in Elixir is not a call.
+- The index of a large project needs less memory and time: Django 270 MB instead
+  of 1,340 and 9.5 seconds instead of 13, zod 170 MB instead of 430 and 1.6
+  seconds instead of 5.9.
+- The folders of the index and of the caches are readable by their owner only,
+  whatever the umask says.
 
 ### Running commands
 

@@ -15,7 +15,7 @@
 //!   `this` of a function that stands in no class.
 //!
 //! - `{"module": "shapes"}`: a name that this file does not bind to a value,
-//!   so most likely an imported module.
+//!   so most likely an imported module; `"as"` is what the file calls it.
 //!
 //! A call without the property has no receiver. Type nodes get `bases` and `members`
 //! (field types), functions and methods `returns`, so that the index can
@@ -280,6 +280,18 @@ impl<'t> Pass<'t, '_> {
         while let Some((node, outer)) = stack.pop() {
             if let Some((alias, name)) = self.import_alias(node) {
                 self.aliases.insert(alias, name);
+            }
+            // `import shop.cart`: `shop.cart.total()` is a function of `cart`.
+            if self.lang == Lang::Python
+                && node.kind() == "dotted_name"
+                && node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "import_statement")
+                && node.named_child_count() > 1
+            {
+                let last = node.named_child(node.named_child_count() - 1);
+                let last = last.map_or("", |last| self.text(last)).to_string();
+                self.aliases.insert(self.text(node).to_string(), last);
             }
             let inner = self.enter(node, outer);
             self.bind(node, outer, inner);
@@ -2332,8 +2344,15 @@ impl<'t> Pass<'t, '_> {
                         if let Some((_, name)) = class {
                             return Some(json!({ "of": self.text(name), "static": true }));
                         }
-                        return Some(if module {
-                            json!({ "module": self.real_name(self.text(node)) })
+                        let name = self.text(node);
+                        let dotted = node.kind() == "attribute" && self.aliases.contains_key(name);
+                        return Some(if module || dotted {
+                            let real = self.real_name(name);
+                            if real == name {
+                                json!({ "module": real })
+                            } else {
+                                json!({ "module": real, "as": name })
+                            }
                         } else {
                             json!({})
                         });

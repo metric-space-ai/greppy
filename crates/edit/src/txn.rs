@@ -1151,7 +1151,20 @@ fn parser_failures(language: Language, content: &[u8]) -> Option<Vec<(usize, boo
     Some(out)
 }
 
+/// The script of a component, which the grammar of the markup reads as text.
+fn script_of(language: Language, content: &[u8]) -> Option<greppy_parser::script::ComponentScript> {
+    language
+        .holds_script()
+        .then(|| greppy_parser::script::component_script(content))
+        .flatten()
+}
+
 pub fn first_syntax_diagnostic(language: Language, content: &[u8]) -> Option<String> {
+    let script = script_of(language, content)
+        .and_then(|script| first_syntax_diagnostic(script.language, &script.code));
+    if script.is_some() {
+        return script;
+    }
     let validation_content = syntax_validation_content(language, content);
     if let Some((_, first)) = c_macro_failures(language, &validation_content) {
         return first;
@@ -1275,6 +1288,15 @@ pub fn refusing_syntax_counts(language: Language, content: &[u8]) -> Option<Synt
         .flatten()
 }
 
+fn tree_failures(language: Language, content: &[u8]) -> Option<SyntaxCounts> {
+    let failures = parser_failures(language, content)?;
+    let missing = failures.iter().filter(|(_, missing, _)| *missing).count();
+    Some(SyntaxCounts {
+        errors: failures.len() - missing,
+        missing,
+    })
+}
+
 /// Parse `content` and count ERROR and MISSING nodes. `None` when the
 /// language is not tree-sitter-supported (postcondition then reports
 /// not-applicable rather than silently passing). The same for Markdown: every
@@ -1283,6 +1305,14 @@ pub fn refusing_syntax_counts(language: Language, content: &[u8]) -> Option<Synt
 pub fn syntax_counts(language: Language, content: &[u8]) -> Option<SyntaxCounts> {
     if language.name() == "markdown" {
         return None;
+    }
+    if let Some(script) = script_of(language, content) {
+        let code = syntax_counts(script.language, &script.code)?;
+        let markup = tree_failures(language, content)?;
+        return Some(SyntaxCounts {
+            errors: code.errors + markup.errors,
+            missing: code.missing + markup.missing,
+        });
     }
     let validation_content = syntax_validation_content(language, content);
     if let Some((places, _)) = c_macro_failures(language, &validation_content) {
