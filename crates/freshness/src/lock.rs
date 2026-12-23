@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use greppy_core::Error as CoreError;
+use greppy_core::{cache::LockMode, Error as CoreError};
 
 #[derive(Debug, Error)]
 pub enum LockError {
@@ -36,25 +36,49 @@ impl Lock {
     }
 }
 
+/// How long [`try_acquire`] outlasts the touch of an [`is_held`], or of a
+/// command that tidies up in the store.
+const PROBE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub fn try_acquire(target: &Path) -> std::result::Result<Lock, LockError> {
-    acquire_impl(target, true)
+    let started = std::time::Instant::now();
+    loop {
+        match acquire_impl(target, LockMode::Exclusive, true) {
+            // A writer keeps the lock for its work. Who only looks has it for
+            // an instant, and that must not turn a writer away.
+            Err(LockError::Held { .. }) if started.elapsed() < PROBE_GRACE => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether a writer is at work. The system tells it only to who asks for the
+/// lock; shared, so that two who look do not take each other for a writer.
+pub fn is_held(target: &Path) -> bool {
+    matches!(
+        acquire_impl(target, LockMode::Shared, true),
+        Err(LockError::Held { .. })
+    )
 }
 
 pub fn acquire(target: &Path) -> std::result::Result<Lock, LockError> {
-    acquire_impl(target, false)
+    acquire_impl(target, LockMode::Exclusive, false)
 }
 
-fn acquire_impl(target: &Path, nonblocking: bool) -> std::result::Result<Lock, LockError> {
+fn acquire_impl(
+    target: &Path,
+    mode: LockMode,
+    nonblocking: bool,
+) -> std::result::Result<Lock, LockError> {
     let name = writer_lock_name(target);
     let path = greppy_core::cache::locks_root().join(&name);
-    match greppy_core::cache::acquire_named_lock(
-        &name,
-        greppy_core::cache::LockMode::Exclusive,
-        nonblocking,
-    )
-    .map_err(|source| LockError::Io {
-        context: format!("acquire writer lock for {}", target.display()),
-        source,
+    match greppy_core::cache::acquire_named_lock(&name, mode, nonblocking).map_err(|source| {
+        LockError::Io {
+            context: format!("acquire writer lock for {}", target.display()),
+            source,
+        }
     })? {
         Some(inner) => Ok(Lock {
             _inner: inner,
@@ -133,6 +157,31 @@ mod tests {
         assert!(matches!(try_acquire(&target), Err(LockError::Held { .. })));
         drop(first);
         assert!(try_acquire(&target).is_ok());
+        std::env::remove_var("GREPPY_STORE_DIR");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn who_only_looks_turns_no_writer_away() {
+        let _env = ENV.lock().unwrap();
+        let dir = tempdir();
+        std::env::set_var("GREPPY_STORE_DIR", dir.join("data"));
+        let target = dir.join("graph.db");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    is_held(&target);
+                }
+            });
+            let refused = (0..2000).filter(|_| try_acquire(&target).is_err()).count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(refused, 0);
+        });
+        let writer = try_acquire(&target).unwrap();
+        assert!(is_held(&target));
+        drop(writer);
+        assert!(!is_held(&target));
         std::env::remove_var("GREPPY_STORE_DIR");
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -16,6 +16,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `pub use m::{P, Q};` and `export { X } from './a'`. It said `no callers`.
   With one name as with several: `who-calls A B`.
 
+### Index
+
+- The first question in a repository no longer fails now and then with
+  `background index exited before successful publication`. The question looked
+  whether the index was being written, at the moment the writer began.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

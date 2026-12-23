@@ -5640,10 +5640,7 @@ fn process_is_alive(pid: u32) -> bool {
 }
 
 fn background_job_writer_active(root: &std::path::Path) -> bool {
-    matches!(
-        greppy_freshness::try_acquire(&workspace_locator::store_path(root)),
-        Err(greppy_freshness::LockError::Held { .. })
-    )
+    greppy_freshness::is_held(&workspace_locator::store_path(root))
 }
 
 fn background_job_spawn_active(root: &std::path::Path) -> bool {

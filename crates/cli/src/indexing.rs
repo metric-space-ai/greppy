@@ -2018,6 +2018,10 @@ fn dispatch_index_with_progress(
                  reports its progress",
                 store_path.display()
             );
+            // Nobody reads that line of a background job, only its record.
+            background_job.fail(&Error::Lock(
+                "another process is building this index; ask again when it is done".into(),
+            ));
             return Ok(EXIT_TEMPFAIL as i32);
         }
         Err(greppy_freshness::LockError::Io { context, source }) => {

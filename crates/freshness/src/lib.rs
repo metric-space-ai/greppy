@@ -27,4 +27,6 @@ pub use fingerprint::{
     WorkspaceFingerprint, DEFAULT_FRESHNESS_TTL, ENV_FRESHNESS_TTL_MS,
 };
 pub use incremental::{compute_file_diff, incremental_update, FileDiff};
-pub use lock::{acquire, lock_path_for, try_acquire, try_lock, with_lock, Lock, LockError};
+pub use lock::{
+    acquire, is_held, lock_path_for, try_acquire, try_lock, with_lock, Lock, LockError,
+};
