@@ -31,9 +31,24 @@ pub(crate) fn refresh_slots() -> usize {
         .map_or(DEFAULT_REFRESH_SLOTS, |slots| slots.min(16))
 }
 
-/// Take one of the host's refresh slots for the life of this process.
-/// `Ok(None)`: all of them are held by other refreshes.
+/// Most refreshes are done within a second: with several agents at work an edit
+/// failed because two others had just saved a file.
+const REFRESH_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Take one of the host's refresh slots for the life of this process, and wait
+/// a little for one. `Ok(None)`: other refreshes held all of them all the time.
 pub(crate) fn acquire_refresh_slot() -> io::Result<Option<greppy_core::cache::FileLock>> {
+    let started = std::time::Instant::now();
+    loop {
+        let slot = free_refresh_slot()?;
+        if slot.is_some() || started.elapsed() >= REFRESH_SLOT_WAIT {
+            return Ok(slot);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn free_refresh_slot() -> io::Result<Option<greppy_core::cache::FileLock>> {
     // Host-wide, not per store directory: agents with separate stores still
     // share the machine's memory.
     let root = std::env::temp_dir().join(format!("greppy-refresh-lane-{}", user_tag()));

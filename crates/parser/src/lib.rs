@@ -95,7 +95,7 @@ pub fn extraction_revision_policy_key() -> String {
 }
 
 use greppy_core::Result;
-pub use tree_sitter::Node as SyntaxNode;
+pub use tree_sitter::{Node as SyntaxNode, Tree as SyntaxTree};
 use tree_sitter::{Parser, Tree};
 
 /// The last line with text of `node`. Fortran, Make and Scala nodes end with

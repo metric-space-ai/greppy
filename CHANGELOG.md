@@ -4,15 +4,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
-### Index
-
-- An update after an edit is faster. On one core, a changed line in Django took 4.0
-  instead of 9.6 seconds, and a new function 8.2 instead of 12.8. Definitions that are
-  still there keep their place, and only the uses in the changed files are read.
-- A changed `pub use`, `export … from`, `#include`, package name or re-export in
-  an `__init__.py` reaches the files that go through it. They kept the callers of
-  before until the index was built anew.
-
 ## [0.4.10] — 2026-12-23
 
 ### Browser
@@ -148,6 +139,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Index
 
+- An update after an edit is faster. On one core, a changed line in Django took 4.0
+  instead of 9.6 seconds, and a new function 8.2 instead of 12.8. Definitions that are
+  still there keep their place, and only the uses in the changed files are read.
+- A changed `pub use`, `export … from`, `#include`, package name or re-export in
+  an `__init__.py` reaches the files that go through it. They kept the callers of
+  before until the index was built anew.
+- With several agents at work a command waits up to five seconds for its turn to
+  bring the index up to date. It used to fail at once when two others were at it.
 - A new version keeps the embeddings and the definitions that did not change
   instead of computing the whole index anew.
 - An index that was updated is the same as one made from scratch. Which of two
@@ -156,6 +155,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Editing
 
+- `rename` changes `<Card/>`, `Box<string>`, `a.Item`, `a.Total()` in C#, `$a->total()`
+  in PHP, `M::Item` in Ruby, `Item { .. }` in Rust and `export { Card };` like every
+  other use. A key that only has the same name stays: `{ run: a.run }`.
+- `rename` in Rust works for names with several uses in a function or on a line,
+  in tests, in `use a::{X, Y}` and next to fields of the name. It used to refuse
+  about half of all names. 200 random renames were checked by the compiler. Where
+  the meaning stays open it writes nothing and lists the places.
 - C and C++ files with macros are no longer refused as broken: `JNIEXPORT`,
   `Q_OBJECT`, `list_for_each_entry`, `TEST(A, B) {`, `__init`, X macros, and code
   whose braces are spread over the branches of an `#ifdef`. 21 of 30 common
@@ -203,6 +209,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Navigation
 
+- Rust: calls in `assert_eq!(half(4), 2)` in the tests of a `lib.rs` or `main.rs`
+  are found, and `use a::{X, Y}` imports `Y` as well, through the `pub use` of
+  another crate, too.
 - A `.h` file is read as what is written in it: C, C++ or Objective-C. All were
   read as C, so classes in C++ headers had no methods, `who-calls Shape.area` no
   answer, and a namespace was a function.

@@ -150,6 +150,43 @@ fn a_full_refresh_lane_answers_from_the_existing_index() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_refresh_waits_for_a_slot_that_is_soon_free() {
+    let (root, repo, store) = indexed_then_drifted("lane-busy");
+    let lane = root.join("lane-tmp");
+    let slots = lane.join(format!("greppy-refresh-lane-{}", unsafe {
+        libc::geteuid()
+    }));
+    let held = (0..2)
+        .map(|slot| {
+            greppy_core::cache::acquire_named_lock_in(
+                &slots,
+                &format!("refresh-slot-{slot}"),
+                greppy_core::cache::LockMode::Exclusive,
+                true,
+            )
+            .unwrap()
+            .expect("free slot")
+        })
+        .collect::<Vec<_>>();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        drop(held);
+    });
+    let (code, out, err) = run_with(
+        &["who-calls", "helper"],
+        &repo,
+        &store,
+        None,
+        &[("TMPDIR", lane.as_os_str())],
+    );
+    release.join().unwrap();
+    assert_eq!(code, 0, "who-calls: stderr={err}\nstdout={out}");
+    assert!(out.contains("src/util.rs:2  added"), "{out}{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_deferred_refresh_answers_from_the_existing_index() {
     let (root, repo, store) = indexed_then_drifted("existing");

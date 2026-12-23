@@ -1926,7 +1926,9 @@ fn resolve_edges_in(
         }
         // Record the import so the reference resolver can disambiguate.
         index.record_import(&src_file, target_id);
-        resolved.push(new_edge(project, src_id, target_id, edge));
+        if !src_file.ends_with(".rs") {
+            resolved.push(new_edge(project, src_id, target_id, edge));
+        }
         Ok(())
     })?;
 
@@ -2024,6 +2026,13 @@ fn resolve_edges_in(
                 }
             }
         }
+    }
+
+    if index.known_files.iter().any(|file| file.ends_with(".rs")) {
+        edges.each(store, project, true, &mut |edge| {
+            index.push_rust_imports(project, edge, &mut resolved);
+            Ok(())
+        })?;
     }
 
     greppy_core::profile::step("resolve: imports pass", step);
@@ -4195,11 +4204,15 @@ fn resolve_edges_incremental(
         }
         index.record_import(&src_file, target_id);
         // Those of other files are read for what follows; they are stored.
-        if is_own {
+        if is_own && !src_file.ends_with(".rs") {
             resolved.push(new_edge(project, src_id, target_id, edge));
         }
         Ok(())
     })?;
+
+    for edge in own.iter().filter(|edge| edge.edge_type == "IMPORTS") {
+        index.push_rust_imports(project, edge, &mut resolved);
+    }
 
     // PASS 2 — reference edges of the changed files.
     RawEdges::Listed(&own).each(store, project, false, &mut |edge| {
@@ -7272,6 +7285,50 @@ impl GraphIndex {
             .unique_id()
     }
 
+    /// The edges of a Rust `use` to all that it names. The imports of every file
+    /// are known by now: `use a::{X, Y}` may name what `a` has from elsewhere.
+    fn push_rust_imports(&self, project: &str, edge: &ExtractedEdge, out: &mut Vec<NewEdge>) {
+        let Some(src) = self.by_qname(&edge.source_qualified_name) else {
+            return;
+        };
+        let file = src.file_path.as_str();
+        if !file.ends_with(".rs") {
+            return;
+        }
+        let text = |of: &serde_json::Value, key: &str| {
+            let value = of.get(key).and_then(|value| value.as_str());
+            value.unwrap_or("").to_string()
+        };
+        let items = edge.properties.get("imported_items");
+        let first = text(&edge.properties, "imported_name");
+        let mut targets = Vec::new();
+        if !first.is_empty() {
+            let path = text(&edge.properties, "path");
+            targets.extend(self.resolve_import_target(file, &first, &path, items));
+        }
+        let items = items.and_then(|items| items.as_array());
+        for item in items.into_iter().flatten() {
+            let (name, path) = (text(item, "original_name"), text(item, "path"));
+            let glob = item.get("glob").and_then(|glob| glob.as_bool()) == Some(true);
+            if glob || name.is_empty() || path.is_empty() {
+                continue;
+            }
+            let files = self.rust_module_files_for_path(file, &path, &name);
+            let labels = &greppy_resolver::IMPORTABLE_LABELS;
+            if let [target] = *self.rust_module_export_targets(&files, &name, labels) {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets.retain(|target| *target != src.id);
+        out.extend(
+            targets
+                .into_iter()
+                .map(|target| new_edge(project, src.id, target, edge)),
+        );
+    }
+
     fn rust_module_export_targets(
         &self,
         module_files: &[String],
@@ -9317,6 +9374,12 @@ impl GraphIndex {
                     .into_iter()
                     .filter(|m| self.known_files.contains(m))
                     .collect::<Vec<_>>();
+                // Above the root of a crate there is nothing: `use super::*` in
+                // `lib.rs` stands in `mod tests { .. }` and means the file, whose
+                // own bindings were asked before.
+                if modules.is_empty() && glob.split("::").next() == Some("super") {
+                    continue;
+                }
                 let [module] = modules.as_slice() else {
                     return None;
                 };
@@ -13303,6 +13366,18 @@ fn variant_shadow<Response>() { let _ = Response::Ready; let _ = Response::Tuple
         fs::write(tmp.join("src/lib.rs"), lib_rs).unwrap();
         fs::write(tmp.join("src/helper.rs"), helper_rs).unwrap();
         tmp
+    }
+
+    #[test]
+    fn tests_inside_the_root_of_a_crate_call_what_they_assert() {
+        let source = "pub fn half(n: u8) -> u8 { n / 2 }\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn t() { assert_eq!(half(4), 2); }\n}\n";
+        let repo = setup_repo("macro-in-root", source);
+        let mut store = Store::open_memory().unwrap();
+        index(&mut store, &repo, "test").unwrap();
+        let target = store.list_nodes_by_name("test", "half", 10).unwrap()[0].id;
+        let calls = store.incoming_edges(target, Some("CALLS"), 10).unwrap();
+        assert_eq!(calls.len(), 1);
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

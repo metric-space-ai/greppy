@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use greppy_core::Result;
-use greppy_edit::verbs::{rename_definition_sites, rename_identifier_sites};
+use greppy_edit::verbs::{
+    key_sites, own_export_sites, rename_definition_sites, rename_identifier_sites,
+};
+use greppy_parser::{SyntaxNode, SyntaxTree};
 use greppy_store::{Node, Store};
 
 use crate::{line_range_to_bytes, overloads, EditRefusal, EditResult};
@@ -75,11 +78,69 @@ pub(crate) fn plan(
         }
     };
 
-    let plan = places(store, root, &methods, &family, name, symbol)?;
-    Ok(Some(plan.map(|(mut plan, possible)| {
-        plan.note(name, "receiver type not proven", &possible);
-        plan
-    })))
+    let (mut plan, mut possible) = match places(store, root, &methods, &family, name, symbol)? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Some(Err(refusal))),
+    };
+    possible.extend(unseen_members(store, root, selected, &plan, name)?);
+    plan.note(name, "receiver type not proven", &possible);
+    Ok(Some(Ok(plan)))
+}
+
+/// Places in files that stay as they are where a member of the name is used but
+/// the parser saw no call, as with `item.total` in Scala.
+fn unseen_members(
+    store: &Store,
+    root: &Path,
+    selected: &[Node],
+    plan: &MemberRename,
+    name: &str,
+) -> Result<Vec<Line>> {
+    let project = &selected[0].project;
+    let language = language_family(&selected[0].file_path);
+    let mut found = Vec::new();
+    for state in store.list_file_states(project)? {
+        let path = state.rel_path.as_str();
+        if plan.scopes.contains_key(path) || language_family(path) != language {
+            continue;
+        }
+        let Ok(source) = std::fs::read(root.join(path)) else {
+            continue;
+        };
+        let member = |start: usize| is_member(path, &source, start);
+        if !source
+            .windows(name.len())
+            .enumerate()
+            .any(|(at, word)| word == name.as_bytes() && member(at))
+        {
+            continue;
+        }
+        let sites = rename_identifier_sites(Path::new(path), &source, &[(0, usize::MAX)], name);
+        let mut lines = sites
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(start, _)| member(*start))
+            .map(|(start, _)| line_at(&source, start))
+            .collect::<BTreeSet<_>>();
+        if lines.is_empty() {
+            continue;
+        }
+        for edge in store.list_raw_edges_for_file(project, path)? {
+            let named = ["callee_name", "ref_name", "imported_name"]
+                .iter()
+                .any(|key| {
+                    let value = edge.properties.get(*key).and_then(|value| value.as_str());
+                    value.is_some_and(|value| value.ends_with(name))
+                });
+            if named {
+                lines_of(&edge.properties).for_each(|line| {
+                    lines.remove(&line);
+                });
+            }
+        }
+        found.extend(lines.into_iter().map(|line| (path.to_string(), line)));
+    }
+    Ok(found)
 }
 
 /// The addresses of `selected`, if they are definitions that have nothing but
@@ -177,6 +238,15 @@ pub(crate) fn plan_free(
         Ok(found) => found,
         Err(refusal) => return Ok(Some(Err(refusal))),
     };
+    // `export { Card };` names the `Card` of this file, if it has only one.
+    let here = |def: &&Node| &def.file_path == file && !same.contains(&def.id);
+    if !definitions.iter().any(|def| here(&def)) {
+        let source = std::fs::read(root.join(file)).unwrap_or_default();
+        for site in own_export_sites(Path::new(file), &source, name) {
+            possible.remove(&(file.clone(), line_at(&source, site.0)));
+            plan.scopes.entry(file.clone()).or_default().push(site);
+        }
+    }
     // A use in another file that the graph could not resolve.
     let mut defined = definitions
         .iter()
@@ -209,6 +279,224 @@ pub(crate) fn plan_free(
     Ok(Some(Ok(plan)))
 }
 
+/// The plan for the Rust function, method or type `selected`, if the graph knows
+/// for every place in the project that has its name whether it is meant. `Err`
+/// has the places that it does not know.
+pub(crate) fn plan_rust(
+    store: &Store,
+    root: &Path,
+    selected: &[Node],
+    name: &str,
+    symbol: &str,
+) -> Result<Option<std::result::Result<MemberRename, BTreeSet<Line>>>> {
+    let Some(first) = selected.first() else {
+        return Ok(None);
+    };
+    let is_rust = |path: &str| path.ends_with(".rs");
+    let known = |node: &Node| {
+        TYPES.contains(&node.label.as_str())
+            || matches!(node.label.as_str(), "Function" | "Method" | "Impl")
+    };
+    if !is_rust(&first.file_path)
+        || !selected
+            .iter()
+            .all(|def| def.file_path == first.file_path && known(def))
+    {
+        return Ok(None);
+    }
+    let definitions = store
+        .list_nodes_by_name(&first.project, name, LIMIT)?
+        .into_iter()
+        .filter(|node| is_rust(&node.file_path) && known(node))
+        .collect::<Vec<_>>();
+    if first.label == "Method" {
+        // A trait has its methods in many types, and some traits are not here.
+        let of_trait = |def: &Node| def.properties.get("rust_trait_impl").is_some();
+        let owner = full_owner_of(first);
+        let traits = store.list_nodes_by_name(&first.project, owner.unwrap_or(""), LIMIT)?;
+        if selected.iter().any(of_trait)
+            || traits
+                .iter()
+                .any(|ty| matches!(ty.label.as_str(), "Interface" | "Trait"))
+        {
+            return Ok(None);
+        }
+    }
+    let ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
+    // A use that nobody can say the place of.
+    for id in &ids {
+        let uses = store.incoming_edges(*id, None, LIMIT)?;
+        if uses.iter().any(|edge| {
+            matches!(edge.edge_type.as_str(), "CALLS" | "USAGE" | "USES")
+                && lines_of(&edge.properties).next().is_none()
+        }) {
+            return Ok(None);
+        }
+    }
+    let Ok((plan, possible)) = places(store, root, &definitions, &ids, name, symbol)? else {
+        return Ok(None);
+    };
+    let mut open = possible;
+    let others = definitions
+        .iter()
+        .filter(|def| !ids.contains(&def.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let others = resolved_lines(store, &others)?;
+    // From the disk: a file that came after the index has uses, too.
+    let Ok(files) = greppy_discover::walk(root) else {
+        return Ok(None);
+    };
+    for entry in &files {
+        let path = entry.rel_path.as_str();
+        if !is_rust(path) {
+            continue;
+        }
+        let Ok(source) = std::fs::read(root.join(path)) else {
+            return Ok(None);
+        };
+        if !source
+            .windows(name.len())
+            .any(|word| word == name.as_bytes())
+        {
+            continue;
+        }
+        let (file, all) = (Path::new(path), (0, usize::MAX));
+        let (Some(sites), Some(defined)) = (
+            rename_identifier_sites(file, &source, &[all], name),
+            rename_definition_sites(file, &source, all, name),
+        ) else {
+            return Ok(None);
+        };
+        let planned = plan.scopes.get(path).map(Vec::as_slice).unwrap_or(&[]);
+        let fields = key_sites(file, &source, &sites);
+        let tree = greppy_parser::parse(greppy_parser::Language::Rust, &source).ok();
+        let mut on_line: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for site in sites {
+            let line = line_at(&source, site.0);
+            // A field or a constant of the name is a definition of its own.
+            let another = defined.contains(&site) || fields.contains(&site);
+            if planned.contains(&site) {
+                on_line.entry(line).or_default().push(site);
+                if first.label == "Function"
+                    && !defined.contains(&site)
+                    && tree
+                        .as_ref()
+                        .is_none_or(|tree| rebound(tree, &source, site, name))
+                {
+                    open.insert((path.to_string(), line));
+                }
+            } else if !another && !others.contains(&(path.to_string(), line)) {
+                open.insert((path.to_string(), line));
+            }
+        }
+        on_line.retain(|_, sites| sites.len() > 1);
+        for (line, sites) in on_line {
+            if !alike(store, &first.project, path, &source, line, &sites, name)? {
+                open.insert((path.to_string(), line));
+            }
+        }
+    }
+    Ok(Some(if open.is_empty() { Ok(plan) } else { Err(open) }))
+}
+
+/// Whether the Rust name at `site` may be a variable: a pattern around it has
+/// the name, or a block takes in all of some module.
+fn rebound(tree: &SyntaxTree, source: &[u8], site: (usize, usize), name: &str) -> bool {
+    let has = |node: Option<SyntaxNode>, wanted: &dyn Fn(SyntaxNode) -> bool| {
+        let mut stack = node.into_iter().collect::<Vec<_>>();
+        while let Some(node) = stack.pop() {
+            if wanted(node) {
+                return true;
+            }
+            stack.extend((0..node.named_child_count()).filter_map(|at| node.named_child(at)));
+        }
+        false
+    };
+    let binds = |pattern: Option<SyntaxNode>| {
+        has(pattern, &|node| {
+            node.kind() == "identifier"
+                && source.get(node.byte_range()) == Some(name.as_bytes())
+                && node
+                    .parent()
+                    .is_none_or(|of| of.kind() != "scoped_identifier")
+        })
+    };
+    let mut below = tree.root_node().descendant_for_byte_range(site.0, site.1);
+    while let Some(node) = below {
+        let bound = match node.kind() {
+            "closure_expression" => binds(node.child_by_field_name("parameters")),
+            "function_item" => {
+                let parameters = node.child_by_field_name("parameters");
+                parameters.is_some_and(|parameters| {
+                    (0..parameters.named_child_count())
+                        .filter_map(|at| parameters.named_child(at))
+                        .any(|parameter| binds(parameter.child_by_field_name("pattern")))
+                })
+            }
+            "for_expression" | "match_arm" => binds(node.child_by_field_name("pattern")),
+            "if_expression" | "while_expression" => {
+                has(node.child_by_field_name("condition"), &|part| {
+                    part.kind() == "let_condition" && binds(part.child_by_field_name("pattern"))
+                })
+            }
+            "let_declaration" => node
+                .child_by_field_name("pattern")
+                .filter(|pattern| pattern.byte_range().contains(&site.0))
+                .is_some_and(|pattern| binds(Some(pattern))),
+            "block" => (0..node.named_child_count())
+                .filter_map(|at| node.named_child(at))
+                .any(|part| match part.kind() {
+                    "let_declaration" => {
+                        part.end_byte() <= site.0 && binds(part.child_by_field_name("pattern"))
+                    }
+                    "use_declaration" => has(Some(part), &|part| part.kind() == "use_wildcard"),
+                    _ => false,
+                }),
+            _ => false,
+        };
+        if bound {
+            return true;
+        }
+        below = node.parent();
+    }
+    false
+}
+
+/// Whether the uses that share a line are written alike or have receivers of
+/// one type: the graph has a line for each of its uses, not a column.
+fn alike(
+    store: &Store,
+    project: &str,
+    path: &str,
+    source: &[u8],
+    line: usize,
+    sites: &[(usize, usize)],
+    name: &str,
+) -> Result<bool> {
+    let part = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'.');
+    let before = sites.iter().map(|(start, _)| {
+        let from = source[..*start].iter().rposition(|byte| !part(*byte));
+        &source[from.map_or(0, |at| at + 1)..*start]
+    });
+    let before = before.collect::<BTreeSet<_>>();
+    if before.len() == 1 && before.iter().all(|path| !path.ends_with(b".")) {
+        return Ok(true);
+    }
+    let calls = store.list_raw_edges_for_file(project, path)?;
+    let owners = calls
+        .iter()
+        .filter(|call| {
+            let called = call.properties.get("callee_name").and_then(|v| v.as_str());
+            called == Some(name) && lines_of(&call.properties).any(|l| l == line)
+        })
+        .map(|call| call.properties.get("receiver_owner"))
+        .collect::<Vec<_>>();
+    Ok(owners.len() == sites.len()
+        && owners[0].is_some()
+        && owners.iter().all(|owner| owner == &owners[0]))
+}
+
 /// The lines of all uses that the graph resolved to one of `definitions`.
 fn resolved_lines(store: &Store, definitions: &[Node]) -> Result<HashSet<Line>> {
     let mut lines = HashSet::new();
@@ -225,6 +513,33 @@ fn resolved_lines(store: &Store, definitions: &[Node]) -> Result<HashSet<Line>> 
     Ok(lines)
 }
 
+/// The bytes of a line, and of the rest of a Rust `use` that starts on it.
+fn line_or_use(path: &str, source: &[u8], line: usize) -> (usize, usize) {
+    let (start, end) = line_range_to_bytes(source, line, line);
+    let text = String::from_utf8_lossy(&source[start..end]);
+    let mut words = text.trim_start().split([' ', '(']);
+    let statement = path.ends_with(".rs")
+        && match words.next() {
+            Some("use") => true,
+            Some("pub") => words.any(|word| word == "use"),
+            _ => false,
+        };
+    if !statement || text.contains(';') {
+        return (start, end);
+    }
+    let rest = source[end..].iter().position(|byte| *byte == b';');
+    (start, rest.map_or(end, |at| end + at))
+}
+
+/// Whether the name at `start` is that of a member: `item.total`. In PHP and C
+/// an arrow leads to it, elsewhere to the type of a result.
+fn is_member(path: &str, source: &[u8], start: usize) -> bool {
+    let before = source[..start].trim_ascii_end();
+    before.ends_with(b".")
+        || (before.ends_with(b"->")
+            && matches!(&*language_family(path), "php" | "c" | "cpp" | "objc"))
+}
+
 fn line_at(source: &[u8], byte: usize) -> usize {
     1 + source[..byte].iter().filter(|byte| **byte == b'\n').count()
 }
@@ -234,18 +549,22 @@ impl MemberRename {
         if places.is_empty() {
             return;
         }
-        let listed = places
-            .iter()
-            .take(MAX_LISTED)
-            .map(|(path, line)| format!("{path}:{line}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let more = match places.len().saturating_sub(MAX_LISTED) {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
         self.notes
-            .push(format!("still `{name}`, {why}: {listed}{more}"));
+            .push(format!("still `{name}`, {why}: {}", listed(places)));
+    }
+}
+
+/// The first places, and how many more there are.
+pub(crate) fn listed(places: &BTreeSet<Line>) -> String {
+    let listed = places
+        .iter()
+        .take(MAX_LISTED)
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match places.len().saturating_sub(MAX_LISTED) {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
     }
 }
 
@@ -286,6 +605,13 @@ fn places(
         }
     }
 
+    // `Item(total=1)` names the field.
+    let of_data = methods
+        .iter()
+        .any(|def| family.contains(&def.id) && matches!(def.label.as_str(), "Variable" | "Field"));
+    let is_free = !methods
+        .iter()
+        .any(|def| family.contains(&def.id) && def.label == "Method");
     let mut plan = MemberRename::default();
     let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
     let mut content = |path: &str| -> Option<Vec<u8>> {
@@ -329,7 +655,7 @@ fn places(
             return Ok(Err(unreadable(path)));
         };
         let file = Path::new(path);
-        let range = line_range_to_bytes(&source, *line, *line);
+        let range = line_or_use(path, &source, *line);
         let (Some(mut sites), Some(definitions)) = (
             rename_identifier_sites(file, &source, &[range], name),
             rename_definition_sites(file, &source, range, name),
@@ -337,6 +663,17 @@ fn places(
             return Ok(Err(unreadable(path)));
         };
         sites.retain(|site| !definitions.contains(site));
+        if sites.len() > 1 && !of_data {
+            let keys = key_sites(file, &source, &sites);
+            if keys.len() < sites.len() {
+                sites.retain(|site| !keys.contains(site));
+            }
+            // `run(task.run)`: the bare name is the one that the file knows.
+            let bare = |site: &(usize, usize)| !is_member(path, &source, site.0);
+            if is_free && sites.iter().any(bare) {
+                sites.retain(bare);
+            }
+        }
         let here = (path.clone(), *line);
         if sites.len() > 1 && (other.contains(&here) || possible.contains(&here)) {
             return Ok(Err(EditRefusal::new(
@@ -347,10 +684,14 @@ fn places(
                 12,
             )));
         }
-        plan.scopes.entry(path.clone()).or_default().extend(sites);
+        // The line may have an alias of it.
+        if !sites.is_empty() {
+            plan.scopes.entry(path.clone()).or_default().extend(sites);
+        }
     }
 
     // What else has the old name in the files that change.
+    let mut left = BTreeSet::new();
     for (path, spans) in &plan.scopes {
         let Some(source) = content(path) else {
             continue;
@@ -358,14 +699,24 @@ fn places(
         let file = Path::new(path);
         let all = [(0, usize::MAX)];
         let definitions = rename_definition_sites(file, &source, all[0], name).unwrap_or_default();
-        for site in rename_identifier_sites(file, &source, &all, name).unwrap_or_default() {
+        let sites = rename_identifier_sites(file, &source, &all, name).unwrap_or_default();
+        let keys = if of_data {
+            Vec::new()
+        } else {
+            key_sites(file, &source, &sites)
+        };
+        for site in sites {
             let here = (path.clone(), line_at(&source, site.0));
-            if !spans.contains(&site) && !definitions.contains(&site) && !other.contains(&here) {
-                possible.insert(here);
+            let stays = [spans, &definitions, &keys]
+                .iter()
+                .all(|known| !known.contains(&site));
+            if stays && !other.contains(&here) {
+                left.insert(here);
             }
         }
     }
     possible.retain(|line| !meant.contains(line));
+    possible.extend(left);
     Ok(Ok((plan, possible)))
 }
 

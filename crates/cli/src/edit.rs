@@ -4367,6 +4367,33 @@ pub(crate) fn run_trained_rename(
     dry_run: bool,
     verify: bool,
 ) -> Result<EditResult<EditRecord>> {
+    let mut open = None;
+    let outcome = rename_symbol(
+        root_path, root, symbol, new_name, dry_run, verify, &mut open,
+    )?;
+    Ok(outcome.map_err(|mut refusal| {
+        // No index is stale here: these places leave open what they mean.
+        if let Some(open) = open.filter(|_| {
+            matches!(
+                refusal.code,
+                "unresolved_reference_identity" | "ambiguous_reference"
+            )
+        }) {
+            refusal.message = open;
+        }
+        refusal
+    }))
+}
+
+fn rename_symbol(
+    root_path: &std::path::Path,
+    root: Option<&str>,
+    symbol: &str,
+    new_name: &str,
+    dry_run: bool,
+    verify: bool,
+    open: &mut Option<String>,
+) -> Result<EditResult<EditRecord>> {
     let store = open_default_store_query_writer(root)?;
     let ids = match resolve_symbol_nodes(&store, Some(symbol)) {
         Ok(ids) => ids,
@@ -4414,23 +4441,40 @@ pub(crate) fn run_trained_rename(
     let short_name = def_nodes[0].name.clone();
     use std::collections::BTreeMap;
     let mut scopes: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
-    let members =
-        match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
-            Some(Ok(plan)) => Some(plan),
-            Some(Err(refusal)) => return Ok(Err(refusal)),
-            None => match crate::member_rename::plan_free(
-                &store,
-                root_path,
-                &def_nodes,
-                &short_name,
-                symbol,
-                false,
-            )? {
+    let rust = crate::member_rename::plan_rust(&store, root_path, &def_nodes, &short_name, symbol)?;
+    let rust = match rust {
+        Some(Ok(plan)) => Some(plan),
+        Some(Err(places)) => {
+            *open = Some(format!(
+                "`{short_name}` is not proven to be or not to be `{symbol}` at {} — nothing written",
+                crate::member_rename::listed(&places)
+            ));
+            None
+        }
+        None => None,
+    };
+    let is_known = rust.is_some();
+    let members = match rust {
+        Some(plan) => Some(plan),
+        None => {
+            match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
                 Some(Ok(plan)) => Some(plan),
                 Some(Err(refusal)) => return Ok(Err(refusal)),
-                None => None,
-            },
-        };
+                None => match crate::member_rename::plan_free(
+                    &store,
+                    root_path,
+                    &def_nodes,
+                    &short_name,
+                    symbol,
+                    false,
+                )? {
+                    Some(Ok(plan)) => Some(plan),
+                    Some(Err(refusal)) => return Ok(Err(refusal)),
+                    None => None,
+                },
+            }
+        }
+    };
     let selected = def_nodes.clone();
     let first_owner = def_nodes[0].qualified_name.rsplit("::").nth(1);
     let rust_method_inventory_eligible = first_owner.is_some()
@@ -4695,7 +4739,9 @@ pub(crate) fn run_trained_rename(
             }
         }
     }
-    if rust_method_inventory_eligible {
+    if is_known {
+        // Every place that has the name is accounted for.
+    } else if rust_method_inventory_eligible {
         if let Err(refusal) = rust_rename_reference_inventory(
             root_path,
             &scopes,
@@ -4764,6 +4810,13 @@ pub(crate) fn run_trained_rename(
         }
     }
     if certificate.exit_code() != 0 {
+        if let Some(open) = open {
+            return Ok(Err(EditRefusal::new(
+                "unresolved_reference_identity",
+                open.clone(),
+                12,
+            )));
+        }
         let message = certificate.compact_failure_diagnosis().unwrap_or_else(|| {
             format!(
                 "rename {} — nothing written",

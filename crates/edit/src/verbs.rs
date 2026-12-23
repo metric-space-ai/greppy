@@ -1201,7 +1201,7 @@ fn identifier_sites(
         if node.start_byte() >= def_range.0
             && node.end_byte() <= def_range.1
             && node.child_count() == 0
-            && node.kind().contains("identifier")
+            && is_name(node)
             && &content[node.start_byte()..node.end_byte()] == name
         {
             out.push((node.start_byte(), node.end_byte()));
@@ -1237,6 +1237,155 @@ fn identifier_sites(
         }
     }
     Some(out)
+}
+
+/// Whether the leaf is a name in the code. Most grammars call it some kind of
+/// identifier; `$total` in PHP is a variable and no method of that name.
+fn is_name(node: greppy_parser::SyntaxNode) -> bool {
+    match node.kind() {
+        // Ruby, PHP, Elixir and Haskell.
+        "constant" | "alias" | "variable" | "constructor" => node.is_named(),
+        "name" => {
+            let parent = node.parent();
+            node.is_named()
+                && parent.is_none_or(|parent| {
+                    parent.kind() != "variable_name"
+                        || parent
+                            .parent()
+                            .is_some_and(|of| of.kind().contains("property"))
+                })
+        }
+        kind => kind.contains("identifier"),
+    }
+}
+
+/// Whether the name is the one that its parent defines. An import, a call, a
+/// path, `<Card/>`, `Box<string>`, `Item { .. }` and `@Mark` have a name too,
+/// but of something that is defined elsewhere.
+fn is_defined_here(node: greppy_parser::SyntaxNode) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.child_by_field_name("name") != Some(node) {
+        return false;
+    }
+    let kind = parent.kind();
+    match kind {
+        "import_specifier"
+        | "export_specifier"
+        | "aliased_import"
+        | "struct_expression"
+        | "field_pattern"
+        | "scoped_identifier"
+        | "scoped_type_identifier"
+        | "nested_type_identifier"
+        | "generic_type"
+        | "qualified_name"
+        | "qualified_type"
+        | "alias_qualified_name"
+        | "member_binding_expression"
+        | "annotation"
+        | "marker_annotation"
+        | "attribute"
+        | "attribute_argument"
+        | "argument"
+        | "keyword_argument"
+        | "value_argument"
+        | "argument_name_spec"
+        | "type_arguments" => false,
+        // `class A::B` defines, `A::B.new` does not.
+        "scope_resolution" => is_defined_here(parent),
+        _ => {
+            let used = [
+                "invocation",
+                "call",
+                "member_access",
+                "property_access",
+                "jsx_",
+            ];
+            !used.iter().any(|part| kind.contains(part))
+        }
+    }
+}
+
+/// Where a module exports its own `name` after the fact: `export { Card };`.
+pub fn own_export_sites(path: &Path, content: &[u8], name: &str) -> Vec<(usize, usize)> {
+    let language = greppy_parser::language_of(path, content);
+    if !language.is_js_family() {
+        return Vec::new();
+    }
+    let Ok(tree) = greppy_parser::parse(language, content) else {
+        return Vec::new();
+    };
+    let own = |(start, end): &(usize, usize)| {
+        let node = tree.root_node().descendant_for_byte_range(*start, *end)?;
+        let specifier = node.parent().filter(|of| of.kind() == "export_specifier")?;
+        let statement = specifier.parent()?.parent()?;
+        let of_another = statement.child_by_field_name("source").is_some();
+        (!of_another && specifier.child_by_field_name("name") == Some(node)).then_some(())
+    };
+    identifier_sites(language, content, (0, content.len()), name.as_bytes())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|site| own(site).is_some())
+        .collect()
+}
+
+/// Of `sites` those that are the key of a value beside them: `run` in
+/// `dict(run=a.run)`, `{ run: a.run }` and `Task { run: run }`, and in Rust any
+/// field. The key belongs to who reads it, not to the function of that name.
+pub fn key_sites(path: &Path, content: &[u8], sites: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let language = greppy_parser::language_of(path, content);
+    let Some((_, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return Vec::new();
+    };
+    let is_key = |(start, end): &(usize, usize)| {
+        let root = tree.root_node();
+        let Some(mut node) = root.descendant_for_byte_range(*start, *end) else {
+            return false;
+        };
+        // `task.run` without a call is a field, as is `run` in `struct Task`.
+        if language == Language::Rust && node.kind() == "field_identifier" {
+            let called = node
+                .parent()
+                .filter(|access| access.kind() == "field_expression")
+                .and_then(|access| access.parent().map(|call| (access, call)));
+            return !called.is_some_and(|(access, call)| {
+                call.child_by_field_name("function") == Some(access)
+            });
+        }
+        for _ in 0..3 {
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            if matches!(
+                parent.kind(),
+                "keyword_argument"
+                    | "pair"
+                    | "argument"
+                    | "value_argument"
+                    | "field_initializer"
+                    | "keyed_element"
+                    | "named_argument"
+                    | "array_element_initializer"
+                    | "named_expression"
+                    | "assignment_expression"
+                    | "value_argument_label"
+            ) {
+                let first = parent.named_child(0) == Some(node);
+                return first
+                    && parent.named_child_count() > 1
+                    && node.end_byte() == *end
+                    && node.start_byte() == *start;
+            }
+            if parent.byte_range() != node.byte_range() {
+                return false;
+            }
+            node = parent;
+        }
+        false
+    };
+    sites.iter().copied().filter(|site| is_key(site)).collect()
 }
 
 /// AST-validated identifier ranges used by graph-backed rename planning.
@@ -1276,22 +1425,11 @@ pub fn rename_definition_sites(
     let mut reached_root = false;
     while !reached_root {
         let node = cursor.node();
-        let is_definition_name = node.parent().is_some_and(|parent| {
-            // What an import or a call names is defined elsewhere.
-            let kind = parent.kind();
-            let names_another = matches!(kind, "import_specifier" | "export_specifier")
-                || kind.contains("invocation")
-                || kind.contains("call");
-            !names_another
-                && parent.child_by_field_name("name").is_some_and(|field| {
-                    field.start_byte() == node.start_byte() && field.end_byte() == node.end_byte()
-                })
-        });
         if node.start_byte() >= range.0
             && node.end_byte() <= range.1.min(content.len())
             && node.child_count() == 0
-            && node.kind().contains("identifier")
-            && is_definition_name
+            && is_name(node)
+            && is_defined_here(node)
             && &content[node.start_byte()..node.end_byte()] == name.as_bytes()
         {
             sites.push((node.start_byte(), node.end_byte()));
