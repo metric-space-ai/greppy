@@ -437,6 +437,8 @@ struct Delegate {
     budget_exhausted: Cell<bool>,
     current_main_frame_request: RefCell<Option<String>>,
     main_frame_navigation_epoch: Cell<u64>,
+    /// The document the running `page.goto` asked for.
+    awaited_document: RefCell<Option<AwaitedDocument>>,
     navigation_intent_generation: Cell<u64>,
     pending_navigation_intent: RefCell<Option<(u64, String, Option<String>)>>,
     promoted_navigation_url: RefCell<Option<String>>,
@@ -519,6 +521,7 @@ impl Delegate {
             budget_exhausted: Cell::new(false),
             current_main_frame_request: RefCell::new(None),
             main_frame_navigation_epoch: Cell::new(0),
+            awaited_document: RefCell::new(None),
             navigation_intent_generation: Cell::new(0),
             pending_navigation_intent: RefCell::new(None),
             promoted_navigation_url: RefCell::new(None),
@@ -636,6 +639,13 @@ impl WebViewDelegate for Delegate {
             return;
         }
         navigation.allow();
+    }
+
+    fn notify_url_changed(&self, _webview: WebView, url: Url) {
+        if let Some(awaited) = self.awaited_document.borrow_mut().as_mut() {
+            awaited.shown(&url);
+        }
+        self.wake.wake();
     }
 
     fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
@@ -832,6 +842,9 @@ impl WebViewDelegate for Delegate {
             }
             self.current_main_frame_request
                 .replace(Some(request_id.clone()));
+            if let Some(awaited) = self.awaited_document.borrow_mut().as_mut() {
+                awaited.request(load.request.is_redirect, &load.request.url);
+            }
             self.navigation_failure.replace(None);
             if NavTrace::enabled() {
                 eprintln!(
@@ -3178,6 +3191,11 @@ impl ContentEngine {
                 delegate.budget_exhausted.set(false);
                 let navigation_epoch_before = delegate.main_frame_navigation_epoch.get();
                 let document_generation_before = delegate.document_generation.get();
+                // Only addresses that are fetched name the document by a request.
+                let fetched = matches!(url.scheme(), "http" | "https");
+                delegate
+                    .awaited_document
+                    .replace(fetched.then(|| AwaitedDocument::new(url.clone())));
                 webview.load(url.clone());
                 let loading = webview.clone();
                 let expected = url.clone();
@@ -3195,6 +3213,7 @@ impl ContentEngine {
                 };
                 let engine = &*self;
                 let mut last_stamp = Instant::now() - Duration::from_millis(200);
+                let mut settled_at = None;
                 // A script that never returns blocks this navigation and every
                 // later command on the site. Say so instead of waiting it out.
                 let stuck_after = params
@@ -3269,16 +3288,43 @@ impl ContentEngine {
                     },
                     || {
                         let url_settled = loading.url().is_some_and(|current| {
-                            urls_match(&current, &expected)
-                                || previous.as_ref().is_some_and(|old| current != *old)
+                            let awaited = denied.awaited_document.borrow();
+                            let Some(awaited) = awaited.as_ref() else {
+                                return urls_match(&current, &expected)
+                                    || previous.as_ref().is_some_and(|old| current != *old);
+                            };
+                            let returns = previous
+                                .as_ref()
+                                .is_some_and(|old| awaited.is_at(old));
+                            awaited.arrived
+                                || (!returns && same_resource(&current, &expected))
                                 // A redirect can commit a new document at the
                                 // previous URL. Its request and document epochs,
                                 // rather than a URL change, prove the commit.
-                                || (denied.main_frame_navigation_epoch.get()
-                                    != navigation_epoch_before
-                                    && denied.document_generation.get()
-                                        != document_generation_before)
+                                || (returns
+                                    && awaited.requested
+                                    && (same_url
+                                        || denied.document_generation.get()
+                                            != document_generation_before))
                         });
+                        // `Complete` may still be the word of the document
+                        // before; the new one knows its own state.
+                        if url_settled && !same_url {
+                            let since = *settled_at.get_or_insert_with(Instant::now);
+                            return loading.load_status() != LoadStatus::Complete
+                                || since.elapsed() >= Duration::from_secs(2)
+                                || (last_stamp.elapsed() >= Duration::from_millis(10) && {
+                                    last_stamp = Instant::now();
+                                    matches!(
+                                        engine.evaluate_until(
+                                            loading.clone(),
+                                            "document.readyState === 'complete'",
+                                            Duration::from_millis(150),
+                                        ),
+                                        Ok(JSValue::Boolean(true))
+                                    )
+                                });
+                        }
                         if !url_settled || !same_url {
                             return url_settled;
                         }
@@ -3306,9 +3352,10 @@ impl ContentEngine {
                     let status = webview.load_status();
                     // Without a new document the page still shows the last one,
                     // which must not pass for an answer from this address.
-                    let arrived = delegate.document_generation.get()
-                        != document_generation_before
-                        || (status != LoadStatus::Started
+                    let own = delegate.awaited_document.borrow().as_ref().map(|own| own.arrived);
+                    let arrived = own.unwrap_or(
+                        delegate.document_generation.get() != document_generation_before,
+                    ) || (status != LoadStatus::Started
                             && !same_url
                             && current.as_ref().is_some_and(|at| urls_match(at, &url)));
                     return Err(io::Error::new(
@@ -6177,6 +6224,49 @@ fn click_at(
     )
 }
 
+/// Follows one navigation from its request to its document. The page shown
+/// before may load documents of its own meanwhile, for example because it
+/// reloads itself; those are no answer.
+struct AwaitedDocument {
+    /// The address asked for and those it was redirected to.
+    addresses: Vec<Url>,
+    requested: bool,
+    arrived: bool,
+}
+
+impl AwaitedDocument {
+    fn new(address: Url) -> Self {
+        Self {
+            addresses: vec![address],
+            requested: false,
+            arrived: false,
+        }
+    }
+
+    /// The engine numbers every step of a redirect as a new request.
+    fn request(&mut self, redirect: bool, url: &Url) {
+        if redirect && self.requested {
+            self.addresses.push(url.clone());
+        }
+        self.requested |= !redirect && self.is_at(url);
+    }
+
+    fn shown(&mut self, url: &Url) {
+        self.arrived |= self.requested && self.is_at(url);
+    }
+
+    fn is_at(&self, url: &Url) -> bool {
+        self.addresses.iter().any(|own| same_resource(own, url))
+    }
+}
+
+/// One address up to its fragment and an upgrade to HTTPS.
+fn same_resource(one: &Url, other: &Url) -> bool {
+    one.host() == other.host()
+        && one.path().trim_end_matches('/') == other.path().trim_end_matches('/')
+        && one.query() == other.query()
+}
+
 fn urls_match(current: &Url, expected: &Url) -> bool {
     current.scheme() == expected.scheme()
         && current.host() == expected.host()
@@ -6411,6 +6501,25 @@ mod serialize_tests {
             12,
             11,
         ));
+    }
+
+    #[test]
+    fn a_navigation_arrives_with_the_document_of_its_own_request() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let mut awaited = AwaitedDocument::new(url("http://a.example/next?q=1#part"));
+        // The page before moves on by itself.
+        awaited.request(false, &url("http://a.example/before?again"));
+        awaited.request(true, &url("http://a.example/elsewhere"));
+        awaited.shown(&url("http://a.example/before?again"));
+        awaited.shown(&url("http://a.example/elsewhere"));
+        assert!(!awaited.arrived);
+        // Upgraded to HTTPS, then led to another address.
+        awaited.request(false, &url("https://a.example/next?q=1"));
+        awaited.request(true, &url("https://b.example/answer"));
+        awaited.shown(&url("http://a.example/next?q=2"));
+        assert!(!awaited.arrived);
+        awaited.shown(&url("https://b.example/answer"));
+        assert!(awaited.arrived);
     }
 
     #[test]

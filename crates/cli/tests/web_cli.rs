@@ -1159,6 +1159,80 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
     }
 }
 
+/// Several commands of one turn start the browser together, in a checkout that
+/// still remembers the session of an earlier run. Some used to end with
+/// `session_not_found` or `session_not_owned`.
+#[cfg(unix)]
+#[test]
+fn commands_that_start_the_browser_together_all_get_their_page() {
+    use std::io::{Read, Write};
+    let Some(runtime) = locate_web_runtime() else {
+        eprintln!("skipping parallel start proof: optional web-runtime binary is not built");
+        return;
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]);
+            let body = format!(
+                "<p>Answer of {}</p>",
+                line.split_whitespace().nth(1).unwrap_or("/")
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let checkout = tempfile::tempdir().unwrap();
+    let web = |run: &str, args: &[&str]| {
+        let mut command = Command::new(bin());
+        command
+            .arg("web")
+            .args(args)
+            .current_dir(checkout.path())
+            .env("GREPPY_RUN_ID", run)
+            .env("GREPPY_WEB_RUNTIME", &runtime)
+            .env_remove("GREPPY_WEB_RUNTIME_DIST")
+            .env_remove("GREPPY_WEB_SESSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let runs: Vec<_> = (0..4)
+        .map(|round| format!("run_together_{}_{round}", std::process::id()))
+        .collect();
+    let mut wrong = Vec::new();
+    for run in &runs {
+        let started: Vec<_> = (0..4)
+            .map(|page| {
+                let url = format!("{site}/{run}/{page}");
+                (
+                    page,
+                    web(run, &["read", &url]).spawn().expect("greppy web read"),
+                )
+            })
+            .collect();
+        for (page, child) in started {
+            let output = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !output.status.success() || !text.contains(&format!("Answer of /{run}/{page}")) {
+                wrong.push(format!("{run}/{page}: {:?} {text}", output.status));
+            }
+        }
+    }
+    for run in &runs {
+        let _ = web(run, &["runtime", "stop"]).output();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[cfg(unix)]
 fn unrelated_child_must_not_see_token(token: &str) -> (i32, String, String) {
     let output = Command::new("/usr/bin/perl")

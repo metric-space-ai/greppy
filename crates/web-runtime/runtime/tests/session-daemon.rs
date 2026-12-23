@@ -4053,6 +4053,91 @@ fn files_and_new_tabs_reach_the_reader() {
     assert!(accepted.get("downloads").is_none(), "{accepted}");
 }
 
+/// A page that loads a document of its own after it was read must not pass for
+/// the answer of the next address. Every later answer was one page behind.
+#[test]
+fn a_page_that_reloads_itself_never_answers_for_the_next_address() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let script = |code: &str| format!("<script>{code}</script>");
+                let reload = "setTimeout(function(){location.replace(location.pathname+'?again')},0)";
+                let late = "setTimeout(function(){document.body.innerHTML='<p>Built late</p>'},700)";
+                let body = match path.as_str() {
+                    "/reloads" | "/back" => format!("<p>Old page</p>{}", script(reload)),
+                    "/reloads?again" | "/back?again" => "<p>Old page</p>".to_owned(),
+                    "/search?q=one" => format!("<p>Hits for one</p>{}", script(reload)),
+                    "/late" => format!("<title>late</title><body>{}", script(late)),
+                    _ => {
+                        thread::sleep(Duration::from_millis(400));
+                        format!("<p>Answer of {path}</p>")
+                    }
+                };
+                let head = if path == "/to-back" {
+                    "302 Found\r\nLocation: /back"
+                } else {
+                    "200 OK"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-own-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_own", |command| {
+        command.arg("--fixture-url").arg(format!("{page}/"));
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_own", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let read = |path: &str| {
+        let url = format!("{page}{path}");
+        call("web.read", json!({ "session_id": id, "url": url }))["source"]["text"]
+            .as_str()
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    for round in 0..3 {
+        for (path, text) in [
+            ("/reloads", "Old page"),
+            ("/slow", "Answer of /slow"),
+            ("/third", "Answer of /third"),
+            ("/search?q=one", "Hits for one"),
+            ("/search?q=two", "Answer of /search?q=two"),
+            // Leads back to the address shown before.
+            ("/back", "Old page"),
+            ("/to-back", "Old page"),
+            ("/slow", "Answer of /slow"),
+            // Shows nothing until its script has run.
+            ("/late", "Built late"),
+        ] {
+            assert_eq!(read(path), text, "round {round}: {path}");
+        }
+    }
+}
+
 /// Answers every path but those with "silent" in them, which it accepts and
 /// then leaves without a byte.
 fn serve_with_silent_paths(html: &'static str) -> String {

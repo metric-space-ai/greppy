@@ -911,8 +911,18 @@ fn send_infer_and_wait_for_model(
 }
 
 pub(super) fn spawn_once(endpoint: &Endpoint, spawn: impl FnOnce() -> Option<()>) -> SpawnOutcome {
+    spawn_holding(endpoint, spawn).0
+}
+
+/// `spawn_once`, but the others stay contenders as long as the caller keeps the
+/// lock. Let go once the daemon answers: before that, the next one would start
+/// a second daemon in the place of the first.
+pub(super) fn spawn_holding(
+    endpoint: &Endpoint,
+    spawn: impl FnOnce() -> Option<()>,
+) -> (SpawnOutcome, Option<greppy_core::cache::FileLock>) {
     if cooldown_active(endpoint) {
-        return SpawnOutcome::Cooldown;
+        return (SpawnOutcome::Cooldown, None);
     }
     let lock = match greppy_core::cache::acquire_named_lock(
         &endpoint.spawn_lock_name(),
@@ -920,11 +930,10 @@ pub(super) fn spawn_once(endpoint: &Endpoint, spawn: impl FnOnce() -> Option<()>
         true,
     ) {
         Ok(Some(lock)) => lock,
-        Ok(None) => return SpawnOutcome::Contended,
+        Ok(None) => return (SpawnOutcome::Contended, None),
         Err(error) => {
-            return SpawnOutcome::CoordinationFailed(format!(
-                "cannot acquire daemon spawn lock: {error}"
-            ));
+            let error = format!("cannot acquire daemon spawn lock: {error}");
+            return (SpawnOutcome::CoordinationFailed(error), None);
         }
     };
     let outcome = if spawn().is_some() {
@@ -932,8 +941,7 @@ pub(super) fn spawn_once(endpoint: &Endpoint, spawn: impl FnOnce() -> Option<()>
     } else {
         SpawnOutcome::SpawnFailed
     };
-    drop(lock);
-    outcome
+    (outcome, Some(lock))
 }
 
 /// A GPU that faulted ignores every later command of the same process, also

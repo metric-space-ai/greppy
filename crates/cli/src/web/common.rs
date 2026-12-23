@@ -275,15 +275,19 @@ pub(super) fn is_missing_session(error: &ErrorObject) -> bool {
     error.code == "session_not_found"
 }
 
-/// A stale `current.json` session should be replaced. An explicit session id
-/// that was never the remembered one must still fail as not found.
-pub(super) fn should_recreate_cached_session(
+/// A remembered session that has ended is replaced. One that the caller named
+/// and that was never the remembered one must still fail as not found.
+///
+/// Of several commands at once each finds the same ended session, and the first
+/// has replaced it when the next one looks: that one goes on in the new session.
+pub(super) fn ended_session_is_replaceable(
     root: Option<&str>,
-    rejected_session: &str,
+    ended: &str,
+    named: bool,
     error: &ErrorObject,
 ) -> bool {
     is_missing_session(error)
-        && read_current_scope(root).session.as_deref() == Some(rejected_session)
+        && (!named || read_current_scope(root).session.as_deref() == Some(ended))
 }
 
 pub(super) fn read_current_scope(root: Option<&str>) -> CurrentScope {
@@ -372,6 +376,13 @@ pub(super) fn resolve_session(
     Err(no_session(
         "no current web session; pass --session, set GREPPY_WEB_SESSION, or run greppy web open URL",
     ))
+}
+
+/// Did the caller name the session, rather than continue the remembered one?
+pub(super) fn names_session(flagged: &Option<String>) -> bool {
+    let filled = |name: &str| !name.trim().is_empty();
+    flagged.as_deref().is_some_and(filled)
+        || std::env::var("GREPPY_WEB_SESSION").is_ok_and(|name| filled(&name))
 }
 
 pub(super) fn resolve_tab(root: Option<&str>, flagged: Option<String>) -> Option<String> {
@@ -1619,7 +1630,13 @@ fn ensure_supervisor_with_identity(
         let mut attach_error = None;
         let mut startup_log = None;
         let mut spawn_error = None;
-        let spawned = crate::inference_daemon::spawn_once(&endpoint, || {
+        let already_there = std::cell::Cell::new(false);
+        let (spawned, starting) = crate::inference_daemon::spawn_holding(&endpoint, || {
+            // Another command got it ready between our look and the lock.
+            if socket_connected(&socket) {
+                already_there.set(true);
+                return None;
+            }
             // Only the spawn winner may publish the token or unlink the socket.
             // A contending process that did this deleted the live socket and
             // replaced the owner cookie, so its session create returned exit 32.
@@ -1697,14 +1714,15 @@ fn ensure_supervisor_with_identity(
                 "failed to pass attach token on inherited fd: {error}"
             )));
         }
+        let spawned = if already_there.get() {
+            crate::inference_daemon::SpawnOutcome::Contended
+        } else {
+            spawned
+        };
+        let contended = matches!(spawned, crate::inference_daemon::SpawnOutcome::Contended);
         match spawned {
-            crate::inference_daemon::SpawnOutcome::Spawned => {}
-            crate::inference_daemon::SpawnOutcome::Contended => {
-                if let Some(cookie) = wait_for_attach_cookie(&socket, Duration::from_secs(5)) {
-                    crate::web_attach::adopt_persistent_token(cookie.clone());
-                    capability = cookie;
-                }
-            }
+            crate::inference_daemon::SpawnOutcome::Spawned
+            | crate::inference_daemon::SpawnOutcome::Contended => {}
             crate::inference_daemon::SpawnOutcome::Cooldown => {
                 crate::inference_daemon::record_spawn_failure(&endpoint, spawned.attempted());
                 return Err(unavailable(
@@ -1730,6 +1748,16 @@ fn ensure_supervisor_with_identity(
         let mut startup_exit = None;
         let mut poll_attempt = 0u32;
         loop {
+            if contended {
+                // The token of whoever is starting it. A file of an earlier
+                // runtime may still be there, so look every time.
+                if let Some(cookie) = load_attach_cookie(&socket) {
+                    if cookie != capability {
+                        crate::web_attach::take_over_token(cookie.clone());
+                        capability = cookie;
+                    }
+                }
+            }
             match observe_runtime_startup(&socket, &run_id, &capability) {
                 RuntimeProbe::Ready(live) if live.runtime_image_id == expected_runtime_image_id => {
                     let ctx = SupervisorCtx {
@@ -1739,6 +1767,7 @@ fn ensure_supervisor_with_identity(
                         runtime_image_id: expected_runtime_image_id,
                         legacy: false,
                     };
+                    drop(starting);
                     save_runtime_route(root, &ctx)?;
                     return Ok(ctx);
                 }
@@ -3134,22 +3163,19 @@ mod scope_tests {
         write_current_scope(Some(root), "wrs_stale", None).unwrap();
         let mut missing = invalid("session wrs_stale was not found");
         missing.code = "session_not_found".into();
-        assert!(should_recreate_cached_session(
-            Some(root),
-            "wrs_stale",
-            &missing
-        ));
-        assert!(!should_recreate_cached_session(
-            Some(root),
-            "wrs_explicit",
-            &missing
-        ));
+        let replaceable = |ended, named, error: &ErrorObject| {
+            ended_session_is_replaceable(Some(root), ended, named, error)
+        };
+        assert!(replaceable("wrs_stale", false, &missing));
+        assert!(replaceable("wrs_stale", true, &missing));
+        assert!(!replaceable("wrs_explicit", true, &missing));
+        // Another command has put a new session in its place meanwhile.
+        write_current_scope(Some(root), "wrs_new", None).unwrap();
+        assert!(replaceable("wrs_stale", false, &missing));
+        assert!(!replaceable("wrs_stale", true, &missing));
+        assert!(!forget_current_session(Some(root), "wrs_stale"));
         missing.code = "engine_error".into();
-        assert!(!should_recreate_cached_session(
-            Some(root),
-            "wrs_stale",
-            &missing
-        ));
+        assert!(!replaceable("wrs_new", false, &missing));
     }
 
     fn restore(name: &str, value: Option<String>) {

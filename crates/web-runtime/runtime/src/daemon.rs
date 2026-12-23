@@ -5064,6 +5064,63 @@ impl Daemon {
         )
     }
 
+    /// The text of the page as it is shown now.
+    fn page_text(
+        &mut self,
+        session_id: &str,
+        page: &str,
+        request: &Request,
+        attempt: u64,
+    ) -> Result<String, Response> {
+        let max_transfer_bytes = self
+            .sessions
+            .get(session_id)
+            .map(|session| {
+                session
+                    .limits
+                    .max_artifact_bytes
+                    .saturating_sub(session.artifact_bytes)
+            })
+            .ok_or_else(|| engine_error(request, "session disappeared", 39))?;
+        let transfer_root = self
+            .content
+            .temp_dir()
+            .map(Path::to_owned)
+            .ok_or_else(|| engine_error(request, "content transfer root unavailable", 39))?;
+        let transfer_capability = self.content.capability().to_owned();
+        let transfer = ArtifactTransfer::begin(
+            &transfer_root,
+            &format!("{session_id}:{}:{attempt}", request.request_id),
+        )
+        .map_err(|error| engine_error(request, error.to_string(), 39))?;
+        let transfer_result = self
+            .engine_call(
+                "page.textToFile",
+                json!({
+                    "page": page,
+                    "path": transfer.path(),
+                    "capability": transfer_capability,
+                    "max_bytes": max_transfer_bytes,
+                }),
+            )
+            .map_err(|error| engine_error(request, error, 34))?;
+        let transfer_bytes = transfer_result
+            .get("byte_count")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| engine_error(request, "page.textToFile missing byte_count", 39))?;
+        let transfer_digest = transfer_result
+            .get("digest")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| engine_error(request, "page.textToFile missing digest", 39))?;
+        transfer
+            .read_verified(transfer_bytes, transfer_digest)
+            .map_err(|error| engine_error(request, error.to_string(), 39))
+            .and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| engine_error(request, error.to_string(), 39))
+            })
+    }
+
     fn navigate_and_extract(
         &mut self,
         session_id: &str,
@@ -5167,59 +5224,22 @@ impl Daemon {
                 return Err(response);
             }
         }
+        let mut text = self.page_text(session_id, page, request, 0)?;
+        // Many pages are built by their scripts only after they have loaded.
+        let arrived_empty = !as_shown && partial_reason.is_none();
+        for attempt in 1..=16 {
+            if !arrived_empty || !text.trim().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50 * attempt.min(8)));
+            text = self.page_text(session_id, page, request, attempt)?;
+        }
         let tree = self
             .engine_call(
                 "page.observe",
                 json!({ "page": page, "metadata_only": true }),
             )
             .map_err(|error| engine_error(request, error, 34))?;
-        let max_transfer_bytes = self
-            .sessions
-            .get(session_id)
-            .map(|session| {
-                session
-                    .limits
-                    .max_artifact_bytes
-                    .saturating_sub(session.artifact_bytes)
-            })
-            .ok_or_else(|| engine_error(request, "session disappeared", 39))?;
-        let transfer_root = self
-            .content
-            .temp_dir()
-            .map(Path::to_owned)
-            .ok_or_else(|| engine_error(request, "content transfer root unavailable", 39))?;
-        let transfer_capability = self.content.capability().to_owned();
-        let transfer = ArtifactTransfer::begin(
-            &transfer_root,
-            &format!("{session_id}:{}", request.request_id),
-        )
-        .map_err(|error| engine_error(request, error.to_string(), 39))?;
-        let transfer_result = self
-            .engine_call(
-                "page.textToFile",
-                json!({
-                    "page": page,
-                    "path": transfer.path(),
-                    "capability": transfer_capability,
-                    "max_bytes": max_transfer_bytes,
-                }),
-            )
-            .map_err(|error| engine_error(request, error, 34))?;
-        let transfer_bytes = transfer_result
-            .get("byte_count")
-            .and_then(|value| value.as_u64())
-            .ok_or_else(|| engine_error(request, "page.textToFile missing byte_count", 39))?;
-        let transfer_digest = transfer_result
-            .get("digest")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| engine_error(request, "page.textToFile missing digest", 39))?;
-        let rendered_text = transfer
-            .read_verified(transfer_bytes, transfer_digest)
-            .map_err(|error| engine_error(request, error.to_string(), 39))
-            .and_then(|bytes| {
-                String::from_utf8(bytes)
-                    .map_err(|error| engine_error(request, error.to_string(), 39))
-            })?;
         let recorded = self
             .engine_call("page.requests", json!({ "page": page }))
             .unwrap_or_else(|_| json!({ "requests": [] }));
@@ -5233,7 +5253,6 @@ impl Daemon {
             .iter()
             .rev()
             .find_map(|row| row.get("status").and_then(|value| value.as_u64()));
-        let text = rendered_text;
         if text.trim().is_empty() {
             if let Some(reason) = &partial_reason {
                 if crate::text_mode::degrade_reason(reason).is_none() {

@@ -64,6 +64,15 @@ pub fn adopt_persistent_token(token: String) {
     guard.role = Role::PersistentParent;
 }
 
+/// Another process has started the runtime: its token replaces our own, also for
+/// the later requests of this process.
+#[cfg(unix)]
+pub(crate) fn take_over_token(token: String) {
+    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    guard.token = Some(token);
+    guard.role = Role::PersistentParent;
+}
+
 #[cfg(unix)]
 pub fn current_token() -> Option<String> {
     let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());

@@ -228,7 +228,7 @@ fn rpc_in_live_session(
     json_out: bool,
     operation: &str,
     mut payload: Value,
-    session: String,
+    (session, named): (String, bool),
     spawn: &SupervisorSpawn,
     profile: &str,
 ) -> Result<i32> {
@@ -240,10 +240,10 @@ fn rpc_in_live_session(
     let ended = response
         .as_ref()
         .map_or_else(Some, |answer| answer.error.as_ref())
-        .is_some_and(|error| should_recreate_cached_session(root, &session, error));
-    if ended && forget_current_session(root, &session) {
-        remove_session_route(root, &session);
-        session = match super::nav::create_session(root, json_out, spawn, profile) {
+        .is_some_and(|error| ended_session_is_replaceable(root, &session, named, error));
+    if ended {
+        session = match super::nav::replace_ended_session(root, &session, json_out, spawn, profile)
+        {
             Ok(fresh) => fresh,
             Err(code) => return Ok(code),
         };
@@ -337,6 +337,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 fixture_url,
                 search_endpoint,
             };
+            let named = names_session(&session);
             let session = match super::nav::resolve_or_create_session_with_spawn(
                 root,
                 session,
@@ -358,7 +359,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                     "limit": result_limit,
                     "session_id": session
                 }),
-                session,
+                (session, named),
                 &spawn,
                 super::nav::standalone_profile(&spawn, None),
             )
@@ -390,6 +391,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 fixture_url,
                 search_endpoint,
             };
+            let named = names_session(&session);
             let session = match super::nav::resolve_or_create_session_with_spawn(
                 root,
                 session,
@@ -407,7 +409,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 json,
                 "web.read",
                 json!({ "url": url, "query": query, "session_id": session }),
-                session,
+                (session, named),
                 &spawn,
                 profile,
             )
@@ -435,6 +437,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                 fixture_url,
                 search_endpoint,
             };
+            let named = names_session(&session);
             let session = match super::nav::resolve_or_create_session_with_spawn(
                 root,
                 session,
@@ -456,7 +459,7 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
                     "depth": depth,
                     "session_id": session
                 }),
-                session,
+                (session, named),
                 &spawn,
                 super::nav::standalone_profile(&spawn, None),
             )

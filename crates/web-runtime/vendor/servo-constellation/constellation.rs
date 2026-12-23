@@ -1404,6 +1404,20 @@ where
                         return warn!("{}: LoadUrl for unknown browsing context", webview_id);
                     },
                 };
+                // `load_url` drops a load while the page is still changing. What the
+                // embedder asks for replaces a navigation the page has under way.
+                let under_way: Vec<_> = self
+                    .pending_changes
+                    .iter()
+                    .filter(|change| {
+                        change.browsing_context_id == ctx_id &&
+                            change.new_browsing_context_info.is_none()
+                    })
+                    .map(|change| change.new_pipeline_id)
+                    .collect();
+                for new_pipeline_id in under_way {
+                    self.handle_abort_load_url_msg(new_pipeline_id);
+                }
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
                 // bypassing schedule_navigation.
                 self.load_url(

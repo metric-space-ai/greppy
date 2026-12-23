@@ -45,6 +45,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `fill @12 Turck GmbH :: click @14`.
 - An empty answer with the type of a file, as consent pages send before they lead
   on, is not reported as a download, and the click waits for the next page.
+- An answer always belongs to the address asked for. When the page read before
+  reloaded itself or moved on at that moment, `web read` returned that page with
+  success, and every later answer was one page behind.
+- `web read` waits up to five seconds for a page that is still empty because its
+  scripts have not built it yet. It used to say that the page shows no text.
+- Commands that start the browser together, or follow the session of an earlier
+  run, no longer end with `session_not_found` or `session_not_owned`.
 - `web read --json` of a long page names the command that writes the full text to
   a file. (#342)
 
