@@ -65,11 +65,16 @@ fn git_commit() -> String {
                 text
             }
         }
-        _ => "unknown".to_string(),
+        // A build from a copy without `.git`, as the release build has it.
+        _ => std::env::var("GITHUB_SHA")
+            .ok()
+            .filter(|sha| sha.len() >= 12 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map_or_else(|| "unknown".to_string(), |sha| sha[..12].to_string()),
     }
 }
 
 fn export_git_commit() {
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rustc-env=GREPPY_GIT_COMMIT={}", git_commit());
     let Ok(out) = std::process::Command::new("git")
         .args(["rev-parse", "--absolute-git-dir"])

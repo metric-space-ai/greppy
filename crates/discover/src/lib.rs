@@ -438,6 +438,7 @@ pub fn walk_scoped_with_policy_and_overrides(
     if scopes.is_some() || store_relative.is_some() {
         let root = root.to_path_buf();
         let scopes = scopes.map(|scopes| scopes.to_vec());
+        let store_relative = store_relative.clone();
         builder.filter_entry(move |entry| {
             let Ok(relative) = entry.path().strip_prefix(&root) else {
                 return false;
@@ -497,66 +498,117 @@ pub fn walk_scoped_with_policy_and_overrides(
         // Normalize to forward-slash early so all path-component checks
         // below (skip-dir, store-dir) behave identically on Windows.
         let rel = rel.replace('\\', "/");
-        // Filter out always-skip directories (`.git`, `target`,
-        // `.vendor`, `.greppy`) by basename anywhere in the path. This
-        // is enforced independent of `.gitignore` so the inventory is
-        // correct even in a non-git tree or when standard filters are
-        // bypassed.
-        if has_skipped_dir_component(&rel) {
-            continue;
-        }
-        // Generated/vendored directory skip (node_modules, dist, build,
-        // .venv, __pycache__, …). Configurable via `policy`; runs in
-        // addition to — never instead of — gitignore. The default policy
-        // mirrors upstream `ALWAYS_SKIP_DIRS`.
-        if policy.should_skip_dir_component(&rel) {
-            continue;
-        }
-        // Skip the workspace's own store dir
-        // (`<root>/store/<16-hex-chars>/...`). The store DB lives
-        // here under the platform locator; indexing it would record
-        // the DB itself as a project file, and every subsequent
-        // freshness walk would see a content change (the indexer's
-        // own writes mutate it), making `check_files` permanently
-        // `Stale`.
-        if is_store_rel_path(&rel) {
-            continue;
-        }
-        // Per-entry symlink + metadata read. `symlink_metadata` does not
-        // follow the final component, so a symlinked regular file that
-        // slipped past the `file_type` check above (platform variance) is
-        // caught here, and the `size`/`mtime_ns` we record come from this
-        // single non-following stat.
-        let (size, mtime_ns, ctime_ns, file_id) = match std::fs::symlink_metadata(&abs) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                metadata_fields(&meta)
-            }
-            // Could not stat: keep the entry (it was a regular file at
-            // walk time) but with unknown metadata, mirroring the
-            // walker's fail-open posture for transient races.
-            Err(_) => (None, None, None, None),
-        };
-        // Name-based + size-based skip (ignored suffixes, generated
-        // patterns, max size). Uses the basename and the size we just
-        // captured.
-        let name = abs.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        if policy.should_skip_file(name, size) {
-            continue;
-        }
-        entries.push(InventoryEntry {
-            rel_path: rel,
-            abs_path: abs,
-            size,
-            mtime_ns,
-            ctime_ns,
-            file_id,
-        });
+        entries.extend(inventory_entry(&rel, abs, policy));
     }
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    if root.join(".git").exists() && overrides.is_empty() {
+        let more = tracked_but_ignored(root, policy, scopes, store_relative.as_deref(), &entries);
+        if !more.is_empty() {
+            entries.extend(more);
+            entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        }
+    }
     Ok(entries)
+}
+
+/// Files that Git tracks although a `.gitignore` names them, as generated code
+/// that was added on purpose. `.ignore` files and hidden folders still count.
+fn tracked_but_ignored(
+    root: &Path,
+    policy: &skip::SkipPolicy,
+    scopes: Option<&[String]>,
+    store: Option<&Path>,
+    entries: &[InventoryEntry],
+) -> Vec<InventoryEntry> {
+    let is_known = |path: &str| {
+        path.split('/').any(|part| part.starts_with('.'))
+            || entries
+                .binary_search_by(|entry| entry.rel_path.as_str().cmp(path))
+                .is_ok()
+    };
+    let in_scope = |path: &str| {
+        let below = |scope: &String| {
+            let rest = path.strip_prefix(scope.as_str());
+            scope.is_empty() || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        scopes.is_none_or(|scopes| scopes.iter().any(below))
+    };
+    let (left_out, _) = ignore::gitignore::Gitignore::new(root.join(".ignore"));
+    greppy_git::tracked_but_ignored(root, is_known)
+        .into_iter()
+        .filter(|path| {
+            in_scope(path) && !store.is_some_and(|store| Path::new(path).starts_with(store))
+        })
+        .filter(|path| {
+            let rule = left_out.matched_path_or_any_parents(path, false);
+            !rule.is_ignore()
+        })
+        .map(|path| (root.join(&path), path))
+        .filter(|(abs, _)| std::fs::symlink_metadata(abs).is_ok_and(|meta| meta.is_file()))
+        .filter_map(|(abs, path)| inventory_entry(&path, abs, policy))
+        .collect()
+}
+
+/// The inventory entry of a file that no ignore rule leaves out, unless one of
+/// greppy's own rules does.
+fn inventory_entry(rel: &str, abs: PathBuf, policy: &skip::SkipPolicy) -> Option<InventoryEntry> {
+    // Filter out always-skip directories (`.git`, `target`,
+    // `.vendor`, `.greppy`) by basename anywhere in the path. This
+    // is enforced independent of `.gitignore` so the inventory is
+    // correct even in a non-git tree or when standard filters are
+    // bypassed.
+    if has_skipped_dir_component(rel) {
+        return None;
+    }
+    // Generated/vendored directory skip (node_modules, dist, build,
+    // .venv, __pycache__, …). Configurable via `policy`; runs in
+    // addition to — never instead of — gitignore. The default policy
+    // mirrors upstream `ALWAYS_SKIP_DIRS`.
+    if policy.should_skip_dir_component(rel) {
+        return None;
+    }
+    // Skip the workspace's own store dir
+    // (`<root>/store/<16-hex-chars>/...`). The store DB lives
+    // here under the platform locator; indexing it would record
+    // the DB itself as a project file, and every subsequent
+    // freshness walk would see a content change (the indexer's
+    // own writes mutate it), making `check_files` permanently
+    // `Stale`.
+    if is_store_rel_path(rel) {
+        return None;
+    }
+    // Per-entry symlink + metadata read. `symlink_metadata` does not
+    // follow the final component, so a symlinked regular file that
+    // slipped past the `file_type` check above (platform variance) is
+    // caught here, and the `size`/`mtime_ns` we record come from this
+    // single non-following stat.
+    let (size, mtime_ns, ctime_ns, file_id) = match std::fs::symlink_metadata(&abs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            metadata_fields(&meta)
+        }
+        // Could not stat: keep the entry (it was a regular file at
+        // walk time) but with unknown metadata, mirroring the
+        // walker's fail-open posture for transient races.
+        Err(_) => (None, None, None, None),
+    };
+    // Name-based + size-based skip (ignored suffixes, generated
+    // patterns, max size). Uses the basename and the size we just
+    // captured.
+    let name = abs.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if policy.should_skip_file(name, size) {
+        return None;
+    }
+    Some(InventoryEntry {
+        rel_path: rel.to_string(),
+        abs_path: abs,
+        size,
+        mtime_ns,
+        ctime_ns,
+        file_id,
+    })
 }
 
 fn build_ignore_overrides(
@@ -913,6 +965,50 @@ mod tests {
             !rels2.iter().any(|r| r == "src/also.rs"),
             "parent gitignore should still apply without a repo boundary: {rels2:?}"
         );
+    }
+
+    #[test]
+    fn an_ignored_file_that_git_tracks_is_a_file_as_any_other() {
+        let root = &tempdir_via_env().join("repo");
+        fs::create_dir_all(root).unwrap();
+        write(&root.join(".gitignore"), "made/\npackage.json\n*.log\n");
+        write(&root.join(".ignore"), "left-out.log\n");
+        for file in [
+            "made/api.rs",
+            "made/untracked.rs",
+            "app/package.json",
+            "left-out.log",
+            "src/main.rs",
+        ] {
+            write(&root.join(file), "x");
+        }
+        let git = |args: &[&str]| {
+            let mut command = greppy_git::command();
+            let done = command.args(args).current_dir(root).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "add",
+            "-f",
+            "made/api.rs",
+            "app/package.json",
+            "left-out.log",
+        ]);
+        let names = |scopes: Option<&[String]>| {
+            let policy = skip::SkipPolicy::walk_default();
+            let none = WalkOverrides::empty();
+            walk_scoped_with_policy_and_overrides(root, &policy, &none, scopes)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.rel_path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(None),
+            ["app/package.json", "made/api.rs", "src/main.rs"]
+        );
+        assert_eq!(names(Some(&["made".to_string()])), ["made/api.rs"]);
     }
 
     #[test]

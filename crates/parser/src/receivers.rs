@@ -181,6 +181,8 @@ struct Returns<'t> {
     ty: Option<Node<'t>>,
     /// Without a written type: what its `return` statements give.
     made: Vec<(Node<'t>, usize)>,
+    /// `const make = Box.create;`: calling this gives it.
+    called: Option<Node<'t>>,
     scope: usize,
 }
 
@@ -400,6 +402,9 @@ impl<'t> Pass<'t, '_> {
             self.add_returned(node, outer);
             if self.lang == Lang::Js {
                 self.add_named_lambda(node, inner);
+                if node.kind() == "variable_declarator" {
+                    self.add_renamed_function(node, outer);
+                }
             }
             self.bind(node, outer, inner);
             if let Some((name, receiver)) = self.callee(node) {
@@ -915,6 +920,7 @@ impl<'t> Pass<'t, '_> {
             row,
             ty,
             made,
+            called: None,
             scope,
         });
     }
@@ -967,13 +973,58 @@ impl<'t> Pass<'t, '_> {
         if !matches!(node.kind(), "arrow_function" | "function_expression") {
             return;
         }
-        let around = node.up().filter(|up| up.kind() == "variable_declarator");
-        let name = around.and_then(|around| around.child_by_field_name("name"));
-        if let Some(name) = name.filter(|name| name.kind() == "identifier") {
+        let Some(around) = node.up() else { return };
+        let mut owner = None;
+        let name = match around.kind() {
+            "variable_declarator" => around.child_by_field_name("name"),
+            // `static create = () => new Box();` in a class.
+            "public_field_definition" | "field_definition" => {
+                let outer = self.scopes[inner].parent;
+                owner = outer.and_then(|outer| self.scopes[outer].owner.clone());
+                around
+                    .child_by_field_name("name")
+                    .or_else(|| around.child_by_field_name("property"))
+                    .filter(|_| owner.is_some())
+            }
+            _ => None,
+        };
+        let is_name = |name: &Node<'_>| matches!(name.kind(), "identifier" | "property_identifier");
+        if let Some(name) = name.filter(is_name) {
             let ty = node.child_by_field_name("return_type");
             let (text, row) = (self.text(name).to_string(), name.start_position().row);
-            self.add_result(node, text, None, row, ty, inner);
+            self.add_result(node, text, owner, row, ty, inner);
         }
+    }
+
+    /// `const make = Box.create;` of a file is a function, too.
+    fn add_renamed_function(&mut self, node: Node<'t>, scope: usize) {
+        let field = |name: &str| node.child_by_field_name(name);
+        let (Some(name), Some(value)) = (field("name"), field("value")) else {
+            return;
+        };
+        if scope != 0 || name.kind() != "identifier" || value.kind() != "member_expression" {
+            return;
+        }
+        let text = self.text(name).to_string();
+        let key = (String::new(), text.clone());
+        self.returns_of.insert(key, self.returns.len());
+        self.returns.push(Returns {
+            name: text,
+            owner: None,
+            row: name.start_position().row,
+            ty: None,
+            made: Vec::new(),
+            called: Some(value),
+            scope,
+        });
+    }
+
+    /// What calling the method that `value` names gives.
+    fn result_of_named(&self, value: Node<'t>, scope: usize, depth: usize) -> Option<Of> {
+        let object = value.child_by_field_name("object")?;
+        let name = self.text(value.child_by_field_name("property")?);
+        let of = self.infer(object, scope, depth + 1)?;
+        self.step(of, format!("{name}()"), depth)
     }
 
     fn is_fixture(&self, function: Node<'t>) -> bool {
@@ -2323,7 +2374,10 @@ impl<'t> Pass<'t, '_> {
             return known.clone();
         }
         self.made.borrow_mut().insert(index, None);
-        let found = self.made_by(made, depth);
+        let found = match self.returns[index].called {
+            Some(value) => self.result_of_named(value, self.returns[index].scope, depth),
+            None => self.made_by(made, depth),
+        };
         self.made.borrow_mut().insert(index, found.clone());
         found
     }
@@ -2704,7 +2758,10 @@ impl<'t> Pass<'t, '_> {
                 };
                 let index = self.returns_of.get(&(String::new(), name.to_string()))?;
                 let is_it = self.returns[*index].row == value.start_position().row
-                    && matches!(value.kind(), "arrow_function" | "function_expression");
+                    && matches!(
+                        value.kind(),
+                        "arrow_function" | "function_expression" | "member_expression"
+                    );
                 return is_it.then(|| self.returned(*index, None, depth))?;
             }
             // `for index, box in enumerate(boxes)`, `sorted(boxes)`
@@ -3269,7 +3326,7 @@ impl<'t> Pass<'t, '_> {
         }
         for node in &mut result.nodes {
             match node.label.as_str() {
-                "Function" | "Method" => {
+                "Function" | "Method" | "Variable" => {
                     for (facts, property) in [(&returns, "returns"), (&extends, "extends")] {
                         let found = facts.get(node.name.as_str()).and_then(|found| {
                             found.iter().find(|(line, _)| {

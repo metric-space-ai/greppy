@@ -6653,7 +6653,7 @@ impl GraphIndex {
                             CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
                                 THEN json_extract(properties, '$.return_type') END,
                             CASE WHEN file_path LIKE '%.rs' AND label != 'Type' THEN NULL
-                                WHEN label IN ('Method', 'Function')
+                                WHEN label IN ('Method', 'Function', 'Variable')
                                     THEN json_extract(properties, '$.returns')
                                 WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
                                     THEN json_extract(properties, '$.bases')
@@ -6750,7 +6750,7 @@ impl GraphIndex {
                         let files = if known { &mut imports } else { &mut seen };
                         files.insert(file_path.clone(), found);
                     }
-                } else if matches!(label.as_str(), "Method" | "Function") {
+                } else if matches!(label.as_str(), "Method" | "Function" | "Variable") {
                     if let Some(result) = result_or_bases {
                         result_types.insert(id, result);
                     }
@@ -7012,7 +7012,7 @@ impl GraphIndex {
             id_to_qname,
             overloads,
             files_by_stem,
-            modules: modules::Modules::new(imports, &known_files),
+            modules: modules::Modules::new(imports, &known_files, repo_root.as_deref()),
             visible: visible::Visible::new(seen, &known_files, repo_root.as_deref()),
             import_stars_by_file: Map::default(),
             module_stems: known_files
@@ -8192,6 +8192,7 @@ impl GraphIndex {
                         .unique_id()
                 })
                 .and_then(|id| self.result_of(id));
+            foreign &= start.is_none();
         } else if let Some(name) = text("fixture") {
             start = self.fixture(file, name).and_then(|id| self.result_of(id));
             // Those that come with pytest.

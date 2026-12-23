@@ -34,8 +34,86 @@ pub(super) struct Modules {
     by_name: Map<String, Vec<(String, String)>>,
     /// Folders and files that a Python import can start with.
     python_names: HashSet<String>,
+    /// The JavaScript packages of the project, by name.
+    packages: Map<String, Package>,
     /// What `module_file` answered, by importer and module.
     found: std::sync::Mutex<Found>,
+}
+
+/// A `package.json`: its folder, and the files it gives for `"."` and others.
+#[derive(Default)]
+struct Package {
+    folder: String,
+    entries: Vec<(String, Vec<String>)>,
+}
+
+impl Package {
+    /// More is no list of what a library offers.
+    const MOST_BYTES: u64 = 1 << 20;
+
+    fn read(root: &std::path::Path, file: &str) -> Option<(String, Self)> {
+        let path = root.join(file);
+        if std::fs::metadata(&path).ok()?.len() > Self::MOST_BYTES {
+            return None;
+        }
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let name = json.get("name")?.as_str()?.to_string();
+        let mut entries = Vec::new();
+        match json.get("exports") {
+            Some(serde_json::Value::Object(all)) if all.keys().any(|key| key.starts_with('.')) => {
+                entries.extend(all.iter().map(|(key, value)| (key.clone(), paths(value))));
+            }
+            Some(only) => entries.push((".".to_string(), paths(only))),
+            None => {}
+        }
+        for key in ["source", "module", "main", "types"] {
+            if let Some(value) = json.get(key) {
+                entries.push((".".to_string(), paths(value)));
+            }
+        }
+        let folder = folder(file).to_string();
+        Some((name, Self { folder, entries }))
+    }
+
+    /// Where `"./v3"` of the package may be, the most certain place first. What
+    /// is built has the name of its source, next to it or in `src`.
+    fn places(&self, part: &str) -> Vec<String> {
+        let mut places = Vec::new();
+        for (key, paths) in &self.entries {
+            let rest = match key.split_once('*') {
+                Some((start, end)) => part
+                    .strip_prefix(start)
+                    .and_then(|rest| rest.strip_suffix(end)),
+                None => (key == part).then_some(""),
+            };
+            if let Some(rest) = rest {
+                places.extend(paths.iter().map(|path| path.replace('*', rest)));
+            }
+        }
+        let mut inside = Vec::new();
+        for path in &places {
+            let path = path.trim_start_matches("./");
+            let path = ["dist/", "lib/", "build/", "out/", "esm/"]
+                .iter()
+                .find_map(|built| path.strip_prefix(built))
+                .unwrap_or(path);
+            inside.push(format!("./src/{path}"));
+        }
+        places.extend(inside);
+        let part = part.trim_start_matches('.').trim_start_matches('/');
+        places.extend([join("./src", part), join(".", part)]);
+        places
+    }
+}
+
+/// The paths in the value of an `exports` entry, whatever their conditions.
+fn paths(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(path) => vec![path.clone()],
+        serde_json::Value::Object(conditions) => conditions.values().flat_map(paths).collect(),
+        serde_json::Value::Array(several) => several.iter().flat_map(paths).collect(),
+        _ => Vec::new(),
+    }
 }
 
 type Found = Map<String, Map<String, Option<String>>>;
@@ -106,7 +184,11 @@ fn without_extension(file: &str) -> &str {
 }
 
 impl Modules {
-    pub(super) fn new(by_file: Map<String, Imports>, files: &HashSet<String>) -> Self {
+    pub(super) fn new(
+        by_file: Map<String, Imports>,
+        files: &HashSet<String>,
+        root: Option<&std::path::Path>,
+    ) -> Self {
         let mut modules = Self {
             by_file,
             ..Self::default()
@@ -114,6 +196,26 @@ impl Modules {
         // Without an import there is nothing to look up.
         if modules.by_file.is_empty() {
             return modules;
+        }
+        if let Some(root) = root.filter(|_| modules.by_file.keys().any(|file| is_js(file))) {
+            // Next to the sources and above them. It may be ignored by Git.
+            let mut folders = HashSet::new();
+            for file in modules.by_file.keys().filter(|file| is_js(file)) {
+                let mut at = folder(file);
+                while folders.insert(at) && !at.is_empty() {
+                    at = folder(at);
+                }
+            }
+            let mut packages: Vec<String> = folders
+                .into_iter()
+                .map(|folder| join(folder, "package.json"))
+                .collect();
+            // Of two with one name the outer one, such as a published copy.
+            packages.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            let packages = packages.into_iter();
+            modules
+                .packages
+                .extend(packages.filter_map(|file| Package::read(root, &file)));
         }
         for file in files {
             let Some(family) = family(file) else { continue };
@@ -254,6 +356,9 @@ impl GraphIndex {
     fn js_module(&self, importer: &str, module: &str) -> Option<String> {
         let module = module.split('?').next()?;
         if !module.starts_with('.') {
+            if let Some(file) = self.js_package(module) {
+                return Some(file);
+            }
             // `@/lib/api`, `~/lib/api` and `$lib/api` are set up in some
             // configuration, `@org/ui` in a package file, and `lib/api` is a
             // path from a base folder. A bare name is a foreign package.
@@ -265,7 +370,27 @@ impl GraphIndex {
             });
             return self.modules.ending_with(path, importer, |_| true);
         }
-        let base = relative(folder(importer), module)?;
+        self.js_file(&relative(folder(importer), module)?)
+    }
+
+    /// The file that `zod` or `zod/v3` means where the project has the package.
+    fn js_package(&self, module: &str) -> Option<String> {
+        let slash = match module.starts_with('@') {
+            true => module.match_indices('/').nth(1),
+            false => module.match_indices('/').next(),
+        };
+        let (name, rest) = module.split_at(slash.map_or(module.len(), |(at, _)| at));
+        let package = self.modules.packages.get(name)?;
+        package
+            .places(&format!(".{rest}"))
+            .iter()
+            .filter_map(|place| relative(&package.folder, place))
+            .find_map(|place| self.js_file(&place))
+    }
+
+    /// The source file at `base`, which may leave out or replace the ending.
+    fn js_file(&self, base: &str) -> Option<String> {
+        let base = base.to_string();
         // The project's files include its folders.
         if family(&base) == Some(Family::Js) && self.known_files.contains(&base) {
             return Some(base);
@@ -530,16 +655,33 @@ impl GraphIndex {
                 let dot = if module.ends_with('.') { "" } else { "." };
                 self.module_file(file, &format!("{module}{dot}{there}"))?
             }
-            // `export * as api from "./api"` in the file it comes from.
-            (Family::Js, there) => {
-                let through = self.module_file(file, module)?;
-                let exports = &self.modules.by_file.get(&through)?.exports;
-                let row = exports.iter().find(|row| row[0] == there)?;
-                (row[2].is_empty() && !row[1].is_empty())
-                    .then(|| self.module_file(&through, &row[1]))??
-            }
+            (Family::Js, there) => self.module_exported(&self.module_file(file, module)?, there)?,
         };
         self.exported(&from, name, &LABELS, 0, &mut HashSet::new())
+    }
+}
+
+impl GraphIndex {
+    /// The module that `file` exports as `name`: `export * as api from "./api"`,
+    /// or `import * as api from "./api"; export { api }`, also further on.
+    fn module_exported(&self, file: &str, name: &str) -> Option<String> {
+        let mut file = file.to_string();
+        let mut name = name.to_string();
+        for _ in 0..MAX_HOPS {
+            let here = self.modules.by_file.get(&file)?;
+            let row = here.exports.iter().find(|row| row[0] == name)?;
+            let local = if row[2].is_empty() { &row[0] } else { &row[2] };
+            let row = match row[1].is_empty() {
+                true => here.imports.iter().find(|row| &row[0] == local)?,
+                false => row,
+            };
+            let from = self.module_file(&file, &row[1])?;
+            if row[2].is_empty() {
+                return Some(from);
+            }
+            (file, name) = (from, row[2].clone());
+        }
+        None
     }
 }
 

@@ -874,3 +874,71 @@ fn what_a_function_without_a_written_type_gives() {
         );
     }
 }
+
+#[test]
+fn a_library_is_followed_from_its_package_to_the_chain_on_a_value() {
+    // `import { z } from 'zod/v3'` by the `package.json`, which may be ignored,
+    // `export { z }`, `const stringType = ZodString.create`, `export { … as string }`.
+    let cases: [Case; 4] = [
+        (
+            "packages/zod/src/v3/schemas.ts::ZodType.parse",
+            &[
+                ("packages/zod/package.json", "{\"name\":\"zod\",\"exports\":{\".\":{\"import\":\"./src/index.ts\"},\"./v3\":{\"@zod/source\":\"./src/v3/index.ts\",\"import\":\"./v3/index.js\"}}}"),
+                ("packages/zod/src/v3/index.ts", "import * as z from './schemas.js';\nexport { z };\nexport * from './schemas.js';\nexport default z;\n"),
+                ("packages/zod/src/v3/schemas.ts", "export interface ZodType { optional(): ZodOptional; parse(x: unknown): unknown }\nexport interface ZodString extends ZodType { email(): ZodString }\nexport interface ZodOptional extends ZodType { unwrap(): ZodType }\nexport function string(p?: string): ZodString { return null as any }\nexport function object<T>(p: T): ZodObject<T> { return null as any }\nexport interface ZodObject<T> extends ZodType { strict(): this }\n"),
+                ("packages/zod/src/index.ts", "export * from './v4/s.js';"),
+                ("packages/zod/src/v4/s.ts", "export interface ZodType { optional(): ZodOptional; parse(x: unknown): unknown }\nexport interface ZodString extends ZodType { email(): ZodString }\nexport interface ZodOptional extends ZodType { unwrap(): ZodType }\nexport function string(p?: string): ZodString { return null as any }\nexport function object<T>(p: T): ZodObject<T> { return null as any }\nexport interface ZodObject<T> extends ZodType { strict(): this }\n"),
+                ("a.ts", "import { z } from 'zod/v3';\nz.string().email().optional().parse(1);\nz.object({a: z.string()}).strict().parse(2);\nconst s = z.string();\ns.parse(3);\n"),
+                ("other.ts", "export class Other { optional() {} parse() {} email() {} strict() {} }\n"),
+                (".gitignore", "package.json\n"),
+            ],
+            "a.ts:2 a.ts:5",
+        ),
+        (
+            "packages/zod/src/v3/schemas.ts::ZodObject.strict",
+            &[
+                ("packages/zod/package.json", "{\"name\":\"zod\",\"exports\":{\".\":{\"import\":\"./src/index.ts\"},\"./v3\":{\"@zod/source\":\"./src/v3/index.ts\",\"import\":\"./v3/index.js\"}}}"),
+                ("packages/zod/src/v3/index.ts", "import * as z from './schemas.js';\nexport { z };\nexport * from './schemas.js';\nexport default z;\n"),
+                ("packages/zod/src/v3/schemas.ts", "export interface ZodType { optional(): ZodOptional; parse(x: unknown): unknown }\nexport interface ZodString extends ZodType { email(): ZodString }\nexport interface ZodOptional extends ZodType { unwrap(): ZodType }\nexport function string(p?: string): ZodString { return null as any }\nexport function object<T>(p: T): ZodObject<T> { return null as any }\nexport interface ZodObject<T> extends ZodType { strict(): this }\n"),
+                ("packages/zod/src/index.ts", "export * from './v4/s.js';"),
+                ("packages/zod/src/v4/s.ts", "export interface ZodType { optional(): ZodOptional; parse(x: unknown): unknown }\nexport interface ZodString extends ZodType { email(): ZodString }\nexport interface ZodOptional extends ZodType { unwrap(): ZodType }\nexport function string(p?: string): ZodString { return null as any }\nexport function object<T>(p: T): ZodObject<T> { return null as any }\nexport interface ZodObject<T> extends ZodType { strict(): this }\n"),
+                ("a.ts", "import { z } from 'zod/v3';\nz.string().email().optional().parse(1);\nz.object({a: z.string()}).strict().parse(2);\nconst s = z.string();\ns.parse(3);\n"),
+                ("other.ts", "export class Other { optional() {} parse() {} email() {} strict() {} }\n"),
+                (".gitignore", "package.json\n"),
+            ],
+            "a.ts:3",
+        ),
+        (
+            "ZodType.parse",
+            &[
+                ("t.ts", "export class ZodType { optional() { return ZodOptional.create(this) } parse(x: any) {} }\nexport class ZodString extends ZodType { static create = (p?: any): ZodString => { return new ZodString() }; email() { return new ZodString() } }\nexport class ZodOptional extends ZodType { static create = <T>(t: T): ZodOptional => { return new ZodOptional() } }\nexport class ZodObject extends ZodType { static create = (a: any): ZodObject => new ZodObject(); strict(): ZodObject { return this } }\nconst stringType = ZodString.create;\nconst objectType = ZodObject.create;\nexport { stringType as string, objectType as object };\n"),
+                ("index.ts", "import * as z from './t';\nexport * from './t';\nexport { z };\nexport default z;\n"),
+                ("a.ts", "import { z } from './index';\nz.string().email().optional().parse(1);\nz.object({a: z.string()}).strict().parse(2);\nconst s = z.string();\ns.parse(3);\n"),
+                ("other.ts", "export class Other { optional() {} parse() {} email() {} strict() {} }\n"),
+            ],
+            "a.ts:2 a.ts:3 a.ts:5",
+        ),
+        (
+            "ZodType.optional",
+            &[
+                ("t.ts", "export class ZodType { optional() { return ZodOptional.create(this) } parse(x: any) {} }\nexport class ZodString extends ZodType { static create = (p?: any): ZodString => { return new ZodString() }; email() { return new ZodString() } }\nexport class ZodOptional extends ZodType { static create = <T>(t: T): ZodOptional => { return new ZodOptional() } }\nexport class ZodObject extends ZodType { static create = (a: any): ZodObject => new ZodObject(); strict(): ZodObject { return this } }\nconst stringType = ZodString.create;\nconst objectType = ZodObject.create;\nexport { stringType as string, objectType as object };\n"),
+                ("index.ts", "import * as z from './t';\nexport * from './t';\nexport { z };\nexport default z;\n"),
+                ("a.ts", "import { z } from './index';\nz.string().email().optional().parse(1);\nz.object({a: z.string()}).strict().parse(2);\nconst s = z.string();\ns.parse(3);\n"),
+                ("other.ts", "export class Other { optional() {} parse() {} email() {} strict() {} }\n"),
+            ],
+            "a.ts:2",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        let files = files
+            .iter()
+            .map(|(file, text)| ((*file).into(), (*text).into()));
+        let project = Project::new(files);
+        assert_eq!(
+            places(&project.users(name)),
+            expected,
+            "{:?}",
+            project.users(name)
+        );
+    }
+}

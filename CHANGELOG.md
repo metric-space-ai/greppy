@@ -133,6 +133,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `const make = () => new Box()`, `def make(): return Box()` and the like in
   Python, JavaScript, Ruby, PHP, Kotlin and Scala, also from another file, for
   properties and for what a pytest fixture hands to a test.
+- An import of a package of the same repository (`zod/v3`, `@org/ui`) is followed
+  by its `package.json`, and a name through `export { z }`, `export { make as box }`
+  and `const make = Box.create`. In zod the calls with a certain target went from
+  2,728 to 5,611.
+- Files that Git tracks are indexed although a `.gitignore` names them, such as
+  generated code that was added on purpose. They were missing without a word.
 - `using Fast = Table<int>` and `type Fast = Table` lead to the methods of
   `Table`, from other files, too. In Go, Swift, Dart and Python such a name is a
   definition now.

@@ -45,6 +45,24 @@ pub fn uses_builtin() -> bool {
     matches!(program(), Program::Builtin(_))
 }
 
+/// The files below `root` that a `.gitignore` names although Git tracks them:
+/// for Git an ignored file that was added is a file as any other. `is_known`
+/// tells which ones the caller has already.
+pub fn tracked_but_ignored(root: &Path, is_known: impl Fn(&str) -> bool) -> Vec<String> {
+    let Ok(repository) = git2::Repository::open(root) else {
+        return Vec::new();
+    };
+    let Ok(index) = repository.index() else {
+        return Vec::new();
+    };
+    let is_ignored = |path: &str| repository.status_should_ignore(Path::new(path));
+    index
+        .iter()
+        .filter_map(|entry| String::from_utf8(entry.path).ok())
+        .filter(|path| !is_known(path) && is_ignored(path).unwrap_or(false))
+        .collect()
+}
+
 enum Program {
     Path(PathBuf),
     /// greppy itself, called with [`BUILTIN_ARG`].
