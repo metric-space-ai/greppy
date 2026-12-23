@@ -363,6 +363,8 @@ fn warm_case(use_base: bool) {
         "package control\nfunc Retained() int { return 3 }\n",
     )
     .unwrap();
+    // The one kind of file whose extraction never changed.
+    std::fs::write(repo.join("control.json"), "{\"retained\": 3}\n").unwrap();
     git(&repo, &["add", "."]);
     git(
         &repo,
@@ -424,7 +426,7 @@ fn warm_case(use_base: bool) {
     let control_state: String = seeded
         .conn()
         .query_row(
-            "SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.go'",
+            "SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.json'",
             [],
             |r| r.get(0),
         )
@@ -450,7 +452,7 @@ fn warm_case(use_base: bool) {
             new_nodes, old_nodes,
             "revision-only refresh discarded unchanged source-definition IDs"
         );
-        assert_eq!(refreshed.conn().query_row("SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.go'", [], |r| r.get::<_,String>(0)).unwrap(), control_state, "unaffected language was re-extracted");
+        assert_eq!(refreshed.conn().query_row("SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.json'", [], |r| r.get::<_,String>(0)).unwrap(), control_state, "unaffected language was re-extracted");
         assert!(
             cache_pass(&mut refreshed, &repo).is_empty(),
             "unchanged source reached fixture embedding backend"
@@ -511,7 +513,13 @@ fn warm_case(use_base: bool) {
             .unwrap();
         assert_eq!(
             paths,
-            vec!["caller.cpp", "jobs.hpp", "other.cpp", "primary.cpp"],
+            vec![
+                "caller.cpp",
+                "control.go",
+                "jobs.hpp",
+                "other.cpp",
+                "primary.cpp"
+            ],
             "Base repair copied an unaffected language or missed stale C++ extraction"
         );
         drop(conn);

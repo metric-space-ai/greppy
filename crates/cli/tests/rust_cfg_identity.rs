@@ -340,6 +340,8 @@ fn warm_case(use_base: bool) {
             "package control\nfunc Retained() int { return 3 }\n",
         )
         .unwrap();
+        // The one kind of file whose extraction never changed.
+        std::fs::write(repo.join("control.json"), "{\"retained\": 3}\n").unwrap();
         git(&repo, &["init", "-q"]);
         git(&repo, &["add", "."]);
         git(
@@ -388,7 +390,7 @@ fn warm_case(use_base: bool) {
         // that shared publication stamp does not prove re-extraction.
         let control_state: String = before_conn
             .query_row(
-                "SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.go'",
+                "SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.json'",
                 [],
                 |r| r.get(0),
             )
@@ -419,7 +421,7 @@ fn warm_case(use_base: bool) {
                 stable_id,
                 "unchanged Rust definition identity was discarded"
             );
-            assert_eq!(conn.query_row("SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.go'", [], |r| r.get::<_, String>(0)).unwrap(), control_state, "unaffected language re-extracted");
+            assert_eq!(conn.query_row("SELECT sha256||':'||extractor_version FROM file_state WHERE rel_path='control.json'", [], |r| r.get::<_, String>(0)).unwrap(), control_state, "unaffected language re-extracted");
             drop(conn);
             let mut refreshed = greppy_store::Store::open(&old_graph).unwrap();
             assert_cache_inputs(&cache_pass(&mut refreshed, &repo));
@@ -483,11 +485,11 @@ fn warm_case(use_base: bool) {
                 .unwrap();
             assert_eq!(
                 paths,
-                vec!["lib.rs"],
+                vec!["control.go", "lib.rs"],
                 "Base upgrade copied unaffected language"
             );
             drop(conn);
-            let visibility = greppy_store::VisibilityIndex::new(["lib.rs".into()], []).unwrap();
+            let visibility = greppy_store::VisibilityIndex::new(paths, []).unwrap();
             let mut composed =
                 greppy_store::Store::open_overlay(&layout.graph, &graph(&delta), &visibility)
                     .unwrap();

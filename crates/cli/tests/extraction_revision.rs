@@ -49,6 +49,8 @@ fn fixture(root: &Path, extension: &str) -> PathBuf {
         "package fixture\nfunc retained_go() int { return 11 }\n",
     )
     .unwrap();
+    // The one kind of file whose extraction never changed.
+    std::fs::write(repo.join("keep.json"), "{\"retained\": 11}\n").unwrap();
     git(&repo, &["init", "-q"]);
     git(&repo, &["add", "."]);
     git(
@@ -285,6 +287,7 @@ fn extraction_revision_warm_private_read_preserves_other_languages_and_reuse() {
             format!("types.{extension}"),
             "keep.c".into(),
             "keep.go".into(),
+            "keep.json".into(),
         ]
         .map(|p| git(&repo, &["hash-object", &p]));
         read_current(&repo, &store, None);
@@ -305,16 +308,18 @@ fn extraction_revision_warm_private_read_preserves_other_languages_and_reuse() {
             format!("types.{extension}"),
             "keep.c".into(),
             "keep.go".into(),
+            "keep.json".into(),
         ]
         .map(|p| git(&repo, &["hash-object", &p]));
         assert_eq!(after, hashes, "warm upgrade changed source bytes");
         let current =
             greppy_store::Store::open_with(&graph, greppy_store::OpenOptions::read_only()).unwrap();
         for state in current.list_file_states(PROJECT).unwrap() {
-            let expected = if state.rel_path == "keep.go" {
+            let expected = if state.rel_path == "keep.json" {
                 greppy_parser::LEGACY_EXTRACTION_REVISION
             } else {
-                greppy_parser::extraction_revision(greppy_parser::Language::C)
+                let path = Path::new(&state.rel_path);
+                greppy_parser::extraction_revision(greppy_parser::language_for_path(path))
             };
             assert_eq!(
                 state.extractor_version, expected,
@@ -387,6 +392,7 @@ fn extraction_revision_warm_immutable_base_read_uses_only_private_delta() {
             format!("types.{extension}"),
             "keep.c".into(),
             "keep.go".into(),
+            "keep.json".into(),
         ]
         .map(|path| git(&task, &["hash-object", &path]));
         read_current(&task, &delta, overlay);
@@ -404,6 +410,7 @@ fn extraction_revision_warm_immutable_base_read_uses_only_private_delta() {
             format!("types.{extension}"),
             "keep.c".into(),
             "keep.go".into(),
+            "keep.json".into(),
         ]
         .map(|path| git(&task, &["hash-object", &path]));
         assert_eq!(
@@ -443,16 +450,24 @@ fn extraction_revision_warm_immutable_base_read_uses_only_private_delta() {
             serde_json::from_value(proof["extraction_compatibility"]["paths"].clone()).unwrap();
         assert_eq!(
             revision_paths,
-            vec!["keep.c".to_owned(), format!("types.{extension}")]
+            vec![
+                "keep.c".to_owned(),
+                "keep.go".to_owned(),
+                format!("types.{extension}")
+            ]
         );
         assert_eq!(
             private,
-            vec!["keep.c".to_owned(), format!("types.{extension}")],
-            "Delta re-extracted unrelated languages or missed revised C/C++ paths"
+            vec![
+                "keep.c".to_owned(),
+                "keep.go".to_owned(),
+                format!("types.{extension}")
+            ],
+            "Delta re-extracted unrelated languages or missed revised paths"
         );
         let rust: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM nodes WHERE file_path='keep.go' AND label <> 'Folder'",
+                "SELECT COUNT(*) FROM nodes WHERE file_path='keep.json' AND label <> 'Folder'",
                 [],
                 |r| r.get(0),
             )
@@ -486,11 +501,18 @@ fn extraction_revision_warm_immutable_base_read_uses_only_private_delta() {
                 callback: &mut ignore,
                 validation_callback: None,
             },
-            &["keep.c".into(), format!("types.{extension}")],
+            &[
+                "keep.c".into(),
+                "keep.go".into(),
+                format!("types.{extension}"),
+            ],
         )
         .unwrap();
         assert!(
-            !provider.inputs.iter().any(|s| s.contains("retained_c")),
+            !provider
+                .inputs
+                .iter()
+                .any(|s| s.contains("retained_c") || s.contains("retained_go")),
             "exact hidden Base input reached backend instead of content reuse"
         );
         assert!(

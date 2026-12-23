@@ -5120,6 +5120,7 @@ struct NodeLite {
     /// See [`resolution_language_family`].
     family: &'static str,
     declared_type: Option<String>,
+    start_line: i64,
 }
 
 impl NodeLite {
@@ -6686,7 +6687,8 @@ impl GraphIndex {
                                     THEN json_extract(properties, '$.extends')
                                 WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
                                     THEN json_extract(properties, '$.members')
-                                WHEN label = 'Module' THEN json_extract(properties, '$.exports') END
+                                WHEN label = 'Module' THEN json_extract(properties, '$.exports') END,
+                            start_line
                      FROM nodes WHERE project = ?1 ORDER BY qualified_name",
                 )
                 .map_err(sqlite_err)?;
@@ -6709,6 +6711,7 @@ impl GraphIndex {
                         r.get::<_, Option<String>>(13)?,
                         r.get::<_, Option<String>>(14)?,
                         r.get::<_, Option<String>>(15)?,
+                        r.get::<_, i64>(16)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
@@ -6730,8 +6733,10 @@ impl GraphIndex {
                     rust_return_type,
                     result_or_bases,
                     extended_or_members,
+                    start_line,
                 ) = row.map_err(sqlite_err)?;
                 let is_function = matches!(label.as_str(), "Method" | "Function");
+                let is_structural = matches!(label.as_str(), "Project" | "Folder" | "File");
                 if let Some(module) = visibility_or_package.as_ref() {
                     if label != "Module" && !file_path.ends_with(".rs") {
                         named_modules.insert(id, module);
@@ -6751,6 +6756,7 @@ impl GraphIndex {
                         family: resolution_language_family(&file_path),
                         file_path: file_path.clone(),
                         declared_type,
+                        start_line,
                     };
                     id_to_file.insert(id, file_path);
                     id_to_qname.insert(id, qname.clone());
@@ -6876,8 +6882,13 @@ impl GraphIndex {
                     family: resolution_language_family(&file_path),
                     file_path: file_path.clone(),
                     declared_type,
+                    start_line,
                 };
-                known_files.insert(file_path.clone());
+                // The files with code. A first run has no others here yet, and
+                // a template called `dict` is no module of that name.
+                if !is_structural {
+                    known_files.insert(file_path.clone());
+                }
                 id_to_file.insert(id, file_path);
                 id_to_qname.insert(id, qname.clone());
                 by_name.entry(name).or_default().push(node.clone());
@@ -7479,7 +7490,7 @@ impl GraphIndex {
         }
         if let Some(target) = local
             .iter()
-            .min_by_key(|node| (navigation_label_rank(&node.label), node.id))
+            .min_by_key(|node| (navigation_label_rank(&node.label), self.place(node)))
         {
             return UniqueResolution::Unique(target.id);
         }
@@ -7530,7 +7541,7 @@ impl GraphIndex {
         // Function AND a Method twin per Ruby/PHP/Scala method, a Field AND a
         // Variable per Java member — so a reference to that symbol maps to >1
         // candidate that all live in the SAME file. Those candidates are the
-        // same source entity. Choose them with the exact label-rank + node-id
+        // same source entity. Choose them with the exact label-rank + place
         // ordering used by CLI single-symbol navigation; otherwise CALLS can
         // target one twin while `path --to <name>` selects the other and falsely
         // reports no path. Languages with no twins never reach here.
@@ -7548,7 +7559,7 @@ impl GraphIndex {
         {
             return candidates
                 .iter()
-                .min_by_key(|node| (navigation_label_rank(&node.label), node.id))
+                .min_by_key(|node| (navigation_label_rank(&node.label), self.place(node)))
                 .map(|node| UniqueResolution::Unique(node.id))
                 .unwrap_or(UniqueResolution::Unresolved);
         }
@@ -7566,6 +7577,13 @@ impl GraphIndex {
             }
         }
         UniqueResolution::Ambiguous
+    }
+
+    /// Where a definition stands, which orders those of one name. Ids do not:
+    /// they depend on which file was read last.
+    fn place<'a>(&'a self, node: &'a NodeLite) -> (&'a str, i64, &'a str) {
+        let name = self.qname_for_id(node.id).unwrap_or("");
+        (&node.file_path, node.start_line, name)
     }
 
     /// The file path of the node with id `id`, if known. Resolution needs
@@ -8674,11 +8692,10 @@ impl GraphIndex {
         };
         methods
             .iter()
-            .map(|node| (distance(node), node.id, node))
-            .filter(|(distance, _, node)| is_proven(node, *distance))
-            .map(|(distance, id, _)| (distance, id))
-            .min()
-            .map(|(_, id)| id)
+            .map(|node| (distance(node), node))
+            .filter(|(distance, node)| is_proven(node, *distance))
+            .min_by_key(|(distance, node)| (*distance, self.place(node)))
+            .map(|(_, node)| node.id)
     }
 
     /// The methods `name` of the types below `owner`.
@@ -16406,6 +16423,31 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
         let mut store = Store::open_memory().unwrap();
         let _ = index(&mut store, repo, "p").unwrap();
         graph_snapshot(&mut store, "p")
+    }
+
+    #[test]
+    fn a_later_run_decides_like_a_first_one() {
+        with_index_control_env_cleared(|| {
+            let repo = setup_repo("later-like-first", "pub fn keep() {}\n");
+            let module = repo.join("m.py");
+            let later = "class B:\n    tag = 1\n\n\ndef use(names):\n    return tag, dict.fromkeys(names)\n";
+            fs::write(&module, later).unwrap();
+            fs::write(
+                repo.join("query.py"),
+                "class Query:\n    def fromkeys(self):\n        pass\n",
+            )
+            .unwrap();
+            // No module, although it is called like one.
+            fs::write(repo.join("dict"), "{{ errors }}\n").unwrap();
+            let mut store = Store::open_memory().unwrap();
+            index(&mut store, &repo, "p").unwrap();
+            // The first `tag` of the file is now the last that was read.
+            fs::write(&module, format!("class A:\n    tag = 0\n\n\n{later}")).unwrap();
+            index(&mut store, &repo, "p").unwrap();
+            let snapshot = graph_snapshot(&mut store, "p");
+            assert_eq!(snapshot, full_reindex_snapshot(&repo));
+            let _ = fs::remove_dir_all(repo);
+        });
     }
 
     #[test]

@@ -350,9 +350,20 @@ fn named_with_dots(store: &greppy_store::Store, symbol: &str) -> Result<Vec<i64>
     Ok(ids)
 }
 
+/// The order of definitions of one name, as the indexer has it: the first in
+/// its file, whichever was read last.
+fn place_of(row: &greppy_search::graph::SearchGraphRow) -> (u8, &str, i64, &str) {
+    (
+        label_rank(&row.label),
+        &row.file_path,
+        row.start_line,
+        &row.qualified_name,
+    )
+}
+
 /// Resolve a `--symbol`/positional symbol argument to a node id within
 /// the open store. Ranks candidates by [`label_rank`] (preferring
-/// type/def-like labels), breaking ties deterministically by node id, so
+/// type/def-like labels), breaking ties by where they stand, so
 /// a shared name resolves to the real definition rather than an `Impl`,
 /// `EnumVariant`, or `Call` site. Falls back to an exact
 /// `qualified_name` match. When `symbol` is `None` the first node in the
@@ -376,7 +387,17 @@ pub(crate) fn resolve_symbol_id(
         }
         return Ok(candidates
             .into_iter()
-            .min_by_key(|node| (label_rank(&node.label), node.id))
+            .min_by(|a, b| {
+                let of = |node: &greppy_store::Node| -> (u8, String, i64, String) {
+                    (
+                        label_rank(&node.label),
+                        node.file_path.clone(),
+                        node.start_line,
+                        node.qualified_name.clone(),
+                    )
+                };
+                of(a).cmp(&of(b))
+            })
             .map(|node| node.id));
     }
     // Push the name filter into SQL. The old form loaded the first 10k
@@ -388,7 +409,7 @@ pub(crate) fn resolve_symbol_id(
         // Qualified query (`Owner.method` / `Owner::method`): resolve within
         // the owner-matched set only. `trace`/`impact`/`path` need a single
         // start node, so among the owner-matched candidates we pick the
-        // best-ranked (then lowest id) — the same deterministic discipline
+        // best-ranked (then the first in its file) — the same deterministic discipline
         // as the bare-name path, but confined to the nodes the owner
         // actually disambiguates to. An empty owner match yields `None`
         // (not found) instead of falling back to a bare-name guess that
@@ -398,11 +419,7 @@ pub(crate) fn resolve_symbol_id(
             let best = rows
                 .iter()
                 .filter(|r| ids.contains(&r.id))
-                .min_by(|a, b| {
-                    label_rank(&a.label)
-                        .cmp(&label_rank(&b.label))
-                        .then(a.id.cmp(&b.id))
-                })
+                .min_by_key(|row| place_of(row))
                 .map(|r| r.id);
             match best {
                 Some(id) => Some(id),
@@ -413,11 +430,7 @@ pub(crate) fn resolve_symbol_id(
             let best = rows
                 .iter()
                 .filter(|r| bare_symbol_name_matches(&r.name, s))
-                .min_by(|a, b| {
-                    label_rank(&a.label)
-                        .cmp(&label_rank(&b.label))
-                        .then(a.id.cmp(&b.id))
-                })
+                .min_by_key(|row| place_of(row))
                 .map(|r| r.id);
             if best.is_some() {
                 best

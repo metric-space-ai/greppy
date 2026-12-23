@@ -14,6 +14,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Failed actions say what is wrong in words. `type`, `press`, `scroll`, `find` and
   `extract` printed the browser engine's internal record.
 
+### Index
+
+- A new version keeps the embeddings and the definitions that did not change
+  instead of computing the whole index anew.
+- An index that was updated is the same as one made from scratch. Which of two
+  definitions of a name a use belongs to depended on the file that was read
+  last, and a file such as `dict` passed for a module of the project.
+
 ### Editing
 
 - `patch` takes diffs that create and delete files, all or nothing with the rest,
