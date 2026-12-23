@@ -14,6 +14,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 LEGACY_BASE = "fd8d076ac1913a18e8270826022a6be6c8f3eb6c"
 SPEC = ROOT / "crates/parser/src/spec.rs"
+RECEIVERS = ROOT / "crates/parser/src/receivers.rs"
 POLICY = ROOT / "crates/parser/src/lib.rs"
 INDEXER = ROOT / "crates/indexer/src/lib.rs"
 COLD = "cpp_typed_members_keep_owner_and_reject_shadowed_or_unknown_receivers"
@@ -97,35 +98,49 @@ try:
     run(warm=True)
     print("mutation: real parser/Store/public callers plus ambiguous/shadow negatives green; unchanged-source legacy private/Base normal reads repaired; stable nodes/vectors and actual content-key reuse green; no inference acceptance", flush=True)
 
+    # The pass that types the receivers of all languages gives each of the three
+    # guarantees below for C++ as well, so each mutant goes without it.
+    receivers = original[RECEIVERS].decode()
+    typed = "    let Some(lang) = Lang::of(language) else {"
+    assert receivers.count(typed) == 1
+    without_receivers = receivers.replace(
+        typed, "    let Some(lang) = Lang::of(language).filter(|_| language != Language::Cpp) else {", 1)
+
     text = original[SPEC].decode()
     anchor = "if matches!(spec.imports, ImportStrategy::Cpp)"
     assert text.count(anchor) == 1
     try:
+        RECEIVERS.write_text(without_receivers)
         SPEC.write_text(text.replace(anchor, "if false && matches!(spec.imports, ImportStrategy::Cpp)", 1))
         run(red="typed C++ member caller missing or falsely assigned", needle='"hits":[]')
-        print("mutation: disabling only new C++ receiver provenance restores the original fresh, found-target empty caller result through the real stored public graph", flush=True)
+        print("mutation: disabling C++ receiver provenance restores the original fresh, found-target empty caller result through the real stored public graph", flush=True)
     finally:
         SPEC.write_bytes(original[SPEC])
+        RECEIVERS.write_bytes(original[RECEIVERS])
 
     text = original[SPEC].decode()
     anchor = "if names.contains(field) {"
     assert text.count(anchor) == 1
     try:
+        RECEIVERS.write_text(without_receivers)
         SPEC.write_text(text.replace(anchor, "if false && names.contains(field) {", 1))
         run(red="typed C++ member caller missing or falsely assigned", needle="Pipeline::shadow")
-        print("mutation: disabling only local/parameter shadow rejection creates a false caller; real graph negative contract red", flush=True)
+        print("mutation: disabling local/parameter shadow rejection creates a false caller; real graph negative contract red", flush=True)
     finally:
         SPEC.write_bytes(original[SPEC])
+        RECEIVERS.write_bytes(original[RECEIVERS])
 
     text = original[SPEC].decode()
     anchor = '| "for_range_loop"'
     assert text.count(anchor) == 1
     try:
+        RECEIVERS.write_text(without_receivers)
         SPEC.write_text(text.replace(anchor, "", 1))
         run(red="typed C++ member caller missing or falsely assigned", needle="Pipeline::range_shadow")
-        print("mutation: removing only range-for binding recognition creates the false member caller; real stored public graph negative contract red", flush=True)
+        print("mutation: removing range-for binding recognition creates the false member caller; real stored public graph negative contract red", flush=True)
     finally:
         SPEC.write_bytes(original[SPEC])
+        RECEIVERS.write_bytes(original[RECEIVERS])
 
     text = original[POLICY].decode()
     anchor = "    expected == LEGACY_EXTRACTION_REVISION || revision == expected"
