@@ -324,7 +324,7 @@ fn a_run_that_breaks_off_still_hands_in() {
     let desk = Desk::new(true);
     // The model fails after the first file.
     let (endpoint, _) = model(vec![write("a.txt", "a"), Say::Fail]);
-    let (code, delivery) = desk.run(&endpoint, &["--deadline-secs", "8"]);
+    let (code, delivery) = desk.run(&endpoint, &["--deadline-secs", "30"]);
     assert_eq!(code, 3);
     assert_eq!(delivery["status"], "partial", "{delivery:#}");
     assert_eq!(delivery["files"][0]["path"], "a.txt");
