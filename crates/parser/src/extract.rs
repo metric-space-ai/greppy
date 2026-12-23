@@ -1544,6 +1544,29 @@ fn rust_plain_type_path<'a>(source: &'a [u8], ty: Node<'_>) -> Option<&'a str> {
     }
 }
 
+/// The type of the impl block whose method `at` stands in.
+fn rust_self_type<'t>(source: &[u8], at: Node<'t>) -> Option<Node<'t>> {
+    let mut ancestor = at.parent();
+    while let Some(node) = ancestor {
+        match node.kind() {
+            "trait_item" => return None,
+            "impl_item" => {
+                let ty = node.child_by_field_name("type")?;
+                let own_parameter =
+                    node.child_by_field_name("type_parameters")
+                        .is_some_and(|parameters| {
+                            node_text(source, parameters)
+                                .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                                .any(|word| word == node_text(source, ty))
+                        });
+                return (!own_parameter).then_some(ty);
+            }
+            _ => ancestor = node.parent(),
+        }
+    }
+    None
+}
+
 fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_json::Value> {
     fn binds(source: &[u8], pattern: Node<'_>, name: &str) -> bool {
         (pattern.kind() == "identifier" && node_text(source, pattern) == name)
@@ -1626,6 +1649,7 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
     }
     let name = node_text(source, receiver);
     let mut ancestor = callee.parent();
+    let mut bound: Option<(Node<'_>, Node<'_>)> = None;
     while let Some(node) = ancestor {
         if node.kind() == "block" {
             if rust_block_item_shadows_binding(source, node, name) {
@@ -1639,11 +1663,23 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
                         .child_by_field_name("pattern")
                         .is_some_and(|pattern| binds(source, pattern, name))
                 {
-                    return None;
+                    let let_else = binding.child_by_field_name("alternative").and(
+                        binding
+                            .child_by_field_name("pattern")
+                            .zip(binding.child_by_field_name("value")),
+                    );
+                    match let_else {
+                        Some(pair) => {
+                            bound = Some(pair);
+                            break;
+                        }
+                        None => return None,
+                    }
                 }
             }
         }
-        if matches!(node.kind(), "closure_expression" | "for_expression")
+        if bound.is_none()
+            && matches!(node.kind(), "closure_expression" | "for_expression")
             && node
                 .child_by_field_name("pattern")
                 .or_else(|| node.child_by_field_name("parameters"))
@@ -1651,7 +1687,9 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
         {
             return None;
         }
-        let pair = if node.kind() == "match_arm" {
+        let pair = if bound.is_some() {
+            bound
+        } else if node.kind() == "match_arm" {
             node.child_by_field_name("pattern").zip(
                 node.parent()
                     .and_then(|body| body.parent())
@@ -1678,27 +1716,36 @@ fn rust_option_field_receiver(source: &[u8], callee: Node<'_>) -> Option<serde_j
         };
         if let Some((pattern, value)) = pair {
             if binds(source, pattern, name) {
-                let value = selected(source, pattern, value, name)?;
-                if value.kind() != "call_expression" {
-                    return None;
+                let mut access = selected(source, pattern, value, name)?;
+                // `&self.f`, `self.f.as_ref()`, `.as_mut()` and `.take()` all
+                // bind the declared payload, owned or borrowed.
+                if access.kind() == "reference_expression" {
+                    access = access.child_by_field_name("value")?;
+                } else if access.kind() == "call_expression" {
+                    let function = access.child_by_field_name("function")?;
+                    let arguments = access.child_by_field_name("arguments")?;
+                    if function.kind() != "field_expression"
+                        || arguments.named_child_count() != 0
+                        || !matches!(
+                            node_text(source, function.child_by_field_name("field")?),
+                            "as_ref" | "as_mut" | "take"
+                        )
+                    {
+                        return None;
+                    }
+                    access = function.child_by_field_name("value")?;
                 }
-                let function = value.child_by_field_name("function")?;
-                let arguments = value.child_by_field_name("arguments")?;
-                if function.kind() != "field_expression"
-                    || arguments.named_child_count() != 0
-                    || node_text(source, function.child_by_field_name("field")?) != "as_ref"
-                {
-                    return None;
-                }
-                let access = function.child_by_field_name("value")?;
                 if access.kind() != "field_expression" {
                     return None;
                 }
                 let base = access.child_by_field_name("value")?;
-                if base.kind() != "identifier" {
-                    return None;
-                }
-                let mut ty = rust_visible_binding_type(source, base, node_text(source, base))?;
+                let mut ty = match base.kind() {
+                    "identifier" => {
+                        rust_visible_binding_type(source, base, node_text(source, base))?
+                    }
+                    "self" => rust_self_type(source, base)?,
+                    _ => return None,
+                };
                 while ty.kind() == "reference_type" {
                     ty = ty.child_by_field_name("type")?;
                 }
@@ -3517,6 +3564,7 @@ fn extract_js_ts(
     let root = tree.root_node();
     let effect_import = js_ts_has_effect_import(root, source);
     extract_js_ts_variables(root, source, file_path, effect_import, &mut result);
+    let twins = JsTwins::separate(root, source, file_path, &mut result);
 
     // CALLS — the shared spec engine hangs a call's source endpoint off the
     // nearest ancestor whose *kind* matches a callable `DefRule`. For JS/TS
@@ -3530,7 +3578,7 @@ fn extract_js_ts(
     // `method_definition` / `arrow_function` / `function_expression`, named the
     // way the def pass named it, with a `__file__` fallback at module scope.
     result.edges.retain(|e| e.edge_type != "CALLS");
-    extract_js_ts_calls(root, source, file_path, effect_import, &mut result);
+    extract_js_ts_calls(root, source, file_path, effect_import, &twins, &mut result);
 
     // USAGE — a per-language reference pass: every bare
     // `identifier` / `type_identifier` that is NOT the callee/argument of a
@@ -3540,8 +3588,216 @@ fn extract_js_ts(
     // shared indexer resolves `ref_name` to any registered symbol and drops it
     // unless unique, so unresolved references never become edges (no
     // over-emission).
-    extract_js_ts_usages(root, source, file_path, effect_import, &mut result);
+    extract_js_ts_usages(root, source, file_path, effect_import, &twins, &mut result);
     Ok(result)
+}
+
+/// Functions of one JS/TS file that share a name but not a scope: `load` of
+/// two objects, `inner` of two functions. One flat name would keep only the
+/// last of them, so each is named after the scope it stands in
+/// (`file::outer::inner`). A single one at the top level keeps the flat name,
+/// and definitions of the same scope (overloads, redeclarations) stay one.
+#[derive(Default)]
+struct JsTwins {
+    /// Start byte of the definition -> its own qualified name.
+    names: std::collections::HashMap<usize, String>,
+    /// Simple name -> start and end of the scope it is visible in, owner and
+    /// qualified name of each twin.
+    visible: std::collections::HashMap<String, Vec<JsTwin>>,
+}
+
+struct JsTwin {
+    scope: (usize, usize),
+    owner: Option<String>,
+    qualified_name: String,
+    /// Called by its bare name, unlike a member of an object.
+    bare: bool,
+}
+
+impl JsTwins {
+    fn separate(
+        root: Node<'_>,
+        source: &[u8],
+        file_path: &str,
+        result: &mut ExtractionResult,
+    ) -> Self {
+        let mut twins = Self::default();
+        let mut taken: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(result.nodes.len());
+        if result
+            .nodes
+            .iter()
+            .filter(|node| !node.qualified_name.is_empty())
+            .all(|node| taken.insert(node.qualified_name.clone()))
+        {
+            return twins;
+        }
+        taken.extend(result.nodes.iter().map(|node| node.qualified_name.clone()));
+        // Definitions in source order, by the flat name they share.
+        let mut groups: std::collections::BTreeMap<String, Vec<(Node<'_>, String)>> =
+            std::collections::BTreeMap::new();
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if JS_TS_FUNC_KINDS.contains(&node.kind()) {
+                if let Some((name, definition)) = js_ts_func_name(node, source) {
+                    let owner = (node.kind() != "function_declaration")
+                        .then(|| js_ts_enclosing_class_name(definition, source))
+                        .flatten();
+                    let flat = format!("{file_path}::{}::{name}", owner.unwrap_or("Function"));
+                    groups
+                        .entry(flat)
+                        .or_default()
+                        .push((definition, name.to_owned()));
+                }
+            }
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        for (flat, definitions) in groups {
+            let scopes: std::collections::BTreeSet<usize> = definitions
+                .iter()
+                .map(|(definition, _)| js_ts_scope(*definition).id())
+                .collect();
+            if scopes.len() < 2 {
+                continue;
+            }
+            // The graph nodes of this name, matched by their lines. Where the
+            // two passes disagree, leave the names alone.
+            let mut nodes: Vec<usize> = (0..result.nodes.len())
+                .filter(|index| result.nodes[*index].qualified_name == flat)
+                .collect();
+            let mut pairs = Vec::new();
+            for (definition, _) in &definitions {
+                let line = definition.start_position().row as u32 + 1;
+                let Some(at) = nodes
+                    .iter()
+                    .position(|index| result.nodes[*index].start_line == line)
+                else {
+                    break;
+                };
+                pairs.push(nodes.remove(at));
+            }
+            if pairs.len() != definitions.len() || !nodes.is_empty() {
+                continue;
+            }
+            let mut named: std::collections::HashMap<usize, String> =
+                std::collections::HashMap::new();
+            for ((definition, name), index) in definitions.iter().zip(pairs) {
+                let scope = js_ts_scope(*definition);
+                let owner = js_ts_scope_name(*definition, source);
+                let qualified_name = named
+                    .entry(scope.id())
+                    .or_insert_with(|| {
+                        let base = match &owner {
+                            Some(owner) => format!("{file_path}::{owner}::{name}"),
+                            None => flat.clone(),
+                        };
+                        let own = if base == flat {
+                            scope.kind() == "program"
+                        } else {
+                            taken.insert(base.clone())
+                        };
+                        if own {
+                            return base;
+                        }
+                        (2..)
+                            .map(|number| format!("{base}#{number}"))
+                            .find(|candidate| taken.insert(candidate.clone()))
+                            .expect("an unused number")
+                    })
+                    .clone();
+                result.nodes[index].qualified_name = qualified_name.clone();
+                twins
+                    .names
+                    .insert(definition.start_byte(), qualified_name.clone());
+                twins.visible.entry(name.clone()).or_default().push(JsTwin {
+                    scope: (scope.start_byte(), scope.end_byte()),
+                    owner,
+                    qualified_name,
+                    bare: matches!(
+                        definition.kind(),
+                        "function_declaration" | "variable_declarator"
+                    ),
+                });
+            }
+        }
+        twins
+    }
+
+    /// The twin a call names: the innermost one in scope for `inner()`, the
+    /// one of that object for `api.load()`.
+    fn target(&self, call: Node<'_>, source: &[u8], callee: &str) -> Option<&str> {
+        let twins = self.visible.get(callee)?;
+        let function = call.child_by_field_name("function")?;
+        let twin = match function.kind() {
+            "identifier" => twins
+                .iter()
+                .filter(|twin| {
+                    twin.bare
+                        && twin.scope.0 <= call.start_byte()
+                        && call.end_byte() <= twin.scope.1
+                })
+                .min_by_key(|twin| twin.scope.1 - twin.scope.0)?,
+            "member_expression" => {
+                let object = js_ts_simple_name(function.child_by_field_name("object")?, source);
+                let mut own = twins
+                    .iter()
+                    .filter(|twin| !twin.bare && twin.owner.as_deref() == Some(object));
+                let only = own.next()?;
+                if own.next().is_some() {
+                    return None;
+                }
+                only
+            }
+            _ => return None,
+        };
+        Some(&twin.qualified_name)
+    }
+}
+
+/// The function body, class, object or file a definition belongs to.
+fn js_ts_scope(definition: Node<'_>) -> Node<'_> {
+    let mut scope = definition;
+    while let Some(parent) = scope.parent() {
+        scope = parent;
+        if matches!(
+            scope.kind(),
+            "statement_block" | "class_body" | "object" | "program"
+        ) {
+            break;
+        }
+    }
+    scope
+}
+
+/// The name of the nearest function, variable or property around a definition.
+fn js_ts_scope_name(definition: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut ancestor = definition.parent();
+    while let Some(node) = ancestor {
+        let name = match node.kind() {
+            "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "class_declaration"
+            | "variable_declarator" => node.child_by_field_name("name"),
+            "pair" => node.child_by_field_name("key"),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|name| {
+            matches!(
+                name.kind(),
+                "identifier"
+                    | "property_identifier"
+                    | "private_property_identifier"
+                    | "type_identifier"
+            )
+        }) {
+            return Some(node_text(source, name).to_owned());
+        }
+        ancestor = node.parent();
+    }
+    None
 }
 
 /// JS/TS grammar node kinds treated as an *enclosing function*. A call's /
@@ -3679,6 +3935,7 @@ fn js_ts_enclosing_qname(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
 ) -> String {
     let file_qname = format!("{file_path}::__file__");
     let mut module_variable = None;
@@ -3699,6 +3956,9 @@ fn js_ts_enclosing_qname(
                 continue;
             }
             if let Some((name, node_for_owner)) = js_ts_func_name(cur, source) {
+                if let Some(own) = twins.names.get(&node_for_owner.start_byte()) {
+                    return own.clone();
+                }
                 // `function_declaration` is never class-owned by the def pass.
                 let owner = if cur.kind() == "function_declaration" {
                     None
@@ -3840,6 +4100,7 @@ fn extract_js_ts_calls(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
     result: &mut ExtractionResult,
 ) {
     let imported = js_ts_import_bindings(root, source);
@@ -3848,12 +4109,14 @@ fn extract_js_ts_calls(
         if JS_TS_CALL_KINDS.contains(&node.kind()) {
             if let Some(callee) = js_ts_callee_name(node, source) {
                 if !callee.is_empty() && callee != "require" {
-                    let src = js_ts_enclosing_qname(node, source, file_path, effect_import);
+                    let src = js_ts_enclosing_qname(node, source, file_path, effect_import, twins);
+                    let twin = twins.target(node, source, callee);
                     let mut properties = serde_json::json!({
                         "callee_text": callee,
                         "callee_name": callee,
                     });
                     match js_ts_library_member_call(node, source, callee, &imported) {
+                        _ if twin.is_some() => {}
                         JsLibraryMember::No => {}
                         JsLibraryMember::Yes => {
                             properties["js_builtin_member"] = serde_json::json!(true);
@@ -3865,7 +4128,10 @@ fn extract_js_ts_calls(
                     result.edges.push(ExtractedEdge {
                         edge_type: "CALLS".into(),
                         source_qualified_name: src,
-                        target_qualified_name: format!("{file_path}::Function::{callee}"),
+                        target_qualified_name: twin.map_or_else(
+                            || format!("{file_path}::Function::{callee}"),
+                            str::to_owned,
+                        ),
                         file_path: file_path.to_string(),
                         line: node.start_position().row as u32 + 1,
                         properties,
@@ -4073,11 +4339,12 @@ fn extract_js_ts_usages(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
     result: &mut ExtractionResult,
 ) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        try_emit_js_ts_usage(node, source, file_path, effect_import, result);
+        try_emit_js_ts_usage(node, source, file_path, effect_import, twins, result);
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             stack.push(child);
@@ -4090,6 +4357,7 @@ fn try_emit_js_ts_usage(
     source: &[u8],
     file_path: &str,
     effect_import: bool,
+    twins: &JsTwins,
     result: &mut ExtractionResult,
 ) {
     if !matches!(node.kind(), "identifier" | "type_identifier") {
@@ -4116,7 +4384,7 @@ fn try_emit_js_ts_usage(
                     {
                         result.edges.push(ExtractedEdge {
                             edge_type: "USAGE".into(),
-                            source_qualified_name: js_ts_enclosing_qname(node, source, file_path, effect_import),
+                            source_qualified_name: js_ts_enclosing_qname(node, source, file_path, effect_import, twins),
                             target_qualified_name: format!("{file_path}::__ref__::{name}"),
                             file_path: file_path.to_owned(),
                             line: node.start_position().row as u32 + 1,
@@ -4153,7 +4421,7 @@ fn try_emit_js_ts_usage(
     if node.kind() == "identifier" && js_ts_jsx_locally_bound(node, source, name) {
         return;
     }
-    let src = js_ts_enclosing_qname(node, source, file_path, effect_import);
+    let src = js_ts_enclosing_qname(node, source, file_path, effect_import, twins);
     result.edges.push(ExtractedEdge {
         edge_type: "USAGE".into(),
         source_qualified_name: src,
@@ -19950,6 +20218,100 @@ fn f(manifest: Manifest) {
                     assert!(limits.contains(marker), "{source}: {limits}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn js_functions_of_one_name_in_two_scopes_stay_two() {
+        let source = b"const api = { load() { first(); }, other: { load() { second(); } } };\n\
+function first() {} function second() {}\n\
+function outerA() { function inner() { first(); } inner(); }\n\
+function outerB() { const inner = () => second(); inner(); api.load(); }\n\
+function inner() {}\n\
+inner();\n";
+        for language in [Language::JavaScript, Language::TypeScript { tsx: false }] {
+            let result = extract(language, source, "m.ts").unwrap();
+            let names: Vec<_> = result
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.name.as_str(), "load" | "inner"))
+                .map(|node| (node.start_line, node.qualified_name.as_str()))
+                .collect();
+            for expected in [
+                (1, "m.ts::api::load"),
+                (1, "m.ts::other::load"),
+                (3, "m.ts::outerA::inner"),
+                (4, "m.ts::outerB::inner"),
+                (5, "m.ts::Function::inner"),
+            ] {
+                assert!(names.contains(&expected), "{expected:?} in {names:?}");
+            }
+            assert_eq!(names.len(), 5, "{names:?}");
+            for (caller, callee) in [
+                ("m.ts::api::load", "m.ts::Function::first"),
+                ("m.ts::other::load", "m.ts::Function::second"),
+                ("m.ts::outerA::inner", "m.ts::Function::first"),
+                ("m.ts::outerB::inner", "m.ts::Function::second"),
+                ("m.ts::Function::outerA", "m.ts::outerA::inner"),
+                ("m.ts::Function::outerB", "m.ts::outerB::inner"),
+                ("m.ts::Function::outerB", "m.ts::api::load"),
+                ("m.ts::__file__", "m.ts::Function::inner"),
+            ] {
+                assert!(
+                    result.edges.iter().any(|edge| edge.edge_type == "CALLS"
+                        && edge.source_qualified_name == caller
+                        && edge.target_qualified_name == callee),
+                    "{caller} -> {callee}"
+                );
+            }
+        }
+        // Overloads and a getter with its setter are one definition each.
+        let overloads = b"function f(a: string): void;\nfunction f(a: any) {}\n\
+class C { get x() { return 1; } set x(v) {} }\n";
+        let result = extract(Language::TypeScript { tsx: false }, overloads, "o.ts").unwrap();
+        assert!(result
+            .nodes
+            .iter()
+            .all(|node| !node.qualified_name.contains('#')));
+    }
+
+    #[test]
+    fn rust_option_fields_of_self_name_their_payload() {
+        let fact = |body: &str, head: &str| {
+            let source = format!("struct Holder {{ store: Option<Store> }} {head} {{ {body} }}");
+            extract(Language::Rust, source.as_bytes(), "src/lib.rs")
+                .unwrap()
+                .edges
+                .into_iter()
+                .find(|edge| edge.properties["callee_name"] == "load")
+                .unwrap()
+                .properties
+                .get("receiver_provenance")
+                .cloned()
+        };
+        for body in [
+            "fn f(&self) { if let Some(s) = self.store.as_ref() { s.load() } }",
+            "fn f(&self) { if let Some(s) = &self.store { s.load() } }",
+            "fn f(&mut self) { if let Some(s) = &mut self.store { s.load() } }",
+            "fn f(&mut self) { while let Some(s) = self.store.take() { s.load() } }",
+            "fn f(&self) { match &self.store { Some(s) => s.load(), None => {} } }",
+            "fn f(&self) { let Some(s) = self.store.as_ref() else { return }; s.load() }",
+            "fn f(self) { let Some(s) = self.store else { return }; s.load() }",
+        ] {
+            for head in ["impl Holder", "impl Drop for Holder"] {
+                let fact = fact(body, head).unwrap_or_else(|| panic!("{head} {body}"));
+                assert_eq!(fact["base_type"], "Holder", "{body}");
+                assert_eq!(fact["field"], "store", "{body}");
+            }
+        }
+        for (body, head) in [
+            ("fn f(&self) { if let Some(s) = self.store.map(g) { s.load() } }", "impl Holder"),
+            ("fn f(&self) { if let Some(s) = self.store.as_ref() { let s = g(); s.load() } }", "impl Holder"),
+            ("fn f(&self) { let Some(s) = self.store.as_ref() else { return }; let s = g(); s.load() }", "impl Holder"),
+            ("fn f(&self) { if let Some(s) = self.store.as_ref() { s.load() } }", "impl<T> Tr for T"),
+            ("fn f(&self) { if let Some(s) = self.store.as_ref() { s.load() } }", "trait Tr"),
+        ] {
+            assert!(fact(body, head).is_none(), "{head} {body}");
         }
     }
 

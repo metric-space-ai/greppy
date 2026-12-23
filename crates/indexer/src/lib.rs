@@ -10855,11 +10855,27 @@ export function invalidCalls() { plainValue(); effectValue(); }
                 .files_indexed,
             0
         );
-        let method = store
-            .get_node_by_qname("test", "observe_choices_test.cjs::Function::getAttribute")
-            .unwrap()
-            .unwrap();
-        assert_eq!(method.start_line, 65);
+        // Every `getAttribute` of the file is there, not only the last one.
+        let source = fs::read_to_string(repo.path().join("observe_choices_test.cjs")).unwrap();
+        let methods: Vec<_> = parser_extract(
+            Language::JavaScript,
+            source.as_bytes(),
+            "observe_choices_test.cjs",
+        )
+        .unwrap()
+        .nodes
+        .into_iter()
+        .filter(|node| node.name == "getAttribute")
+        .collect();
+        assert!(methods.len() > 1);
+        assert!(methods.iter().any(|node| node.start_line == 65));
+        for method in methods {
+            let cached = store
+                .get_node_by_qname("test", &method.qualified_name)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.start_line, i64::from(method.start_line));
+        }
     }
 
     #[test]
@@ -11018,7 +11034,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
     }
 
     #[test]
-    fn jsx_usage_recovery_validates_persisted_last_definition_for_colliding_methods() {
+    fn jsx_usage_recovery_validates_every_persisted_method_of_one_name() {
         let repo = tempfile::tempdir().unwrap();
         let source = "function first() { return { getAttribute(name) { return name; } }; }\n\
                       function second() { return { getAttribute() { return null; } }; }\n\
@@ -11035,23 +11051,22 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
         let methods: Vec<_> = extraction
             .nodes
             .iter()
-            .filter(|node| node.qualified_name == "fixture.cjs::Function::getAttribute")
+            .filter(|node| node.name == "getAttribute")
             .collect();
-        assert!(
-            methods.len() >= 2,
-            "fixture must exercise the actual parser collision"
-        );
-        assert_ne!(methods[0].start_line, methods.last().unwrap().start_line);
+        assert_eq!(methods.len(), 3, "{methods:?}");
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join("graph.db");
         let mut store = Store::open(&path).unwrap();
         index(&mut store, repo.path(), "test").unwrap();
-        let qname = "fixture.cjs::Function::getAttribute";
-        let cached = store.get_node_by_qname("test", qname).unwrap().unwrap();
-        assert_eq!(
-            cached.start_line,
-            i64::from(methods.last().unwrap().start_line)
-        );
+        // Three methods of one name in three functions are three definitions.
+        for method in &methods {
+            let cached = store
+                .get_node_by_qname("test", &method.qualified_name)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.start_line, i64::from(method.start_line));
+        }
+        let qname = methods[0].qualified_name.as_str();
         let nodes = format!("{:?}", store.list_nodes("test", "", "", 0, 1000).unwrap());
         let states = format!("{:?}", store.list_file_states("test").unwrap());
         store
