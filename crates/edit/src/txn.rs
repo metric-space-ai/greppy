@@ -1083,8 +1083,72 @@ fn python_syntax_diagnostics(content: &[u8]) -> Vec<(usize, usize, &'static str)
     issues
 }
 
+/// The failures C or C++ keeps once macros and conditionals are taken into
+/// account (see [`crate::c_macros`]): byte offset -> whether something is
+/// missing there, and the first of them in words. `None` where the plain parse
+/// decides, because it is clean or the other views explain nothing.
+#[allow(clippy::type_complexity)]
+fn c_macro_failures(
+    language: Language,
+    content: &[u8],
+) -> Option<(std::collections::BTreeMap<usize, bool>, Option<String>)> {
+    if !matches!(language, Language::C | Language::Cpp) {
+        return None;
+    }
+    let plain = parser_failures(language, content)?;
+    if plain.is_empty() {
+        return None;
+    }
+    let mut places = std::collections::BTreeMap::new();
+    let mut first: Option<(usize, String)> = None;
+    for view in crate::c_macros::views(content) {
+        for (offset, missing, text) in parser_failures(language, &view)? {
+            places.entry(offset).or_insert(missing);
+            if first.as_ref().is_none_or(|(before, _)| offset < *before) {
+                first = Some((offset, text));
+            }
+        }
+    }
+    (places.len() < plain.len()).then_some((places, first.map(|(_, text)| text)))
+}
+
+/// Every ERROR and MISSING node: byte offset, whether missing, description.
+fn parser_failures(language: Language, content: &[u8]) -> Option<Vec<(usize, bool, String)>> {
+    let tree = greppy_parser::parse_for_syntax_validation(language, content).ok()?;
+    let mut out = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        if !node.has_error() && !node.is_missing() {
+            continue;
+        }
+        if node.is_error() || node.is_missing() {
+            let reason = if node.is_missing() {
+                format!("missing `{}`", node.kind())
+            } else {
+                "unexpected syntax".to_string()
+            };
+            let start = node.start_position();
+            out.push((
+                node.start_byte(),
+                node.is_missing(),
+                format!(
+                    "{}:{} (tree-sitter: {reason}; column is a byte offset)",
+                    start.row + 1,
+                    start.column + 1
+                ),
+            ));
+        }
+        let mut cursor = node.walk();
+        nodes.extend(node.children(&mut cursor));
+    }
+    Some(out)
+}
+
 pub fn first_syntax_diagnostic(language: Language, content: &[u8]) -> Option<String> {
     let validation_content = syntax_validation_content(language, content);
+    if let Some((_, first)) = c_macro_failures(language, &validation_content) {
+        return first;
+    }
     let tree = greppy_parser::parse_for_syntax_validation(language, &validation_content).ok()?;
     // Parser recovery can leave an empty block after a malformed statement.
     // Prefer the explicit parser failure over treating that recovered block as
@@ -1205,6 +1269,13 @@ pub fn syntax_counts(language: Language, content: &[u8]) -> Option<SyntaxCounts>
         return None;
     }
     let validation_content = syntax_validation_content(language, content);
+    if let Some((places, _)) = c_macro_failures(language, &validation_content) {
+        let missing = places.values().filter(|missing| **missing).count();
+        return Some(SyntaxCounts {
+            errors: places.len() - missing,
+            missing,
+        });
+    }
     let tree = greppy_parser::parse_for_syntax_validation(language, &validation_content).ok()?;
     let mut errors = if language == Language::Python {
         python_syntax_diagnostics(content).len()

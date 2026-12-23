@@ -6,6 +6,7 @@
 //! addresses, the live file decides; certificates instead of re-reads;
 //! failure is a next step; idempotent `ensure-*` verbs.
 
+mod c_macros;
 pub mod certificate;
 pub mod data;
 pub mod ensure;
