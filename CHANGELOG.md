@@ -66,6 +66,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   with every command in one line. 150 options had no description, and the help
   of `web read` is a quarter as long as before.
 
+### Update
+
+- `greppy update` never goes back to an older release, and the static Linux file
+  finds the newest release that has one. `--check` only says whether there is
+  something newer; it was ignored, and the update went ahead.
+
 ### Agent
 
 - A tool call that was cut off says why: the response reached its output limit,

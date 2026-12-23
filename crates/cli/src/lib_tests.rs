@@ -2654,7 +2654,7 @@ fn update_and_its_upgrade_alias_are_real_subcommands() {
     for name in ["update", "upgrade"] {
         let cli = Cli::try_parse_from(["greppy", name, "--version", "v0.4.3"]).unwrap();
         assert!(
-            matches!(cli.command, Some(Command::Update { version: Some(ref v) }) if v == "v0.4.3"),
+            matches!(cli.command, Some(Command::Update { version: Some(ref v), check: false }) if v == "v0.4.3"),
             "{name} must parse as the update command"
         );
         assert!(

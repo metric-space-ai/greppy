@@ -3162,7 +3162,7 @@ fn dispatch_subcommand(
         Command::Doctor { json } => {
             dispatch_doctor(json, root, EmbeddingCliArgs { device, no_gpu })
         }
-        Command::Update { version } => Ok(self_update::run(version)),
+        Command::Update { version, check } => Ok(self_update::run(version, check)),
         Command::Web { command } => web::dispatch(command, root),
         Command::Desktop { command } => {
             let json = command.requests_json();

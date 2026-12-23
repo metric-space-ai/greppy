@@ -41,25 +41,16 @@ fn is_user_install(exe: &Path, versions: Option<&Path>) -> bool {
 /// into the script text.
 fn update_script() -> &'static str {
     r#"set -eu
-tag="${GREPPY_UPDATE_TAG:-}"
-if [ -z "$tag" ]; then
-  tag=$(curl -fsSL "$GREPPY_UPDATE_API" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-  [ -n "$tag" ] || { echo "greppy update: could not determine the latest release" >&2; exit 69; }
-fi
-if [ "$tag" = "v$GREPPY_UPDATE_CURRENT" ]; then
-  echo "greppy $GREPPY_UPDATE_CURRENT is the latest release; nothing to update."
-  exit 0
-fi
-echo "greppy update: $GREPPY_UPDATE_CURRENT -> $tag"
 if [ -n "${GREPPY_UPDATE_SYSTEM:-}" ]; then
-  curl -fsSL "$GREPPY_UPDATE_INSTALLER" | sh -s -- --yes --no-agents --system --version "$tag"
+  curl -fsSL "$GREPPY_UPDATE_INSTALLER" | sh -s -- --yes --no-agents --system --version "$GREPPY_UPDATE_TAG"
 else
-  curl -fsSL "$GREPPY_UPDATE_INSTALLER" | sh -s -- --yes --no-agents --version "$tag"
+  curl -fsSL "$GREPPY_UPDATE_INSTALLER" | sh -s -- --yes --no-agents --version "$GREPPY_UPDATE_TAG"
 fi
 "#
 }
 
-pub(crate) fn run(version: Option<String>) -> i32 {
+pub(crate) fn run(version: Option<String>, check: bool) -> i32 {
+    let current = env!("CARGO_PKG_VERSION");
     let exe = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .unwrap_or_default();
@@ -67,37 +58,48 @@ pub(crate) fn run(version: Option<String>) -> i32 {
     let single_file = cfg!(all(target_os = "linux", target_feature = "crt-static"))
         && !user
         && !exe.starts_with("/usr/lib/greppy");
-    let tag = version.map(|v| {
-        if v.starts_with('v') {
-            v
-        } else {
-            format!("v{v}")
-        }
-    });
+    let unchanged = |error: String| {
+        eprintln!("greppy update: {error}; {} is unchanged", exe.display());
+        69
+    };
+    let tag = match version {
+        Some(version) => format!("v{}", version.trim_start_matches('v')),
+        None => match newest(single_file) {
+            Ok(tag) if is_newer(&tag, current) => tag,
+            Ok(tag) => {
+                println!("{}", nothing_newer(&tag, current));
+                return 0;
+            }
+            Err(error) => return unchanged(error),
+        },
+    };
+    if tag.trim_start_matches('v') == current {
+        println!("This is greppy {current} already; nothing to update.");
+        return 0;
+    }
+    if check {
+        println!(
+            "greppy {current} is installed, {tag} is available: greppy update --version {tag}"
+        );
+        return 0;
+    }
+    println!("greppy update: {current} -> {tag}");
     if single_file {
-        return match replace_file(&exe, tag, env!("CARGO_PKG_VERSION")) {
+        return match replace_file(&exe, &tag) {
             Ok(message) => {
                 println!("{message}");
                 0
             }
-            Err(error) => {
-                eprintln!("greppy update: {error}; {} is unchanged", exe.display());
-                69
-            }
+            Err(error) => unchanged(error),
         };
     }
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(update_script())
-        .env("GREPPY_UPDATE_CURRENT", env!("CARGO_PKG_VERSION"))
-        .env("GREPPY_UPDATE_TAG", tag.unwrap_or_default())
+        .env("GREPPY_UPDATE_TAG", tag)
         .env(
             "GREPPY_UPDATE_INSTALLER",
-            std::env::var("GREPPY_INSTALL_URL").unwrap_or_else(|_| INSTALL_URL.to_string()),
-        )
-        .env(
-            "GREPPY_UPDATE_API",
-            std::env::var("GREPPY_RELEASE_API").unwrap_or_else(|_| LATEST_RELEASE_API.to_string()),
+            setting("GREPPY_INSTALL_URL", INSTALL_URL),
         );
     if user {
         cmd.env_remove("GREPPY_UPDATE_SYSTEM");
@@ -113,26 +115,64 @@ pub(crate) fn run(version: Option<String>) -> i32 {
     }
 }
 
-/// Put the release `tag`, or the latest one, in the place of `exe`.
-fn replace_file(exe: &Path, tag: Option<String>, current: &str) -> Result<String, String> {
-    let setting = |name: &str, default: &str| std::env::var(name).unwrap_or(default.to_owned());
-    let tag = match tag {
-        Some(tag) => tag,
-        None => {
-            let answer =
-                greppy_agent::download_text(&setting("GREPPY_RELEASE_API", LATEST_RELEASE_API))?;
-            serde_json::from_str::<serde_json::Value>(&answer)
-                .ok()
-                .and_then(|release| release["tag_name"].as_str().map(str::to_owned))
-                .ok_or("could not determine the latest release")?
-        }
+fn setting(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or(default.to_owned())
+}
+
+/// The newest release. The single file is not in every one, nor is the newest
+/// that has it the one GitHub calls the latest: that needs all packages.
+fn newest(single_file: bool) -> Result<String, String> {
+    let latest = setting("GREPPY_RELEASE_API", LATEST_RELEASE_API);
+    let url = match latest.strip_suffix("/latest") {
+        Some(all) if single_file => format!("{all}?per_page=20"),
+        _ => latest,
     };
-    if tag.trim_start_matches('v') == current {
-        return Ok(format!(
-            "greppy {current} is the latest release; nothing to update."
-        ));
+    newest_in(&greppy_agent::download_text(&url)?, single_file)
+}
+
+fn newest_in(answer: &str, single_file: bool) -> Result<String, String> {
+    let answer = serde_json::from_str(answer).unwrap_or(serde_json::Value::Null);
+    let releases = match &answer {
+        serde_json::Value::Array(releases) => releases.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    let has_file = |release: &serde_json::Value| {
+        let assets = release["assets"].as_array().map_or(&[][..], Vec::as_slice);
+        assets.iter().any(|asset| asset["name"] == SINGLE_FILE)
+    };
+    releases
+        .iter()
+        .filter(|release| release["draft"] != true && release["prerelease"] != true)
+        .filter(|release| !single_file || has_file(release))
+        .filter_map(|release| release["tag_name"].as_str())
+        .max_by_key(|tag| numbers(tag))
+        .map(str::to_owned)
+        .ok_or_else(|| "could not determine the latest release".to_owned())
+}
+
+/// `v0.4.10` as `[0, 4, 10]`.
+fn numbers(version: &str) -> Vec<u64> {
+    let version = version.trim_start_matches('v');
+    let version = version.split(['-', '+']).next().unwrap_or(version);
+    version
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect()
+}
+
+fn is_newer(tag: &str, current: &str) -> bool {
+    numbers(tag) > numbers(current)
+}
+
+fn nothing_newer(tag: &str, current: &str) -> String {
+    if numbers(tag) == numbers(current) {
+        return format!("greppy {current} is the latest release; nothing to update.");
     }
-    println!("greppy update: {current} -> {tag}");
+    format!("greppy {current} is newer than the latest release {tag}; nothing to update.")
+}
+
+/// Put the release `tag` in the place of `exe`.
+fn replace_file(exe: &Path, tag: &str) -> Result<String, String> {
     let base = format!("{}/{tag}", setting("GREPPY_DOWNLOAD_BASE", DOWNLOADS));
     let sums = greppy_agent::download_text(&format!("{base}/SHA256SUMS"))?;
     let expected = sums
@@ -284,7 +324,7 @@ mod tests {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         // No other test of this crate reads this variable.
         std::env::set_var("GREPPY_DOWNLOAD_BASE", serve(root.path().to_owned()));
-        let update = |tag: &str| replace_file(&exe, Some(tag.into()), "1.0.0");
+        let update = |tag: &str| replace_file(&exe, tag);
 
         list(&"1".repeat(64));
         let error = update("v9.9.9").unwrap_err();
@@ -297,9 +337,6 @@ mod tests {
         assert!(done.ends_with("is now greppy 9.9.9"), "{done}");
         let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
-        assert!(replace_file(&exe, Some("v1.0.0".into()), "1.0.0")
-            .unwrap()
-            .contains("nothing to update"));
         let left: Vec<_> = std::fs::read_dir(root.path())
             .unwrap()
             .filter(|entry| {
@@ -308,6 +345,28 @@ mod tests {
             })
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn an_update_never_leads_to_an_older_release() {
+        let release = |tag: &str, file: &str| serde_json::json!({ "tag_name": tag, "assets": [{ "name": file }] });
+        let all = serde_json::json!([
+            release("v0.4.9", SINGLE_FILE),
+            release("v0.4.11", "greppy.pkg"),
+            release("v0.4.10", SINGLE_FILE),
+            { "tag_name": "v0.5.0", "draft": true, "assets": [{ "name": SINGLE_FILE }] },
+        ])
+        .to_string();
+        assert_eq!(newest_in(&all, true).unwrap(), "v0.4.10");
+        let latest = release("v0.4.7", "greppy.pkg").to_string();
+        assert_eq!(newest_in(&latest, false).unwrap(), "v0.4.7");
+        assert!(newest_in(&latest, true).is_err());
+        assert!(newest_in("no JSON", false).is_err());
+
+        assert!(is_newer("v0.4.10", "0.4.9"));
+        assert!(!is_newer("v0.4.7", "0.4.9"));
+        assert!(nothing_newer("v0.4.7", "0.4.9").contains("newer than the latest release v0.4.7"));
+        assert!(nothing_newer("v0.4.9", "0.4.9").contains("is the latest release"));
     }
 
     #[test]
@@ -327,16 +386,12 @@ mod tests {
 
     #[test]
     fn same_release_is_a_no_op_without_network() {
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(update_script())
-            .env("GREPPY_UPDATE_CURRENT", "9.9.9")
-            .env("GREPPY_UPDATE_TAG", "v9.9.9")
-            .env("GREPPY_UPDATE_INSTALLER", "http://127.0.0.1:9/never")
-            .env("GREPPY_UPDATE_API", "http://127.0.0.1:9/never")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains("nothing to update"));
+        // It would fail: no installer is served there, and nothing is asked.
+        std::env::set_var("GREPPY_INSTALL_URL", "http://127.0.0.1:9/never");
+        std::env::set_var("GREPPY_RELEASE_API", "http://127.0.0.1:9/never");
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        assert_eq!(run(Some(format!("v{current}")), false), 0);
+        assert_eq!(run(Some(current), true), 0);
+        assert_eq!(run(None, false), 69);
     }
 }

@@ -567,6 +567,9 @@ pub enum Command {
         /// Release to install, e.g. v0.4.3 (default: the latest release).
         #[arg(long, value_name = "TAG")]
         version: Option<String>,
+        /// Only say whether there is a newer release.
+        #[arg(long)]
+        check: bool,
     },
     /// End-to-end health check for the active workspace index.
     Doctor {
