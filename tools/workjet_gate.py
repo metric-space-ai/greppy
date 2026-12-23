@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pwd
 import re
 import shutil
 import subprocess
@@ -133,10 +134,33 @@ def check_clean(when):
         raise SystemExit(f"the source differs from the commit {when}:\n{changes}")
 
 
+def check_folders():
+    """Say at once, and not after an hour, that the folders of this run do not
+    fit: Unix sockets have short names, and greppy keeps proofs only where
+    nobody else can write."""
+    temporary = os.environ.get("TMPDIR", "/tmp")
+    home = pathlib.Path(os.environ["HOME"]).resolve()
+    print(f"TMPDIR={temporary} HOME={home}", flush=True)
+    if len(temporary) > 50:
+        raise SystemExit(f"TMPDIR has {len(temporary)} characters, too many for the names of Unix sockets")
+    share = home / ".local/share"
+    if home != pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
+        # The home folder of this run alone, as fresh as on GitHub's runners.
+        share.mkdir(parents=True, exist_ok=True)
+        for folder in (share.parent, share):
+            if folder.stat().st_mode & 0o022:
+                print(f"{folder}: mode {folder.stat().st_mode & 0o777:o}, set to 755", flush=True)
+                folder.chmod(0o755)
+    for folder in (share, *share.parents):
+        if folder.exists() and folder.stat().st_mode & 0o022:
+            raise SystemExit(f"others may write to {folder} (mode {folder.stat().st_mode & 0o7777:o})")
+
+
 def prepare_machine():
     # As on GitHub's runners. With 0002, which Ubuntu gives its users, a fresh
     # home folder gets a ~/.local that greppy rightly keeps no proofs in.
     os.umask(0o022)
+    check_folders()
     target = pathlib.Path(os.environ.setdefault("CARGO_TARGET_DIR", str(pathlib.Path("target").resolve())))
     target.mkdir(parents=True, exist_ok=True)
     if not pathlib.Path("target").exists():
