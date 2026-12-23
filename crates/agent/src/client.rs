@@ -1185,7 +1185,36 @@ fn parse_arguments(raw: &str) -> Value {
     if raw.is_empty() {
         return Value::Object(serde_json::Map::new());
     }
-    serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
+    let parsed = serde_json::from_str(raw)
+        .or_else(|_| serde_json::from_str(&escape_controls(raw)))
+        .unwrap_or_else(|_| Value::String(raw.to_string()));
+    // Some models encode the object once more, as a string.
+    match &parsed {
+        Value::String(text) => match serde_json::from_str(text) {
+            Ok(inner @ Value::Object(_)) => inner,
+            _ => parsed,
+        },
+        _ => parsed,
+    }
+}
+
+/// Line breaks and tabs that stand unescaped in the strings of a JSON text.
+fn escape_controls(raw: &str) -> String {
+    let mut text = String::with_capacity(raw.len() + 16);
+    let (mut quoted, mut escaped) = (false, false);
+    for c in raw.chars() {
+        if quoted && c.is_ascii_control() {
+            text.push_str(&format!("\\u{:04x}", c as u32));
+            escaped = false;
+            continue;
+        }
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = quoted && c == '\\' && !escaped;
+        text.push(c);
+    }
+    text
 }
 
 /// An HTTP error names only the address; why it failed is in its causes.
@@ -1817,6 +1846,21 @@ data: {{\"type\":\"message_stop\"}}\n\
         assert_eq!(truncate(s, 3), "hé");
         // Cut past end.
         assert_eq!(truncate(s, 100), "héllo");
+    }
+
+    #[test]
+    fn arguments_with_small_mistakes_are_read() {
+        use serde_json::json;
+        let expected = json!({ "args": ["write", "a \"b\"\n\tc"] });
+        for raw in [
+            r#"{"args":["write","a \"b\"\n\tc"]}"#.to_string(),
+            "{\n\"args\":[\"write\",\"a \\\"b\\\"\n\tc\"]}".to_string(),
+            json!(expected.to_string()).to_string(),
+        ] {
+            assert_eq!(parse_arguments(&raw), expected, "{raw}");
+        }
+        let cut = r#"{"args":["web","https://www.ndr.de/a"#;
+        assert_eq!(parse_arguments(cut), json!(cut));
     }
 
     #[test]

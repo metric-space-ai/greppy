@@ -62,6 +62,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Agent
 
+- A tool call that was cut off says why: the response reached its output limit,
+  with the number of tokens, or the arguments ended too early. It used to read
+  "tool arguments must be a JSON object", so the model sent the same again.
+  Arguments with bare line breaks, or encoded twice, are read as they are meant.
+  (#343)
 - `greppy agent serve` delivers a checkpoint after every prompt again; every
   run with changes failed.
 - `--append-system-prompt TEXT` adds instructions of the caller to a `greppy -p`
