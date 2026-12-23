@@ -4,6 +4,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Browser
+
+- `web session close` without an id closes the current session, as its help says.
+  It was refused.
+- A web command with too few arguments names the missing ones.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

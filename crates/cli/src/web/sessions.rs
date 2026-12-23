@@ -52,7 +52,7 @@ pub enum SessionCommand {
     },
     /// End a session and its browser.
     Close {
-        session: String,
+        session: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -129,13 +129,16 @@ pub(super) fn dispatch(command: SessionsCommand, root: Option<&str>) -> Result<i
                 }
             }
             SessionCommand::List { json } => rpc(root, json, "web.session.list", json!({}), None),
-            SessionCommand::Close { session, json } => rpc(
-                root,
-                json,
-                "web.session.close",
-                json!({ "session_id": session }),
-                Some(session),
-            ),
+            SessionCommand::Close { session, json } => match resolve_session(root, session) {
+                Err(error) => emit_error(json, error),
+                Ok(session) => rpc(
+                    root,
+                    json,
+                    "web.session.close",
+                    json!({ "session_id": session }),
+                    Some(session),
+                ),
+            },
         },
         SessionsCommand::Runtime { command } => match command {
             RuntimeCommand::Status { json } => runtime_status(json, root),
@@ -205,4 +208,29 @@ pub(super) fn dispatch_tab(command: TabCommand, root: Option<&str>) -> Result<i3
         object.insert("tab".into(), serde_json::json!(tab));
     }
     rpc(root, json_out, operation, payload, Some(session))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Line {
+        #[command(subcommand)]
+        command: SessionCommand,
+    }
+
+    #[test]
+    fn close_takes_the_current_session_when_none_is_named() {
+        for (line, named) in [
+            (&["session", "close"][..], None),
+            (&["session", "close", "s1"][..], Some("s1")),
+        ] {
+            match Line::try_parse_from(line).map(|line| line.command) {
+                Ok(SessionCommand::Close { session, .. }) => assert_eq!(session.as_deref(), named),
+                _ => panic!("{line:?}"),
+            }
+        }
+    }
 }

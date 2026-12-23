@@ -1112,10 +1112,9 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
                         );
                     }
                 }
-                println!(
-                    "invalid web arguments: {}",
-                    first.trim_start_matches("error: ")
-                );
+                let missing = missing_arguments(&msg).join(", ");
+                let refused = format!("{} {missing}", first.trim_start_matches("error: "));
+                println!("invalid web arguments: {}", refused.trim_end());
                 if let Some(usage) = msg
                     .lines()
                     .find(|line| line.trim_start().starts_with("Usage:"))
@@ -1225,11 +1224,7 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
             // STDOUT, not stderr: agents habitually append `2>/dev/null`,
             // and a usage lesson they never see teaches nothing (P3).
             if first.contains("required arguments were not provided") {
-                let missing: Vec<&str> = msg
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| line.starts_with('<') || line.starts_with("--"))
-                    .collect();
+                let missing = missing_arguments(&msg);
                 if missing.is_empty() {
                     println!("missing a required argument for `{sub}`");
                 } else {

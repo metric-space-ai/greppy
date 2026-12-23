@@ -821,6 +821,18 @@ pub(crate) fn file_operand_path(file_base: &std::path::Path, file: &str) -> std:
     }
 }
 
+/// The arguments clap lists below "required arguments were not provided".
+pub(crate) fn missing_arguments(clap_message: &str) -> Vec<&str> {
+    if !clap_message.contains("required arguments were not provided") {
+        return Vec::new();
+    }
+    clap_message
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('<') || line.starts_with("--"))
+        .collect()
+}
+
 /// The flag clap rejected, e.g. `--regex` from `unexpected argument '--regex' found`.
 pub(crate) fn unknown_flag_name(clap_message: &str) -> Option<String> {
     let unknown = clap_message
