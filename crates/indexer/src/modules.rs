@@ -307,23 +307,6 @@ impl Modules {
             None => false,
         }
     }
-
-    /// The names, of those in `changed`, and what other files call them.
-    pub(super) fn renamed(&self, mut changed: HashSet<String>) -> HashSet<String> {
-        loop {
-            let more: Vec<String> = self
-                .by_file
-                .values()
-                .flat_map(|file| file.imports.iter().chain(&file.exports))
-                .filter(|row| changed.contains(&row[2]) && !changed.contains(&row[0]))
-                .map(|row| row[0].clone())
-                .collect();
-            if more.is_empty() {
-                return changed;
-            }
-            changed.extend(more);
-        }
-    }
 }
 
 impl GraphIndex {

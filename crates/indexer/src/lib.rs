@@ -1453,8 +1453,7 @@ fn apply_file_nodes(
     insert_content: bool,
 ) -> Result<()> {
     // A revision-only refresh has proven identical source bytes. Preserve
-    // unchanged definition identities and their content-addressed vectors;
-    // ordinary source edits retain the existing delete/reinsert behavior.
+    // unchanged definition identities and their content-addressed vectors.
     let revision_only = store.get_file_state(project, rel_path)?.is_some_and(|old| {
         old.sha256 == file_state::sha256_hex(bytes)
             && !greppy_parser::extraction_revision_matches(abs_path, &old.extractor_version)
@@ -1541,8 +1540,31 @@ fn apply_file_nodes(
                 store.delete_node(old.id)?;
             }
         }
-    } else {
+    } else if store.is_overlay() {
         let _removed = store.delete_nodes_for_file(project, rel_path)?;
+    } else {
+        // A definition that is still there stays, with the uses of it in other
+        // files: one line changed in a method named `get` had each `get` of the
+        // project resolved again. Its text may be another, so its embedding goes.
+        let _removed = store.delete_vector_embeddings_for_file(project, rel_path)?;
+        store
+            .conn()
+            .execute(
+                "DELETE FROM main.edges WHERE source_id IN
+                 (SELECT id FROM main.nodes WHERE project=?1 AND file_path=?2)",
+                rusqlite::params![project, rel_path],
+            )
+            .map_err(sqlite_err)?;
+        let still_there = new_nodes
+            .iter()
+            .map(|node| (&*node.qualified_name, (&*node.label, &*node.name)))
+            .collect::<std::collections::HashMap<_, _>>();
+        for old in store.list_nodes_for_file(project, rel_path)? {
+            let kept = still_there.get(&*old.qualified_name);
+            if kept != Some(&(&*old.label, &*old.name)) {
+                store.delete_node(old.id)?;
+            }
+        }
     }
     store.insert_nodes(&new_nodes)?;
 
@@ -3887,28 +3909,49 @@ fn note_reresolved(_n: usize) {}
 #[inline]
 fn note_edge_resolution_work(_n: usize) {}
 
-/// Marks the rows of [`def_fingerprint`] for names a file hands on.
-const HANDED_ON: &str = "\u{1f}import\u{1f}";
-
-/// The names that changed files hand on differently, if no definition changed.
-/// `None` if definitions changed too, or a star import, which names nothing.
-fn names_handed_on(
-    before: &std::collections::BTreeSet<String>,
-    after: &std::collections::BTreeSet<String>,
-) -> Option<std::collections::HashSet<String>> {
-    before
-        .symmetric_difference(after)
-        .map(|row| {
-            let name = row.strip_prefix(HANDED_ON)?.split('\u{1f}').next()?;
-            (name != "*").then(|| name.to_string())
-        })
-        .collect()
-}
+/// What resolution knows of each definition. [`GraphIndex::load`] reads it and
+/// [`def_fingerprint`] compares it, so that neither knows more than the other.
+const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
+        CASE
+            WHEN label = 'Field' AND json_extract(properties, '$.generic_payload') = 1 THEN NULL
+            WHEN label = 'Field' OR (label IN ('Variable', 'EnumVariant') AND file_path LIKE '%.rs')
+                THEN json_extract(properties, '$.return_type')
+        END,
+        CASE WHEN label = 'Method' AND name = 'as_ref'
+            THEN json_extract(properties, '$.params[0].type') END,
+        CASE WHEN label = 'Interface'
+            THEN json_extract(properties, '$.has_bounds') END,
+        CASE WHEN label = 'Interface'
+            THEN json_extract(properties, '$.as_ref_receiver') END,
+        CASE WHEN file_path LIKE '%.rs'
+            THEN json_extract(properties, '$.rust_inline_module') END,
+        CASE WHEN file_path LIKE '%.rs'
+                THEN json_extract(properties, '$.visibility')
+            WHEN label = 'Module' THEN json_extract(properties, '$.package')
+            ELSE json_extract(properties, '$.module') END,
+        CASE WHEN file_path LIKE '%.rs'
+            THEN json_extract(properties, '$.rust_inline_module_vis') END,
+        CASE WHEN label = 'Method' AND file_path LIKE '%.rs'
+            THEN json_extract(properties, '$.rust_trait_impl') END,
+        CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
+            THEN json_extract(properties, '$.return_type') END,
+        CASE WHEN file_path LIKE '%.rs' AND label != 'Type' THEN NULL
+            WHEN label IN ('Method', 'Function', 'Variable')
+                THEN json_extract(properties, '$.returns')
+            WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
+                THEN json_extract(properties, '$.bases')
+            WHEN label = 'Module' THEN json_extract(properties, '$.imports') END,
+        CASE WHEN file_path LIKE '%.rs' THEN NULL
+            WHEN label IN ('Method', 'Function')
+                THEN json_extract(properties, '$.extends')
+            WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
+                THEN json_extract(properties, '$.members')
+            WHEN label = 'Module' THEN json_extract(properties, '$.exports') END,
+        start_line";
 
 /// The project's **definition fingerprint**: the sorted set of node
-/// identity tuples that cross-file edge resolution actually consults —
-/// `qualified_name`, `name`, `label`, `file_path`, Field declared types and
-/// `generic_payload`, and Interface `has_bounds` / `as_ref_receiver`. Edge resolution is a
+/// identity tuples that cross-file edge resolution actually consults, which are
+/// [`NODE_FACTS`], the order of the definitions in each file and its imports. Resolution is a
 /// pure function of this set (plus the per-edge raw data): `by_qname`
 /// targets, `by_name` candidate sets, the same-file preference, and IMPORTS
 /// disambiguation and typed field receivers consult these facts. Node `id`s are
@@ -3935,81 +3978,73 @@ fn def_fingerprint(store: &Store, project: &str) -> Result<std::collections::BTr
     // would only defeat the cheap body-edit path without affecting
     // correctness.
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT qualified_name, name, label, file_path,
-                    CASE
-                        WHEN label = 'Field' THEN
-                            COALESCE(json_extract(properties, '$.return_type'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.generic_payload'), '')
-                        WHEN label IN ('Variable', 'EnumVariant') THEN
-                            COALESCE(json_extract(properties, '$.return_type'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.returns'), '')
-                        WHEN label = 'Interface' THEN
-                            COALESCE(json_extract(properties, '$.has_bounds'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.as_ref_receiver'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.bases'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.members'), '')
-                        WHEN label IN ('Method', 'Function') THEN
-                            COALESCE(json_extract(properties, '$.return_type'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.rust_trait_impl'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.returns'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.extends'), '')
-                        WHEN label IN ('Class', 'Enum', 'Struct', 'Trait', 'Type') THEN
-                            COALESCE(json_extract(properties, '$.bases'), '')
-                            || char(31)
-                            || COALESCE(json_extract(properties, '$.members'), '')
-                        ELSE ''
-                    END
-             FROM nodes WHERE project = ?1
-               AND label NOT IN ('Project', 'Folder', 'File')",
-        )
+        .prepare_cached(&format!(
+            "{NODE_FACTS} FROM nodes WHERE project = ?1
+               AND label NOT IN ('Project', 'Folder', 'File')"
+        ))
         .map_err(sqlite_err)?;
-    let rows = stmt
-        .query_map(rusqlite::params![project], |r| {
-            Ok(format!(
-                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            ))
-        })
-        .map_err(sqlite_err)?;
+    let line = stmt.column_index("start_line").map_err(sqlite_err)?;
+    let mut rows = stmt.query(rusqlite::params![project]).map_err(sqlite_err)?;
     let mut set = std::collections::BTreeSet::new();
-    for row in rows {
-        set.insert(row.map_err(sqlite_err)?);
+    // Of several definitions of a name in a file the first one may be meant.
+    let mut order: Map<String, Vec<(i64, String)>> = Map::default();
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let text = |column| row.get::<_, String>(column).map_err(sqlite_err);
+        let mut known = String::new();
+        for column in 1..line {
+            use rusqlite::types::ValueRef;
+            use std::fmt::Write;
+            let _ = match row.get_ref(column).map_err(sqlite_err)? {
+                ValueRef::Null => Ok(()),
+                ValueRef::Integer(number) => write!(known, "{number}"),
+                ValueRef::Text(text) => write!(known, "{}", String::from_utf8_lossy(text)),
+                other => write!(known, "{other:?}"),
+            };
+            known.push('\u{1f}');
+        }
+        set.insert(known);
+        let place = (row.get(line).map_err(sqlite_err)?, text(2)?);
+        order.entry(text(4)?).or_default().push(place);
     }
-    // What a file hands on to those who import from it: in Python everything
-    // that it imports itself.
+    drop(rows);
+    for (file, mut names) in order {
+        use std::hash::{Hash, Hasher};
+        names.sort_unstable();
+        let mut hash = std::hash::DefaultHasher::new();
+        names.iter().for_each(|(_, name)| name.hash(&mut hash));
+        set.insert(format!("\u{1f}order\u{1f}{file}\u{1f}{:x}", hash.finish()));
+    }
+    // Whether a trait of the name has an implementation.
     let mut stmt = conn
         .prepare_cached(
-            "SELECT nodes.file_path, json_extract(row.value, '$[0]'), row.value
-             FROM nodes, json_each(nodes.properties,
-                 CASE WHEN nodes.file_path LIKE '%.py' THEN '$.imports' ELSE '$.exports' END) AS row
-             WHERE nodes.project = ?1 AND nodes.label = 'Module'",
+            "SELECT DISTINCT json_extract(properties, '$.type_name') FROM raw_edges
+             WHERE project = ?1 AND edge_type = 'IMPLEMENTS'",
         )
         .map_err(sqlite_err)?;
-    let rows = stmt
-        .query_map(rusqlite::params![project], |r| {
-            Ok(format!(
-                "{HANDED_ON}{}\u{1f}{}\u{1f}{}",
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(2)?,
-            ))
-        })
+    let mut rows = stmt.query(rusqlite::params![project]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        if let Some(name) = row.get::<_, Option<String>>(0).map_err(sqlite_err)? {
+            set.insert(format!("\u{1f}implements\u{1f}{name}"));
+        }
+    }
+    drop(rows);
+    // Rust keeps what a file imports, and so may hand on, in its raw edges. The
+    // other languages have it with the module above.
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT file_path, target_qname, json_remove(properties, '$.line') FROM raw_edges
+             WHERE project = ?1 AND edge_type = 'IMPORTS' AND file_path LIKE '%.rs'",
+        )
         .map_err(sqlite_err)?;
-    for row in rows {
-        set.insert(row.map_err(sqlite_err)?);
+    let mut rows = stmt.query(rusqlite::params![project]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let text = |column| row.get::<_, String>(column).map_err(sqlite_err);
+        set.insert(format!(
+            "\u{1f}import\u{1f}{}\u{1f}{}\u{1f}{}",
+            text(0)?,
+            text(1)?,
+            text(2)?
+        ));
     }
     Ok(set)
 }
@@ -4034,31 +4069,18 @@ fn count_edges(store: &Store, project: &str) -> Result<usize> {
 ///
 /// ## Why this is byte-identical to a full re-resolution
 ///
-/// After PHASE A, SQLite's FK-cascade has already removed **every** resolved
-/// edge that had either endpoint in a changed/deleted file (the node was
-/// dropped). The edges that survive in `edges` are exactly those whose source
-/// AND target are in *unchanged* files. The resolution of such a surviving
-/// edge is a pure function of the [`def_fingerprint`]; so:
+/// After PHASE A the edges **from** changed files are gone, and those to
+/// definitions that are no longer there. All others survive, and where they
+/// lead is a pure function of the [`def_fingerprint`]; so:
 ///
-/// - **No file changed** (`changed_files` empty) → nothing was cascaded, the
-///   def set is identical, and every surviving edge is already correct.
-///   We re-resolve **nothing** (the headline no-op win).
-/// - **Files changed but the def set did NOT**
-///   (`def_fp_before == def_fp_after`) → no surviving (unchanged↔unchanged)
-///   edge can change resolution. The only edges missing are those cascaded by
-///   a changed-file endpoint, so we re-resolve exactly the raw edges whose
-///   **source** is a changed file plus those (from any file) that **name a
-///   definition in a changed file** (the only way a target could land in one).
-/// - **The def set changed** → an unchanged file's edge may now resolve
-///   differently (gain/lose a candidate, gain/lose ambiguity), and the
-///   insert-only resolver cannot prove which survivors are stale. We fall
-///   back to the **full** re-resolution — byte-for-byte the first-run path —
-///   which is correct by construction.
+/// - **No file changed** (`changed_files` empty): we re-resolve **nothing**.
+/// - **Files changed but the fingerprint did not**: every surviving edge is
+///   still correct, and the changed files' own raw edges are resolved.
+/// - **The fingerprint changed**: an unchanged file's edge may lead elsewhere,
+///   so all raw edges are resolved again and compared with what is stored.
 ///
-/// The IMPORTS-disambiguation contract is preserved: for every file that owns
-/// a candidate reference edge we resolve that file's IMPORTS into the index
-/// first (exactly as PASS 1 of the full resolver does), so a CALLS/USES/
-/// TYPE_REF edge sees the same imported-target set it would on a full run.
+/// All IMPORTS are resolved into the index first, as PASS 1 of the full resolver
+/// does, so a reference sees the same imported targets as on a full run.
 fn resolve_edges_incremental(
     store: &mut Store,
     project: &str,
@@ -4098,7 +4120,7 @@ fn resolve_edges_incremental(
     let step = std::time::Instant::now();
     let def_fp_after = def_fingerprint(store, project)?;
     greppy_core::profile::step("incremental: definition fingerprint", step);
-    let Some(handed_on) = names_handed_on(def_fp_before, &def_fp_after) else {
+    if *def_fp_before != def_fp_after {
         // The resolvable def set changed: a name referenced by an UNCHANGED
         // file may now be ambiguous (or newly resolvable), so its SURVIVING
         // resolved edge could be stale. Resolve every raw edge again — the
@@ -4115,46 +4137,35 @@ fn resolve_edges_incremental(
             &[],
             EdgePersistence::Reconcile,
         );
-    };
+    }
 
-    // ── Pure body edit(s): def set unchanged. Re-resolve only the cascaded
-    //    edges. Build the index once, then resolve the candidate subset. ──
+    // ── Pure body edit(s): def set unchanged. Re-resolve only the edges of the
+    //    changed files. Build the index once, then resolve the subset. ──
     let mut index = GraphIndex::load(store, project)?;
 
-    // Names defined in a changed file. An unchanged-file edge can only have
-    // been cascaded (via its *target*) if it resolved into a changed file,
-    // which means it named one of these. (Source-in-changed edges are caught
-    // by the owner-file filter below regardless of the name they reference.)
-    let mut changed_def_names = index.names_in_files(changed_files);
-    changed_def_names.extend(index.modules.renamed(handed_on));
-
-    // Read every raw edge (indexed; no per-edge resolution) and resolve ONLY
-    // the candidate subset.
-    let total = RawEdges::Stored.count(store, project)?;
+    // All definitions are still there, and so are the edges to them from other
+    // files, which lead where they did.
+    let mut resolved: Vec<NewEdge> = Vec::new();
+    let mut own = Vec::new();
+    for file in changed_files {
+        own.extend(store.list_raw_edges_for_file(project, file)?);
+    }
+    own.sort_by(|a, b| (&a.file_path, a.id).cmp(&(&b.file_path, b.id)));
+    let own: Vec<ExtractedEdge> = own.into_iter().map(extracted_edge_from_raw).collect();
+    note_reresolved(own.len());
     let mut examined = 0usize;
-    progress(IndexBuildProgress::new("resolving_edges", 0, total));
-
-    let owned_by_changed = |e: &ExtractedEdge| changed_files.contains(source_file_of(e));
-    let names_changed_def = |e: &ExtractedEdge| edge_references_name(e, &changed_def_names);
-    let is_candidate = |e: &ExtractedEdge| owned_by_changed(e) || names_changed_def(e);
-
-    // Instrumentation: how many raw edges this cheap path actually resolves.
-    let mut candidates = 0usize;
+    progress(IndexBuildProgress::new("resolving_edges", 0, own.len()));
 
     // PASS 1 — IMPORTS. Resolve all import signals so grouped reexports and
     // parent-module globs can disambiguate candidate references exactly as in
-    // the full resolver. Only candidate IMPORTS edges are persisted again.
-    let mut resolved: Vec<NewEdge> = Vec::new();
+    // the full resolver. Only those of changed files are persisted again.
     RawEdges::Stored.each(store, project, true, &mut |edge| {
-        examined += 1;
-        progress(IndexBuildProgress::new("resolving_edges", examined, total));
         let Some(src) = index.by_qname(&edge.source_qualified_name) else {
             return Ok(());
         };
         let src_id = src.id;
         let src_file = src.file_path.clone();
-        let is_cand_import = is_candidate(edge);
-        candidates += usize::from(is_cand_import);
+        let is_own = changed_files.contains(source_file_of(edge));
         index.record_import_items(edge, &src_file);
         let target_id = match edge
             .properties
@@ -4183,23 +4194,21 @@ fn resolve_edges_incremental(
             return Ok(());
         }
         index.record_import(&src_file, target_id);
-        // Only persist the import edge if it was actually cascaded (it is a
-        // candidate). Non-candidate imports were recorded purely to feed
-        // PASS 2 disambiguation; their resolved row already survives in the DB.
-        if is_cand_import {
+        // Those of other files are read for what follows; they are stored.
+        if is_own {
             resolved.push(new_edge(project, src_id, target_id, edge));
         }
         Ok(())
     })?;
 
-    // PASS 2 — reference edges. Resolve only candidates.
-    RawEdges::Stored.each(store, project, false, &mut |edge| {
+    // PASS 2 — reference edges of the changed files.
+    RawEdges::Listed(&own).each(store, project, false, &mut |edge| {
         examined += 1;
-        progress(IndexBuildProgress::new("resolving_edges", examined, total));
-        if !is_candidate(edge) {
-            return Ok(());
-        }
-        candidates += 1;
+        progress(IndexBuildProgress::new(
+            "resolving_edges",
+            examined,
+            own.len(),
+        ));
         let Some(src) = index.by_qname(&edge.source_qualified_name) else {
             return Ok(());
         };
@@ -4222,7 +4231,6 @@ fn resolve_edges_incremental(
         }
         Ok(())
     })?;
-    note_reresolved(candidates);
 
     progress(IndexBuildProgress::new("writing_resolved_edges", 0, 1));
     insert_edges_batched(store, &resolved)?;
@@ -4238,26 +4246,6 @@ fn resolve_edges_incremental(
 /// source node's file (the `raw_edges` rows are keyed by it too).
 fn source_file_of(edge: &ExtractedEdge) -> &str {
     edge.file_path.as_str()
-}
-
-/// Whether a raw edge references one of `names` via the property the
-/// resolver keys on for its type (`callee_name` / `type_name` / `ref_name` /
-/// `imported_name`). Mirrors exactly the property each PASS reads, so the
-/// candidate filter is a precise superset of "could resolve into a changed
-/// file".
-fn edge_references_name(edge: &ExtractedEdge, names: &std::collections::HashSet<String>) -> bool {
-    let prop = match edge.edge_type.as_str() {
-        "CALLS" => "callee_name",
-        "TYPE_REF" => "type_name",
-        "USES" | "USAGE" => "ref_name",
-        "IMPORTS" => "imported_name",
-        _ => return false,
-    };
-    edge.properties
-        .get(prop)
-        .and_then(|v| v.as_str())
-        .map(|n| names.contains(n))
-        .unwrap_or(false)
 }
 
 /// Reasons for one Option-field `CALLS` edge. The slot is keyed by that edge
@@ -6656,46 +6644,9 @@ impl GraphIndex {
         {
             let conn = store.conn();
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, name, qualified_name, label, file_path,
-                            CASE
-                                WHEN label = 'Field' AND json_extract(properties, '$.generic_payload') = 1 THEN NULL
-                                WHEN label = 'Field' OR (label IN ('Variable', 'EnumVariant') AND file_path LIKE '%.rs')
-                                    THEN json_extract(properties, '$.return_type')
-                            END,
-                            CASE WHEN label = 'Method' AND name = 'as_ref'
-                                THEN json_extract(properties, '$.params[0].type') END,
-                            CASE WHEN label = 'Interface'
-                                THEN json_extract(properties, '$.has_bounds') END,
-                            CASE WHEN label = 'Interface'
-                                THEN json_extract(properties, '$.as_ref_receiver') END,
-                            CASE WHEN file_path LIKE '%.rs'
-                                THEN json_extract(properties, '$.rust_inline_module') END,
-                            CASE WHEN file_path LIKE '%.rs'
-                                    THEN json_extract(properties, '$.visibility')
-                                WHEN label = 'Module' THEN json_extract(properties, '$.package')
-                                ELSE json_extract(properties, '$.module') END,
-                            CASE WHEN file_path LIKE '%.rs'
-                                THEN json_extract(properties, '$.rust_inline_module_vis') END,
-                            CASE WHEN label = 'Method' AND file_path LIKE '%.rs'
-                                THEN json_extract(properties, '$.rust_trait_impl') END,
-                            CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
-                                THEN json_extract(properties, '$.return_type') END,
-                            CASE WHEN file_path LIKE '%.rs' AND label != 'Type' THEN NULL
-                                WHEN label IN ('Method', 'Function', 'Variable')
-                                    THEN json_extract(properties, '$.returns')
-                                WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
-                                    THEN json_extract(properties, '$.bases')
-                                WHEN label = 'Module' THEN json_extract(properties, '$.imports') END,
-                            CASE WHEN file_path LIKE '%.rs' THEN NULL
-                                WHEN label IN ('Method', 'Function')
-                                    THEN json_extract(properties, '$.extends')
-                                WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
-                                    THEN json_extract(properties, '$.members')
-                                WHEN label = 'Module' THEN json_extract(properties, '$.exports') END,
-                            start_line
-                     FROM nodes WHERE project = ?1 ORDER BY qualified_name",
-                )
+                .prepare_cached(&format!(
+                    "{NODE_FACTS} FROM nodes WHERE project = ?1 ORDER BY qualified_name"
+                ))
                 .map_err(sqlite_err)?;
             let rows = stmt
                 .query_map(rusqlite::params![project], |r| {
@@ -7260,23 +7211,6 @@ impl GraphIndex {
                     .insert(alias.to_string(), existing_modules);
             }
         }
-    }
-
-    /// The set of node `name`s defined in any of `files`. Used by the
-    /// incremental edge re-resolution to find which raw edges could have
-    /// resolved into a changed file (and were therefore FK-cascaded). A name
-    /// is included if at least one node bearing it lives in a changed file.
-    fn names_in_files(
-        &self,
-        files: &std::collections::HashSet<String>,
-    ) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
-        for (name, nodes) in &self.by_name {
-            if nodes.iter().any(|n| files.contains(&n.file_path)) {
-                out.insert(name.clone());
-            }
-        }
-        out
     }
 
     /// Every node whose `name` equals `name` and whose `label` is in
@@ -16450,6 +16384,112 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     }
 
     #[test]
+    fn what_a_file_hands_on_changes_for_those_that_did_not_change() {
+        const RUST: [(&str, &str); 4] = [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/a.rs", "pub fn run() {}\n"),
+            ("src/b.rs", "pub fn run() {}\n"),
+            (
+                "src/user.rs",
+                "use crate::hub::run;\npub fn work() { run(); }\n",
+            ),
+        ];
+        let rust = |hub: (&'static str, &'static str)| {
+            let root = "pub mod a;\npub mod b;\npub mod hub;\npub mod user;\n";
+            [RUST.as_slice(), &[("src/lib.rs", root), hub]].concat()
+        };
+        let python = |hub| {
+            let use_it = "from pkg import run\ndef work():\n    run()\n";
+            let run = "def run():\n    pass\n";
+            vec![
+                ("pkg/a.py", run),
+                ("pkg/b.py", run),
+                ("use.py", use_it),
+                hub,
+            ]
+        };
+        let script = |hub| {
+            let use_it = "import { run } from './hub';\nexport function work() { run(); }\n";
+            let run = "export function run() {}\n";
+            vec![("a.ts", run), ("b.ts", run), ("use.ts", use_it), hub]
+        };
+        // The files, and what the last one of them becomes.
+        let cases = [
+            (
+                rust(("src/hub.rs", "pub use crate::a::run;\n")),
+                "pub use crate::b::run;\n",
+            ),
+            (
+                rust(("src/hub.rs", "pub use crate::a::*;\n")),
+                "pub use crate::b::*;\n",
+            ),
+            (
+                python(("pkg/__init__.py", "from .a import run\n")),
+                "from .b import run\n",
+            ),
+            (
+                python(("pkg/__init__.py", "from .a import *\n")),
+                "from .b import *\n",
+            ),
+            (
+                script(("hub.ts", "export { run } from './a';\n")),
+                "export { run } from './b';\n",
+            ),
+            (
+                vec![
+                    ("x.h", "static int run(void) { return 1; }\n"),
+                    ("y.h", "static int run(void) { return 2; }\n"),
+                    (
+                        "use.c",
+                        "#include \"hub.h\"\nint work(void) { return run(); }\n",
+                    ),
+                    ("hub.h", "#include \"x.h\"\n"),
+                ],
+                "#include \"y.h\"\n",
+            ),
+            (
+                vec![
+                    (
+                        "b/T.java",
+                        "package b;\npublic class T { public void run() {} }\n",
+                    ),
+                    (
+                        "U.java",
+                        "import b.T;\nclass U { void work(T t) { t.run(); } }\n",
+                    ),
+                    (
+                        "a/T.java",
+                        "package a;\npublic class T { public void run() {} }\n",
+                    ),
+                ],
+                "package b;\npublic class T { public void run() {} }\n",
+            ),
+        ];
+        with_index_control_env_cleared(|| {
+            for (files, edited) in cases {
+                let repo = setup_repo("hands-on", "");
+                for (file, text) in &files {
+                    fs::create_dir_all(repo.join(file).parent().unwrap()).unwrap();
+                    fs::write(repo.join(file), text).unwrap();
+                }
+                let mut store = Store::open_memory().unwrap();
+                index(&mut store, &repo, "p").unwrap();
+                let before = graph_snapshot(&mut store, "p").1;
+                let hub = files.last().unwrap().0;
+                fs::write(repo.join(hub), edited).unwrap();
+                index(&mut store, &repo, "p").unwrap();
+                let after = graph_snapshot(&mut store, "p");
+                assert_ne!(before, after.1, "{hub}: the edit must matter");
+                assert_eq!(after, full_reindex_snapshot(&repo), "{hub}");
+                let _ = fs::remove_dir_all(repo);
+            }
+        });
+    }
+
+    #[test]
     fn a_later_run_decides_like_a_first_one() {
         with_index_control_env_cleared(|| {
             let repo = setup_repo("later-like-first", "pub fn keep() {}\n");
@@ -16776,10 +16816,9 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
     fn cross_file_caller_unchanged_when_callee_body_edited() {
         // The hard case for the cheap path: file A's caller() calls B's
         // do_it() cross-file. We edit ONLY do_it's BODY (not its signature/
-        // name). do_it's node is deleted+reinserted with a NEW id, so the
-        // cross-file CALLS edge A->do_it is FK-cascaded away. The cheap path
-        // must re-resolve it (caller names a changed-file def) and re-point it
-        // at the new id — matching a full reindex exactly.
+        // name). do_it keeps its id and with it the cross-file CALLS edge
+        // A->do_it, but not the embedding of its old text — matching a full
+        // reindex exactly.
         let repo = std::env::temp_dir().join(format!(
             "greppy-indexer-test-xfile-bodyedit-{}-{}",
             std::process::id(),
@@ -16804,22 +16843,46 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
             .unwrap()
             .id;
 
+        store
+            .upsert_vector_embedding(&greppy_store::NewVectorEmbedding {
+                project: "p".into(),
+                model_id: "fixture".into(),
+                prompt_version: "v1".into(),
+                task: "code".into(),
+                node_id: Some(old_target),
+                chunk_idx: 0,
+                qualified_name: "src/helper.rs::Function::do_it".into(),
+                file_path: "src/helper.rs".into(),
+                start_line: 1,
+                end_line: 1,
+                content_sha256: "a".repeat(64),
+                graph_generation: 1,
+                vector: vec![1.0, 0.0],
+            })
+            .unwrap();
+
         // Body-only edit of do_it (same name/qname/label).
-        fs::write(repo.join("src/helper.rs"), "pub fn do_it() -> u32 { 2 }\n").unwrap();
+        fs::write(
+            repo.join("src/helper.rs"),
+            "pub fn do_it() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
         let _ = index(&mut store, &repo, "p").unwrap();
 
-        // The callee was re-extracted → new node id.
-        let new_target = store
+        let callee = store
             .get_node_by_qname("p", "src/helper.rs::Function::do_it")
             .unwrap()
-            .unwrap()
-            .id;
-        assert_ne!(
-            old_target, new_target,
-            "body edit must re-extract the callee"
-        );
+            .unwrap();
+        let new_target = callee.id;
+        assert_eq!(old_target, new_target, "an edited definition stays");
+        assert_eq!(callee.end_line, 3, "body edit must re-extract the callee");
+        let vectors: i64 = store
+            .conn()
+            .query_row("SELECT count(*) FROM vector_embeddings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(vectors, 0, "the embedding was that of the old text");
 
-        // The cross-file CALLS edge must now point at the NEW id, exactly one,
+        // The cross-file CALLS edge must still be there, exactly one,
         // matching a full reindex.
         let caller = store
             .get_node_by_qname("p", "src/lib.rs::Function::caller")
@@ -16834,7 +16897,7 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
         assert_eq!(
             calls.len(),
             1,
-            "cross-file CALLS from an UNCHANGED caller must re-point at the re-extracted callee"
+            "cross-file CALLS from an UNCHANGED caller must lead to the re-extracted callee"
         );
         assert_eq!(
             graph_snapshot(&mut store, "p"),

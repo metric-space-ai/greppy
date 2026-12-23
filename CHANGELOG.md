@@ -4,6 +4,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Index
+
+- An update after an edit is faster. On one core, a changed line in Django took 4.0
+  instead of 9.6 seconds, and a new function 8.2 instead of 12.8. Definitions that are
+  still there keep their place, and only the uses in the changed files are read.
+- A changed `pub use`, `export … from`, `#include`, package name or re-export in
+  an `__init__.py` reaches the files that go through it. They kept the callers of
+  before until the index was built anew.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser
