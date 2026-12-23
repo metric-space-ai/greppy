@@ -30,6 +30,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   rest, in JavaScript and TypeScript, Scala and PHP. It stayed, and the file did
   not compile. In Scala and PHP such an import was not understood at all.
 
+### Browser
+
+- `web assert "text=X"` holds where `web wait "text=X"` does, also for a part of
+  a longer text, and says so. `web find` and `web extract` still take the whole
+  text of an element; if they find nothing though the page says it, they name
+  the query that does.
+
 ### Update
 
 - `greppy update` replaces `greppy-workspace-provider` as well if it lies beside

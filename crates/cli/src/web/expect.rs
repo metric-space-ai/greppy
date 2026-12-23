@@ -311,6 +311,16 @@ mod response_tests {
     }
 
     #[test]
+    fn assert_and_wait_agree_on_a_part_of_a_longer_text() {
+        assert_eq!(verdict(false, false, || true), (true, Some(WITHIN)));
+        assert_eq!(verdict(false, false, || false), (false, None));
+        assert_eq!(verdict(false, true, || unreachable!()), (true, None));
+        assert_eq!(verdict(true, true, || unreachable!()), (false, None));
+        assert_eq!(verdict(true, false, || true), (true, Some(STILL_WITHIN)));
+        assert_eq!(verdict(true, false, || false), (true, None));
+    }
+
+    #[test]
     fn typed_runtime_errors_are_preserved_without_inversion() {
         let request = Request::new("condition-test", "web.evaluate", json!({}));
         let response = Response::error(
@@ -661,17 +671,8 @@ fn part_match_hint(root: Option<&str>, condition: &Condition) -> Option<String> 
     if condition.absent {
         return None;
     }
-    let query = super::see::normalize_node_query(condition.query.as_deref()?);
-    let text = query.strip_prefix("text=")?.trim().to_owned();
-    if text.is_empty() {
-        return None;
-    }
-    let part = format!("text~/{}/i", regex::escape(&text));
-    query_holds(root, condition, part.clone()).then(|| {
-        format!(
-            "no element's whole text is {text:?}, but it is part of one: `greppy web wait '{part}'` holds now"
-        )
-    })
+    let part = super::see::part_query(condition.query.as_deref()?)?;
+    query_holds(root, condition, part.clone()).then(|| super::see::part_hint(&part))
 }
 
 fn query_holds(root: Option<&str>, condition: &Condition, query: String) -> bool {
@@ -684,6 +685,34 @@ fn query_holds(root: Option<&str>, condition: &Condition, query: String) -> bool
     resolve_session(root, condition.session.clone())
         .and_then(|session| ask_fixed_queries(root, &looser, &session))
         .is_ok_and(|answer| answer.is_some_and(|(holds, _)| holds))
+}
+
+const WITHIN: &str = "the page says this as part of a longer text";
+const STILL_WITHIN: &str =
+    "no element says just this, but the page says it as part of a longer text";
+
+/// Whether the condition holds, for `assert` as for `wait`, and what to say if
+/// the page has the words only within a longer text.
+fn verdict(
+    absent: bool,
+    exact: bool,
+    within: impl FnOnce() -> bool,
+) -> (bool, Option<&'static str>) {
+    match (absent, exact) {
+        (_, true) => (!absent, None),
+        (true, false) => (true, within().then_some(STILL_WITHIN)),
+        (false, false) if within() => (true, Some(WITHIN)),
+        (false, false) => (false, None),
+    }
+}
+
+/// Whether the page has the words of a `text=` condition in a longer text.
+fn says_within(root: Option<&str>, condition: &Condition) -> bool {
+    let present = Condition {
+        absent: false,
+        ..condition.clone()
+    };
+    words_within(&present).is_some_and(|query| query_holds(root, &present, query))
 }
 
 /// The words of a `text=` condition on their own within a longer text, as in
@@ -979,16 +1008,16 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
             Ok((holds, detail)) => {
                 last_detail = detail;
                 if holds != condition.absent {
-                    return ok_envelope(
-                        condition.json,
-                        "web.wait",
-                        json!({
-                            "held": true,
-                            "waited_ms": started.elapsed().as_millis() as u64,
-                            "detail": last_detail,
-                        }),
-                        0,
-                    );
+                    let mut result = json!({
+                        "held": true,
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                        "detail": last_detail,
+                    });
+                    let within = || says_within(root, &condition);
+                    if let (_, Some(note)) = verdict(condition.absent, holds, within) {
+                        result["note"] = json!(note);
+                    }
+                    return ok_envelope(condition.json, "web.wait", result, 0);
                 }
             }
         }
@@ -997,7 +1026,7 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
                 let result = json!({
                     "held": true,
                     "waited_ms": started.elapsed().as_millis() as u64,
-                    "note": "the page says this as part of a longer text",
+                    "note": WITHIN,
                 });
                 return ok_envelope(condition.json, "web.wait", result, 0);
             }
@@ -1029,17 +1058,23 @@ fn assert_once(root: Option<&str>, condition: Condition) -> Result<i32> {
     match evaluate_condition(root, &condition, &source) {
         Err(error) => emit_error(condition.json, error),
         Ok((holds, detail)) => {
-            let satisfied = holds != condition.absent;
-            ok_envelope(
-                condition.json,
-                "web.assert",
-                json!({
-                    "held": satisfied,
-                    "expected_absent": condition.absent,
-                    "detail": detail,
-                }),
-                if satisfied { 0 } else { EXIT_ASSERT_FAILED },
-            )
+            let within = || says_within(root, &condition);
+            let (satisfied, note) = verdict(condition.absent, holds, within);
+            let mut result = json!({
+                "held": satisfied,
+                "expected_absent": condition.absent,
+                "detail": detail,
+            });
+            if let Some(note) = note {
+                result["note"] = json!(note);
+            }
+            if !satisfied {
+                if let Some(hint) = part_match_hint(root, &condition) {
+                    result["hint"] = json!(hint);
+                }
+            }
+            let code = if satisfied { 0 } else { EXIT_ASSERT_FAILED };
+            ok_envelope(condition.json, "web.assert", result, code)
         }
     }
 }

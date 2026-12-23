@@ -856,6 +856,20 @@ pub(super) fn containing(words: &str) -> String {
     pattern
 }
 
+/// `text=` compares the whole text of an element: the query that finds these
+/// words as a part of one.
+pub(super) fn part_query(query: &str) -> Option<String> {
+    let query = normalize_node_query(query);
+    let words = containing(query.strip_prefix("text=")?.trim());
+    (!words.is_empty()).then(|| format!("text~/{words}/i"))
+}
+
+/// What to say when `text=` found nothing and [`part_query`] does.
+pub(super) fn part_hint(part: &str) -> String {
+    let part = part.replace('\'', r"'\''");
+    format!("no element's whole text is this, but it is part of one: use '{part}'")
+}
+
 /// Build the expression for a query-based command.
 pub(super) fn query_expression_pub(query: &str, body: &str) -> String {
     query_expression(query, body)

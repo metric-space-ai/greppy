@@ -1057,8 +1057,12 @@ fn rpc_with_spawn_legacy(
                 ),
                 None => (operation, payload),
             };
+            let looser = looser_text_query(operation, &payload);
             match rpc_on_response(&ctx, operation, payload, session_id) {
-                Ok(response) => {
+                Ok(mut response) => {
+                    if let Some((query, looser)) = looser {
+                        hint_at_longer_text(&ctx, &mut response, &query, looser);
+                    }
                     // A remembered session that turns out to be gone or wedged
                     // would otherwise poison every later command too. Forgetting
                     // it here means this call still reports the failure honestly
@@ -1100,6 +1104,48 @@ fn rpc_with_spawn_legacy(
             }
         }
         Err(error) => emit_error(json_out, error),
+    }
+}
+
+/// For a `text=` query, which compares the whole text of an element: the query
+/// for a part of it, and the request that counts its matches.
+fn looser_text_query(
+    operation: &str,
+    payload: &serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    if operation != "web.structured_dom" {
+        return None;
+    }
+    let query = super::see::part_query(payload["query"].as_str()?)?;
+    let mut request = payload.clone();
+    request["op"] = json!("find");
+    request["query"] = json!(query);
+    request["limit"] = json!(0);
+    request["fields"] = json!([]);
+    Some((query, request))
+}
+
+/// "No match" alone reads as if the page did not say it.
+fn hint_at_longer_text(
+    ctx: &SupervisorCtx,
+    response: &mut greppy_web_client::Response,
+    query: &str,
+    request: serde_json::Value,
+) {
+    let count = |response: &greppy_web_client::Response| {
+        let value = response.result.as_ref()?.get("value")?;
+        value.get("count")?.as_f64()
+    };
+    if count(response) != Some(0.0) {
+        return;
+    }
+    let session = requested_rpc_session(&request, None);
+    let found = rpc_on_response(ctx, "web.structured_dom", request, session);
+    if !found.is_ok_and(|found| count(&found).is_some_and(|count| count > 0.0)) {
+        return;
+    }
+    if let Some(result) = response.result.as_mut() {
+        result["hint"] = json!(super::see::part_hint(query));
     }
 }
 
@@ -2319,6 +2365,27 @@ fn resolve_bundled_runtime(
         return runtime_from_file(&exe, None).map(Ok);
     }
     None
+}
+
+#[cfg(test)]
+#[test]
+fn a_query_for_a_whole_text_has_one_for_a_part_of_it() {
+    let ask = |operation: &str, query: &str| {
+        let payload =
+            json!({"op":"extract","query":query,"limit":9,"fields":["text"],"session_id":"s"});
+        looser_text_query(operation, &payload)
+    };
+    let (query, request) = ask("web.structured_dom", "text=Pilz  GmbH (DE)").unwrap();
+    assert_eq!(query, r"text~/Pilz\s+GmbH\s+\(DE\)/i");
+    assert_eq!(
+        request,
+        json!({"op":"find","query":query,"limit":0,"fields":[],"session_id":"s"})
+    );
+    assert!(super::see::validate_query(&query).is_ok());
+    assert!(ask("web.structured_dom", "text=").is_none());
+    assert!(ask("web.structured_dom", "css=#go").is_none());
+    assert!(ask("web.evaluate", "text=Pilz").is_none());
+    assert!(super::see::part_hint("text~/it's/i").ends_with(r"use 'text~/it'\''s/i'"));
 }
 
 #[cfg(all(test, unix))]
