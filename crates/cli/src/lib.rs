@@ -9481,27 +9481,22 @@ fn nav_rows_for_target(
                 std::collections::HashMap::new();
             let mut call_sites: std::collections::HashMap<i64, Vec<u32>> =
                 std::collections::HashMap::new();
-            let mut edges = Vec::new();
-            for id in ids {
-                for edge_type in CALLER_EDGE_TYPES {
-                    for edge in store.incoming_edges(*id, Some(edge_type), 1024)? {
-                        if let Some(line) = edge.properties.get("line").and_then(|v| v.as_u64()) {
-                            sites.entry(edge.source_id).or_default().push(line as u32);
-                            if edge.edge_type == "CALLS" {
-                                call_sites
-                                    .entry(edge.source_id)
-                                    .or_default()
-                                    .push(line as u32);
-                            }
-                        }
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            nodes.entry(edge.source_id)
-                        {
-                            if let Some(node) = store.get_node(edge.source_id)? {
-                                slot.insert(node);
-                            }
-                        }
-                        edges.push(edge);
+            let edges = caller_edges(store, ids)?;
+            for edge in &edges {
+                if let Some(line) = edge.properties.get("line").and_then(|v| v.as_u64()) {
+                    sites.entry(edge.source_id).or_default().push(line as u32);
+                    if edge.edge_type == "CALLS" {
+                        call_sites
+                            .entry(edge.source_id)
+                            .or_default()
+                            .push(line as u32);
+                    }
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    nodes.entry(edge.source_id)
+                {
+                    if let Some(node) = store.get_node(edge.source_id)? {
+                        slot.insert(node);
                     }
                 }
             }

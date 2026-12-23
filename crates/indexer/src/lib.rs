@@ -4575,7 +4575,7 @@ fn resolve_file_imports(store: &mut Store, project: &str) -> Result<()> {
             continue; // already resolved to a symbol by the reference pass
         }
         // `import com.other.Token` is no file `Token.java` of this project.
-        if index.from_a_package(&edge.file_path, name) {
+        if index.names_a_package(&edge.file_path, name) {
             continue;
         }
         // Only a FILESYSTEM-style import names a file: a bare stem

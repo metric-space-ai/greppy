@@ -106,8 +106,8 @@ fn multi_who_calls_uses_call_lines_and_drops_file_anchors() {
         "export function target() {}\nexport function other() {}\n",
     )
     .unwrap();
-    // The call is not on the caller's definition line. The import is a
-    // bookkeeping use that must not come back as a `__file__` row.
+    // The call is not on the caller's definition line. The import beside it is a
+    // bookkeeping use that must not come back as a row of its own.
     std::fs::write(
         repo.join("src/caller.ts"),
         "import { target, other } from \"./target.ts\";\n\
@@ -172,28 +172,24 @@ fn multi_who_calls_uses_call_lines_and_drops_file_anchors() {
     assert_eq!(code, 0, "multi json failed\nstdout={json}\nstderr={err}");
     let value: serde_json::Value = serde_json::from_str(&json).expect("json");
     let hits = value["hits"].as_array().expect("hits");
-    assert!(
-        hits.iter().any(|hit| {
-            hit["file"]
-                .as_str()
-                .is_some_and(|file| file.ends_with("caller.ts"))
-                && hit["line"].as_u64() == Some(5)
-                && hit["name"]
-                    .as_str()
-                    .is_some_and(|name| name.contains("caller"))
-        }),
-        "json row must use the call-site line\n{json}"
-    );
-    assert!(
-        hits.iter().all(|hit| {
-            hit["name"]
-                .as_str()
-                .is_none_or(|name| !name.contains("__file__"))
-                && hit["qualified_name"]
-                    .as_str()
-                    .is_none_or(|name| !name.ends_with("__file__"))
-        }),
-        "json must not emit a synthetic file-anchor row\n{json}"
+    let mut rows = hits
+        .iter()
+        .map(|hit| {
+            let text = |key: &str| hit[key].as_str().unwrap_or("").to_string();
+            (text("file"), hit["line"].as_u64(), text("name"))
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    let row = |file: &str, line, name: &str| (file.to_string(), Some(line), name.to_string());
+    assert_eq!(
+        rows,
+        [
+            row("src/caller.ts", 5, "src/caller.ts::Function::caller"),
+            row("src/caller.ts", 6, "src/caller.ts::Function::caller"),
+            row("src/mention.ts", 1, "<module>"),
+        ],
+        "json has the call-site lines, the file that only imports `target`, and \
+         no anchor row for the import beside a call\n{json}"
     );
 }
 

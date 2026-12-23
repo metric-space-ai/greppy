@@ -1887,11 +1887,11 @@ fn js_expand_require(source: &[u8], declarator: Node<'_>) -> Vec<ImportedItem> {
     };
     match name_node.kind() {
         "identifier" => {
-            let name = node_text(source, name_node).to_string();
+            // The name is that of the whole module, not of something in it.
             out.push(ImportedItem {
                 path: module,
-                imported_name: name.clone(),
-                original_name: name,
+                imported_name: node_text(source, name_node).to_string(),
+                original_name: String::new(),
                 is_glob: false,
             });
         }

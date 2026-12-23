@@ -246,7 +246,7 @@ impl GraphIndex {
     }
 
     /// Whether `file` says of which package its `name` is.
-    pub(super) fn from_a_package(&self, file: &str, name: &str) -> bool {
+    pub(super) fn names_a_package(&self, file: &str, name: &str) -> bool {
         has_packages(resolution_language_family(file))
             && self.visible.rows(file).iter().any(|row| row[0] == name)
     }

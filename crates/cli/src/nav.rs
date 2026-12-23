@@ -3727,7 +3727,7 @@ pub(crate) fn trait_dispatch_declarations(
 
 /// What `who-calls` answers with. Kotlin and Ruby keep a use of a value and one
 /// of a type apart.
-pub(crate) const CALLER_EDGE_TYPES: [&str; 4] = ["CALLS", "USAGE", "USES", "TYPE_REF"];
+const CALLER_EDGE_TYPES: [&str; 4] = ["CALLS", "USAGE", "USES", "TYPE_REF"];
 
 /// The files that call or use one of `targets` outside of every definition, as
 /// in `route("/", index)`. Without them the answer would be a false `no
@@ -3768,6 +3768,21 @@ pub(crate) fn module_callers(
     Ok(callers)
 }
 
+/// All that calls, uses or only imports one of `targets`.
+pub(crate) fn caller_edges(
+    store: &greppy_store::Store,
+    targets: &[i64],
+) -> Result<Vec<greppy_store::Edge>> {
+    let mut edges = Vec::new();
+    for target in targets {
+        for edge_type in CALLER_EDGE_TYPES {
+            edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
+        }
+    }
+    edges.extend(imports_alone(store, targets, &edges)?);
+    Ok(edges)
+}
+
 /// The imports of `targets` in files that have no other use of them, such as
 /// `pub use m::{P, Q};`. In the others the uses say it already.
 fn imports_alone(
@@ -3777,7 +3792,15 @@ fn imports_alone(
 ) -> Result<Vec<greppy_store::Edge>> {
     let mut imports = Vec::new();
     for target in targets {
-        imports.extend(store.incoming_edges(*target, Some("IMPORTS"), 1024)?);
+        let name = store.get_node(*target)?.map(|node| node.name);
+        // `import * as api` names the module; that `api()` would call what it
+        // exports by default makes it no use of that.
+        let is_named = |edge: &greppy_store::Edge| {
+            let text = |key| edge.properties.get(key).and_then(|value| value.as_str());
+            text("original_name") != Some("") || text("imported_name") == name.as_deref()
+        };
+        let edges = store.incoming_edges(*target, Some("IMPORTS"), 1024)?;
+        imports.extend(edges.into_iter().filter(is_named));
     }
     if imports.is_empty() {
         return Ok(imports);
@@ -3889,13 +3912,7 @@ pub(crate) fn dispatch_who_calls(
     edge_targets.extend(trait_dispatch_declarations(&store, &project, &targets)?);
     edge_targets.sort_unstable();
     edge_targets.dedup();
-    let mut edges = Vec::new();
-    for target in &edge_targets {
-        for edge_type in CALLER_EDGE_TYPES {
-            edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
-        }
-    }
-    edges.extend(imports_alone(&store, &edge_targets, &edges)?);
+    let edges = caller_edges(&store, &edge_targets)?;
     let fetch_limit = unresolved_receiver_fetch_limit(code, all);
     let mut unresolved = unresolved_option_receivers(&store, &edge_targets, fetch_limit)?;
     unresolved.retain(|item| path_filters.matches(&item.file));

@@ -14,6 +14,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `Type` in the project.
 - `who-calls` lists files that import a name without using it otherwise, such as
   `pub use m::{P, Q};` and `export { X } from './a'`. It said `no callers`.
+  With one name as with several: `who-calls A B`.
 
 ## [0.4.10] — 2026-12-23
 
