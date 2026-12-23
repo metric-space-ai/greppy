@@ -10,6 +10,9 @@ use js::rust::HandleObject;
 use style::attr::AttrValue;
 use style::color::AbsoluteColor;
 
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentReadyState,
+};
 use crate::dom::bindings::codegen::Bindings::HTMLBodyElementBinding::HTMLBodyElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -125,7 +128,10 @@ impl VirtualMethods for HTMLBodyElement {
 
         let window = self.owner_window();
         window.prevent_layout_until_load_event();
-        if window.is_top_level() {
+        // A script may add a body to a page that has loaded, as consent dialogs do.
+        // No `Complete` follows then, so the page would count as loading for good.
+        let is_loaded = self.owner_document().ReadyState() == DocumentReadyState::Complete;
+        if window.is_top_level() && !is_loaded {
             window.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
                 window.webview_id(),
                 LoadStatus::HeadParsed,

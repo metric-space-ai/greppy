@@ -2,7 +2,7 @@
 
 use crate::limits::SessionLimits;
 use crate::policy::NetworkProfile;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -46,6 +46,13 @@ pub struct Session {
     /// Document-bound recipes per page. Observing one tab must not replace
     /// another tab's scope. The worker independently checks actual node identity.
     pub locator_snapshots: HashMap<String, LocatorSnapshot>,
+    /// The tab in which references up to this number were given out.
+    pub ref_pages: BTreeMap<u64, String>,
+    /// When a page was last shown to the caller, and in answer to which request.
+    pub shown: Option<(Instant, u64)>,
+    /// Tabs that are there only because several commands came at once. They go
+    /// when the next page is opened.
+    pub spare_tabs: Vec<String>,
     pub pages: u32,
     pub objects: crate::object_usage::LiveObjects,
     pub pending_pages: u32,
@@ -103,6 +110,9 @@ impl Session {
             swapped_tabs: Vec::new(),
             tab_aliases: HashMap::new(),
             locator_snapshots: HashMap::new(),
+            ref_pages: BTreeMap::new(),
+            shown: None,
+            spare_tabs: Vec::new(),
             pages: 0,
             objects: crate::object_usage::LiveObjects::default(),
             pending_pages: 0,

@@ -462,8 +462,8 @@ pub fn serve(config: DaemonConfig) -> io::Result<()> {
         );
     }
     loop {
-        let (mut stream, request) = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(pair) => pair,
+        let (mut stream, request, came) = match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(pending) => pending,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if daemon.exiting {
                     break;
@@ -480,6 +480,9 @@ pub fn serve(config: DaemonConfig) -> io::Result<()> {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let waited = request.payload.get("waited_ms").and_then(Value::as_u64).unwrap_or(0);
+        daemon.asked = came.checked_sub(Duration::from_millis(waited)).unwrap_or(came);
+        daemon.serial += 1;
         let response = dispatch_request(request, |request| daemon.handle(request));
         let _ = write_frame(&mut stream, &response);
         if daemon.exiting {
@@ -757,7 +760,8 @@ fn bind_socket_healing_stale(path: &Path) -> io::Result<UnixListener> {
     }
 }
 
-type PendingRequest = (UnixStream, Request);
+/// A request and when it came.
+type PendingRequest = (UnixStream, Request, Instant);
 
 fn request_inbox() -> (
     mpsc::SyncSender<PendingRequest>,
@@ -902,7 +906,7 @@ mod request_inbox_tests {
         assert_eq!(cancel.status, "ok", "{cancel:?}");
         assert_eq!(cancel.result.as_ref().unwrap()["cancelled"], json!(false));
 
-        let (_, queued) = acceptor
+        let (_, queued, _) = acceptor
             .receiver
             .as_ref()
             .unwrap()
@@ -910,7 +914,7 @@ mod request_inbox_tests {
             .unwrap();
         assert_eq!(queued.request_id, first.request_id);
         let (next, _next_stream) = acceptor.send("web.read", json!({ "url": "about:blank" }));
-        let (_, queued_next) = acceptor
+        let (_, queued_next, _) = acceptor
             .receiver
             .as_ref()
             .unwrap()
@@ -1072,9 +1076,9 @@ fn accept_loop(
                     &Response::ok(&request, json!({ "sessions": sessions })),
                 );
             }
-            _ => match tx.try_send((stream, request)) {
+            _ => match tx.try_send((stream, request, Instant::now())) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full((mut stream, request))) => {
+                Err(mpsc::TrySendError::Full((mut stream, request, _))) => {
                     let error = ErrorObject::new(
                         "resource_limit",
                         greppy_web_client::INBOX_FULL,
@@ -1114,6 +1118,13 @@ fn is_waiting_dialog(state: &serde_json::Value) -> bool {
     scope["kind"] == "modal" && its.is_some_and(Vec::is_empty)
 }
 
+fn is_failed_navigation(error: &str) -> bool {
+    error.strip_prefix("policy_denied: ").unwrap_or(error).starts_with("navigation failed: ")
+}
+
+/// So many pages back a reference leads to its tab.
+const REMEMBERED_REF_RANGES: usize = 256;
+
 /// How long an action waits for what it asked the server.
 const SETTLE_MS: u64 = 5_000;
 
@@ -1131,6 +1142,9 @@ struct Daemon {
     profile_locks: HashMap<String, crate::profile_lock::ProfileLock>,
     next_engine_id: AtomicU64,
     observed_refs: crate::observed_refs::RefAllocator,
+    /// When the caller of the current request sent it, and its number.
+    asked: Instant,
+    serial: u64,
     last_crash: Option<String>,
     crash_receipts: Vec<serde_json::Value>,
     last_request: Instant,
@@ -1303,6 +1317,8 @@ impl Daemon {
             profile_locks: HashMap::new(),
             next_engine_id: AtomicU64::new(1),
             observed_refs: crate::observed_refs::RefAllocator::default(),
+            asked: Instant::now(),
+            serial: 0,
             last_crash: None,
             crash_receipts: Vec::new(),
             last_request: Instant::now(),
@@ -2758,6 +2774,11 @@ impl Daemon {
             json!("UNTRUSTED_PAGE_CONTENT"),
         );
         if let Some(session) = self.sessions.get_mut(session_id) {
+            session.shown = Some((Instant::now(), self.serial));
+            session.ref_pages.insert(range.last, page.to_owned());
+            while session.ref_pages.len() > REMEMBERED_REF_RANGES {
+                session.ref_pages.pop_first();
+            }
             session.locator_snapshots.insert(
                 page.to_owned(),
                 LocatorSnapshot {
@@ -2850,12 +2871,7 @@ impl Daemon {
                 .map(|state| self.observe_past_waiting(session_id, page, state))
         });
         let navigation_error = terminal_failure.or_else(|| match observation.as_ref() {
-            Some(Err(error))
-                if error.starts_with("navigation failed: ")
-                    || error.starts_with("policy_denied: navigation failed: ") =>
-            {
-                Some(error.clone())
-            }
+            Some(Err(error)) if is_failed_navigation(error) => Some(error.clone()),
             _ => None,
         });
         if let Some(error) = navigation_error {
@@ -3078,15 +3094,21 @@ impl Daemon {
             Err(response) => response,
             Ok((session_id, page)) => {
                 self.settle(&page, 0, SETTLE_MS);
-                match self.observe_page_scoped(
-                    &session_id,
-                    &page,
-                    Duration::from_secs(60),
-                    true,
-                    query,
-                    format == "html",
-                ) {
+                let minute = Duration::from_secs(60);
+                let is_html = format == "html";
+                let mut seen =
+                    self.observe_page_scoped(&session_id, &page, minute, true, query, is_html);
+                // The page went on by itself and did not arrive: that is said
+                // beside what there is to see, not in its place.
+                let failed = seen.as_ref().err().filter(|error| is_failed_navigation(error)).cloned();
+                if failed.is_some() {
+                    seen = self.observe_page_scoped(&session_id, &page, minute, true, query, is_html);
+                }
+                match seen {
                     Ok(mut tree) => {
+                        if let Some(failed) = failed {
+                            tree["navigation_failed"] = json!(redact_secrets(&failed));
+                        }
                         if query.is_none() && format == "agent-tree" {
                             tree = self.observe_past_waiting(&session_id, &page, tree);
                         }
@@ -3298,7 +3320,15 @@ impl Daemon {
                         "no page is open to read; give an address: greppy web read URL",
                     );
                 }
-                match self.navigate_and_extract(&session_id, &page, &url, request) {
+                let is_address = request.payload.get("url").is_some_and(Value::is_string);
+                let beside = is_address
+                    .then(|| self.tab_beside_unseen_page(request, &session_id, &page))
+                    .flatten();
+                let kept = beside.is_some().then(|| page.clone());
+                let page = beside.unwrap_or(page);
+                let outcome = self.navigate_and_extract(&session_id, &page, &url, request);
+                self.leave_reading_tab(&session_id, kept.as_deref(), &page);
+                match outcome {
                     Ok(source) => {
                         let mut response = Response::ok(
                             request,
@@ -3385,6 +3415,10 @@ impl Daemon {
             Err(response) => response,
             Ok((session_id, page)) => {
                 let search_url = self.search_url(query);
+                // A search is no step away from the open page.
+                let beside = self.tab_beside_unseen_page(request, &session_id, &page);
+                let kept = beside.is_some().then(|| page.clone());
+                let page = beside.unwrap_or(page);
                 match self.navigate_and_extract(&session_id, &page, &search_url, request) {
                     Ok(mut source) => {
                         let links = self
@@ -3417,6 +3451,7 @@ impl Daemon {
                             .take(limit)
                             .collect();
                         source["classification"] = json!("aggregator");
+                        self.leave_reading_tab(&session_id, kept.as_deref(), &page);
                         self.finish_session(&session_id);
                         let mut result = json!({
                             "query": query,
@@ -3431,6 +3466,7 @@ impl Daemon {
                         Response::ok(request, result)
                     }
                     Err(response) => {
+                        self.leave_reading_tab(&session_id, kept.as_deref(), &page);
                         self.finish_session(&session_id);
                         response
                     }
@@ -3823,6 +3859,11 @@ impl Daemon {
         match self.with_session_page(request, "web.goto") {
             Err(response) => response,
             Ok((session_id, page)) => {
+                let beside = self.tab_beside_unseen_page(request, &session_id, &page);
+                let kept = beside.is_some().then(|| page.clone()).filter(|page| {
+                    self.sessions.get(&session_id).is_some_and(|it| it.tabs.contains(page))
+                });
+                let page = beside.unwrap_or(page);
                 let url = crate::address::absolute(&url, || {
                     self.engine_call("page.url", json!({ "page": page }))
                         .ok()
@@ -3844,6 +3885,11 @@ impl Daemon {
                         });
                         if result.get("stillLoading") == Some(&json!(true)) {
                             receipt["still_loading"] = json!(true);
+                        }
+                        if let Some(kept) = kept {
+                            receipt["new_tab"] = json!(format!(
+                                "opened beside {kept}, which is still open; its references stay good"
+                            ));
                         }
                         self.finish_action_with_page_state(request, &session_id, &page, receipt)
                     }
@@ -3924,25 +3970,7 @@ impl Daemon {
                                 .unwrap_or_default();
                             Ok(json!({ "closed": tab, "tabs": remaining, "swapped": true }))
                         } else {
-                            let remaining = {
-                                let session = self.sessions.get_mut(&session_id);
-                                match session {
-                                    None => Vec::new(),
-                                    Some(session) => {
-                                        session.tabs.retain(|id| id != &tab);
-                                        session.locator_snapshots.remove(&tab);
-                                        session.objects.forget_page(&tab);
-                                        crate::object_usage::reconcile(session);
-                                        if session.page_id.as_deref() == Some(tab.as_str()) {
-                                            session.page_id = session.tabs.last().cloned();
-                                        }
-                                        session.tabs.clone()
-                                    }
-                                }
-                            };
-                            // Closing the last tab would leave the session without
-                            // a page; the next operation recreates one on demand.
-                            let _ = self.engine_call("page.close", json!({ "page": tab }));
+                            let remaining = self.close_tab(&session_id, &tab);
                             Ok(json!({ "closed": tab, "tabs": remaining }))
                         }
                     }
@@ -4929,6 +4957,8 @@ impl Daemon {
                 Some(tab.to_owned())
             }
         };
+        let requested_page =
+            requested_page.or_else(|| self.tab_of_reference(request, &session_id));
         let mut content_rss = sample_rss_bytes(self.content.pid());
         let controller_rss = sample_rss_bytes(self.controller.pid());
         if crate::limits::should_recycle_content(
@@ -5079,6 +5109,118 @@ impl Daemon {
             return Err(engine_error(request, error, 34));
         }
         Ok((session_id, page))
+    }
+
+    /// The tab that the reference of this request comes from. It becomes the
+    /// active one: `click @204` works where `@204` was seen.
+    fn tab_of_reference(&mut self, request: &Request, session_id: &str) -> Option<String> {
+        let target = ["selector", "condition_ref"]
+            .iter()
+            .filter_map(|key| request.payload.get(*key))
+            .find(|target| target["type"] == "ref")?;
+        let reference = target["value"].as_u64()?;
+        let session = self.sessions.get_mut(session_id)?;
+        let (_, tab) = session.ref_pages.range(reference..).next()?;
+        let tab = tab.clone();
+        let is_spare = |tab: &String| session.spare_tabs.contains(tab);
+        let is_beside = is_spare(&tab) || session.page_id.as_ref().is_some_and(is_spare);
+        // A tab the caller opened itself is one it can also name.
+        if !is_beside || session.page_id.as_ref() == Some(&tab) || !session.tabs.contains(&tab) {
+            return None;
+        }
+        session.page_id = Some(tab.clone());
+        Some(tab)
+    }
+
+    /// A tab for what this request loads, where the caller has not seen the
+    /// page it would replace: an agent that sends two `open` at once gets the
+    /// references of both, and those of the first have to stay good.
+    fn tab_beside_unseen_page(
+        &mut self,
+        request: &Request,
+        session_id: &str,
+        page: &str,
+    ) -> Option<String> {
+        let session = self.sessions.get(session_id)?;
+        let (at, serial) = session.shown?;
+        let is_unseen = serial != self.serial
+            && (self.asked < at || request.operation == "web.search");
+        if !is_unseen || !session.locator_snapshots.contains_key(page) {
+            if request.operation == "web.goto" {
+                self.close_spare_tabs(session_id, page);
+            }
+            return None;
+        }
+        if request.payload.get("tab_id").is_some() {
+            return None;
+        }
+        let session = self.sessions.get_mut(session_id)?;
+        if !session.tabs.iter().any(|id| id == page) {
+            session.tabs.push(page.to_owned());
+        }
+        let is_only_tab = session.tabs.len() == 1;
+        // Room is made by putting the oldest page away, which may be this one.
+        if self.room_for_another_page(session_id).is_some() {
+            return None;
+        }
+        let session = self.sessions.get(session_id)?;
+        let context = session.engine_context_id.clone();
+        let opened = self.engine_call("context.newPage", json!({ "context": context })).ok()?;
+        let tab = opened["page"].as_str()?.to_owned();
+        if self.apply_session_profile(session_id, &tab).is_err() {
+            let _ = self.engine_call("page.close", json!({ "page": tab }));
+            return None;
+        }
+        let session = self.sessions.get_mut(session_id)?;
+        session.tabs.push(tab.clone());
+        session.page_id = Some(tab.clone());
+        if is_only_tab {
+            session.spare_tabs.push(page.to_owned());
+        }
+        session.spare_tabs.push(tab.clone());
+        crate::object_usage::reconcile(session);
+        Some(tab)
+    }
+
+    fn close_spare_tabs(&mut self, session_id: &str, but: &str) {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        for tab in std::mem::take(&mut session.spare_tabs) {
+            if tab != but {
+                self.close_tab(session_id, &tab);
+            }
+        }
+    }
+
+    /// Closes a tab and returns those that are left.
+    fn close_tab(&mut self, session_id: &str, tab: &str) -> Vec<String> {
+        let mut remaining = Vec::new();
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.tabs.retain(|id| id != tab);
+            session.locator_snapshots.remove(tab);
+            session.objects.forget_page(tab);
+            crate::object_usage::reconcile(session);
+            if session.page_id.as_deref() == Some(tab) {
+                session.page_id = session.tabs.last().cloned();
+            }
+            remaining = session.tabs.clone();
+        }
+        // Closing the last tab would leave the session without a page; the
+        // next operation recreates one on demand.
+        let _ = self.engine_call("page.close", json!({ "page": tab }));
+        remaining
+    }
+
+    /// Closes the tab that a text was read in, and goes back to the page that
+    /// was open beside it.
+    fn leave_reading_tab(&mut self, session_id: &str, beside: Option<&str>, tab: &str) {
+        let Some(beside) = beside else { return };
+        self.close_tab(session_id, tab);
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.spare_tabs.retain(|id| id != tab);
+            session.page_id = Some(beside.to_owned());
+        }
     }
 
     /// Create the session's page in the current content worker.

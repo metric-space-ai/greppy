@@ -305,8 +305,16 @@ pub fn request_in_turn(
 ) -> Result<Response, UnixClientError> {
     let started = Instant::now();
     let mut pause = Duration::from_millis(10);
+    let mut message = message.clone();
     loop {
-        let response = request(socket, message, timeout)?;
+        // Who asks after an answer has seen it, who only waited has not.
+        if let Some(payload) = message.payload.as_object_mut() {
+            payload.insert(
+                "waited_ms".into(),
+                (started.elapsed().as_millis() as u64).into(),
+            );
+        }
+        let response = request(socket, &message, timeout)?;
         if !turned_away(&response) || started.elapsed() + pause >= timeout {
             return Ok(response);
         }

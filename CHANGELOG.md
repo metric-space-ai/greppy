@@ -80,6 +80,22 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   (`display: contents`, common in Angular) no longer hangs. The engine looked
   for the surrounding box for ever: the page never answered, and one processor
   core stayed busy until the session ended.
+- Several `web open` at once each get a tab, and a reference such as `@204` leads
+  to the tab it was seen in. The second page took the place of the first, whose
+  references all ended in `STALE_REF`. The tabs go when the next page opens, and
+  a `read` or `search` beside an open page leaves that page as it is.
+- A form or a click no longer fails with `client error (SendRequest)` when the
+  server had just closed the connection that was kept open. It is sent again
+  over a new one, as other browsers do.
+- `observe` after a page that did not arrive shows the page that is still there
+  and says what failed. It used to answer with the error alone.
+- Servers without HTTPS see the reader until they have answered. The browser
+  closed its side right after the request, which Go and nginx take for a reader
+  who left: they broke off the work on the page. Answers without a length no
+  longer take 30 seconds to end.
+- A page into which a script puts a `body` later, as many consent dialogs do, no
+  longer counts as loading for good.
+- One processor core keeps two pages where 2 GB of memory are free.
 
 ### Help
 

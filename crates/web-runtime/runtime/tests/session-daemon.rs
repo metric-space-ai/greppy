@@ -4185,6 +4185,188 @@ fn a_watched_element_in_a_parent_without_a_box_does_not_stop_the_page() {
     }
 }
 
+/// Consent dialogs put a `body` into a page that has loaded. The page counted as
+/// loading from then on, and every answer took five seconds longer.
+#[test]
+fn a_body_added_later_does_not_make_the_page_load_for_good() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let body = if String::from_utf8_lossy(&request[..read]).contains("/late") {
+                    thread::sleep(Duration::from_millis(400));
+                    "list"
+                } else {
+                    "<!DOCTYPE html><title>Page</title><p id=out>none</p><script>onload = () => \
+                     setTimeout(() => { const box = document.createElement('div'); \
+                     box.append(document.createElement('body')); document.body.append(box); \
+                     fetch('/late').then(it => it.text()).then(it => { out.textContent = it }); \
+                     }, 0)</script>"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-body-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_body", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload: serde_json::Value| {
+        let request = Request::new("run_body", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let created = ask("web.session.create", json!({ "profile": "project" }));
+    let id = created.result.expect("session")["session_id"].clone();
+    let began = Instant::now();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    let took = began.elapsed();
+    let state = opened.result.expect("page")["page_state"].to_string();
+    assert!(state.contains("list"), "{state}");
+    assert!(took < Duration::from_secs(4), "{took:?}");
+}
+
+/// A server may close a kept connection just as a form is sent over it. The
+/// form goes over a new one, and a page that could not be reached leaves the
+/// last one to look at.
+#[test]
+fn a_form_survives_a_connection_the_server_gave_up() {
+    let https = spawn_tls_origin("given-up-connection.py");
+    let origin = format!("https://{}/", https.addr);
+    let socket = std::env::temp_dir().join(format!("greppy-web-given-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_given_up", |command| {
+        command
+            .arg("--fixture-url")
+            .arg(&origin)
+            .env("GREPPY_WEB_TEST_IGNORE_CERTS", "1");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload: serde_json::Value| {
+        let request = Request::new("run_given_up", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let created = ask("web.session.create", json!({ "profile": "project" }));
+    let id = created.result.expect("session")["session_id"].clone();
+    let open = || {
+        let opened = ask("web.goto", json!({ "session_id": id, "url": origin }));
+        assert_eq!(opened.status, "ok", "{opened:?}");
+    };
+    let press = |css: &str| {
+        let selector = json!({ "type": "css", "value": css });
+        ask("web.click", json!({ "session_id": id, "selector": selector }))
+    };
+    open();
+    let sent = press("form button");
+    assert_eq!(sent.status, "ok", "{sent:?}");
+    let shown = sent.result.unwrap().to_string();
+    assert!(shown.contains("got word=turck 1 times"), "{shown}");
+
+    open();
+    let script = "setTimeout(() => document.getElementById('gone').click(), 20)";
+    ask("web.evaluate", json!({ "session_id": id, "source": script }));
+    thread::sleep(Duration::from_millis(1500));
+    let seen = ask("web.observe", json!({ "session_id": id }));
+    assert_eq!(seen.status, "ok", "{seen:?}");
+    let seen = seen.result.unwrap();
+    let failed = seen["navigation_failed"].as_str().unwrap_or_default();
+    assert!(failed.contains("/never"), "{seen}");
+    eprintln!("PAGE AFTER {seen}");
+    drop(https);
+}
+
+/// Two `open` sent together: the second used to replace the page of the first
+/// before anyone saw it, and its references led nowhere.
+#[test]
+fn commands_sent_together_leave_each_other_their_pages() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]).into_owned();
+                let name = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/');
+                thread::sleep(Duration::from_millis(300));
+                let body = format!(
+                    "<!DOCTYPE html><title>{name}</title><button \
+                     onclick=\"document.title='{name} pressed'\">Press {name}</button>"
+                );
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-beside-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_beside", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload: serde_json::Value| {
+        let request = Request::new("run_beside", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let open = |name: &str| {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}/{name}") }))
+    };
+    let tabs = || {
+        let list = call("web.tab.list", json!({ "session_id": id }));
+        list["tabs"].as_array().map_or(0, Vec::len)
+    };
+    let button = |answer: &serde_json::Value| {
+        let found = answer.to_string();
+        let found = found.split("\"ref\":\"@").nth(1).expect("a reference");
+        found.split('"').next().unwrap().parse::<u64>().expect("a number")
+    };
+    let press = |reference: u64| {
+        let target = json!({ "type": "ref", "value": reference });
+        call("web.click", json!({ "session_id": id, "selector": target })).to_string()
+    };
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| open("one"));
+        thread::sleep(Duration::from_millis(100));
+        let second = scope.spawn(|| open("two"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(press(button(&first)).contains("one pressed"));
+    assert!(press(button(&second)).contains("two pressed"));
+    assert_eq!(tabs(), 2);
+    // A text that is read meanwhile comes and goes.
+    let (third, _) = thread::scope(|scope| {
+        let third = scope.spawn(|| open("three"));
+        thread::sleep(Duration::from_millis(100));
+        let read = json!({ "session_id": id, "url": format!("{site}/four") });
+        let read = scope.spawn(|| call("web.read", read));
+        (third.join().unwrap(), read.join().unwrap())
+    });
+    assert_eq!(tabs(), 1, "the next page closes the tabs that were kept");
+    assert!(press(button(&third)).contains("three pressed"));
+    // One after the other they share a tab, as before.
+    open("five");
+    open("six");
+    assert_eq!(tabs(), 1);
+}
+
 /// The list that a choice reloads and the file that a script sends for. An
 /// agent used to get the page from before, asked again and again, and the page
 /// stood still in between.

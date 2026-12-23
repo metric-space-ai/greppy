@@ -130,6 +130,50 @@ impl<T> fmt::Debug for InstrumentedStream<T> {
     }
 }
 
+/// Whether a response came over this connection already. One that has answered
+/// before and closes without a word had been given up by the server while it was
+/// kept open here: what was sent over it was not read.
+#[derive(Clone, Debug, Default)]
+pub struct HasAnswered(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl HasAnswered {
+    pub fn note(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether `error` says that a kept connection was closed.
+    pub fn was_given_up(error: &hyper_util::client::legacy::Error) -> bool {
+        let mut extensions = http::Extensions::new();
+        if let Some(connection) = error.connect_info() {
+            connection.get_extras(&mut extensions);
+        }
+        let has_answered = extensions
+            .get::<HasAnswered>()
+            .is_some_and(|answered| answered.0.load(std::sync::atomic::Ordering::Relaxed));
+        has_answered && is_closed(error)
+    }
+}
+
+fn is_closed(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = error.source();
+    while let Some(error) = next {
+        if let Some(error) = error.downcast_ref::<hyper::Error>() {
+            if error.is_incomplete_message() || error.is_canceled() || error.is_closed() {
+                return true;
+            }
+        }
+        if let Some(error) = error.downcast_ref::<io::Error>() {
+            use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+            return matches!(
+                error.kind(),
+                BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+            );
+        }
+        next = error.source();
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct TlsHandshakeInfo {
     pub protocol_version: Option<String>,
@@ -227,7 +271,9 @@ where
             },
         };
         if let Some(info) = &self.tls_info {
-            connected.extra(info.clone())
+            // Plain requests go to the policy proxy, whose connections to the
+            // servers are all new.
+            connected.extra(info.clone()).extra(HasAnswered::default())
         } else {
             connected
         }

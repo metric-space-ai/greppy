@@ -15,6 +15,12 @@ pub(super) fn known(result: &Value) -> bool {
 
 pub(super) fn render(result: &Value) -> String {
     let mut out = String::new();
+    if let Some(failed) = result["navigation_failed"].as_str() {
+        out.push_str(&format!(
+            "the page tried to lead on and did not arrive: {}\nstill shown:\n",
+            quote(failed)
+        ));
+    }
     for key in ["title", "url"] {
         if let Some(value) = result.get(key).filter(|value| !value.is_null()) {
             out.push_str(&format!("{key}: {value}\n"));
@@ -233,6 +239,7 @@ fn remaining_fields(out: &mut String, result: &Value, actions: &[Value], text: &
         let said = match key.as_str() {
             "title"
             | "url"
+            | "navigation_failed"
             | "text"
             | "actionables"
             | "session_id"
@@ -402,6 +409,17 @@ mod tests {
             let (row, _) = row(&control, origin("https://a.test/start?x#y"));
             assert_eq!(row, format!("@1 link \"N\" {shown}"));
         }
+    }
+
+    #[test]
+    fn a_page_that_did_not_arrive_is_named_once_above_the_last_one() {
+        let shown = render(
+            &json!({"title":"Form", "url":"https://a.test/", "actionables":[],
+            "text":"Send", "navigation_failed":"navigation failed: closed (url=https://a.test/b)"}),
+        );
+        assert!(shown.starts_with("the page tried to lead on"), "{shown}");
+        assert_eq!(shown.matches("a.test/b").count(), 1, "{shown}");
+        assert!(shown.contains("title: \"Form\""), "{shown}");
     }
 
     #[test]

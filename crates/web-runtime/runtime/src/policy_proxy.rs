@@ -367,9 +367,156 @@ fn handle_forward(
             left -= n;
         }
     }
-    let _ = server.shutdown(std::net::Shutdown::Write);
-    copy_counted(&mut server, client, transferred).map(|_| ())?;
-    Ok(!connection_close(head))
+    // The sending side stays open. A server that sees it close takes the reader
+    // for gone: Go cancels the request, nginx the one to the server behind it.
+    forward_response(&mut server, client, head, transferred)
+}
+
+/// How the end of a response body shows.
+enum BodyEnd {
+    Length(u64),
+    Chunked,
+    Closed,
+}
+
+/// How long a server is listened to after the last chunk of a body.
+const AFTER_LAST_CHUNK: Duration = Duration::from_secs(1);
+
+/// Hands the response on and says whether the client connection can take the
+/// next request, for which the end of the body has to be known.
+fn forward_response(
+    server: &mut TcpStream,
+    client: &mut TcpStream,
+    request: &str,
+    transferred: &AtomicU64,
+) -> io::Result<bool> {
+    let mut seen = Vec::new();
+    loop {
+        let Some(end) = read_response_head(server, &mut seen)? else {
+            // No HTTP that is known here: as it is, to its end.
+            client.write_all(&seen)?;
+            transferred.fetch_add(seen.len() as u64, Ordering::Relaxed);
+            copy_counted(server, client, transferred)?;
+            return Ok(false);
+        };
+        let status = response_status(&seen[..end]);
+        if (100..200).contains(&status) && status != 101 {
+            client.write_all(&seen[..end])?;
+            seen.drain(..end);
+            continue;
+        }
+        let body = body_end(request, status, &seen[..end]);
+        let keep = matches!(body, BodyEnd::Length(_)) && !connection_close(request);
+        let head = if status == 101 {
+            seen[..end].to_vec()
+        } else {
+            with_connection(&seen[..end], keep)
+        };
+        client.write_all(&head)?;
+        transferred.fetch_add(head.len() as u64, Ordering::Relaxed);
+        let rest = seen.split_off(end);
+        match body {
+            BodyEnd::Length(length) => {
+                let mut body = rest.as_slice().chain(server).take(length);
+                let copied = copy_counted(&mut body, client, transferred)?;
+                return Ok(keep && copied == length);
+            }
+            BodyEnd::Chunked => copy_chunked(rest, server, client, transferred)?,
+            BodyEnd::Closed => {
+                copy_counted(&mut rest.as_slice().chain(server), client, transferred)?;
+            }
+        }
+        return Ok(false);
+    }
+}
+
+/// Reads until `seen` holds a whole head and returns where it ends.
+fn read_response_head(server: &mut TcpStream, seen: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut chunk = [0_u8; 4096];
+    let mut from = 0;
+    loop {
+        if let Some(at) = seen[from..].windows(4).position(|part| part == b"\r\n\r\n") {
+            return Ok(Some(from + at + 4));
+        }
+        from = seen.len().saturating_sub(3);
+        if seen.len() >= HEADER_LIMIT {
+            return Ok(None);
+        }
+        match server.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(n) => seen.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn response_status(head: &[u8]) -> u16 {
+    let line = String::from_utf8_lossy(&head[..head.len().min(64)]).into_owned();
+    line.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0)
+}
+
+fn body_end(request: &str, status: u16, head: &[u8]) -> BodyEnd {
+    if request.starts_with("HEAD ") || status == 204 || status == 304 {
+        return BodyEnd::Length(0);
+    }
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let mut fields = head.split("\r\n").filter_map(|line| line.split_once(':'));
+    let mut length = None;
+    if fields.any(|(name, value)| {
+        if name == "content-length" && length.is_none() {
+            length = value.trim().parse().ok();
+        }
+        name == "transfer-encoding" && value.contains("chunked")
+    }) {
+        return BodyEnd::Chunked;
+    }
+    length.map_or(BodyEnd::Closed, BodyEnd::Length)
+}
+
+/// The head with what this proxy, not the server, does with the connection.
+fn with_connection(head: &[u8], keep: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len() + 24);
+    for line in head[..head.len() - 2].split_inclusive(|byte| *byte == b'\n') {
+        let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
+        if !name.eq_ignore_ascii_case(b"connection") && !name.eq_ignore_ascii_case(b"keep-alive") {
+            out.extend_from_slice(line);
+        }
+    }
+    if !keep {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// A server that keeps its side open after the last chunk is not waited for.
+fn copy_chunked(
+    seen: Vec<u8>,
+    server: &mut TcpStream,
+    client: &mut TcpStream,
+    transferred: &AtomicU64,
+) -> io::Result<()> {
+    const LAST: &[u8] = b"0\r\n\r\n";
+    let usual = server.read_timeout()?;
+    let mut tail = Vec::new();
+    let mut chunk = [0_u8; 16 * 1024];
+    let mut data = seen;
+    loop {
+        client.write_all(&data)?;
+        transferred.fetch_add(data.len() as u64, Ordering::Relaxed);
+        tail.extend_from_slice(&data[data.len().saturating_sub(LAST.len())..]);
+        tail.drain(..tail.len().saturating_sub(LAST.len()));
+        let is_last = tail == LAST;
+        server.set_read_timeout(if is_last { Some(AFTER_LAST_CHUNK) } else { usual })?;
+        data = match server.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => chunk[..n].to_vec(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Vec::new(),
+            Err(_) if is_last => return Ok(()),
+            Err(error) => return Err(error),
+        };
+    }
 }
 
 fn connection_close(head: &str) -> bool {
@@ -454,16 +601,25 @@ fn rewrite_request_line(head: &str, path: &str) -> String {
     let mut out = format!("{method} {path} {version}\r\n");
     for line in lines.take_while(|line| !line.is_empty()) {
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") {
+        if lower.starts_with("proxy-connection:") || is_plain_connection(&lower) {
             continue;
         }
         out.push_str(line);
         out.push_str("\r\n");
     }
+    if !head.to_ascii_lowercase().contains("\r\nupgrade:") {
+        out.push_str("Connection: close\r\n");
+    }
     // One empty line ends the headers. Copying split()'s trailing empty
     // entries inserted another CRLF before every forwarded request body.
     out.push_str("\r\n");
     out
+}
+
+/// Every request has a connection to the server of its own.
+fn is_plain_connection(line: &str) -> bool {
+    line.starts_with("keep-alive:")
+        || line.starts_with("connection:") && !line.contains("upgrade")
 }
 
 fn remaining_body_length(head: &str) -> usize {
@@ -907,6 +1063,59 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         assert_eq!(status, 403, "{text}");
+    }
+
+    /// Go and nginx stop working on a request when its sender closes.
+    #[test]
+    fn a_server_sees_the_reader_until_it_has_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = [0_u8; 2048];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                if matches!(stream.read(&mut [0_u8; 1]), Ok(0)) {
+                    continue;
+                }
+                let answer = if request.contains("/chunks") {
+                    // It keeps the connection, whatever it was asked for.
+                    "Transfer-Encoding: chunked\r\n\r\n5\r\nready\r\n0\r\n\r\n"
+                } else if request.contains("/closed") {
+                    "\r\nready"
+                } else {
+                    "Content-Length: 5\r\nConnection: close\r\n\r\nready"
+                };
+                assert!(request.contains("Connection: close"), "{request}");
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                let _ = stream.write_all(answer.as_bytes());
+                if request.contains("/chunks") {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                    let _ = stream.read(&mut [0_u8; 1]);
+                }
+            }
+        });
+        let proxy = PolicyProxy::spawn(SharedProfile::new(NetworkProfile::Project)).unwrap();
+        let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+        for _ in 0..2 {
+            let get = format!("GET http://{address}/length HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            stream.write_all(get.as_bytes()).unwrap();
+            let (status, answer) = read_one_http_response(&mut stream);
+            assert_eq!(status, 200, "{answer}");
+            assert!(answer.ends_with("ready") && !answer.contains("close"), "{answer}");
+        }
+        for path in ["chunks", "closed"] {
+            let started = std::time::Instant::now();
+            let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+            let get = format!("GET http://{address}/{path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            stream.write_all(get.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            assert!(answer.contains("ready") && answer.contains("Connection: close"), "{answer}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 
     #[test]

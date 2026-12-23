@@ -80,7 +80,7 @@ use tracing::Instrument;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    CertificateErrorOverrideManager, HasAnswered, ServoClient, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -530,7 +530,11 @@ async fn obtain_response(
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
 
+    // What to send again if the server has given up the connection. A body that
+    // is still being made is gone once it is sent.
+    let mut body_again = None;
     let request = if let Some(bytes) = in_memory_body {
+        body_again = Some(Bytes::copy_from_slice(&bytes));
         devtools_bytes.lock().extend_from_slice(&bytes);
         HyperRequest::builder()
             .method(method)
@@ -584,7 +588,9 @@ async fn obtain_response(
                         None => warn!("Failed to read all chunks from request body."),
                     }
                 }
-                Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+                let body = Bytes::from(body);
+                body_again = Some(body.clone());
+                Full::new(body).map_err(|_| unreachable!()).boxed()
             },
         };
         HyperRequest::builder()
@@ -592,6 +598,7 @@ async fn obtain_response(
             .uri(encoded_url)
             .body(body)
     } else {
+        body_again = Some(Bytes::new());
         HyperRequest::builder()
             .method(method)
             .uri(encoded_url)
@@ -648,9 +655,26 @@ async fn obtain_response(
         .timing
         .set_attribute(ResourceAttribute::RequestStart);
 
-    let client_future = client
-        .request(request)
-        .and_then(move |res| {
+    let again = body_again.map(|body| {
+        let mut again = HyperRequest::new(Full::new(body).map_err(|_| unreachable!()).boxed());
+        *again.method_mut() = request.method().clone();
+        *again.uri_mut() = request.uri().clone();
+        *again.headers_mut() = request.headers().clone();
+        again
+    });
+    let answer = async move {
+        let mut answer = client.request(request).await;
+        if let (Err(error), Some(again)) = (&answer, again) {
+            if HasAnswered::was_given_up(error) {
+                answer = client.request(again).await;
+            }
+        }
+        if let Some(connection) = answer.as_ref().ok().and_then(|it| it.extensions().get::<HasAnswered>()) {
+            connection.note();
+        }
+        answer
+    };
+    let client_future = answer.and_then(move |res| {
             let send_end = CrossProcessInstant::now();
 
             // TODO(#21271) response_start: immediately after receiving first byte of response

@@ -57,6 +57,10 @@ pub fn host_live_pages(cores: u32, max_ram: Option<u64>, configured: u32) -> u32
     }
 }
 
+fn pages_for_free_ram(free: Option<u64>, configured: u32) -> u32 {
+    if free.is_some_and(|bytes| bytes >= 2 * GIB) { configured.min(2) } else { 1 }
+}
+
 /// How a host spends the RAM it was given. Less RAM means fewer live pages,
 /// a smaller JS heap, a smaller frame, and an earlier recycle. It does not
 /// change the document a read returns.
@@ -337,10 +341,16 @@ impl SessionLimits {
     /// Shape defaults for this machine. An explicit payload limit applied
     /// afterwards still wins. One vCPU, or a host of at most 4 GiB named by
     /// `GREPPY_MAX_RAM`, keeps a single live page so a heavy tab cannot sit
-    /// beside another. The CPU budget is per navigation and grows with cores.
+    /// beside another. Where nothing was named and there is memory for it, one
+    /// vCPU keeps a second: two pages asked for at once are both wanted. The
+    /// CPU budget is per navigation and grows with cores.
     pub fn apply_host_shape(&mut self) {
         let cores = effective_cpu_count();
-        self.max_pages = host_live_pages(cores, max_ram_bytes(), self.max_pages);
+        let configured = self.max_pages;
+        self.max_pages = host_live_pages(cores, max_ram_bytes(), configured);
+        if max_ram_bytes().is_none() {
+            self.max_pages = self.max_pages.max(pages_for_free_ram(detected_ram_bytes(), configured));
+        }
         let budget = navigation_content_cpu(cores);
         self.content_cpu_time = budget;
         self.controller_cpu_time = budget;
@@ -677,6 +687,14 @@ mod tests {
         assert_eq!(limits.idle_ttl, Duration::from_millis(50));
         assert_eq!(limits.wall_time, Some(Duration::from_millis(75)));
         assert!(limits.check_pages(1).is_err());
+    }
+
+    #[test]
+    fn two_pages_fit_into_two_gigabytes() {
+        assert_eq!(super::pages_for_free_ram(Some(3 * super::GIB), 8), 2);
+        assert_eq!(super::pages_for_free_ram(Some(3 * super::GIB), 1), 1);
+        assert_eq!(super::pages_for_free_ram(Some(super::GIB), 8), 1);
+        assert_eq!(super::pages_for_free_ram(None, 8), 1);
     }
 
     #[test]

@@ -2315,14 +2315,17 @@ mod tests {
         // Warm one-time process setup before measuring repeated failed starts.
         fail_after_descriptors_are_allocated();
         let before = descriptor_count();
-        for _ in 0..4 {
+        // Tests beside this one open and close files of the same process, so a
+        // single count proves nothing. A leak grows with every failed start.
+        const STARTS: usize = 200;
+        for _ in 0..STARTS {
             fail_after_descriptors_are_allocated();
-            assert_eq!(
-                descriptor_count(),
-                before,
-                "failed worker image preparation leaked kernel descriptors"
-            );
         }
+        let after = descriptor_count();
+        assert!(
+            after < before + STARTS / 2,
+            "failed worker image preparation leaked kernel descriptors: {before} to {after}"
+        );
     }
 
     #[test]
