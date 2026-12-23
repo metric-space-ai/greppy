@@ -14,7 +14,7 @@ fn common_spellings_are_understood() {
     let go = "package lib\n\ntype Box struct{ W int }\n\nfunc (b *Box) Area() int { return b.W }\n\nfunc Use() int { b := Box{W: 2}; return b.Area() }\n";
     std::fs::write(root.join("box.go"), go).unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
-    let cpp = "int help(int x) { return x; }\nstruct Twice {\n  int operator()(int x) { return help(x); }\n  int operator [] (int at) { return at; }\n  Twice operator*(int by) { return *this; }\n  operator bool() const { return true; }\n  ~Twice() { help(1); }\n  Twice operator/(int by);\n};\nTwice Twice::operator/(int by) { return *this; }\n";
+    let cpp = "int help(int x) { return x; }\nstruct Twice {\n  int operator()(int x) { return help(x); }\n  int operator [] (int at) { return at; }\n  Twice operator*(const int by) const { return *this; }\n  operator bool() const { return true; }\n  ~Twice() { help(1); }\n  Twice operator/(int by);\n};\nTwice Twice::operator/(int by) { return *this; }\n";
     std::fs::write(root.join("src/twice.cpp"), cpp).unwrap();
     let ask = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_greppy"))
@@ -62,6 +62,13 @@ fn common_spellings_are_understood() {
         callers.contains("operator()") && callers.contains("~Twice"),
         "{callers}"
     );
+    let kinds = ask(&["search-symbol", "operator"]).0;
+    assert!(
+        kinds.contains("operator()  method") && !kinds.contains("const"),
+        "{kinds}"
+    );
+    let uses = ask(&["who-calls", "Twice::operator*"]).0;
+    assert!(uses.contains("not recorded"), "{uses}");
     let place = ask(&["who-calls", "src/twice.cpp:1"]);
     let place = place.0 + &place.1;
     assert!(

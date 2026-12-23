@@ -2627,6 +2627,48 @@ fn keys_follow_the_name(workspace_root: &Path, scopes: &[RenameFileScope], from:
     })
 }
 
+/// The byte ranges in `within` of the syntax nodes that `name` is the name of:
+/// the function, class or declaration, not a call or another use.
+pub fn places_named(
+    language: Language,
+    content: &[u8],
+    within: (usize, usize),
+    name: &str,
+) -> Vec<(usize, usize)> {
+    let Some((_, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return Vec::new();
+    };
+    let mut places = Vec::new();
+    // A node, and the outermost node that it is the name of, if any.
+    let mut open = vec![(tree.root_node(), None)];
+    while let Some((node, named)) = open.pop() {
+        let named: Option<(usize, usize)> = named;
+        if node.end_byte() <= within.0 || node.start_byte() >= within.1 {
+            continue;
+        }
+        if content.get(node.byte_range()) == Some(name.as_bytes()) {
+            places.extend(named);
+            continue;
+        }
+        let mut cursor = node.walk();
+        if !cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            let is_name = matches!(
+                cursor.field_name(),
+                Some("name" | "declarator" | "left" | "key" | "pattern")
+            );
+            let whole = named.unwrap_or((node.start_byte(), node.end_byte()));
+            open.push((cursor.node(), is_name.then_some(whole)));
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    places
+}
+
 /// Locate the byte range of the `body` field of the smallest named node
 /// covering `def_range`. None when the language has no tree-sitter grammar
 /// or the node has no body field (e.g. a struct without one).

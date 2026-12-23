@@ -27,7 +27,7 @@ pub(crate) fn read_source_line(
     if line == 0 {
         return None;
     }
-    let text = std::fs::read_to_string(root.join(file_path)).ok()?;
+    let text = source_text::read(&root.join(file_path)).ok()?;
     let raw = text.lines().nth(line as usize - 1)?.trim();
     if raw.is_empty() {
         return None;
@@ -98,7 +98,7 @@ pub(crate) fn read_span_with_meta(
         return None;
     }
     let abs = root.join(file_path);
-    let content = std::fs::read_to_string(&abs).ok()?;
+    let content = source_text::read(&abs).ok()?;
     let all: Vec<&str> = content.lines().collect();
     // Convert to 0-based indices into the line vector.
     let start_idx = (start_line - 1) as usize;
@@ -147,8 +147,8 @@ pub(crate) fn read_span_with_meta(
 const READ_FILE_PAGE_LINES: usize = 400;
 const READ_FILE_PAGE_BYTES: usize = 64 * 1024;
 
-// Probe only one byte beyond the preview budget. UTF-8 errors inside the
-// shown prefix are errors; an incomplete character at its edge is omitted.
+// Probe only one byte beyond the preview budget. An incomplete character at
+// the edge of the shown prefix is omitted.
 // The unobserved tail is neither allocated nor validated.
 fn read_file_preview(path: &std::path::Path) -> std::io::Result<(String, Option<u64>)> {
     use std::io::Read;
@@ -161,13 +161,13 @@ fn read_file_preview(path: &std::path::Path) -> std::io::Result<(String, Option<
     if truncated {
         bytes.truncate(READ_FILE_PAGE_BYTES);
     }
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text.to_owned(),
-        Err(error) if truncated && error.error_len().is_none() => {
-            String::from_utf8(bytes[..error.valid_up_to()].to_vec()).expect("validated prefix")
-        }
-        Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-    };
+    let last = bytes.utf8_chunks().last();
+    let cut = last.map_or(0, |chunk| chunk.invalid().len());
+    let edge = std::str::from_utf8(&bytes[bytes.len() - cut..]);
+    if truncated && cut > 0 && edge.is_err_and(|error| error.error_len().is_none()) {
+        bytes.truncate(bytes.len() - cut);
+    }
+    let text = source_text::decode_text(bytes)?;
     Ok((text, truncated.then_some(size)))
 }
 const READ_PACK_TTL_SECS: u64 = 365 * 24 * 60 * 60;
@@ -304,15 +304,18 @@ fn read_definition(
     node: greppy_store::Node,
 ) -> Result<Option<DefinitionRead>> {
     let absolute = root_path.join(&node.file_path);
-    let content = match std::fs::read_to_string(&absolute) {
-        Ok(content) => content,
-        Err(_) => return Ok(None),
+    let Ok(bytes) = std::fs::read(&absolute) else {
+        return Ok(None);
+    };
+    let digest = read_sha256(&bytes);
+    let Ok(content) = source_text::decode_text(bytes) else {
+        return Ok(None);
     };
     // The freshness gate precedes I/O. Bind the bytes we actually return to
     // this graph snapshot as well, so an edit after that gate cannot pair
     // fresh source with an old node span.
     let indexed = store.get_file_state(&node.project, &node.file_path)?;
-    if indexed.is_none_or(|state| state.sha256 != read_sha256(content.as_bytes())) {
+    if indexed.is_none_or(|state| state.sha256 != digest) {
         return Err(Error::Workspace(format!(
             "read: source for {} no longer matches the indexed definition {}; no stale span emitted. Run `greppy index .` or wait for the active refresh, then retry; `greppy read-file` reads current bytes without indexed spans",
             node.file_path, node.qualified_name
@@ -455,6 +458,14 @@ fn read_full_handle(
     start_line: usize,
     end_line: usize,
 ) -> Result<String> {
+    // A file that is not UTF-8 is shown decoded; the handle names its bytes.
+    let raw = std::fs::read(root_path.join(file_path)).unwrap_or_default();
+    let is_decoded = std::str::from_utf8(&raw).is_err();
+    let content = if is_decoded && source_text::decode(raw.clone()).as_bytes() == content {
+        &raw
+    } else {
+        content
+    };
     let (byte_start, byte_end) = line_range_to_bytes(content, start_line, end_line);
     Ok(greppy_edit::EditHandle::for_range(
         root_path,
@@ -916,7 +927,7 @@ pub(crate) fn dispatch_read(
         }
         if let (None, Some(n), [subject]) = (head, tail, subjects) {
             if let Some((_, canonical)) = read_resolve_file(&file_base, &canonical_root, subject) {
-                if let Ok(text) = std::fs::read_to_string(&canonical) {
+                if let Ok(text) = source_text::read(&canonical) {
                     let total = text.lines().count().max(1);
                     let range = format!("{}:{total}", total.saturating_sub(n.max(1)) + 1);
                     return dispatch_read_line_range(
@@ -940,7 +951,7 @@ pub(crate) fn dispatch_read(
                 if let Some((_, canonical)) =
                     read_resolve_file(&file_base, &canonical_root, subject)
                 {
-                    if let Ok(text) = std::fs::read_to_string(&canonical) {
+                    if let Ok(text) = source_text::read(&canonical) {
                         let total = text.lines().count();
                         if (1..=READ_SMALL_FILE_LINES).contains(&total) {
                             let range = format!("1:{total}");
@@ -977,7 +988,7 @@ pub(crate) fn dispatch_read(
             if let Some((shown, canonical)) =
                 read_resolve_file(&file_base, &canonical_root, subject)
             {
-                let content = std::fs::read_to_string(&canonical).ok();
+                let content = source_text::read(&canonical).ok();
                 if let Some(outline) = content
                     .as_deref()
                     .and_then(|text| read_file_outline(&root_path, &shown, text, true))
@@ -1954,10 +1965,10 @@ fn read_bounded_file_range(
         }
         line_count += 1;
     }
-    let text = String::from_utf8(selected).map_err(|error| {
+    let text = source_text::decode_text(selected).map_err(|error| {
         Error::io(
-            format!("read-file cannot decode requested lines {start}:{end} in {path} as UTF-8"),
-            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+            format!("read-file cannot show requested lines {start}:{end} in {path}"),
+            error,
         )
     })?;
     Ok((text, start, end))
@@ -2285,7 +2296,7 @@ pub(crate) fn dispatch_read_files(
         let preview = if lines.is_none() && !all && !outline {
             read_file_preview(&canonical)
         } else {
-            std::fs::read_to_string(&canonical).map(|text| (text, None))
+            source_text::read(&canonical).map(|text| (text, None))
         };
         let (content, truncated_size) = match preview {
             Ok(preview) => preview,
@@ -2551,14 +2562,14 @@ fn read_locate_file_pack(
     path: &str,
     expected_hash: &str,
 ) -> Result<Option<(String, String)>> {
-    if let Ok(content) = std::fs::read_to_string(root_path.join(path)) {
+    if let Ok(content) = source_text::read(&root_path.join(path)) {
         if read_sha256(content.as_bytes()) == expected_hash {
             return Ok(Some((path.to_string(), content)));
         }
     }
     let mut matches = Vec::new();
     for state in store.list_file_states(project)? {
-        let Ok(content) = std::fs::read_to_string(root_path.join(&state.rel_path)) else {
+        let Ok(content) = source_text::read(&root_path.join(&state.rel_path)) else {
             continue;
         };
         if read_sha256(content.as_bytes()) == expected_hash {
@@ -2614,7 +2625,7 @@ fn read_locate_smart_pack(
     expected_hash: &str,
     payload: &str,
 ) -> Result<Option<(String, String, usize, usize)>> {
-    if let Ok(content) = std::fs::read_to_string(root_path.join(path)) {
+    if let Ok(content) = source_text::read(&root_path.join(path)) {
         let current = read_line_slice(&content, start_line, end_line);
         if read_sha256(current.as_bytes()) == expected_hash && current == payload {
             return Ok(Some((path.to_string(), content, start_line, end_line)));
@@ -2622,7 +2633,7 @@ fn read_locate_smart_pack(
     }
     let mut found = Vec::new();
     for state in store.list_file_states(project)? {
-        let Ok(content) = std::fs::read_to_string(root_path.join(&state.rel_path)) else {
+        let Ok(content) = source_text::read(&root_path.join(&state.rel_path)) else {
             continue;
         };
         for (start, end) in read_find_payload(&content, payload) {

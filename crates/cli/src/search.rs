@@ -462,7 +462,7 @@ fn search_definition_start_line(content: &str, stored_start: i64) -> i64 {
 }
 
 fn search_print_node_source(root_path: &std::path::Path, node: &greppy_store::Node) {
-    let start_line = std::fs::read_to_string(root_path.join(&node.file_path))
+    let start_line = source_text::read(&root_path.join(&node.file_path))
         .ok()
         .map(|content| search_definition_start_line(&content, node.start_line))
         .unwrap_or(node.start_line);
@@ -932,10 +932,12 @@ fn live_search_pattern_source(
         context: format!("read definition source {}", path.display()),
         source,
     })?;
-    let start_line = std::str::from_utf8(&content)
-        .ok()
-        .map(|content| search_definition_start_line(content, node.start_line))
-        .unwrap_or(node.start_line);
+    let start_line = match std::str::from_utf8(&content) {
+        Ok(content) => search_definition_start_line(content, node.start_line),
+        Err(_) => {
+            search_definition_start_line(&source_text::decode(content.clone()), node.start_line)
+        }
+    };
     // Live extraction supplies an exact inclusive end, including one-line definitions.
     let end_line = node.end_line;
     let source = String::from_utf8_lossy(&content);
@@ -1024,7 +1026,7 @@ fn search_pattern_case_insensitive_hits(
     let mut completed = 0;
     for chunk in paths.chunks(128) {
         let mut command = std::process::Command::new("grep");
-        command.args(["-H", "-n", "-I", "-i"]);
+        command.args(["-H", "-n", "-i"]);
         command.arg(if fixed { "-F" } else { "-E" });
         command
             .arg("--")
@@ -1040,11 +1042,8 @@ fn search_pattern_case_insensitive_hits(
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        hits.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(parse_grep_code_hit),
-        );
+        let flags = if fixed { "-HnaiF" } else { "-HnaiE" };
+        hits.extend(grep_code_hits(root_path, output, [flags, "--", query]));
         completed += chunk.len();
         if let Some(progress) = progress {
             progress.completed(completed);

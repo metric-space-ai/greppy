@@ -2048,7 +2048,7 @@ impl<'a> BriefRender<'a> {
         self.outlines
             .entry(file_path.to_string())
             .or_insert_with(|| {
-                let source = std::fs::read_to_string(self.root.join(file_path)).ok()?;
+                let source = source_text::read(&self.root.join(file_path)).ok()?;
                 brief_rust_outline(&source)
             })
             .as_ref()
@@ -3022,7 +3022,7 @@ pub(crate) fn nav_is_test(lines: Option<&Vec<String>>, node: &greppy_store::Node
 }
 
 pub(crate) fn nav_file_lines(root: &std::path::Path, file: &str) -> Option<Vec<String>> {
-    std::fs::read_to_string(root.join(file))
+    source_text::read(&root.join(file))
         .ok()
         .map(|text| text.lines().map(str::to_string).collect())
 }
@@ -3063,11 +3063,18 @@ pub(crate) fn nav_kind_word(lines: Option<&Vec<String>>, node: &greppy_store::No
                         && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
                 })
                 .map_or(line.as_str(), |(at, _)| &line[..at]);
-            for word in head.split_whitespace() {
+            // `static int area() const` and `const fn area()` are functions;
+            // `const area = () =>` is what the source calls it.
+            let is_function = matches!(&*node.label, "Function" | "Method");
+            let mut words = head.split_whitespace().peekable();
+            while let Some(word) = words.next() {
                 if word.starts_with('\'') {
                     continue;
                 }
                 let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+                if is_function && !(word == "const" && words.peek().is_none()) {
+                    continue;
+                }
                 if KEYWORDS.contains(&word) {
                     return word.to_string();
                 }
@@ -3891,7 +3898,9 @@ pub(crate) fn dispatch_who_calls(
         // textual consolation prize. An unresolved Option receiver is a
         // different answer: the call exists, but its payload was not proven.
         if !unresolved_report.incomplete() {
-            if path_filters.is_empty() {
+            if names_an_operator(query_symbol) {
+                println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
+            } else if path_filters.is_empty() {
                 println!("no callers");
             } else {
                 println!("no callers under path filter: {}", path_filters.shown());
@@ -3973,7 +3982,9 @@ pub(crate) fn dispatch_who_calls(
             return Ok(0);
         }
         if !unresolved_report.incomplete() {
-            if path_filters.is_empty() {
+            if names_an_operator(query_symbol) {
+                println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
+            } else if path_filters.is_empty() {
                 println!("no callers");
             } else {
                 println!("no callers under path filter: {}", path_filters.shown());

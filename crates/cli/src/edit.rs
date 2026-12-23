@@ -806,7 +806,8 @@ pub(crate) fn edit_locate(
                         ));
                     }
                     let (rel, abs, content) = edit_read_file(root_path, file_base, file)?;
-                    let ranges = edit_find_all(&content, &needle);
+                    let ranges =
+                        edit_find_all(&content, &source_text::encode_like(&content, &needle));
                     let shown = String::from_utf8_lossy(&needle).into_owned();
                     (rel, abs, content, ranges, None, Some(shown))
                 }
@@ -1558,6 +1559,7 @@ fn edit_check_regex_replacement(regex: &regex::bytes::Regex, replacement: &[u8])
 }
 
 pub(crate) fn edit_op_replace(located: &Located, new_bytes: &[u8]) -> EditResult<EditedContent> {
+    let new_bytes = &source_text::encode_like(&located.content, new_bytes)[..];
     if let Some(regex) = &located.regex {
         edit_check_regex_replacement(regex, new_bytes)?;
     }
@@ -1590,6 +1592,72 @@ pub(crate) fn edit_op_replace(located: &Located, new_bytes: &[u8]) -> EditResult
         edits.push((*start, *end, replacement));
     }
     Ok(edit_splice(&located.content, &mut edits))
+}
+
+/// Lines are replaced and deleted whole. What else is defined on them must
+/// still be there afterwards: in `fn a() {} fn b() {}`, `delete b` took `a`
+/// along and said that all was well.
+fn edit_keeps_neighbours(located: &Located, symbol: &str, new_content: &[u8]) -> EditResult<()> {
+    let (Some(&range), [_]) = (located.ranges.first(), &located.ranges[..]) else {
+        return Ok(());
+    };
+    let line_of = |at: usize| {
+        let before = &located.content[..at];
+        before.iter().filter(|byte| **byte == b'\n').count() + 1
+    };
+    let (first, last) = (line_of(range.0), line_of(range.1.max(range.0 + 1) - 1));
+    let language = greppy_parser::language_of(located.rel.as_ref(), &located.content);
+    let definitions = |content: &[u8]| {
+        greppy_parser::extract::extract(language, content, &located.rel)
+            .map(|extracted| extracted.nodes)
+            .unwrap_or_default()
+    };
+    let target = symbol.rsplit("::").next().unwrap_or(symbol);
+    let target = target.split('#').next().unwrap_or(target);
+    let target = target.rsplit('.').next().unwrap_or(target);
+    let neighbours: Vec<_> = definitions(&located.content)
+        .into_iter()
+        .filter(|node| {
+            let (start, end) = (node.start_line as usize, node.end_line as usize);
+            [start, end].iter().any(|line| [first, last].contains(line))
+                && node.name != target
+                && is_addressable_definition_label(&node.label)
+                && !is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+        })
+        .collect();
+    if neighbours.is_empty() {
+        return Ok(());
+    }
+    let places =
+        |name: &str| greppy_edit::verbs::places_named(language, &located.content, range, name);
+    let own = places(target);
+    if own.is_empty() {
+        return Ok(());
+    }
+    let left = definitions(new_content);
+    let lost = neighbours.iter().find(|node| {
+        let outside =
+            |place: &(usize, usize)| !own.iter().any(|own| own.0 <= place.0 && place.1 <= own.1);
+        places(&node.name).iter().any(outside)
+            && !left
+                .iter()
+                .any(|kept| kept.qualified_name == node.qualified_name)
+    });
+    let Some(lost) = lost else {
+        return Ok(());
+    };
+    Err(EditRefusal::new(
+        "shared_line",
+        format!(
+            "`{}` stands on the same line as `{target}` and would be lost — nothing written\n\
+             {}:{first} is replaced as a whole: pass the whole line with your change, or use \
+             greppy replace-text {} OLD NEW",
+            lost.name,
+            located.rel,
+            shell_example_arg(&located.rel)
+        ),
+        13,
+    ))
 }
 
 pub(crate) fn edit_op_delete(located: &Located) -> EditedContent {
@@ -4932,6 +5000,9 @@ pub(crate) fn dispatch_edit_grammar(
                     );
                 }
                 let (new_content, changed) = edit_op_replace(&located, &new_bytes)?;
+                if !body {
+                    edit_keeps_neighbours(&located, &symbol_label, &new_content)?;
+                }
                 let mut record = edit_publish(
                     root_path,
                     &located,
@@ -5107,8 +5178,10 @@ pub(crate) fn dispatch_edit_grammar(
                     target: None,
                     path: None,
                 };
+                let label = spec.symbol.clone().unwrap_or_default();
                 let located = edit_locate(&spec, SelectorKind::Symbol, root, root_path, file_base)?;
                 let (new_content, changed) = edit_op_delete(&located);
+                edit_keeps_neighbours(&located, &label, &new_content)?;
                 edit_publish(
                     root_path,
                     &located,
@@ -5165,6 +5238,7 @@ pub(crate) fn dispatch_edit_grammar(
             let outcome = (|| -> EditResult<EditRecord> {
                 let mut inserted = edit_positional_payload(new, "NEW")?;
                 let (rel, abs, content) = edit_read_file(root_path, file_base, &file)?;
+                inserted = source_text::encode_like(&content, &inserted);
                 let total = edit_line_count(&content);
                 if line > total {
                     return Err(EditRefusal::new(

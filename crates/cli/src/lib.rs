@@ -80,6 +80,7 @@ mod index_admission;
 mod isolate;
 mod query_progress;
 mod sibling_seed;
+mod source_text;
 use freshness::*;
 mod emit;
 use emit::*;
@@ -10074,10 +10075,10 @@ fn live_grep_search_code_paths_pattern(
     }
 
     let grep_args = match (fixed, ignore_case) {
-        (true, false) => ["-HnIF", "--", query],
-        (true, true) => ["-HnIFi", "--", query],
-        (false, false) => ["-HnIE", "--", query],
-        (false, true) => ["-HnIEi", "--", query],
+        (true, false) => ["-HnF", "--", query],
+        (true, true) => ["-HnFi", "--", query],
+        (false, false) => ["-HnE", "--", query],
+        (false, true) => ["-HnEi", "--", query],
     };
     let mut hits = Vec::new();
     let mut completed = 0;
@@ -10108,8 +10109,13 @@ fn live_grep_search_code_paths_pattern(
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        hits.extend(text.lines().filter_map(parse_grep_code_hit));
+        let as_text = match (fixed, ignore_case) {
+            (true, false) => "-HnaF",
+            (true, true) => "-HnaFi",
+            (false, false) => "-HnaE",
+            (false, true) => "-HnaEi",
+        };
+        hits.extend(grep_code_hits(root_path, out, [as_text, "--", query]));
         completed += chunk.len();
         if let Some(progress) = progress {
             progress.completed(completed);
@@ -10142,10 +10148,10 @@ fn internal_literal_search_code_paths(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(Error::io(format!("read source file {path}"), error)),
         };
-        if greppy_discover::is_binary_bytes(&bytes) {
+        let Ok(text) = source_text::decode_text(bytes) else {
             continue;
-        }
-        for (index, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+        };
+        for (index, line) in text.lines().enumerate() {
             if line.contains(query) {
                 hits.push(greppy_search::CodeHit {
                     location: format!("{path}:{}", index + 1),
@@ -10159,6 +10165,55 @@ fn internal_literal_search_code_paths(
         progress.completed(paths.len());
     }
     Ok(hits)
+}
+
+/// The hits in what `grep` said. It stops at the first byte of a file that is
+/// not UTF-8 and only says that something matches; such a file is searched
+/// again as text unless it is a binary.
+fn grep_code_hits(
+    root_path: &std::path::Path,
+    said: std::process::Output,
+    as_text: [&str; 3],
+) -> Vec<greppy_search::CodeHit> {
+    // Which of the two it says that on depends on the version.
+    let found = source_text::decode(said.stdout);
+    let notes = source_text::decode(said.stderr);
+    let mut again = Vec::new();
+    let mut hits = Vec::new();
+    for line in found.lines().chain(notes.lines()) {
+        let named = line
+            .strip_prefix("grep: ")
+            .and_then(|rest| rest.strip_suffix(": binary file matches"))
+            .or_else(|| {
+                let rest = line.strip_prefix("Binary file ")?;
+                rest.strip_suffix(" matches")
+            });
+        match named {
+            Some(path) if source_text::read(&root_path.join(path)).is_ok() => again.push(path),
+            Some(_) => {}
+            None => hits.extend(parse_grep_code_hit(line)),
+        }
+    }
+    if again.is_empty() {
+        return hits;
+    }
+    let is_again = |hit: &greppy_search::CodeHit| {
+        let file = hit.location.rsplit_once(':').map(|(file, _)| file);
+        file.is_some_and(|file| again.contains(&file))
+    };
+    hits.retain(|hit| !is_again(hit));
+    // In the C locale every byte is a character.
+    let output = std::process::Command::new("grep")
+        .args(as_text)
+        .args(&again)
+        .env("LC_ALL", "C")
+        .current_dir(root_path)
+        .output();
+    if let Ok(output) = output {
+        let text = source_text::decode(output.stdout);
+        hits.extend(text.lines().filter_map(parse_grep_code_hit));
+    }
+    hits
 }
 
 fn parse_grep_code_hit(line: &str) -> Option<greppy_search::CodeHit> {
