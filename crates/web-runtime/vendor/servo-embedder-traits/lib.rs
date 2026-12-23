@@ -706,6 +706,19 @@ pub use download_staging::{DownloadBudget, DownloadBudgets};
 pub type CapturedWebResourceDownload = download_staging::CapturedDownload;
 
 impl download_staging::CapturedDownload {
+    /// Types that no document can be made of, such as a PDF or a spreadsheet.
+    fn is_file_type(essence: &str) -> bool {
+        let essence = essence.to_ascii_lowercase();
+        let Some((kind, name)) = essence.split_once('/') else { return false };
+        let document = name.ends_with("xml") || name.ends_with("json") || name.contains("javascript")
+            || name.contains("ecmascript") || name.contains("font");
+        match kind {
+            "application" => !document,
+            "text" => !document && !matches!(name, "html" | "plain" | "css"),
+            _ => false,
+        }
+    }
+
     pub fn capture(
         headers: &HeaderMap,
         body: &[u8],
@@ -716,7 +729,7 @@ impl download_staging::CapturedDownload {
             .is_some_and(|value| value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("attachment"));
         let binary = headers.get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/octet-stream"));
+            .is_some_and(|value| Self::is_file_type(value.split(';').next().unwrap_or("").trim()));
         if !attachment && !binary { return None; }
         // Synthetic/intercepted responses retain their existing body record;
         // only a real request carrying native staging authority creates a file.

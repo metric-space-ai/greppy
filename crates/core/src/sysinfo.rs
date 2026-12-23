@@ -145,7 +145,8 @@ fn detect_linux() -> SystemInfo {
         _ => host_cpus,
     };
 
-    let cg_ram = detect_cgroup_mem("/sys/fs/cgroup");
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let cg_ram = tightest_cgroup_mem("/sys/fs/cgroup", &own);
     let total_ram = match cg_ram {
         Some(r) if r > 0 && (host_ram == 0 || r < host_ram) => r,
         _ => host_ram,
@@ -210,6 +211,25 @@ fn detect_cgroup_cpus(cgroup_root: &str) -> Option<usize> {
     }
     let n = (quota + period - 1) / period;
     Some((n as usize).max(MIN_WORKERS))
+}
+
+/// The tightest memory limit from this process's own cgroup up to the root.
+/// A container sees its limit at the root; a service or one agent on a shared
+/// machine has it further down, named in `/proc/self/cgroup`.
+#[cfg(target_os = "linux")]
+fn tightest_cgroup_mem(root: &str, own: &str) -> Option<u64> {
+    let root = std::path::Path::new(root);
+    let own = own
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map_or_else(
+            || root.to_owned(),
+            |path| root.join(path.trim().trim_start_matches('/')),
+        );
+    own.ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| detect_cgroup_mem(dir.to_str()?))
+        .min()
 }
 
 /// Effective memory limit in bytes from a cgroup file tree, or `None` when
@@ -314,6 +334,28 @@ mod tests {
             info.physical_cores,
             info.logical_cores
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_limit_of_the_own_service_counts() {
+        let root = std::env::temp_dir().join(format!("greppy-cgroup-{}", std::process::id()));
+        let service = root.join("user.slice/agent.service");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(root.join("user.slice/memory.max"), "4294967296\n").unwrap();
+        std::fs::write(service.join("memory.max"), "2147483648\n").unwrap();
+        let limit = |own: &str| tightest_cgroup_mem(root.to_str().unwrap(), own);
+        let all = [
+            limit("0::/user.slice/agent.service\n"),
+            limit("0::/user.slice\n"),
+            limit("0::/\n"),
+            limit("0::/../escaped\n"),
+        ];
+        std::fs::write(service.join("memory.max"), "max\n").unwrap();
+        let inherited = limit("0::/user.slice/agent.service\n");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(all, [Some(2 << 30), Some(4 << 30), None, None]);
+        assert_eq!(inherited, Some(4 << 30));
     }
 
     #[test]

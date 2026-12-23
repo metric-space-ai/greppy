@@ -1077,7 +1077,7 @@ fn accept_loop(
                 Err(mpsc::TrySendError::Full((mut stream, request))) => {
                     let error = ErrorObject::new(
                         "resource_limit",
-                        "runtime request inbox is full",
+                        greppy_web_client::INBOX_FULL,
                         request.request_id.clone(),
                         37,
                         concat!(
@@ -1092,6 +1092,14 @@ fn accept_loop(
         }
     }
 }
+
+/// Most that stored texts, pictures and files take at the start of a daemon.
+const STORED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Patience of a direct command with a target that is not on the page. Late
+/// content arrives within seconds; a misspelt target never does, and waiting
+/// for it used to cost 30 seconds each time.
+const ABSENT_TARGET_MS: u64 = 6_000;
 
 struct Daemon {
     socket: PathBuf,
@@ -1267,7 +1275,11 @@ impl Daemon {
             runtime_image_id: config.runtime_image_id,
             fixture_url: config.fixture_url.unwrap_or_default(),
             search_endpoint: config.search_endpoint,
-            store: ArtifactStore::new(data_root)?,
+            store: {
+                let store = ArtifactStore::new(data_root)?;
+                store.tidy(STORED_BYTES);
+                store
+            },
             ever_had_session: false,
             controller,
             content,
@@ -2796,6 +2808,20 @@ impl Daemon {
         if let Some(object) = result.as_object_mut() {
             object.remove("navigation_epoch");
         }
+        let acted = matches!(request.operation.as_str(), "web.click" | "web.press" | "web.tap");
+        let opened = if acted && terminal_failure.is_none() {
+            self.adopt_opened_tab(session_id, page)
+        } else {
+            None
+        };
+        if let Some(notice) = opened.as_ref().and_then(|opened| opened.as_ref().err()) {
+            result["new_tab"] = json!(notice);
+        }
+        let adopted = opened.and_then(Result::ok);
+        if adopted.is_some() {
+            result["new_tab"] = json!(format!("this link opened a new tab; {page} is still open"));
+        }
+        let page = adopted.as_deref().unwrap_or(page);
         let observation = (!self.workflow_defer_observation && terminal_failure.is_none())
             .then(|| self.observe_page(session_id, page));
         let navigation_error = terminal_failure.or_else(|| match observation.as_ref() {
@@ -2824,6 +2850,12 @@ impl Daemon {
             return response;
         }
         let state = observation.map(page_state_envelope);
+        if state.is_some() {
+            let files = self.take_downloads(request, session_id, page);
+            if !files.is_empty() {
+                result["downloads"] = json!(files);
+            }
+        }
         if let Some(object) = result.as_object_mut() {
             // Identity comes from the resolved native target, including an
             // implicit active tab, not from an optional CLI request field.
@@ -2835,6 +2867,109 @@ impl Daemon {
         }
         self.finish_session(session_id);
         Response::ok(request, result)
+    }
+
+    /// The window a click opened becomes the tab the next command works on,
+    /// as it would come to the front for a person.
+    fn adopt_opened_tab(&mut self, session_id: &str, page: &str) -> Option<Result<String, String>> {
+        let opened = self.engine_call("page.popups", json!({ "page": page })).ok()?;
+        let opened: Vec<String> = opened["pages"]
+            .as_array()?
+            .iter()
+            .filter_map(|row| row["page"].as_str().map(str::to_owned))
+            .collect();
+        let (tab, others) = opened.split_last()?;
+        for other in others {
+            let _ = self.engine_call("page.close", json!({ "page": other }));
+        }
+        if let Some(message) = self.room_for_another_page(session_id) {
+            let _ = self.engine_call("page.close", json!({ "page": tab }));
+            return Some(Err(format!("a new tab was not opened: {message}")));
+        }
+        let session = self.sessions.get_mut(session_id)?;
+        if !session.tabs.iter().any(|id| id == page) {
+            session.tabs.push(page.to_owned());
+        }
+        session.tabs.push(tab.clone());
+        session.page_id = Some(tab.clone());
+        crate::object_usage::reconcile(session);
+        // What is there after that is shown, finished or not.
+        let _ = self.engine_call(
+            "page.waitForOpened",
+            json!({ "page": tab, "timeout": 15_000 }),
+        );
+        Some(Ok(tab.clone()))
+    }
+
+    /// Stores the files this page received since the last call and says where.
+    fn take_downloads(&mut self, request: &Request, session_id: &str, page: &str) -> Vec<Value> {
+        let rows = self
+            .engine_call("page.downloads", json!({ "page": page }))
+            .ok()
+            .and_then(|answer| answer["downloads"].as_array().cloned())
+            .unwrap_or_default();
+        let mut files = Vec::new();
+        for row in rows {
+            // Without this a page script registered the file for itself.
+            if !row["path"].is_string() && !row["failure"].is_string() {
+                continue;
+            }
+            let name = row["suggestedFilename"].as_str().unwrap_or("download");
+            match self.keep_download(request, session_id, page, &row) {
+                Ok(path) => files.push(json!({
+                    "name": name, "bytes": row["byteLength"], "path": path,
+                })),
+                Err(error) => files.push(json!({ "name": name, "not_stored": redact_secrets(&error) })),
+            }
+        }
+        files
+    }
+
+    fn keep_download(
+        &mut self,
+        request: &Request,
+        session_id: &str,
+        page: &str,
+        row: &Value,
+    ) -> Result<String, String> {
+        let root = self
+            .content
+            .temp_dir()
+            .map(Path::to_owned)
+            .ok_or("content transfer root unavailable")?;
+        let id = row["requestId"].as_str().unwrap_or_default();
+        let transfer = ArtifactTransfer::begin(&root, &format!("{session_id}:{id}"))
+            .map_err(|error| error.to_string())?;
+        self.engine_call(
+            "page.saveDownload",
+            json!({
+                "page": page, "url": row["url"], "path": transfer.path(),
+                "downloadId": id, "release": true,
+            }),
+        )?;
+        let is_file = std::fs::symlink_metadata(transfer.path()).is_ok_and(|data| data.is_file());
+        if !is_file {
+            return Err("the browser process left no file".to_owned());
+        }
+        let bytes = std::fs::read(transfer.path()).map_err(|error| error.to_string())?;
+        let stored = self
+            .store_bytes(
+                request,
+                session_id,
+                &bytes,
+                "application/octet-stream",
+                "web.download",
+                false,
+            )
+            .map_err(|response| {
+                response.error.map_or_else(String::new, |error| error.message.to_string())
+            })?;
+        let name = row["suggestedFilename"].as_str().unwrap_or("download");
+        let path = self
+            .store
+            .name_file(&stored, &crate::text_mode::percent_decode(name))
+            .map_err(|error| error.to_string())?;
+        Ok(path.to_string_lossy().into_owned())
     }
 
     fn finish_failed_action_with_page_state(
@@ -3087,13 +3222,26 @@ impl Daemon {
     }
 
     fn web_read_attempt(&mut self, request: &Request, allow_retry: bool) -> Response {
-        let Some(url) = request.payload.get("url").and_then(|v| v.as_str()) else {
-            return protocol_error(request, "web.read requires url");
-        };
         match self.with_session_page(request, "web.read") {
             Err(response) => response,
             Ok((session_id, page)) => {
-                match self.navigate_and_extract(&session_id, &page, url, request) {
+                let url = match request.payload.get("url").and_then(|v| v.as_str()) {
+                    Some(url) => url.to_owned(),
+                    // Without an address: the page as it is shown now.
+                    None => self
+                        .engine_call("page.observe", json!({ "page": page, "metadata_only": true }))
+                        .ok()
+                        .and_then(|tree| tree["url"].as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                };
+                if url.is_empty() || url == "about:blank" {
+                    self.finish_session(&session_id);
+                    return protocol_error(
+                        request,
+                        "no page is open to read; give an address: greppy web read URL",
+                    );
+                }
+                match self.navigate_and_extract(&session_id, &page, &url, request) {
                     Ok(source) => {
                         let mut response = Response::ok(
                             request,
@@ -3617,29 +3765,37 @@ impl Daemon {
         let url = url.to_owned();
         match self.with_session_page(request, "web.goto") {
             Err(response) => response,
-            Ok((session_id, page)) => match self.goto_past_a_stuck_page(
-                &session_id,
-                page,
-                json!({ "url": url, "timeout": 30_000, "loadGraceMs": 8_000 }),
-            ) {
-                Ok((page, result)) => {
-                    let mut receipt = json!({
-                        "session_id": session_id,
-                        "url": result.get("url").cloned().unwrap_or(json!(url)),
-                        "status": result.get("status").cloned().unwrap_or(json!(0)),
-                        "ok": result.get("ok").cloned().unwrap_or(json!(false)),
-                        "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
-                    });
-                    if result.get("stillLoading") == Some(&json!(true)) {
-                        receipt["still_loading"] = json!(true);
+            Ok((session_id, page)) => {
+                let url = crate::address::absolute(&url, || {
+                    self.engine_call("page.url", json!({ "page": page }))
+                        .ok()
+                        .and_then(|value| value["url"].as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                });
+                match self.goto_past_a_stuck_page(
+                    &session_id,
+                    page,
+                    json!({ "url": url, "timeout": 30_000, "loadGraceMs": 8_000 }),
+                ) {
+                    Ok((page, result)) => {
+                        let mut receipt = json!({
+                            "session_id": session_id,
+                            "url": result.get("url").cloned().unwrap_or(json!(url)),
+                            "status": result.get("status").cloned().unwrap_or(json!(0)),
+                            "ok": result.get("ok").cloned().unwrap_or(json!(false)),
+                            "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
+                        });
+                        if result.get("stillLoading") == Some(&json!(true)) {
+                            receipt["still_loading"] = json!(true);
+                        }
+                        self.finish_action_with_page_state(request, &session_id, &page, receipt)
                     }
-                    self.finish_action_with_page_state(request, &session_id, &page, receipt)
+                    Err(error) => {
+                        self.finish_session(&session_id);
+                        engine_error(request, error, 34)
+                    }
                 }
-                Err(error) => {
-                    self.finish_session(&session_id);
-                    engine_error(request, error, 34)
-                }
-            },
+            }
         }
     }
 
@@ -4319,6 +4475,7 @@ impl Daemon {
                     "page": page,
                     "selector": selector,
                     "timeout": timeout,
+                    "absentMs": ABSENT_TARGET_MS.min(timeout),
                 });
                 if let Some(object) = extra.as_object() {
                     if let Some(dst) = params.as_object_mut() {
@@ -4442,7 +4599,7 @@ impl Daemon {
                     .unwrap_or(30_000);
                 let focus = self.engine_call(
                     "locator.focus",
-                    json!({ "page": page, "selector": selector, "timeout": timeout }),
+                    json!({ "page": page, "selector": selector, "timeout": timeout, "absentMs": ABSENT_TARGET_MS.min(timeout) }),
                 );
                 if let Err(error) = focus {
                     return self.finish_failed_action_with_page_state(
@@ -4512,7 +4669,7 @@ impl Daemon {
                         .unwrap_or(30_000);
                     if let Err(error) = self.engine_call(
                         "locator.focus",
-                        json!({ "page": page, "selector": selector, "timeout": timeout }),
+                        json!({ "page": page, "selector": selector, "timeout": timeout, "absentMs": ABSENT_TARGET_MS.min(timeout) }),
                     ) {
                         return self.finish_failed_action_with_page_state(
                             request,
@@ -4572,21 +4729,10 @@ impl Daemon {
                         // the bottom is visible rather than silently ignored.
                         let scrolled = self
                             .engine_call(
-                                "page.evaluate",
-                                json!({
-                                    "page": page,
-                                    "source": format!(
-                                        "(function(){{ window.scrollBy(0, {delta_y}); \
-                                         return window.scrollY; }})()"
-                                    ),
-                                }),
+                                "page.scrollBy",
+                                json!({ "page": page, "deltaY": delta_y }),
                             )
-                            .ok()
-                            .map(|value| {
-                                Self::plain_value(
-                                    &value.get("serialized").cloned().unwrap_or(json!(null)),
-                                )
-                            })
+                            .map(|value| value["scrollY"].clone())
                             .unwrap_or(json!(null));
                         self.finish_action_with_page_state(
                             request,
@@ -4969,9 +5115,24 @@ impl Daemon {
             // different page than 4 GiB hosts. --deadline is the optional stop.
         }
         let mut partial_reason: Option<String> = None;
-        let (page, error) = match self.goto_past_a_stuck_page(session_id, page.to_owned(), goto_params)
-        {
-            Ok((page, _)) => (page, None),
+        let as_shown = request.operation == "web.read"
+            && request.payload.get("url").is_none_or(serde_json::Value::is_null);
+        if !as_shown {
+            // Messages of the pages read before would count against this one.
+            let _ = self.engine_call("page.clearConsoleMessages", json!({ "page": page }));
+        }
+        let arrival = if as_shown {
+            Ok((page.to_owned(), json!({})))
+        } else {
+            self.goto_past_a_stuck_page(session_id, page.to_owned(), goto_params)
+        };
+        let (page, error) = match arrival {
+            Ok((page, arrived)) => {
+                if arrived["stillLoading"] == json!(true) {
+                    partial_reason = Some(crate::text_mode::SILENT_PART.to_owned());
+                }
+                (page, None)
+            }
             Err(error) => (page.to_owned(), Some(error)),
         };
         let page = page.as_str();
@@ -4985,7 +5146,10 @@ impl Daemon {
                     34,
                 ));
             }
-            if crate::text_mode::degrade_reason(&error).is_some() {
+            // The page still shows what was there before; that text belongs to
+            // another address.
+            let answered = !error.contains(crate::text_mode::SilentHosts::NO_ANSWER);
+            if answered && crate::text_mode::degrade_reason(&error).is_some() {
                 partial_reason = Some(error);
             } else {
                 return Err(engine_error(request, error, 34));
@@ -5104,7 +5268,11 @@ impl Daemon {
             &request.operation,
             false,
         )?;
-        model_facing_source(
+        let file = self
+            .take_downloads(request, session_id, page)
+            .into_iter()
+            .next();
+        let mut source = model_facing_source(
             json!({
                 "requested_url": redact_secrets(url),
                 "final_url": tree.get("url").and_then(|value| value.as_str()).map(redact_secrets),
@@ -5130,7 +5298,18 @@ impl Daemon {
             }),
             &stored,
         )
-        .map_err(|error| engine_error(request, error, 39))
+        .map_err(|error| engine_error(request, error, 39))?;
+        if source["text_truncated"] == json!(true) {
+            // The request id opens nothing, so name the command that does.
+            source["full_text_command"] = json!(format!(
+                "greppy web artifact export {} --session {session_id} --to FILE",
+                stored.digest.hex
+            ));
+        }
+        if let Some(file) = file {
+            source["file"] = file;
+        }
+        Ok(source)
     }
 
     fn store_bytes(
@@ -6416,6 +6595,18 @@ fn engine_error(request: &Request, message: impl Into<String>, exit_code: i32) -
         error.session_id = request.session_id.clone();
         error.retryable = true;
         return Response::error(request, error);
+    }
+    if message.contains(crate::text_mode::SilentHosts::NO_ANSWER) {
+        return Response::error(
+            request,
+            ErrorObject::new(
+                "no_answer",
+                redact_secrets(&message),
+                request.request_id.clone(),
+                exit_code,
+                "nothing was loaded; the browser and the session are fine",
+            ),
+        );
     }
     Response::error(
         request,

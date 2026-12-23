@@ -30,10 +30,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
 
+/// How long nothing may arrive for a page that only waits for the network.
+const SILENT_RESOURCE: Duration = Duration::from_secs(8);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTENT_CONFIG_DIR_ENV: &str = "GREPPY_WEB_CONTENT_CONFIG_DIR";
 const PERSISTENT_PROFILE_ROOT_ENV: &str = "GREPPY_WEB_PERSISTENT_PROFILE_ROOT";
-const KEYBOARD_RUNTIME: &str = include_str!("../js/keyboard-runtime.js");
+const FIELD_RUNTIME: &str = include_str!("../js/field-runtime.js");
+const KEYBOARD_RUNTIME: &str = concat!(
+    include_str!("../js/field-runtime.js"),
+    include_str!("../js/keyboard-runtime.js")
+);
 const WAIT_FOR_FUNCTION_RUNTIME: &str = include_str!("../js/wait-for-function-runtime.js");
 const SELECT_CHOICES_RUNTIME: &str = greppy_web_client::SELECT_CHOICES_JS;
 const SELECT_OPTION_RUNTIME: &str = include_str!("../js/select-option-runtime.js");
@@ -106,6 +112,17 @@ fn confine_worker_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(out)
+}
+
+fn js_text(text: &str) -> io::Result<String> {
+    serde_json::to_string(text).map_err(io::Error::other)
+}
+
+/// How long an action waits for a target the page does not have at all. A
+/// direct command sets it: its caller sees the page and can choose again.
+fn absent_patience(params: &serde_json::Value) -> Option<Duration> {
+    let ms = params.get("absentMs").and_then(|value| value.as_u64())?;
+    Some(Duration::from_millis(ms))
 }
 
 fn call_timeout(params: &serde_json::Value) -> Duration {
@@ -396,6 +413,8 @@ struct Delegate {
     dropped_requests: Cell<u64>,
     downloads: RefCell<RetainedRecords>,
     download_files: RefCell<HashMap<String, Arc<servo::CapturedWebResourceDownload>>>,
+    /// Files whose content already stands in the page.
+    shown_files: RefCell<HashSet<String>>,
     // The opener's ID cannot retain its WebView -> Delegate -> popup cycle.
     // Retain the child's actual delegate so adoption preserves event state.
     popups: RefCell<Vec<(WebView, WebViewId, Rc<Delegate>)>>,
@@ -474,6 +493,7 @@ impl Delegate {
                 Rc::clone(&record_budget),
             )),
             download_files: RefCell::new(HashMap::new()),
+            shown_files: RefCell::new(HashSet::new()),
             popups: RefCell::new(Vec::new()),
             last_dialogs: RefCell::new(Vec::new()),
             dialog_action: RefCell::new(DialogAction::Accept),
@@ -3200,12 +3220,48 @@ impl ContentEngine {
                     }
                     stuck.get()
                 };
+                // The document is here and its scripts answer, but it waits for a
+                // file whose server says nothing. Its text will not get better.
+                let stalled = Cell::new(false);
+                let traffic = json!({ "page": page_id });
+                let mut received = engine.network_bytes_for(&traffic);
+                let mut quiet_since = Instant::now();
+                let mut waits_for_silence = || {
+                    let has_document = || {
+                        denied.document_generation.get() != document_generation_before
+                            || response_for_request(
+                                &denied.last_responses.borrow(),
+                                denied.current_main_frame_request.borrow().as_deref(),
+                            )
+                            .is_some_and(|row| row["status"].is_u64())
+                    };
+                    if quiet_since.elapsed() < Duration::from_secs(1) || !has_document() {
+                        return stalled.get();
+                    }
+                    let now = engine.network_bytes_for(&traffic);
+                    if now != received {
+                        received = now;
+                        quiet_since = Instant::now();
+                    } else if quiet_since.elapsed() >= SILENT_RESOURCE {
+                        // A page still busy with its own work is not waiting.
+                        if engine
+                            .evaluate_until(loading.clone(), "1", Duration::from_millis(500))
+                            .is_ok()
+                        {
+                            stalled.set(true);
+                        } else {
+                            quiet_since = Instant::now();
+                        }
+                    }
+                    stalled.get()
+                };
                 if !self.spin_until_loaded_until(
                     &loading,
                     call_timeout(&params),
                     until,
                     || {
                         scripts_hang()
+                            || waits_for_silence()
                             || denied.denied_navigation.borrow().is_some()
                             || denied
                                 .navigation_failure_after("no_document", navigation_epoch_before)
@@ -3248,8 +3304,13 @@ impl ContentEngine {
                 )? {
                     let current = webview.url();
                     let status = webview.load_status();
-                    let arrived = status != LoadStatus::Started
-                        && current.as_ref().is_some_and(|at| urls_match(at, &url));
+                    // Without a new document the page still shows the last one,
+                    // which must not pass for an answer from this address.
+                    let arrived = delegate.document_generation.get()
+                        != document_generation_before
+                        || (status != LoadStatus::Started
+                            && !same_url
+                            && current.as_ref().is_some_and(|at| urls_match(at, &url)));
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         if arrived {
@@ -3260,6 +3321,17 @@ impl ContentEngine {
                                 url.host_str().unwrap_or("the server")
                             )
                         },
+                    ));
+                }
+                if stalled.get()
+                    && delegate.document_generation.get() == document_generation_before
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out navigating to {url}: a server this page needs {}; use another source or try later",
+                            crate::text_mode::SilentHosts::NO_ANSWER
+                        ),
                     ));
                 }
                 if stuck.get() {
@@ -3305,6 +3377,7 @@ impl ContentEngine {
                     }
                 }
                 let still_loading = match load_grace {
+                    _ if stalled.get() => true,
                     Some(grace) => !self.spin_until_loaded_until(
                         &loading,
                         grace,
@@ -3646,6 +3719,7 @@ impl ContentEngine {
             }
             "page.textToFile" => {
                 let page_id = required_str(&params, "page")?;
+                self.show_file(&page_id)?;
                 let path = PathBuf::from(required_str(&params, "path")?);
                 let capability = required_str(&params, "capability")?;
                 authorize_text_transfer(
@@ -3661,7 +3735,11 @@ impl ContentEngine {
                 let (webview, _) = self.page(&page_id)?.clone();
                 let text = match self.evaluate(
                     webview,
-                    "(document.body && document.body.innerText) || \"\"",
+                    concat!(
+                        "(function(){",
+                        include_str!("../../../web-client/src/deep-dom.js"),
+                        "return document.body ? greppyText(document.body) : \"\"; })()"
+                    ),
                 )? {
                     JSValue::String(text) => text,
                     other => return Err(io::Error::other(format!("text returned {other:?}"))),
@@ -3740,6 +3818,7 @@ impl ContentEngine {
                         detail
                     }));
                 }
+                self.show_file(&page_id)?;
                 // Read/research only need this metadata before their existing
                 // bounded text transfer. Do not build an unused observation
                 // (layout text, headings, links, scopes and refs) for them.
@@ -3975,7 +4054,28 @@ impl ContentEngine {
                 }
             }
             "locator.focus" => {
-                self.locator_eval(&params, "nodes[0].focus(); return true")?;
+                let started = Instant::now();
+                let patience = absent_patience(&params).unwrap_or_default();
+                loop {
+                    let answer = self.locator_eval(
+                        &params,
+                        "(greppyFocusable(nodes[0])).focus(); return true",
+                    );
+                    match answer {
+                        Err(error)
+                            if error.to_string().contains("expected 1 node, got 0")
+                                && started.elapsed() < patience =>
+                        {
+                            let (webview, _) = self.page(&required_str(&params, "page")?)?.clone();
+                            let wake = self.wake_for_webview(&webview);
+                            self.spin_until_on(&wake, Duration::from_millis(100), || false)?;
+                        }
+                        answer => {
+                            answer?;
+                            break;
+                        }
+                    }
+                }
                 Ok(json!({}))
             }
             "locator.blur" => {
@@ -4170,6 +4270,45 @@ impl ContentEngine {
                 }
                 Ok(json!({}))
             }
+            // A new tab starts with an empty, finished document, so its load
+            // state says nothing about the page that is on its way.
+            "page.waitForOpened" => {
+                let page_id = required_str(&params, "page")?;
+                let (webview, _) = self.page(&page_id)?.clone();
+                let started = Instant::now();
+                let timeout = call_timeout(&params);
+                loop {
+                    let left = timeout.saturating_sub(started.elapsed());
+                    let shown = match self.evaluate_until(
+                        webview.clone(),
+                        "location.href + ' ' + document.readyState",
+                        left.max(Duration::from_millis(50)),
+                    ) {
+                        Ok(JSValue::String(shown)) => shown,
+                        // The document was replaced meanwhile.
+                        _ => String::new(),
+                    };
+                    let empty = shown.starts_with("about:blank ");
+                    let on_its_way = webview
+                        .url()
+                        .is_some_and(|url| url.as_str() != "about:blank");
+                    let waited = started.elapsed();
+                    if shown.ends_with(" complete")
+                        && (!empty || (!on_its_way && waited > Duration::from_millis(500)))
+                    {
+                        break;
+                    }
+                    if self.parent_dead() {
+                        return Err(Self::parent_gone());
+                    }
+                    if waited > timeout {
+                        break;
+                    }
+                    self.spin_all_event_loops();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(json!({}))
+            }
             "page.keyboard.type" => {
                 let page_id = required_str(&params, "page")?;
                 let text = required_str(&params, "text")?;
@@ -4191,6 +4330,27 @@ impl ContentEngine {
                 );
                 self.evaluate(webview, &source)?;
                 Ok(json!({}))
+            }
+            "page.scrollBy" => {
+                let page_id = required_str(&params, "page")?;
+                let delta = params.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(0);
+                let (webview, _) = self.page(&page_id)?.clone();
+                // Many applications keep the document still and scroll a part.
+                let source = format!(
+                    "(function(by) {{
+                      var before = window.scrollY;
+                      window.scrollBy(0, by);
+                      if (window.scrollY !== before) return window.scrollY;
+                      for (var n = document.elementFromPoint(innerWidth / 2, innerHeight / 2); n; n = n.parentElement) {{
+                        if (n.scrollHeight <= n.clientHeight + 1 || !/auto|scroll/.test(getComputedStyle(n).overflowY)) continue;
+                        var at = n.scrollTop;
+                        n.scrollTop = at + by;
+                        if (n.scrollTop !== at) return n.scrollTop;
+                      }}
+                      return window.scrollY;
+                    }})({delta})"
+                );
+                Ok(json!({ "scrollY": jsvalue_to_json(self.evaluate(webview, &source)?) }))
             }
             "page.keyboard.press" => {
                 let page_id = required_str(&params, "page")?;
@@ -4565,7 +4725,14 @@ impl ContentEngine {
                     let delegate = &self.page(&page_id)?.1;
                     let files = delegate.download_files.borrow();
                     let download = files.get(id).ok_or_else(|| io::Error::other("no matching download"))?;
-                    if let Some(failure) = &download.failure { return Err(io::Error::other(failure.clone())); }
+                    if let Some(failure) = download.failure.clone() {
+                        drop(files);
+                        if params.get("release").and_then(|value| value.as_bool()) == Some(true) {
+                            delegate.download_files.borrow_mut().remove(id);
+                            delegate.downloads.borrow_mut().remove(id);
+                        }
+                        return Err(io::Error::other(failure));
+                    }
                     let source = download.path.as_ref().ok_or_else(|| io::Error::other("download has no file"))?.canonicalize()?;
                     let dest = confine_worker_path(Path::new(&path))?;
                     if let Some(parent) = dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -4573,6 +4740,12 @@ impl ContentEngine {
                     }
                     let bytes = if source == dest { std::fs::metadata(&source)?.len() }
                         else { std::fs::copy(&source, &dest)? };
+                    drop(files);
+                    // Handed over for good: its room in the session is free again.
+                    if params.get("release").and_then(|value| value.as_bool()) == Some(true) {
+                        delegate.download_files.borrow_mut().remove(id);
+                        delegate.downloads.borrow_mut().remove(id);
+                    }
                     return Ok(json!({ "ok": true, "bytes": bytes }));
                 }
                 let body_b64 = {
@@ -5041,6 +5214,79 @@ impl ContentEngine {
         self.spin_all_event_loops();
     }
 
+    /// Puts what can be read of a file in place of the empty document that
+    /// the engine makes for it.
+    fn show_file(&self, page_id: &str) -> io::Result<()> {
+        let (webview, delegate) = self.page(page_id)?.clone();
+        if delegate.download_files.borrow().is_empty() {
+            return Ok(());
+        }
+        let current = delegate.current_main_frame_request.borrow().clone();
+        let url = webview.url().map(|url| url.to_string());
+        let row = delegate
+            .downloads
+            .borrow()
+            .iter()
+            .rev()
+            .find(|row| {
+                row["requestId"].as_str().is_some_and(|id| current.as_deref() == Some(id))
+                    || row["url"].as_str().is_some_and(|at| url.as_deref() == Some(at))
+            })
+            .cloned();
+        let Some(row) = row else { return Ok(()) };
+        let id = row["requestId"].as_str().unwrap_or_default().to_owned();
+        if delegate.shown_files.borrow().contains(&id) {
+            return Ok(());
+        }
+        let is_placeholder = "!!document.body && document.body.children.length === 1 && \
+             /^Unknown content type \\(.*\\)\\.$/.test(document.body.textContent.trim())";
+        if !matches!(self.evaluate(webview.clone(), is_placeholder)?, JSValue::Boolean(true)) {
+            return Ok(());
+        }
+        delegate.shown_files.borrow_mut().insert(id.clone());
+        let name = row["suggestedFilename"].as_str().unwrap_or("download");
+        let path = delegate
+            .download_files
+            .borrow()
+            .get(&id)
+            .and_then(|download| download.path.clone());
+        let shown = match path {
+            Some(path) => crate::files::shown(name, &std::fs::read(path)?),
+            None => crate::files::Shown {
+                note: format!(
+                    "File {name}. It was not stored: {}",
+                    row["failure"].as_str().unwrap_or("no copy was kept")
+                ),
+                pages: Vec::new(),
+            },
+        };
+        let start = format!(
+            "document.title = {}; document.body.replaceChildren(); \
+             document.body.appendChild(document.createElement('p')).textContent = {}; true",
+            js_text(name)?,
+            js_text(&shown.note)?
+        );
+        self.evaluate(webview.clone(), &start)?;
+        let numbered = shown.pages.len() > 1;
+        for (index, page) in shown.pages.iter().enumerate() {
+            let heading = if numbered {
+                format!(
+                    "document.body.appendChild(document.createElement('h2')).textContent = 'Page {}';",
+                    index + 1
+                )
+            } else {
+                String::new()
+            };
+            let add = format!(
+                "{heading} var part = document.body.appendChild(document.createElement('div')); \
+                 part.style.whiteSpace = 'pre-wrap'; part.textContent = {}; true",
+                js_text(page)?
+            );
+            self.evaluate(webview.clone(), &add)?;
+        }
+        Ok(())
+    }
+
     fn dispatch_locator_click(
         &mut self,
         params: &serde_json::Value,
@@ -5052,16 +5298,21 @@ impl ContentEngine {
         let navigation_epoch_before = delegate.main_frame_navigation_epoch.get();
         let navigation_intent_before = delegate.navigation_intent_generation.get();
         let document_generation_before = delegate.document_generation.get();
+        let direct = absent_patience(params).is_some();
+        if direct {
+            // Windows that opened by themselves are not the answer to this click.
+            delegate.popups.borrow_mut().clear();
+        }
         let probe = format!(
             "{}-{}",
             std::process::id(),
             CLICK_PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let encoded_probe = serde_json::to_string(&probe).expect("click probe serializes");
-        self.locator_eval(
+        let opens_window = self.locator_eval(
             params,
             &format!(
-                "var node = nodes[0]; var token = {encoded_probe}; var attr = 'data-greppy-click-probe'; var pending = 'pending:' + token; node.setAttribute(attr, pending); var mark = function() {{ if (node.getAttribute(attr) === pending) node.setAttribute(attr, 'seen:' + token); node.removeEventListener('click', mark, true); }}; node.addEventListener('click', mark, true); return true"
+                "var node = nodes[0]; var token = {encoded_probe}; var attr = 'data-greppy-click-probe'; var pending = 'pending:' + token; node.setAttribute(attr, pending); var mark = function() {{ if (node.getAttribute(attr) === pending) node.setAttribute(attr, 'seen:' + token); node.removeEventListener('click', mark, true); }}; node.addEventListener('click', mark, true); var link = node.closest('a[target],area[target]'); return !!link && !/^(_self|_top|_parent|)$/i.test(link.target)"
             ),
         )?;
         self.present_exclusively(&webview);
@@ -5106,6 +5357,12 @@ impl ContentEngine {
             if let Some(reason) = denied {
                 delegate.record_main_frame_failure(&request_id, &url, &reason, "policy_denied");
             }
+        }
+        if direct && matches!(opens_window, JSValue::Boolean(true)) {
+            let wake = self.wake_for_webview(&webview);
+            self.spin_until_on(&wake, Duration::from_secs(2), || {
+                !delegate.popups.borrow().is_empty()
+            })?;
         }
         let navigation_epoch_after = delegate.main_frame_navigation_epoch.get();
         let navigation_epoch =
@@ -5168,6 +5425,8 @@ impl ContentEngine {
         let mut stable_since: Option<Instant> = None;
         let mut off_page_since: Option<Instant> = None;
         let mut covered_since: Option<Instant> = None;
+        let mut absent_since: Option<Instant> = None;
+        let absent_patience = absent_patience(params);
         let timeout_err = |last: &str| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -5219,6 +5478,14 @@ impl ContentEngine {
                     last = format!(
                         "failed_check={failed_check}; count={count} width={width} height={height} offsetLeft={offset_left} offsetTop={offset_top} disabled={disabled} readonly={readonly} visible={visible} hit={hit}"
                     );
+                    if count == 0 {
+                        let since = *absent_since.get_or_insert_with(Instant::now);
+                        if absent_patience.is_some_and(|patience| since.elapsed() >= patience) {
+                            return Err(timeout_err(&last));
+                        }
+                    } else {
+                        absent_since = None;
+                    }
                     if bool_field(&values, "offPage").unwrap_or(false) {
                         // A menu that is just sliding in gets time to arrive.
                         let since = *off_page_since.get_or_insert_with(Instant::now);
@@ -5232,11 +5499,23 @@ impl ContentEngine {
                     }
                     match values.get("coveredBy") {
                         Some(JSValue::String(cover)) if !cover.is_empty() => {
-                            // Fades and loading veils end by themselves.
+                            let offers = match values.get("coverControls") {
+                                Some(JSValue::String(offers)) => offers.as_str(),
+                                _ => "",
+                            };
+                            // Fades and loading veils end by themselves; what
+                            // offers buttons waits for an answer.
+                            let patience = if offers.is_empty() { 5 } else { 1 };
                             let since = *covered_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() >= Duration::from_secs(5) {
+                            if since.elapsed() >= Duration::from_secs(patience) {
+                                let first = if offers.is_empty() {
+                                    "close or use that first".to_owned()
+                                } else {
+                                    format!("answer that first (it offers: {offers})")
+                                };
                                 return Err(io::Error::other(format!(
-                                    "the element is covered by {cover}; close or use that first, or click it without a pointer: `greppy web js \"document.querySelector('SELECTOR').click()\"`",
+                                    "{}{cover}; {first}, or use the key, which nothing covers: `greppy web press TARGET Enter`",
+                                    crate::locator_diagnostics::COVERED,
                                 )));
                             }
                         }
@@ -5473,22 +5752,79 @@ fn resolve_script(selector: &serde_json::Value) -> String {
               if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {{
                 return true;
               }}
-              n = n.parentElement;
+              n = greppyAbove(n);
             }}
             return false;
           }}
+          // What a click in the middle of `rect` meets: the element itself, or
+          // whatever lies on it in its own document or on the frame around it.
+          function greppyMeets(el, rect) {{
+            var x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+            for (;;) {{
+              var top = greppyElementAt(el.ownerDocument || document, x, y);
+              if (!top || !greppyHolds(el, top)) return top;
+              var view = (el.ownerDocument || document).defaultView;
+              var frame = null;
+              try {{ frame = view && view !== window ? view.frameElement : null; }} catch (_) {{}}
+              if (!frame) return el;
+              var box = frame.getBoundingClientRect();
+              x += box.left + frame.clientLeft;
+              y += box.top + frame.clientTop;
+              rect = null;
+              var inner = greppyElementAt(frame.ownerDocument, x, y);
+              if (inner !== frame) return inner;
+              if (frame.ownerDocument === document) return el;
+              el = frame;
+            }}
+          }}
           function greppyHitTarget(el, rect) {{
             if (rect.width <= 0 || rect.height <= 0) return false;
-            var doc = el.ownerDocument || document;
-            var top = doc.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
-            if (!top) return false;
-            return el === top || el.contains(top);
+            return greppyMeets(el, rect) === el;
           }}
           function greppyCover(el, rect) {{
-            var top = (el.ownerDocument || document).elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
-            if (!top || top.contains(el)) return '';
-            var words = String(top.innerText || '').replace(/[ \\t\\n]+/g, ' ').trim().slice(0, 60);
-            return top.tagName.toLowerCase() + (top.id ? '#' + top.id : '') + (words ? ' (' + words + ')' : '');
+            var top = greppyMeets(el, rect);
+            return !top || greppyHolds(top, el) ? null : top;
+          }}
+          // The bar or dialog the covering element belongs to, if it stays
+          // where it is while the page scrolls.
+          function greppyFixedPart(cover) {{
+            for (var n = cover; n && n.nodeType === 1; n = greppyAbove(n)) {{
+              var position = getComputedStyle(n).position;
+              if (position === 'fixed' || position === 'sticky') return n;
+            }}
+            return null;
+          }}
+          function greppyCoverText(cover) {{
+            var clean = function(text) {{ return String(text || '').replace(/[ \\t\\n]+/g, ' ').trim(); }};
+            var words = clean(greppyText(cover)).slice(0, 60);
+            return cover.tagName.toLowerCase() + (cover.id ? '#' + cover.id : '') + (words ? ' (' + words + ')' : '');
+          }}
+          // What the covering bar or dialog offers to press. One that offers
+          // something waits for an answer and does not go away by itself.
+          function greppyCoverControls(cover) {{
+            var names = [];
+            var box = greppyFixedPart(cover) || cover;
+            var found = greppyDeepAll(box, 'button,a[href],input[type=button],input[type=submit],[role=button]');
+            for (var i = 0; i < found.length && names.length < 4; i++) {{
+              var bounds = found[i].getBoundingClientRect();
+              var name = String(found[i].innerText || found[i].value || found[i].getAttribute('aria-label') || '').replace(/[ \\t\\n]+/g, ' ').trim().slice(0, 40);
+              if (name && bounds.width > 0 && bounds.height > 0 && names.indexOf(name) < 0) names.push(name);
+            }}
+            return names;
+          }}
+          // Bring the element out from under a fixed bar: into the middle of
+          // the larger strip the bar leaves free.
+          function greppyUncover(el, rect) {{
+            var cover = greppyCover(el, rect);
+            var fixed = cover && greppyFixedPart(cover);
+            if (!fixed || greppyHolds(fixed, el)) return;
+            var view = (el.ownerDocument || document).defaultView || window;
+            var bar = fixed.getBoundingClientRect();
+            var above = bar.top;
+            var below = view.innerHeight - bar.bottom;
+            if (Math.max(above, below) < Math.min(rect.height, 24)) return;
+            var middle = above >= below ? above / 2 : bar.bottom + below / 2;
+            view.scrollBy(0, rect.y + rect.height / 2 - middle);
           }}
           function greppyActionRect(el) {{
             var bounds = el.getBoundingClientRect();
@@ -5503,6 +5839,11 @@ fn resolve_script(selector: &serde_json::Value) -> String {
               var bottom = Math.min(view.innerHeight, r.bottom);
               var candidate = {{ x: left, y: top, width: right - left, height: bottom - top }};
               if (greppyHitTarget(el, candidate)) return candidate;
+              // Something small may lie on the centre only.
+              for (var part = 0; part < 2 && candidate.width >= 24 && candidate.height > 0; part++) {{
+                var half = {{ x: left + part * candidate.width / 2, y: top, width: candidate.width / 2, height: candidate.height }};
+                if (greppyHitTarget(el, half)) return half;
+              }}
             }}
             return bounds;
           }}
@@ -5525,16 +5866,26 @@ fn resolve_script(selector: &serde_json::Value) -> String {
           var hit = greppyHitTarget(el, rect);
           if (!hidden && (!hit || rect.width <= 0 || rect.height <= 0) && el.scrollIntoView) {{
             el.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+            for (var up = greppyAbove(el); up; up = greppyAbove(up)) {{
+              if (/^I?FRAME$/.test(up.tagName)) up.scrollIntoView({{ block: 'nearest', inline: 'nearest' }});
+            }}
             void document.body.offsetHeight;
             rect = greppyActionRect(el);
             hidden = greppyStyleHidden(el);
             hit = greppyHitTarget(el, rect);
+            if (!hidden && !hit && rect.width > 0 && rect.height > 0) {{
+              greppyUncover(el, rect);
+              rect = greppyActionRect(el);
+              hit = greppyHitTarget(el, rect);
+            }}
           }}
           var visible = !hidden && rect.width > 0 && rect.height > 0;
+          var cover = !hit && visible ? greppyCover(el, rect) : null;
+          var frameAt = greppyFrameOffset(el);
           return {{
             count: 1,
-            x: rect.x,
-            y: rect.y,
+            x: rect.x + frameAt.x,
+            y: rect.y + frameAt.y,
             width: rect.width,
             height: rect.height,
             offsetLeft: el.offsetLeft,
@@ -5544,7 +5895,8 @@ fn resolve_script(selector: &serde_json::Value) -> String {
             visible: visible,
             hit: !!(hit && visible),
             offPage: !hit && greppyOffPage(el),
-            coveredBy: !hit && visible ? greppyCover(el, rect) : ''
+            coveredBy: cover ? greppyCoverText(cover) : '',
+            coverControls: cover ? greppyCoverControls(cover).join(', ') : ''
           }};
         }})({selector})"
     )
@@ -5555,7 +5907,7 @@ fn inner_text_script(selector: &serde_json::Value) -> String {
         "(function(selector) {{ {SELECTOR_RUNTIME}
           const nodes = greppyResolveNodes(selector);
           if (nodes.length !== 1) throw new Error('strict mode: expected 1 node, got ' + nodes.length);
-          return nodes[0].innerText;
+          return greppyText(nodes[0]);
         }})({selector})"
     )
 }
@@ -5563,15 +5915,10 @@ fn inner_text_script(selector: &serde_json::Value) -> String {
 fn fill_script(selector: &serde_json::Value, value: &str) -> String {
     let value = serde_json::to_string(value).expect("string JSON");
     format!(
-        "(function(selector, value) {{ {SELECTOR_RUNTIME}
+        "(function(selector, value) {{ {SELECTOR_RUNTIME} {FIELD_RUNTIME}
           const nodes = greppyResolveNodes(selector);
           if (nodes.length !== 1) throw new Error('strict mode: expected 1 node, got ' + nodes.length);
-          const el = nodes[0];
-          el.focus();
-          el.value = value;
-          el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-          el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-          return true;
+          return greppyFill(nodes[0], value);
         }})({selector}, {value})"
     )
 }
@@ -5670,6 +6017,9 @@ fn engine_preferences(proxy_uri: &str) -> Preferences {
         // would only contend for the one core.
         preferences.layout_threads = threads;
     }
+    // Every page kept for "back" stays alive as a whole, 50 MB and more of it.
+    // Servo keeps 20; the last few are enough, an older one loads again.
+    preferences.session_history_max_length = 2;
     if let Some(ram) = crate::limits::effective_ram_bytes() {
         apply_ram_budget(&mut preferences, ram);
     }
@@ -6194,6 +6544,10 @@ mod serialize_tests {
         } else {
             assert_eq!(preferences.layout_threads, 3);
         }
+        assert!(
+            (0..=2).contains(&preferences.session_history_max_length),
+            "pages left behind must not pile up in memory"
+        );
         let mut tightened = Preferences::default();
         apply_ram_budget(&mut tightened, 1 << 30);
         assert!((1..256).contains(&tightened.js_mem_max));
@@ -6752,6 +7106,7 @@ mod serialize_tests {
 }
 
 const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml, expectedSnapshot) {
+  __GREPPY_DEEP_DOM__
   __GREPPY_OFF_PAGE__
   __GREPPY_NATIVE_LABEL_TEXT__
   __GREPPY_SELECT_CHOICES__
@@ -6778,7 +7133,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
       document.documentElement.setAttribute(snapshotAttr, snapshot);
     }
   }
-  const candidates = snapshot == null ? [] : Array.from(document.querySelectorAll(
+  const candidates = snapshot == null ? [] : Array.from(greppyDeepAll(document,
     'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="option"],[role="tab"],[role="combobox"],[role="textbox"],[contenteditable="true"]'
   )).filter(function(node) { return inScope(node) && visible(node) && !greppyOffPage(node); });
   const scopePlan = snapshot == null || selectedScope ? null : greppyWorkingScopePlan(document, visible);
@@ -6882,9 +7237,15 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
       name: name.name === null ? null : name.name.slice(0, 160),
       name_source: name.source, name_truncated: name.name !== null && name.name.length > 160 };
   };
-  const text = selectedScope ? selectedScope.roots.map(function(node) { return node.innerText || ''; }).join('\n') : ((document.body && document.body.innerText) || '');
-  const headingNodes = Array.from(document.querySelectorAll('h1,h2,h3,h4'));
-  const linkNodes = Array.from(document.querySelectorAll('a[href]'));
+  const text = selectedScope ? selectedScope.roots.map(greppyText).join('\n') : (document.body ? greppyText(document.body) : '');
+  const headingNodes = greppyDeepAll(document, 'h1,h2,h3,h4');
+  const linkNodes = greppyDeepAll(document, 'a[href]');
+  // Frames of other sites stay closed to the page; their address opens them.
+  const frames = selectedScope ? [] : Array.from(document.querySelectorAll('iframe[src]')).filter(function(node) {
+    return !greppyInside(node) && /^https?:/.test(node.src) && visible(node) && node.clientWidth >= 100 && node.clientHeight >= 50;
+  }).slice(0, 5).map(function(node) {
+    return { src: node.src, title: compact(node.title || node.name).slice(0, 80) };
+  });
   const scopedHeadings = selectedScope ? selectedScope.collect(headingNodes, 20) : null;
   const scopedLinks = selectedScope ? selectedScope.collect(linkNodes, 20) : null;
   const tree = {
@@ -6901,6 +7262,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
     working_scope: scopePlan ? greppyWorkingScopeSnapshot(scopePlan, candidates, capped, actionables, describe) : null,
     ref_snapshot: snapshot,
     actionables: actionables,
+    frames: frames,
     ref_count: actionables.length,
     refs_truncated: candidates.length > capped.length
   };
@@ -6951,6 +7313,7 @@ fn observe_script(
             greppy_web_client::NODE_QUERY_RESOLVER_JS,
         )
         .replace("__GREPPY_OFF_PAGE__", OFF_PAGE_JS)
+        .replace("__GREPPY_DEEP_DOM__", greppy_web_client::DEEP_DOM_JS)
         .replace(
             "__GREPPY_REF_REGISTRY__",
             include_str!("observed-ref-registry.js"),

@@ -1071,17 +1071,16 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
             // guess away a rejected selector, flag or positional argument and
             // dispatch a different operation against the current session.
             if sub == "web" {
+                if let Some(meant) = web::plain::argv_as_meant(&argv)
+                    .filter(|meant| <Cli as Parser>::try_parse_from(meant.iter()).is_ok())
+                {
+                    return run_os(meant);
+                }
                 if let Some(stray) = first
                     .strip_prefix("error: unexpected argument '")
                     .and_then(|rest| rest.split('\'').next())
                 {
-                    if sub == "web" && stray == "::" {
-                        println!(
-                            "`::` chains browser steps only after `web do`. No browser action was run. \
-                             Use `greppy web do fill TARGET VALUE :: click TARGET`; do not repeat \
-                             the executable or `web` after `::`."
-                        );
-                    } else if sub == "web"
+                    if sub == "web"
                         && grep_passthrough_args(&argv)
                             .get(1)
                             .and_then(|arg| arg.to_str())

@@ -571,10 +571,13 @@ fn web_search_requires_query() {
 }
 
 #[test]
-fn web_read_requires_url() {
+fn web_read_without_an_address_needs_an_open_page() {
     let (code, stdout, _stderr) = run(&["web", "read", "--json"]);
     assert_eq!(code, 30, "stdout={stdout}");
-    assert!(stdout.contains("url"));
+    assert!(
+        stdout.contains("NO_SESSION") && stdout.contains("web open URL"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1014,10 +1017,23 @@ fn greppy_web_status(
     )
 }
 
+/// A failing assertion must not leave the runtime behind: it holds the output
+/// of the test open, and whoever reads that waits for ever.
+#[cfg(unix)]
+struct KilledOnDrop(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
-    use greppy::{generate_attach_token, give_child_attach_token, web_runtime_socket};
+    use greppy::{generate_attach_token, give_child_attach_token};
     use greppy_web_client::Request;
     use serde_json::json;
     use std::os::unix::process::CommandExt;
@@ -1042,7 +1058,24 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
         "0".repeat(token.len()),
         "entropy must not be silent zeros"
     );
-    let socket = web_runtime_socket(&run_id).expect("web-runtime socket path");
+    // The commands name the socket after the run, the checkout and the image, so
+    // ask them: a runtime anywhere else is one they never talk to.
+    let output = Command::new(bin())
+        .args(["web", "runtime", "status", "--json"])
+        .env("GREPPY_RUN_ID", &run_id)
+        .env("GREPPY_WEB_RUNTIME", &runtime)
+        .env_remove("GREPPY_WEB_RUNTIME_DIST")
+        .stdin(Stdio::null())
+        .output()
+        .expect("greppy web runtime status");
+    let status: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("runtime status JSON");
+    assert_eq!(status["result"]["running"], false, "{status}");
+    let socket = std::path::PathBuf::from(
+        status["result"]["socket"]
+            .as_str()
+            .expect("runtime socket path"),
+    );
     let _ = std::fs::remove_file(&socket);
 
     let mut supervisor = Command::new(&runtime);
@@ -1056,9 +1089,9 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
         .stderr(Stdio::inherit())
         .process_group(0);
     let pass = give_child_attach_token(&mut supervisor, &token).expect("supervisor attach fd");
-    let mut supervisor_child = supervisor.spawn().expect("spawn supervisor");
+    let mut supervisor_child = KilledOnDrop(supervisor.spawn().expect("spawn supervisor"));
     drop(pass);
-    wait_unix_socket(&socket, &mut supervisor_child, Duration::from_secs(60));
+    wait_unix_socket(&socket, &mut supervisor_child.0, Duration::from_secs(60));
 
     let (code, stdout, stderr) = greppy_web_status(&run_id, &runtime, Some(&token));
     assert_eq!(
@@ -1115,10 +1148,10 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
     assert_eq!(stopped.status, "ok", "{stopped:?}");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match supervisor_child.try_wait() {
+        match supervisor_child.0.try_wait() {
             Ok(Some(_)) | Err(_) => break,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = supervisor_child.try_wait();
+                let _ = supervisor_child.0.try_wait();
                 panic!("supervisor did not exit after web.shutdown; do not treat kill as success");
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),

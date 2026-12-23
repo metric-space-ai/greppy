@@ -6,19 +6,19 @@ function greppyWorkingScopePlan(document, visible) {
     ? focus : null;
   let native = [];
   let nativeSupported = true;
-  try { native = Array.from(document.querySelectorAll(':modal')).filter(visible); }
+  try { native = greppyDeepAll(document, ':modal').filter(visible); }
   catch (_) { nativeSupported = false; }
-  const declared = Array.from(document.querySelectorAll('[aria-modal="true"]')).filter(visible);
+  const declared = greppyDeepAll(document, '[aria-modal="true"]').filter(visible);
   const candidates = native.length ? native : declared;
-  const containingFocus = focused ? candidates.filter(node => node.contains(focused)) : [];
+  const containingFocus = focused ? candidates.filter(node => greppyHolds(node, focused)) : [];
   // Prefer the innermost focused modal, not DOM order masquerading as top-layer
   // order. Multiple unrelated unfocused modals are reported as ambiguous.
   const innermost = containingFocus.filter(node =>
-    !containingFocus.some(other => other !== node && node.contains(other)));
+    !containingFocus.some(other => other !== node && greppyHolds(node, other)));
   const scope = innermost.length === 1 ? innermost[0]
     : candidates.length === 1 ? candidates[0] : null;
   const ancestry = [];
-  for (let node = focused && focused.parentElement; node; node = node.parentElement) {
+  for (let node = focused && greppyAbove(focused); node; node = greppyAbove(node)) {
     const role = node.getAttribute('role');
     if (node === scope || node.tagName === 'FORM' || node.tagName === 'DIALOG' ||
         role === 'form' || role === 'dialog' || role === 'alertdialog') ancestry.push(node);
@@ -37,9 +37,9 @@ function greppyWorkingScopePlan(document, visible) {
 
 function greppyWorkingScopeSnapshot(plan, candidates, capped, actionables, describe) {
   const root = plan.scope;
-  const isForeground = node => !root || root.contains(node);
+  const isForeground = node => !root || greppyHolds(root, node);
   const descriptor = root ? describe(root) : null;
-  const text = root ? String(root.innerText || '') : '';
+  const text = root ? greppyText(root) : '';
   return {
     schema: 'greppy.web.working-scope.v1',
     kind: root ? 'modal' : plan.ambiguous ? 'ambiguous' : 'page',

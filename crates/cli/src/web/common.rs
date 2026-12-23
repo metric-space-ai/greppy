@@ -772,7 +772,7 @@ pub(super) fn screenshot(
                 let mut request = Request::new(&ctx.run_id, "web.screenshot", payload);
                 request.session_id = Some(session);
                 request.capability = ctx.capability.clone();
-                match greppy_web_client::unix_request(
+                match greppy_web_client::unix_request_in_turn(
                     &ctx.socket,
                     &request,
                     Duration::from_secs(120),
@@ -1238,7 +1238,7 @@ fn runtime_has_session(socket: &Path, run_id: &str, capability: &str, session: &
         .map_or_else(|| json!({}), |agent| json!({ "agent_id": agent.trim() }));
     let mut request = Request::new(run_id, "web.session.list", payload);
     request.capability = capability.to_owned();
-    greppy_web_client::unix_request(socket, &request, Duration::from_millis(400))
+    greppy_web_client::unix_request_in_turn(socket, &request, Duration::from_millis(400))
         .ok()
         .filter(|response| response.status == "ok" && response.error.is_none())
         .and_then(|response| response.result)
@@ -1344,6 +1344,21 @@ pub(super) fn rpc_response(
     )
 }
 
+/// The reply, or `None` when the session lives on a runtime from before the
+/// typed DOM channel, whose caller then keeps to what that runtime knows.
+pub(super) fn rpc_response_unless_legacy(
+    root: Option<&str>,
+    operation: &str,
+    payload: serde_json::Value,
+    session_id: &str,
+) -> std::result::Result<Option<Response>, ErrorObject> {
+    let ctx = supervisor_for_session(root, &SupervisorSpawn::default(), Some(session_id))?;
+    if ctx.legacy {
+        return Ok(None);
+    }
+    rpc_on_response(&ctx, operation, payload, Some(session_id.to_owned())).map(Some)
+}
+
 pub(super) fn rpc_response_with_spawn(
     root: Option<&str>,
     operation: &str,
@@ -1394,7 +1409,7 @@ pub(super) fn rpc_on_response(
         } else {
             Duration::from_secs(120)
         };
-        greppy_web_client::unix_request(&ctx.socket, &request, wait)
+        greppy_web_client::unix_request_in_turn(&ctx.socket, &request, wait)
             .map(|response| {
                 if operation == "web.observe" {
                     if let Some(query) = payload.get("query").and_then(serde_json::Value::as_str) {
@@ -1727,7 +1742,7 @@ fn ensure_supervisor_with_identity(
                     save_runtime_route(root, &ctx)?;
                     return Ok(ctx);
                 }
-                RuntimeProbe::Starting => saw_starting = true,
+                RuntimeProbe::Starting | RuntimeProbe::Busy => saw_starting = true,
                 RuntimeProbe::Ready(_) | RuntimeProbe::Pending | RuntimeProbe::Failed(_) => {}
             }
             if started.elapsed() >= startup_wait_budget(saw_starting) {
@@ -1829,6 +1844,7 @@ enum RuntimeProbe {
     Ready(LiveRuntimeStatus),
     Starting,
     Pending,
+    Busy,
     Failed(StatusProbeError),
 }
 
@@ -1851,6 +1867,7 @@ fn observe_runtime_startup(socket: &Path, run_id: &str, capability: &str) -> Run
             Ok(RuntimeStatusProbe::Ready(status)) => RuntimeProbe::Ready(status),
             Ok(RuntimeStatusProbe::Starting) => RuntimeProbe::Starting,
             Err(StatusProbeError::NotRunning) => RuntimeProbe::Pending,
+            Err(StatusProbeError::Busy) => RuntimeProbe::Busy,
             Err(error) => RuntimeProbe::Failed(error),
         };
     }
@@ -1873,6 +1890,8 @@ fn wait_runtime_status(
         match observe_runtime_startup(socket, run_id, capability) {
             RuntimeProbe::Ready(status) => return Ok(Some(status)),
             RuntimeProbe::Starting => saw_starting = true,
+            RuntimeProbe::Busy if started.elapsed() < RUNTIME_BUSY_BUDGET => continue,
+            RuntimeProbe::Busy => return Err(StatusProbeError::Busy),
             RuntimeProbe::Pending => {}
             RuntimeProbe::Failed(error) => return Err(error),
         }

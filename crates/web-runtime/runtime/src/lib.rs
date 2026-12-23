@@ -7,6 +7,7 @@ mod shared_render_workers_contract;
 mod navigation_fixture_stream_contract;
 #[cfg(target_os = "linux")]
 mod process_rss;
+mod address;
 pub mod artifacts;
 #[cfg(test)]
 mod download_staging;
@@ -26,6 +27,8 @@ mod operation_control;
 mod heartbeat_inbox;
 #[cfg(unix)]
 mod fork_exec_window;
+#[cfg(any(feature = "content-runtime", test))]
+mod files;
 mod locator_diagnostics;
 mod wait_contract;
 #[cfg(any(feature = "content-runtime", test))]

@@ -102,12 +102,18 @@ pub fn host_shape(ram_bytes: u64) -> HostShape {
     }
 }
 
+/// Resident memory at which a session is refused further work.
+const CONTENT_RSS_LIMIT: u64 = 2 * GIB;
+
 /// RSS at which the content worker is replaced. The threshold is half of
 /// `--max-ram`, or of the RAM cgroup/`MemAvailable` report when the flag is
 /// unset. There is no fixed 512 MiB constant.
 pub fn content_rss_recycle_bytes(_cores: u32, max_ram: Option<u64>) -> Option<u64> {
-    let ram = max_ram.or_else(detected_ram_bytes)?;
-    Some(host_shape(ram).recycle_rss_bytes)
+    let ram = max_ram.or_else(detected_ram_bytes);
+    let half = ram.map_or(u64::MAX, |ram| host_shape(ram).recycle_rss_bytes);
+    // A session is refused at CONTENT_RSS_LIMIT, so a machine with plenty of
+    // memory has to replace the worker before that as well.
+    Some(half.min(CONTENT_RSS_LIMIT / 4 * 3))
 }
 
 /// `--max-ram` / `GREPPY_MAX_RAM`, otherwise the cgroup limit or `/proc/meminfo`.
@@ -116,15 +122,27 @@ pub fn effective_ram_bytes() -> Option<u64> {
 }
 
 pub fn detected_ram_bytes() -> Option<u64> {
-    for path in [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory.high",
-    ] {
-        if let Some(bytes) = cgroup_memory_file(path) {
-            return Some(bytes);
-        }
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let limit = cgroup_ram_limit(std::path::Path::new("/sys/fs/cgroup"), &own);
+    // A limit above what the machine has left is no promise of that much.
+    let left = meminfo_bytes("MemAvailable").or_else(|| meminfo_bytes("MemTotal"));
+    match (limit, left) {
+        (Some(limit), Some(left)) => Some(limit.min(left)),
+        (limit, left) => limit.or(left),
     }
-    meminfo_bytes("MemAvailable").or_else(|| meminfo_bytes("MemTotal"))
+}
+
+/// The tightest memory limit from this process's own cgroup up to the root.
+/// A container sees its limit at the root; a service or a user's slice on a
+/// shared machine has it further down, named in `/proc/self/cgroup`.
+fn cgroup_ram_limit(root: &std::path::Path, own: &str) -> Option<u64> {
+    let own = own.lines().find_map(|line| line.strip_prefix("0::"));
+    let own = root.join(own.unwrap_or_default().trim().trim_start_matches('/'));
+    own.ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .flat_map(|dir| [dir.join("memory.max"), dir.join("memory.high")])
+        .filter_map(|file| cgroup_memory_file(file.to_str()?))
+        .min()
 }
 
 fn cgroup_memory_file(path: &str) -> Option<u64> {
@@ -266,8 +284,6 @@ impl SessionLimits {
         if profile == "research" {
             limits.max_pages = 8;
             limits.max_network_bytes = network_budget_bytes();
-            // Room for the document text. Side resources are not stored.
-            limits.max_artifact_bytes = 8 * 1024 * 1024;
             limits.idle_ttl = Duration::from_secs(2 * 60);
         }
         limits
@@ -495,13 +511,17 @@ impl Default for SessionLimits {
             // runaway document, not to fail ordinary pages. That 1.25 GB is
             // itself high for a news article is worth its own look -- but it
             // is a memory-efficiency question, not a reason to reject the page.
-            content_rss_bytes: 2 * 1024 * 1024 * 1024,
+            content_rss_bytes: CONTENT_RSS_LIMIT,
             max_pages: 16,
             max_contexts: 8,
-            max_requests: 256,
+            // Counts navigations over the whole life of a session, so a long
+            // piece of work reached it. A caller can still set one.
+            max_requests: u64::MAX,
             max_network_bytes: network_budget_bytes(),
-            max_download_bytes: 16 * 1024 * 1024,
-            max_artifact_bytes: 16 * 1024 * 1024,
+            max_download_bytes: 64 * 1024 * 1024,
+            // Also over the whole life: 16 MiB were two dozen screenshots.
+            // The store itself drops what is old.
+            max_artifact_bytes: 1024 * 1024 * 1024,
             max_console_bytes: 256 * 1024,
             idle_ttl: Duration::from_secs(5 * 60),
         }
@@ -511,6 +531,33 @@ impl Default for SessionLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_worker_is_replaced_before_the_session_is_refused() {
+        for ram in [None, Some(2 * GIB), Some(4 * GIB), Some(128 * GIB)] {
+            let recycle = content_rss_recycle_bytes(8, ram).unwrap();
+            let refuse = SessionLimits::default().content_rss_bytes;
+            assert!(recycle < refuse, "{ram:?}: {recycle}");
+        }
+    }
+
+    #[test]
+    fn the_memory_limit_of_the_own_service_counts() {
+        let root = std::env::temp_dir().join(format!("greppy-web-cgroup-{}", std::process::id()));
+        let service = root.join("user.slice/agent.service");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(root.join("user.slice/memory.max"), "4294967296\n").unwrap();
+        std::fs::write(service.join("memory.high"), "2147483648\n").unwrap();
+        std::fs::write(service.join("memory.max"), "max\n").unwrap();
+        let limits = [
+            cgroup_ram_limit(&root, "0::/user.slice/agent.service\n"),
+            cgroup_ram_limit(&root, "0::/user.slice\n"),
+            cgroup_ram_limit(&root, "0::/\n"),
+            cgroup_ram_limit(&root, ""),
+        ];
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(limits, [Some(2 << 30), Some(4 << 30), None, None]);
+    }
 
     #[test]
     fn research_profile_is_tighter_than_default() {

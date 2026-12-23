@@ -11,7 +11,11 @@ const worker = fs.readFileSync(path.join(src, 'content_worker.rs'), 'utf8');
 const script = worker.match(/const OBSERVE_JS: &str = r#"([\s\S]*?)"#;/)?.[1];
 assert.ok(script, 'production observation script must exist');
 function read(base, name) { return fs.readFileSync(path.join(base, name), 'utf8'); }
+const offPage = read(src, 'selector_runtime.rs').match(/OFF_PAGE_JS: &str =\s*r#?"([\s\S]*?)"#?;/)?.[1];
+assert.ok(offPage, 'production off-page check must exist');
 const substitutions = {
+  __GREPPY_DEEP_DOM__: read(client, 'deep-dom.js'),
+  __GREPPY_OFF_PAGE__: offPage,
   __GREPPY_NATIVE_LABEL_TEXT__: read(src, 'native-label-text.js'),
   __GREPPY_SELECT_CHOICES__: read(client, 'select-choices.js'),
   __GREPPY_WORKING_SCOPE__: read(src, 'observed-working-scope.js'),
@@ -34,6 +38,7 @@ function fixture() {
       hasAttribute: key => key in attrs,
       setAttribute: (key, value) => { attrs[key] = value; },
       matches: () => false,
+      querySelectorAll: () => [],
       getBoundingClientRect: () => ({ width: node.visible ? 100 : 0, height: 20 }),
       contains(other) {
         for (let n = other; n; n = n.parentElement) if (n === node) return true;

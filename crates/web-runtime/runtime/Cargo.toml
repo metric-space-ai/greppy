@@ -11,6 +11,8 @@ content-runtime = ["dep:servo", "dep:dpi", "dep:png", "dep:http", "dep:surfman",
 
 [dependencies]
 greppy-web-client = { path = "../../web-client" }
+# Text of PDF files, which the browser engine cannot show.
+pdf-extract = "0.12"
 sha2 = "0.10"
 url = "2.5"
 deno_core = { version = "=0.410.0", optional = true }

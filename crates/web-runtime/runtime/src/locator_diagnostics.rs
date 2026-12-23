@@ -9,9 +9,10 @@ pub(crate) fn take_timely_dom_reply<T>(
     reply.and_then(|(received, value)| (received <= deadline).then_some(value))
 }
 
-const SELECTION_RECOVERY: [(&str, &str, &str); 6] = [
+const SELECTION_RECOVERY: [(&str, &str, &str); 7] = [
     ("OPTION_NOT_FOUND:", "OPTION_NOT_FOUND", "choose an exact value from the select_choices data, not its label; use greppy web select TARGET VALUE"),
     ("OPTION_DISABLED:", "OPTION_DISABLED", "choose an enabled option from the current select_choices data; do not force the page state"),
+    ("INVALID_FILL_TARGET:", "INVALID_FILL_TARGET", "use greppy web click for a button or checkbox; fill takes an input, textarea or editor"),
     ("INVALID_SELECT_TARGET:", "INVALID_SELECT_TARGET", "choose a select element from the current page state; use greppy web select TARGET VALUE"),
     ("INVALID_OPTION_VALUE:", "INVALID_OPTION_VALUE", "pass one exact string option value; do not substitute its label"),
     ("SELECTION_NOT_APPLIED:", "SELECTION_NOT_APPLIED", "inspect the current page before retrying; the requested selection was not acknowledged"),
@@ -77,12 +78,22 @@ pub(crate) fn recovery_with_observed_state(code: &str, available: bool) -> Optio
     }
 }
 
+/// How a refused action begins when something lies on top of its target.
+pub(crate) const COVERED: &str = "the element is covered by ";
+
 pub(crate) fn recovery_for_locator_error(message: &str) -> (&'static str, &'static str) {
     // Choice labels/values are page data. They may contain words such as
     // STALE_REF or "timed out" and must not choose the recovery policy.
     let message = message
         .split_once("UNTRUSTED_PAGE_CONTENT_BEGIN")
         .map_or(message, |(diagnostic, _)| diagnostic);
+    // The covering element is described in page text, so this comes first.
+    if message.contains(COVERED) {
+        return (
+            "COVERED",
+            "deal with what covers the target, then repeat the action",
+        );
+    }
     for (marker, code, next) in SELECTION_RECOVERY {
         if message.contains(marker) {
             return (code, next);
@@ -122,6 +133,18 @@ pub(crate) fn recovery_for_locator_error(message: &str) -> (&'static str, &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_covered_target_is_no_reason_to_look_at_the_doctor() {
+        let (code, next) = recovery_for_locator_error(
+            "the element is covered by div#x (STALE_REF timed out strict mode); close or use that first",
+        );
+        assert_eq!(code, "COVERED");
+        assert!(
+            !next.contains("doctor") && !next.contains("retry"),
+            "{next}"
+        );
+    }
 
     #[test]
     fn unobserved_actionability_deadline_never_fabricates_a_failed_check() {

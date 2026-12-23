@@ -373,7 +373,18 @@ pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i3
             json,
         }) => {
             let Some(url) = url.or(positional_url).filter(|url| !url.is_empty()) else {
-                return emit_error(json, invalid("web read requires URL or --url URL"));
+                // The page that is open, as it is shown now.
+                let session = match resolve_session(root, session) {
+                    Ok(session) => session,
+                    Err(error) => return emit_error(json, error),
+                };
+                return rpc(
+                    root,
+                    json,
+                    "web.read",
+                    json!({ "query": query, "session_id": session }),
+                    Some(session),
+                );
             };
             let spawn = SupervisorSpawn {
                 fixture_url,

@@ -160,6 +160,17 @@ impl RetainedRecords {
         }
         true
     }
+    /// Forgets the row of a request, for example once its file was handed over.
+    pub fn remove(&mut self, request_id: &str) {
+        let is_it = |row: &Value| row.get("requestId").and_then(Value::as_str) == Some(request_id);
+        while let Some(index) = self.rows.iter().position(is_it) {
+            self.rows.remove(index);
+            self.sequences.remove(index);
+            let size = self.sizes.remove(index);
+            self.bytes = self.bytes.saturating_sub(size);
+            self.budget.release(size);
+        }
+    }
     pub fn clear(&mut self) {
         self.budget.release(self.bytes);
         self.rows.clear();

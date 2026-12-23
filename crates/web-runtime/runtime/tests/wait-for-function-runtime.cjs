@@ -14,7 +14,7 @@ function harness(expression = "ready", strictBoolean = false) {
   let nextId = 1;
   let mutation;
   let disconnected = 0;
-  const frames = new Map();
+  const polls = new Map();
   const deadlines = new Map();
   const listeners = new Map();
   const notices = [];
@@ -27,18 +27,13 @@ function harness(expression = "ready", strictBoolean = false) {
       observe() {}
       disconnect() { disconnected++; }
     },
-    requestAnimationFrame(callback) {
+    // The short timers look at the page again, the long ones end the wait.
+    setTimeout(callback, delay) {
       const id = nextId++;
-      frames.set(id, callback);
+      (delay <= 100 ? polls : deadlines).set(id, callback);
       return id;
     },
-    cancelAnimationFrame(id) { frames.delete(id); },
-    setTimeout(callback) {
-      const id = nextId++;
-      deadlines.set(id, callback);
-      return id;
-    },
-    clearTimeout(id) { deadlines.delete(id); },
+    clearTimeout(id) { polls.delete(id); deadlines.delete(id); },
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name) { listeners.delete(name); },
   });
@@ -46,7 +41,7 @@ function harness(expression = "ready", strictBoolean = false) {
   vm.runInContext(source, context);
   context.greppyWaitForFunction(expression, "scheduler-test", 1000, strictBoolean);
   return {
-    context, frames, deadlines, listeners, notices,
+    context, polls, deadlines, listeners, notices,
     mutate: () => mutation(),
     disconnected: () => disconnected,
     expire() {
@@ -54,34 +49,34 @@ function harness(expression = "ready", strictBoolean = false) {
       deadlines.delete(id);
       callback();
     },
-    frame() {
-      const pending = Array.from(frames);
+    poll() {
+      const pending = Array.from(polls);
       for (const [id, callback] of pending) {
-        frames.delete(id);
+        polls.delete(id);
         callback();
       }
     },
   };
 }
 
-test("mutation bursts keep exactly one pending animation frame", () => {
+test("mutation bursts keep exactly one pending poll", () => {
   const h = harness();
-  assert.equal(h.frames.size, 1);
+  assert.equal(h.polls.size, 1);
   for (let i = 0; i < 100; i++) h.mutate();
-  assert.equal(h.frames.size, 1);
+  assert.equal(h.polls.size, 1);
   for (let i = 0; i < 10; i++) {
-    h.frame();
+    h.poll();
     h.mutate();
-    assert.equal(h.frames.size, 1);
+    assert.equal(h.polls.size, 1);
   }
   h.context.ready = true;
   h.mutate();
-  assert.equal(h.frames.size, 0);
+  assert.equal(h.polls.size, 0);
   assert.equal(h.deadlines.size, 0);
   assert.equal(h.listeners.size, 0);
   assert.equal(h.disconnected(), 1);
   assert.deepEqual(h.notices, ["__greppyWaitDone:scheduler-test:ok"]);
-  h.frame();
+  h.poll();
   h.mutate();
   assert.equal(h.notices.length, 1);
 });
@@ -96,7 +91,7 @@ test("timeout and predicate errors cancel all pending scheduling", () => {
       h.context.ready = true;
       h.mutate();
     }
-    assert.equal(h.frames.size, 0);
+    assert.equal(h.polls.size, 0);
     assert.equal(h.deadlines.size, 0);
     assert.equal(h.listeners.size, 0);
     assert.equal(h.disconnected(), 1);
@@ -104,21 +99,21 @@ test("timeout and predicate errors cancel all pending scheduling", () => {
   }
 });
 
-test("immediate success neither schedules frames nor leaks a deadline", () => {
+test("immediate success neither schedules polls nor leaks a deadline", () => {
   const h = harness("({ answer: 42 })");
-  assert.equal(h.frames.size, 0);
+  assert.equal(h.polls.size, 0);
   assert.equal(h.deadlines.size, 0);
   assert.equal(h.listeners.size, 0);
   assert.equal(h.context["__greppyWait_scheduler-test"].value.answer, 42);
   assert.equal(h.context["__greppyWait_scheduler-test"].status, "ok");
 });
 
-test("property-only changes are still noticed on the next animation frame", () => {
+test("property-only changes are still noticed by the next poll", () => {
   const h = harness();
   h.context.ready = true;
   // No mutation callback: DOM property updates need not mutate attributes.
-  h.frame();
-  assert.equal(h.frames.size, 0);
+  h.poll();
+  assert.equal(h.polls.size, 0);
   assert.equal(h.deadlines.size, 0);
   assert.deepEqual(h.notices, ["__greppyWaitDone:scheduler-test:ok"]);
 });
@@ -129,7 +124,7 @@ test("Boolean waits reject object truthiness including holds:false", () => {
     const slot = h.context["__greppyWait_scheduler-test"];
     assert.equal(slot.status, "error");
     assert.match(slot.value, /INVALID_WAIT_PREDICATE/);
-    assert.equal(h.frames.size, 0);
+    assert.equal(h.polls.size, 0);
     assert.deepEqual(h.notices, ["__greppyWaitDone:scheduler-test:error"]);
   }
 });
@@ -152,7 +147,7 @@ test("strict source syntax errors return a bounded actionable category", () => {
   const slot = h.context["__greppyWait_scheduler-test"];
   assert.equal(slot.status, "error");
   assert.equal(slot.value, "INVALID_WAIT_SOURCE: invalid JavaScript predicate or regular expression");
-  assert.equal(h.frames.size, 0);
+  assert.equal(h.polls.size, 0);
 });
 
 test("strict waits discard bookkeeping when the caller misses its final read", () => {
@@ -160,7 +155,7 @@ test("strict waits discard bookkeeping when the caller misses its final read", (
     const h = harness(expression, true);
     h.expire();
     assert.equal(h.context["__greppyWait_scheduler-test"], undefined);
-    assert.equal(h.frames.size, 0);
+    assert.equal(h.polls.size, 0);
     assert.equal(h.deadlines.size, 0);
     assert.equal(h.listeners.size, 0);
     assert.equal(h.notices.length, 1);

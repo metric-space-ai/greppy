@@ -165,6 +165,10 @@ pub fn connection_was_stale(message: &str) -> bool {
     message.contains("client error (SendRequest)")
 }
 
+/// Why a page is read before it finished loading. "timed out" names the kind.
+pub const SILENT_PART: &str =
+    "timed out waiting for a file this page loads; its server sends nothing, so this is the page without it";
+
 pub fn page_is_stuck(message: &str) -> bool {
     message.ends_with(STUCK_PAGE)
 }
@@ -384,7 +388,7 @@ fn is_search_host(host: &str) -> bool {
         || host == "html.duckduckgo.com"
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

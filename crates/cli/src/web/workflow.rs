@@ -118,7 +118,13 @@ fn compile_action(command: ActCommand, json_out: bool) -> std::result::Result<Co
                 opts,
             )
         }
-        ActCommand::Scroll { to, by, opts } => {
+        ActCommand::Scroll {
+            target,
+            to,
+            by,
+            opts,
+        } => {
+            let (to, by) = super::act::scroll_meaning(target, to, by);
             let target = to
                 .as_ref()
                 .map(|target| selector(target, &opts, json_out))

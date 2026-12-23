@@ -10,11 +10,12 @@ const worker = fs.readFileSync(path.join(src, 'selector_runtime.rs'), 'utf8');
 const match = worker.match(/function greppyObservedRefMatches\(selector, nodes\) \{[\s\S]*?\n\}/);
 assert.ok(match, 'must test the actual native locator identity check');
 const guard = fs.readFileSync(path.join(src, 'observed-ref-condition.js'), 'utf8');
+const deep = fs.readFileSync(path.join(src, '../../../web-client/src/deep-dom.js'), 'utf8');
 const registry = fs.readFileSync(path.join(src, 'observed-ref-registry.js'), 'utf8');
 
 function fixture() {
   const world = vm.createContext({});
-  vm.runInContext(`
+  vm.runInContext(`${deep}
     let snapshot = 'document-one';
     let document = {documentElement: {getAttribute: () => snapshot}};
     const makeRegistry = (${registry});

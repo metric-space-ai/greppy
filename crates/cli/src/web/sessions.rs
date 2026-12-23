@@ -168,6 +168,7 @@ pub enum TabCommand {
         json: bool,
     },
     /// Make a tab active.
+    #[command(alias = "select")]
     Switch {
         /// Tab id from `tab list`.
         tab: String,

@@ -4,6 +4,80 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Browser
+
+- Web components and frames of the same site are part of the page: `observe`,
+  `read`, every target, clicks and typing reach into them. Cookie dialogs built
+  this way could neither be seen nor closed. A frame of another site is named
+  with its address.
+- PDF files are read as text, page by page, by `web open` and `web read`. Any
+  file a click or an address leads to is stored under its name and the answer
+  says where. Before, the page only said "Unknown content type".
+- A link or script that opens a new window brings that tab to the front, and
+  the answer says which tab is still open. Nothing used to report it.
+- Typing and filling reach React and other frameworks; keys do what they do on
+  a keyboard: Enter follows links and sends forms, Space ticks boxes, Tab moves
+  the focus.
+- `text=` picks the innermost element with these words, or the link or button
+  around it, instead of failing on nested matches.
+- A target that is not on the page fails after 6 seconds, not 30.
+- `web read` without an address reads the open page as it is shown now.
+  `web scroll` takes an element, a number of pixels, or `up`, `down`, `top`,
+  `bottom`, and scrolls the inner area of applications that keep the page still.
+- Several web commands at the same time wait for each other. Three of five used
+  to fail with `runtime_unavailable`.
+- Long work in one session no longer runs into lifetime limits: 256 page loads
+  or 16 MB of screenshots and texts ended it. Stored pages and files are removed
+  after a week, or earlier beyond 2 GB.
+- A page is freed as soon as the next one opens. Every page with an event
+  listener, a timer or web fonts stayed in memory for good, a large one with
+  about 100 MB, until its process was replaced at 1.3 GB.
+- A page process that has grown large is replaced before the session is refused.
+- `web read --json` of a long page names the command that writes the full text to
+  a file. (#342)
+
+### Agent
+
+- `greppy agent serve` delivers a checkpoint after every prompt again; every
+  run with changes failed.
+- `--append-system-prompt TEXT` adds instructions of the caller to a `greppy -p`
+  run or an `agent stdio` session, after greppy's own prompt.
+
+### Editing
+
+- C and C++ files with macros are no longer refused as broken: `JNIEXPORT`,
+  `Q_OBJECT`, `list_for_each_entry`, `TEST(A, B) {`, `__init`, X macros, and code
+  whose braces are spread over the branches of an `#ifdef`. 21 of 30 common
+  patterns could not be written. Every branch is checked for itself, and
+  unbalanced brackets or missing operands stay refused. Of 416 C and C++ headers
+  of a Linux system 191 were refused, now 26.
+- Valid CSS, JavaScript, TypeScript, Rust and Bash that the grammars do not know
+  is accepted: `@media (width >= 600px)`, nested rules, `import { x as catch }`,
+  `type Event;` in an `extern` block, `${detail:+ ($detail)}`. 107 of 548 style
+  sheets in use were refused, now 14.
+- SQL, make, PowerShell, Tcl, Scheme, GLSL, Groovy, D and Verilog no longer
+  refuse an edit over syntax. Their grammars reject up to three quarters of the
+  files in use, PostgreSQL's `ON CONFLICT` for one. The receipt names the place
+  the parser stops at.
+- `greppy patch` deletes lines without leaving an empty one, changes a missing
+  line break at the end of a file, and takes the place the `@@` line names when
+  the same text stands in a file more than once.
+
+### Navigation
+
+- A definition that only moved keeps its embedding. One inserted line made every
+  definition below it be computed again.
+- JavaScript and TypeScript functions of the same name in different scopes are
+  separate definitions with their own callers. They used to overwrite each other.
+- Rust calls on a field of `self` that is an `Option` find their target. (#204)
+
+### Running commands
+
+- `greppy bash-smart` no longer reports printed source with `panic!(` in it as a
+  failure. (#43)
+- The local summary model starts again after a GPU fault instead of failing every
+  request until it was restarted by hand. (#366)
+
 ## [0.4.9] — 2026-12-22
 
 ### What a run hands in

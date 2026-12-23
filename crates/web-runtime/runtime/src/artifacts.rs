@@ -112,6 +112,65 @@ impl ArtifactStore {
         Ok(Self { root })
     }
 
+    /// Drops what nobody stored again for a week, and beyond `most` bytes the
+    /// oldest objects. Without this the texts and pictures of every page ever
+    /// read stayed on the disk.
+    pub fn tidy(&self, most: u64) {
+        const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+        let old = |at: SystemTime| at.elapsed().is_ok_and(|age| age > KEEP);
+        let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut objects: Vec<(SystemTime, u64, PathBuf)> =
+            entries(self.root.join("objects").join("sha256"))
+                .filter_map(|entry| {
+                    let data = entry.metadata().ok().filter(fs::Metadata::is_file)?;
+                    Some((data.modified().ok()?, data.len(), entry.path()))
+                })
+                .collect();
+        objects.sort();
+        let mut total: u64 = objects.iter().map(|(_, size, _)| size).sum();
+        for (at, size, path) in objects {
+            if (total > most || old(at)) && fs::remove_file(path).is_ok() {
+                total -= size;
+            }
+        }
+        for session in entries(self.root.join("sessions")) {
+            for part in ["artifacts", "files"] {
+                for entry in entries(session.path().join(part)) {
+                    let at = entry.metadata().and_then(|data| data.modified());
+                    if at.is_ok_and(old) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+                // Only succeeds once empty.
+                let _ = fs::remove_dir(session.path().join(part));
+            }
+            let _ = fs::remove_dir(session.path());
+        }
+    }
+
+    /// The stored object under a name people and other programs understand.
+    pub fn name_file(&self, manifest: &ArtifactManifest, name: &str) -> io::Result<PathBuf> {
+        let object = self.root.join(&manifest.object_path);
+        let dir = self
+            .root
+            .join("sessions")
+            .join(&manifest.session_id)
+            .join("files");
+        fs::create_dir_all(&dir)?;
+        let name = file_name(name);
+        let mut path = dir.join(&name);
+        if path.exists() {
+            if hex_sha256_file(&path)? == manifest.digest.hex {
+                return Ok(path);
+            }
+            path = dir.join(format!("{}-{name}", &manifest.digest.hex[..8]));
+        }
+        if !path.exists() && fs::hard_link(&object, &path).is_err() {
+            fs::copy(&object, &path)?;
+        }
+        Ok(path)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -131,6 +190,9 @@ impl ArtifactStore {
         let dest = self.root.join("objects").join("sha256").join(&hex);
         if !dest.exists() {
             fs::write(&dest, bytes)?;
+        } else if let Ok(file) = fs::File::options().write(true).open(&dest) {
+            // Used again, so it is not old.
+            let _ = file.set_modified(SystemTime::now());
         }
         let timestamp = rfc3339_now();
         let manifest = ArtifactManifest {
@@ -237,9 +299,59 @@ fn rfc3339_now() -> String {
     format!("{}.{:03}Z", elapsed.as_secs(), elapsed.subsec_millis())
 }
 
+/// A plain name inside one folder, whatever the server called the file.
+fn file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last
+        .chars()
+        .map(|ch| match ch {
+            ch if ch.is_alphanumeric() || "._-()+,".contains(ch) => ch,
+            _ => '_',
+        })
+        .take(100)
+        .collect();
+    let clean = clean.trim_start_matches('.');
+    if clean.is_empty() {
+        "download".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_store_drops_the_oldest_first_and_names_files_plainly() {
+        let root = std::env::temp_dir().join(format!("greppy-art-tidy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = ArtifactStore::new(root.clone()).unwrap();
+        let put = |bytes: &[u8], age: u64| {
+            let made = store.put(bytes, "text/plain", "wrs_1", "run", "web.read", false).unwrap();
+            let object = fs::File::options().write(true).open(root.join(&made.object_path)).unwrap();
+            object.set_modified(SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+            made
+        };
+        let ancient = put(b"ancient", 8 * 24 * 3600);
+        let older = put(b"older..", 200);
+        let newer = put(b"newer..", 100);
+        store.tidy(1000);
+        assert!(store.read_object(&ancient.digest.hex).is_err());
+        assert!(store.read_object(&older.digest.hex).is_ok());
+        store.tidy(10);
+        assert!(store.read_object(&older.digest.hex).is_err());
+        assert!(store.read_object(&newer.digest.hex).is_ok());
+
+        let named = store.name_file(&newer, "../../etc/Bericht 2025.pdf").unwrap();
+        assert!(named.ends_with("sessions/wrs_1/files/Bericht_2025.pdf"), "{named:?}");
+        assert_eq!(fs::read(&named).unwrap(), b"newer..");
+        let other = put(b"another", 0);
+        let beside = store.name_file(&other, "Bericht_2025.pdf").unwrap();
+        assert_ne!(beside, named);
+        assert_eq!(fs::read(beside).unwrap(), b"another");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn stores_bytes_once_and_lists_manifests() {
