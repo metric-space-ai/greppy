@@ -103,7 +103,7 @@ pub fn extract(
     // In C a type may have the name of what it defines, so there it is one:
     // `typedef struct Point Point`.
     let own_names = matches!(language, Language::Registered(_) | Language::R);
-    name_users(&mut result, file_path, own_names);
+    name_users(&mut result, language, file_path, own_names);
     crate::scopes::separate(language.name(), source, file_path, &mut result);
     if result.imports.is_empty() {
         result.imports = crate::visible::of(language.name(), source);
@@ -132,7 +132,7 @@ fn is_written_by_hand(language: &str, source: &[u8]) -> bool {
 /// definition around that line; the file remains the answer only outside of
 /// every definition. With `own_names` the name in a definition was noted as a
 /// use, which it is not.
-fn name_users(result: &mut ExtractionResult, file_path: &str, own_names: bool) {
+fn name_users(result: &mut ExtractionResult, language: Language, file_path: &str, own_names: bool) {
     let file = format!("{file_path}::__file__");
     let is_the_files = |edge: &ExtractedEdge| {
         let kinds = ["CALLS", "USAGE", "USES", "TYPE_REF"];
@@ -151,6 +151,9 @@ fn name_users(result: &mut ExtractionResult, file_path: &str, own_names: bool) {
         .nodes
         .iter()
         .filter(|node| holds_code(&node.label))
+        // `{ [key()]() {} }`: what JavaScript has not put in a function is
+        // outside of it, also on the same line.
+        .filter(|node| !language.is_js_family() || !matches!(&*node.label, "Function" | "Method"))
         .collect();
     // The innermost comes last and stays.
     definitions.sort_by_key(|node| std::cmp::Reverse(node.end_line - node.start_line));

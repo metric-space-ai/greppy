@@ -176,7 +176,7 @@ fn a_type_is_told_apart_by_the_one_around_it() {
     let users = "from x import Author, Book\n\ndef a(m: Author.Meta):\n    return m.label()\n\ndef b(m: Book.Meta):\n    return m.label()\n\ndef c():\n    return Book.Meta()\n";
     let project = Project::new([("x.py", nested), ("y.py", users)]);
     for (symbol, callers) in [
-        ("Author.Meta", &["x.py:11  <module>", "y.py:3  a"][..]),
+        ("Author.Meta", &["x.py:11  Sub", "y.py:3  a"][..]),
         ("Book.Meta", &["y.py:6  b", "y.py:10  c"]),
         ("Author.Meta.label", &["y.py:4  a"]),
         ("Book.Meta.label", &["y.py:7  b"]),
