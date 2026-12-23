@@ -879,7 +879,7 @@ fn what_a_function_without_a_written_type_gives() {
 fn a_library_is_followed_from_its_package_to_the_chain_on_a_value() {
     // `import { z } from 'zod/v3'` by the `package.json`, which may be ignored,
     // `export { z }`, `const stringType = ZodString.create`, `export { … as string }`.
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (
             "packages/zod/src/v3/schemas.ts::ZodType.parse",
             &[

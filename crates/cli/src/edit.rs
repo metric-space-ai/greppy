@@ -3350,7 +3350,7 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 previous = line.as_bytes().first().copied();
                 index += 1;
             }
-            if old_lines.is_empty() && !(creates_file && !new_lines.is_empty()) {
+            if old_lines.is_empty() && (!creates_file || new_lines.is_empty()) {
                 return Err(EditRefusal::new(
                     "invalid_patch",
                     if new_lines.is_empty() {
