@@ -1667,7 +1667,7 @@ fn expand_import(
         }
         ImportStrategy::Scala => {
             if cap_name == "import" {
-                scala_expand_import(source, node).into_iter().collect()
+                scala_expand_import(source, node)
             } else {
                 Vec::new()
             }
@@ -2302,26 +2302,42 @@ fn kotlin_expand_import(source: &[u8], node: Node<'_>) -> Option<ImportedItem> {
 
 /// `import scala.collection.mutable.Map` → path `scala.collection.mutable.Map`,
 /// name `Map`. The grammar emits one `path:`-field child per dotted segment;
-/// the imported name is the final identifier segment.
-fn scala_expand_import(source: &[u8], node: Node<'_>) -> Option<ImportedItem> {
+/// the imported name is the final identifier segment. `import a.{X, Y => Z}`
+/// has an item for each name.
+fn scala_expand_import(source: &[u8], node: Node<'_>) -> Vec<ImportedItem> {
     let mut segments: Vec<&str> = Vec::new();
+    let mut selected = Vec::new();
     for i in 0..node.child_count() {
         let Some(child) = node.child(i) else { continue };
         if node.field_name_for_child(i as u32) == Some("path") && child.kind() == "identifier" {
             segments.push(node_text(source, child));
+        } else if child.kind() == "namespace_selectors" {
+            for of in (0..child.named_child_count()).filter_map(|i| child.named_child(i)) {
+                let name = of.child_by_field_name("name").unwrap_or(of);
+                let alias = of.child_by_field_name("alias").unwrap_or(name);
+                if name.kind() == "identifier" && alias.kind() == "identifier" {
+                    selected.push((node_text(source, name), node_text(source, alias)));
+                }
+            }
         }
     }
-    if segments.is_empty() {
-        return None;
-    }
     let path = segments.join(".");
-    let final_seg = segments.last().copied().unwrap_or(&path).to_string();
-    Some(ImportedItem {
+    let Some(last) = segments.last() else {
+        return Vec::new();
+    };
+    let item = |path: String, name: &str, alias: &str| ImportedItem {
         path,
-        imported_name: final_seg.clone(),
-        original_name: final_seg,
+        imported_name: alias.to_string(),
+        original_name: name.to_string(),
         is_glob: false,
-    })
+    };
+    if selected.is_empty() {
+        return vec![item(path.clone(), last, last)];
+    }
+    let selected = selected.into_iter();
+    selected
+        .map(|(name, alias)| item(format!("{path}.{name}"), name, alias))
+        .collect()
 }
 
 // ---- Swift imports --------------------------------------------------------

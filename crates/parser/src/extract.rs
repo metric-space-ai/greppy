@@ -5759,7 +5759,7 @@ fn emit_python_usages(
 /// rather than the ambiguous `path` property keeps plain `import a.b` /
 /// `import a.c` (distinct modules) correctly separate.
 fn collapse_python_imports(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     // line (1-based) → module name, for every import statement in the file.
     // From-imports key on the `module_name` field; plain imports on the base
@@ -5767,14 +5767,10 @@ fn collapse_python_imports(source: &[u8], root: Node<'_>, result: &mut Extractio
     let mut line_module: HashMap<u32, String> = HashMap::new();
     collect_python_import_modules(source, root, &mut line_module);
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    result.edges.retain(|edge| {
-        if edge.edge_type != "IMPORTS" {
-            return true;
-        }
+    one_import_per_module(result, |edge| {
         // Fall back to the `path` property's module prefix if the line is not
         // mapped (defensive — every IMPORTS edge should sit on a mapped line).
-        let module = line_module.get(&edge.line).cloned().unwrap_or_else(|| {
+        line_module.get(&edge.line).cloned().unwrap_or_else(|| {
             let path = edge
                 .properties
                 .get("path")
@@ -5784,9 +5780,39 @@ fn collapse_python_imports(source: &[u8], root: Node<'_>, result: &mut Extractio
                 Some((prefix, _last)) => prefix.to_string(),
                 None => path.to_string(),
             }
-        });
-        seen.insert((edge.source_qualified_name.clone(), module))
+        })
     });
+}
+
+/// Keep the first import of each `module` in a file. It notes the names of the
+/// others under `also`, each with its line: they are uses as well.
+fn one_import_per_module(result: &mut ExtractionResult, module: impl Fn(&ExtractedEdge) -> String) {
+    let mut first = std::collections::HashMap::<(String, String), usize>::new();
+    let mut others = std::collections::HashMap::<usize, Vec<serde_json::Value>>::new();
+    let mut kept = Vec::with_capacity(result.edges.len());
+    for edge in std::mem::take(&mut result.edges) {
+        if edge.edge_type == "IMPORTS" {
+            let key = (edge.source_qualified_name.clone(), module(&edge));
+            if let Some(first) = first.get(&key) {
+                others.entry(*first).or_default().push(import_noted(&edge));
+                continue;
+            }
+            first.insert(key, kept.len());
+        }
+        kept.push(edge);
+    }
+    for (at, also) in others {
+        kept[at].properties["also"] = also.into();
+    }
+    result.edges = kept;
+}
+
+fn import_noted(edge: &ExtractedEdge) -> serde_json::Value {
+    serde_json::json!({
+        "imported_name": edge.properties.get("imported_name"),
+        "path": edge.properties.get("path"),
+        "line": edge.line,
+    })
 }
 
 /// Walk the tree and record, for each import statement's start line, the
@@ -8696,6 +8722,19 @@ fn java_collapse_imports_per_package(result: &mut ExtractionResult) {
         }
     }
 
+    let mut also = std::collections::HashMap::<usize, Vec<serde_json::Value>>::new();
+    for at in &drop {
+        let edge = &result.edges[*at];
+        let path = edge.properties.get("path").and_then(|path| path.as_str());
+        let package = java_import_package(path.unwrap_or(""));
+        if let Some(kept) = kept.get(&(edge.source_qualified_name.clone(), package)) {
+            also.entry(*kept).or_default().push(import_noted(edge));
+        }
+    }
+    for (at, mut also) in also {
+        also.sort_by_key(|import| (import["line"].as_u64(), import["path"].to_string()));
+        result.edges[at].properties["also"] = also.into();
+    }
     let mut idx = 0;
     result.edges.retain(|_| {
         let keep = !drop.contains(&idx);
@@ -10634,22 +10673,17 @@ fn emit_php_type_members(
 /// namespace prefix is the `use` path with its final (class/function) segment
 /// dropped. Single-clause imports are unaffected.
 fn collapse_php_imports(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     // line (1-based) → namespace prefix, for every `use` clause in the file.
     let mut line_namespace: HashMap<u32, String> = HashMap::new();
     collect_php_use_namespaces(source, root, &mut line_namespace);
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    result.edges.retain(|edge| {
-        if edge.edge_type != "IMPORTS" {
-            return true;
-        }
+    one_import_per_module(result, |edge| {
         // Derive the namespace from the edge's `path` property (the full dotted
         // `App\Core\X`), falling back through the AST line map. Dropping the last
         // `\`-segment yields the namespace `App\Core`.
-        let namespace = edge
-            .properties
+        edge.properties
             .get("path")
             .and_then(|v| v.as_str())
             .map(|p| match p.rsplit_once('\\') {
@@ -10657,8 +10691,7 @@ fn collapse_php_imports(source: &[u8], root: Node<'_>, result: &mut ExtractionRe
                 None => p.to_string(),
             })
             .or_else(|| line_namespace.get(&edge.line).cloned())
-            .unwrap_or_default();
-        seen.insert((edge.source_qualified_name.clone(), namespace))
+            .unwrap_or_default()
     });
 }
 

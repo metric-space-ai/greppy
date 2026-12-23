@@ -61,7 +61,7 @@ pub fn extraction_revision(language: Language) -> &'static str {
         Language::C => "greppy-extractor-c-cpp-v5",
         Language::Cpp => "greppy-extractor-cpp-v6",
         Language::Rust => "greppy-extractor-rust-v4",
-        _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
+        _ if receivers::supports(language) => "greppy-extractor-receivers-v2",
         // Calls name the function they stand in, more file names belong to
         // these, and several definitions of a name have names of their own.
         // Keys have none of that.

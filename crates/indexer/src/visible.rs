@@ -245,6 +245,41 @@ impl GraphIndex {
         candidates
     }
 
+    /// Whether `file` says of which package its `name` is.
+    pub(super) fn from_a_package(&self, file: &str, name: &str) -> bool {
+        has_packages(resolution_language_family(file))
+            && self.visible.rows(file).iter().any(|row| row[0] == name)
+    }
+
+    /// The definition that `import a.Item` means: the one of the package `a`,
+    /// or in the type `a.Item` for `import static a.Item.run`.
+    pub(super) fn imported_from_package(&self, file: &str, name: &str) -> Option<i64> {
+        let row = self.visible.rows(file).iter().find(|row| row[0] == name)?;
+        let (module, there) = (&row[1], &row[2]);
+        let language = resolution_language_family(file);
+        let nodes = self.defs_named(&greppy_resolver::IMPORTABLE_LABELS, there);
+        let mut nodes = nodes.into_iter().filter(|node| {
+            node.family == language && self.visible.package(&node.file_path) == module
+        });
+        if let Some(only) = nodes.next() {
+            return nodes.next().is_none().then_some(only.id);
+        }
+        let (package, owner) = module.rsplit_once('.')?;
+        let owners = self.defs_named(&super::TYPE_LABELS, owner).into_iter();
+        let mut members = owners
+            .filter(|node| node.family == language)
+            .filter(|node| self.visible.package(&node.file_path) == package)
+            .filter_map(|node| {
+                let member = self.by_qname(&format!("{}::{owner}::{there}", node.file_path));
+                member.or_else(|| {
+                    let mut nested = self.defs_named(&super::TYPE_LABELS, there).into_iter();
+                    nested.find(|nested| nested.file_path == node.file_path)
+                })
+            });
+        let only = members.next()?;
+        members.next().is_none().then_some(only.id)
+    }
+
     fn visible_in_package<'a>(
         &self,
         language: &str,

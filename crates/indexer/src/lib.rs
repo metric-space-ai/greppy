@@ -1884,6 +1884,7 @@ fn resolve_edges_in(
     let mut examined = 0usize;
     progress(IndexBuildProgress::new("resolving_edges", 0, total));
 
+    let mut naming_more = Vec::new();
     // PASS 1 — IMPORTS. Record each resolved target into the index so the
     // reference pass can read a file's imports back.
     edges.each(store, project, true, &mut |edge| {
@@ -1895,6 +1896,9 @@ fn resolve_edges_in(
         let src_id = src.id;
         let src_file = src.file_path.clone();
         index.record_import_items(edge, &src_file);
+        if edge.properties.get("also").is_some() {
+            naming_more.push(edge.clone());
+        }
         let target_id = match edge
             .properties
             .get("imported_name")
@@ -2028,9 +2032,14 @@ fn resolve_edges_in(
         }
     }
 
+    for edge in &naming_more {
+        index.push_further_imports(project, edge, &mut resolved);
+    }
     if index.known_files.iter().any(|file| file.ends_with(".rs")) {
         edges.each(store, project, true, &mut |edge| {
-            index.push_rust_imports(project, edge, &mut resolved);
+            if edge.file_path.ends_with(".rs") {
+                index.push_further_imports(project, edge, &mut resolved);
+            }
             Ok(())
         })?;
     }
@@ -4211,7 +4220,7 @@ fn resolve_edges_incremental(
     })?;
 
     for edge in own.iter().filter(|edge| edge.edge_type == "IMPORTS") {
-        index.push_rust_imports(project, edge, &mut resolved);
+        index.push_further_imports(project, edge, &mut resolved);
     }
 
     // PASS 2 — reference edges of the changed files.
@@ -4564,6 +4573,10 @@ fn resolve_file_imports(store: &mut Store, project: &str) -> Result<()> {
             .is_some()
         {
             continue; // already resolved to a symbol by the reference pass
+        }
+        // `import com.other.Token` is no file `Token.java` of this project.
+        if index.from_a_package(&edge.file_path, name) {
+            continue;
         }
         // Only a FILESYSTEM-style import names a file: a bare stem
         // (Ruby `require 'record'`, Erlang `-module(a)`) or a filename with a
@@ -6509,6 +6522,9 @@ impl GraphIndex {
         {
             return None;
         }
+        if greppy_parser::visible::has_packages(resolution_language_family(file)) {
+            return self.imported_from_package(file, name);
+        }
         if !file.ends_with(".rs") {
             return self.unique_def_named_with_path(
                 &greppy_resolver::IMPORTABLE_LABELS,
@@ -7285,20 +7301,34 @@ impl GraphIndex {
             .unique_id()
     }
 
-    /// The edges of a Rust `use` to all that it names. The imports of every file
-    /// are known by now: `use a::{X, Y}` may name what `a` has from elsewhere.
-    fn push_rust_imports(&self, project: &str, edge: &ExtractedEdge, out: &mut Vec<NewEdge>) {
+    /// The edges to all that an import names, beyond its first name; for a Rust
+    /// `use` to that as well. The imports of every file are known by now: `use a::{X, Y}` may name what `a` has from elsewhere.
+    fn push_further_imports(&self, project: &str, edge: &ExtractedEdge, out: &mut Vec<NewEdge>) {
         let Some(src) = self.by_qname(&edge.source_qualified_name) else {
             return;
         };
         let file = src.file_path.as_str();
-        if !file.ends_with(".rs") {
-            return;
-        }
         let text = |of: &serde_json::Value, key: &str| {
             let value = of.get(key).and_then(|value| value.as_str());
             value.unwrap_or("").to_string()
         };
+        if !file.ends_with(".rs") {
+            // `from a import X, Y`: the import of `X` notes that of `Y`.
+            let also = edge.properties.get("also").and_then(|also| also.as_array());
+            for item in also.into_iter().flatten() {
+                let (name, path) = (text(item, "imported_name"), text(item, "path"));
+                let target = self.resolve_import_target(file, &name, &path, None);
+                let Some(target) = target.filter(|target| *target != src.id) else {
+                    continue;
+                };
+                let mut other = edge.clone();
+                other.properties = item.clone();
+                let line = item.get("line").and_then(|line| line.as_u64());
+                other.line = line.and_then(|line| line.try_into().ok()).unwrap_or(0);
+                out.push(new_edge(project, src.id, target, &other));
+            }
+            return;
+        }
         let items = edge.properties.get("imported_items");
         let first = text(&edge.properties, "imported_name");
         let mut targets = Vec::new();
@@ -13366,6 +13396,59 @@ fn variant_shadow<Response>() { let _ = Response::Ready; let _ = Response::Tuple
         fs::write(tmp.join("src/lib.rs"), lib_rs).unwrap();
         fs::write(tmp.join("src/helper.rs"), helper_rs).unwrap();
         tmp
+    }
+
+    #[test]
+    fn an_import_means_the_type_of_its_package() {
+        let repo = setup_repo("package-imports", "");
+        for (file, source) in [
+            ("a/Foo.java", "package a;\npublic class Foo { public static class In {}\n public static int run() { return 1; } }\n"),
+            ("b/Foo.java", "package b;\npublic class Foo {}\n"),
+            ("b/Type.java", "package b;\npublic class Type {}\n"),
+            ("c/U.java", "package c;\nimport a.Foo;\nimport a.Foo.In;\nimport static a.Foo.run;\nimport java.lang.reflect.Type;\nclass U { Foo f; In i; Type t; int n() { return run(); } }\n"),
+            ("A.kt", "package ka\nclass Item\n"),
+            ("B.kt", "package kb\nclass Item\n"),
+            ("U.kt", "package kc\nimport ka.Item\nfun f(i: Item) {}\n"),
+            ("t.py", "class X: pass\nclass Y: pass\ndef z(): pass\n"),
+            ("u.py", "from t import (\n    X,\n    Y as W,\n    z,\n)\n"),
+            ("T.scala", "package t\nclass Q\nclass R\n"),
+            ("U.scala", "package u\nimport t.{Q, R}\nclass U(q: Q, r: R)\n"),
+            ("V.php", "<?php\nnamespace N;\nclass V {}\n"),
+            ("W.php", "<?php\nnamespace N;\nclass W {}\n"),
+            ("U.php", "<?php\nnamespace M;\nuse N\\V;\nuse N\\W;\nfunction f(V $v, W $w) {}\n"),
+        ] {
+            let file = repo.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, source).unwrap();
+        }
+        let mut store = Store::open_memory().unwrap();
+        index(&mut store, &repo, "test").unwrap();
+        let imports = |file: &str| {
+            let module = store.get_node_by_qname("test", &format!("{file}::__file__"));
+            let edges = store
+                .outgoing_edges(module.unwrap().unwrap().id, Some("IMPORTS"), 50)
+                .unwrap();
+            let mut names = edges
+                .iter()
+                .map(|edge| store.get_node(edge.target_id).unwrap().unwrap())
+                .map(|node| format!("{} {}", node.file_path, node.name))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            imports("c/U.java"),
+            ["a/Foo.java Foo", "a/Foo.java In", "a/Foo.java run"]
+        );
+        assert_eq!(imports("U.kt"), ["A.kt Item"]);
+        assert_eq!(
+            imports("u.py"),
+            ["t.py X", "t.py Y", "t.py z"],
+            "every name of `from t import (X, Y as W, z)`"
+        );
+        assert_eq!(imports("U.scala"), ["T.scala Q", "T.scala R"]);
+        assert_eq!(imports("U.php"), ["V.php V", "W.php W"]);
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
