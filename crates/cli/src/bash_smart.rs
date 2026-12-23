@@ -91,7 +91,7 @@ static ERROR_MARKER_RE: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
     // Fatal severity requires a diagnostic header separator, like error: above.
     // Wrapped help prose such as "fatal errors" is not a diagnostic.
     regex::bytes::Regex::new(
-        r"(?i-u)^[\t ]*(?:error(?:\[[a-z0-9_-]+\])?:(?:[\t ]|$)|error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|error[\t ]*$|fatal(?:[\t ]+error)?:(?:[\t ]|$)|fatal[\t ]+error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|fatal[\t ]*$|panic|FAIL(?:ED)?\b|Traceback|Exception\b|(?:Syntax|Type|Reference|Range|URI|Eval|Aggregate|Internal)Error:(?:[\t ]|$)|AssertionError\b|assert(?:ion)?(?:[\t ]+.*)?[\t ]+(?:failed|error)\b|E:|[0-9]+:[0-9]+[\t ]+error[\t ]+|test .+ \.\.\. FAILED\b|thread .+ panicked at\b)",
+        r"(?i-u)^[\t ]*(?:error(?:\[[a-z0-9_-]+\])?:(?:[\t ]|$)|error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|error[\t ]*$|fatal(?:[\t ]+error)?:(?:[\t ]|$)|fatal[\t ]+error[\t ]+[a-z][a-z_-]*[0-9]+:(?:[\t ]|$)|fatal[\t ]*$|panic(?:ked)?(?:[^a-z0-9_!(]|$)|FAIL(?:ED)?\b|Traceback|Exception\b|(?:Syntax|Type|Reference|Range|URI|Eval|Aggregate|Internal)Error:(?:[\t ]|$)|AssertionError\b|assert(?:ion)?(?:[\t ]+.*)?[\t ]+(?:failed|error)\b|E:|[0-9]+:[0-9]+[\t ]+error[\t ]+|test .+ \.\.\. FAILED\b|thread .+ panicked at\b)",
     )
     .expect("bash-smart error marker regex")
 });
@@ -3977,6 +3977,33 @@ mod tests {
             blocks[1].lines[0].bytes,
             b"warning: `fixture` (lib) generated 2 warnings"
         );
+    }
+
+    #[test]
+    fn printed_panic_calls_are_source_and_real_panics_are_errors() {
+        for source in [
+            "    panic!(\"expected value\");",
+            "panic!(\"a\")",
+            "\tpanic(\"unreachable\")",
+            "    panicked!()",
+            "panic_handler = true",
+        ] {
+            assert!(
+                !ERROR_MARKER_RE.is_match(source.as_bytes()),
+                "counted source: {source}"
+            );
+        }
+        for diagnostic in [
+            "panic: runtime error: index out of range [5] with length 3",
+            "thread 'main' panicked at src/main.rs:2:5:",
+            "panicked at src/main.rs:2:5",
+            "Panic",
+        ] {
+            assert!(
+                ERROR_MARKER_RE.is_match(diagnostic.as_bytes()),
+                "missed: {diagnostic}"
+            );
+        }
     }
 
     #[test]

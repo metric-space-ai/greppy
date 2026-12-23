@@ -936,6 +936,12 @@ pub(super) fn spawn_once(endpoint: &Endpoint, spawn: impl FnOnce() -> Option<()>
     outcome
 }
 
+/// A GPU that faulted ignores every later command of the same process, also
+/// after the model was loaded again. Only a new process gets a working queue.
+pub(super) fn gpu_unusable(error: &str) -> bool {
+    error.contains("kIOGPUCommandBufferCallbackError")
+}
+
 pub(super) fn record_spawn_failure(endpoint: &Endpoint, spawn_attempted: bool) {
     if !spawn_attempted || cooldown_active(endpoint) {
         return;
@@ -1462,6 +1468,19 @@ where
                 object
                     .entry("request_id")
                     .or_insert_with(|| job.id.clone().into());
+            }
+            if response_error.as_deref().is_some_and(gpu_unusable) {
+                // Leave before answering, so that the client's next request
+                // starts a new process instead of reaching this one.
+                if log_enabled(log_prefix) {
+                    eprintln!("{log_prefix}: leaving after a GPU fault");
+                }
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                drop(model);
+                drop(endpoint_guard);
+                drop(owner_lock);
+                write_response(&mut job.stream, response, policy.max_response_bytes);
+                return 0;
             }
             write_response(&mut job.stream, response, policy.max_response_bytes);
             last_model_completed = Instant::now();
@@ -3870,6 +3889,66 @@ mod tests {
         assert!(status["pending_requests"].as_u64().unwrap_or(0) >= 1);
         drop(slow);
         assert_eq!(server.join().expect("slow-client server"), 0);
+    }
+
+    #[test]
+    fn a_gpu_fault_ends_the_server_before_the_client_hears_of_it() {
+        let endpoint = Endpoint::for_identity(
+            "gpu-fault-test",
+            &format!("{}-{}", std::process::id(), request_id()),
+        )
+        .unwrap();
+        let policy = ServerPolicy {
+            model_ttl: Duration::from_secs(20),
+            exit_ttl: Duration::from_secs(20),
+            request_deadline: Duration::from_secs(2),
+            hard_request_timeout: None,
+            max_request_bytes: 4096,
+            max_response_bytes: 4096,
+        };
+        let serve = |answer: serde_json::Value| {
+            let endpoint = endpoint.clone();
+            std::thread::spawn(move || {
+                let address = endpoint.address().to_string();
+                run_server(
+                    endpoint,
+                    &address,
+                    policy,
+                    false,
+                    || Ok::<_, String>(()),
+                    |_| "test-backend".to_string(),
+                    |_| Ok(()),
+                    |_raw, _model| answer.clone(),
+                    "gpu-fault-test",
+                )
+            })
+        };
+        let ask = || {
+            request(
+                &endpoint,
+                serde_json::json!({"op": "infer"}),
+                Duration::from_secs(2),
+                4096,
+                4096,
+            )
+        };
+        let faulted = serve(
+            serde_json::json!({"error": "summarize: generation unavailable: Metal batched prefill failed: Caused GPU Address Fault Error (0000000b:kIOGPUCommandBufferCallbackErrorPageFault)"}),
+        );
+        wait_for_server(&endpoint);
+        assert!(matches!(ask(), RequestOutcome::Response(ref value)
+            if value["error"].as_str().is_some_and(gpu_unusable)));
+        assert!(matches!(ask(), RequestOutcome::NoDaemon));
+        assert_eq!(faulted.join().expect("faulted server"), 0);
+
+        // An ordinary error keeps the process and its model.
+        let healthy = serve(serde_json::json!({"error": "summarize: empty source"}));
+        wait_for_server(&endpoint);
+        for _ in 0..2 {
+            assert!(matches!(ask(), RequestOutcome::Response(ref value)
+                if value["error"] == "summarize: empty source"));
+        }
+        assert!(!healthy.is_finished());
     }
 
     #[test]
