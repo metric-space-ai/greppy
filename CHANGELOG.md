@@ -4,6 +4,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.10] — 2026-12-23
+
 ### Browser
 
 - Web components and frames of the same site are part of the page: `observe`,
