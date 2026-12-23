@@ -2894,8 +2894,14 @@ struct TrainedPatchHunk {
     input_hunk_number: usize,
     input_line: usize,
     declared_old_line: usize,
+    /// The header's line counts are those of the body, as a diff tool writes
+    /// them; its position then tells equal places apart.
+    counted: bool,
     old_lines: Vec<String>,
     new_lines: Vec<String>,
+    /// Whether the new text ends with a line break, where the hunk says so
+    /// with `\\ No newline at end of file` on either side.
+    final_newline: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -2966,7 +2972,8 @@ fn parse_marker_patch(text: &str) -> EditResult<Vec<TrainedPatchFile>> {
                         diff.push_str("@@\n");
                         in_hunk = true;
                     } else {
-                        if !in_hunk || !matches!(line.as_bytes().first(), Some(b' ' | b'-' | b'+'))
+                        if !in_hunk
+                            || !matches!(line.as_bytes().first(), None | Some(b' ' | b'-' | b'+'))
                         {
                             return Err(EditRefusal::new("invalid_patch", format!("{path}: invalid marker hunk line `{line}`; use @@ and prefixed context/removal/addition lines; nothing written"), 20));
                         }
@@ -3130,6 +3137,8 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
             index += 1;
             let mut old_lines = Vec::new();
             let mut new_lines = Vec::new();
+            let mut final_newline = None;
+            let mut previous = None;
             while index < lines.len()
                 && !lines[index].starts_with("@@")
                 && !lines[index].starts_with("diff --git ")
@@ -3163,6 +3172,25 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                         }
                     }
                 }
+                if line.is_empty() {
+                    // Editors and models drop the blank of an empty context
+                    // line. Empty lines after a finished hunk are padding.
+                    let next = lines[index..].iter().find(|line| !line.is_empty());
+                    let ends = next.is_none_or(|next| {
+                        next.starts_with("@@")
+                            || next.starts_with("diff --git ")
+                            || next.starts_with("--- ")
+                    });
+                    let complete = declared_counts
+                        .is_none_or(|(old, new)| old_lines.len() >= old && new_lines.len() >= new);
+                    if !(ends && complete) {
+                        old_lines.push(String::new());
+                        new_lines.push(String::new());
+                        previous = Some(b' ');
+                    }
+                    index += 1;
+                    continue;
+                }
                 match line.as_bytes().first() {
                     Some(b' ') => {
                         old_lines.push(line[1..].to_string());
@@ -3170,7 +3198,11 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                     }
                     Some(b'-') => old_lines.push(line[1..].to_string()),
                     Some(b'+') => new_lines.push(line[1..].to_string()),
-                    Some(b'\\') => {}
+                    Some(b'\\') => match previous {
+                        Some(b'-') => final_newline = final_newline.or(Some(true)),
+                        Some(_) => final_newline = Some(false),
+                        None => {}
+                    },
                     _ => {
                         return Err(EditRefusal::new(
                             "invalid_patch",
@@ -3182,6 +3214,7 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                         ));
                     }
                 }
+                previous = line.as_bytes().first().copied();
                 index += 1;
             }
             if old_lines.is_empty() {
@@ -3205,8 +3238,10 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 input_hunk_number,
                 input_line,
                 declared_old_line,
+                counted: declared_counts == Some((old_lines.len(), new_lines.len())),
                 old_lines,
                 new_lines,
+                final_newline,
             });
         }
         if hunks.is_empty() {
@@ -3281,6 +3316,9 @@ fn apply_trained_patch_file(
                     13,
                 ))
             }
+            many if hunk.counted && many.contains(&hunk.declared_old_line.wrapping_sub(1)) => {
+                hunk.declared_old_line - 1
+            }
             many => {
                 {
                     const MAX_REPORTED_CANDIDATES: usize = 5;
@@ -3317,9 +3355,14 @@ fn apply_trained_patch_file(
         };
         let start = line_ranges[first].0;
         let end = line_ranges[first + hunk.old_lines.len() - 1].1;
-        let had_final_ending = content[start..end].ends_with(b"\n");
+        // Only a hunk that reaches the end of the file can change its last
+        // line break. A hunk without any new line leaves nothing behind.
+        let final_ending = match hunk.final_newline {
+            Some(stated) if end == content.len() => stated,
+            _ => content[start..end].ends_with(b"\n"),
+        };
         let mut replacement = hunk.new_lines.join(ending).into_bytes();
-        if had_final_ending {
+        if final_ending && !hunk.new_lines.is_empty() {
             replacement.extend_from_slice(ending.as_bytes());
         }
         edits.push((start, end, replacement));
@@ -5929,6 +5972,68 @@ mod patch_rollback_tests {
         let (after, _) = apply_trained_patch_file("example.txt", original, &corrected[0].hunks)
             .unwrap_or_else(|refusal| panic!("{}", refusal.message));
         assert_eq!(after, b"HEAD\nextra\ntimer();\nlock();declare();\ntail\n");
+    }
+
+    #[test]
+    fn patches_keep_line_breaks_and_find_the_stated_place() {
+        let apply = |content: &str, hunks: &str| {
+            let diff = format!("--- a/f.txt\n+++ b/f.txt\n{hunks}");
+            let files = parse_trained_patch(diff.as_bytes())
+                .unwrap_or_else(|refusal| panic!("{}", refusal.message));
+            apply_trained_patch_file("f.txt", content.as_bytes(), &files[0].hunks)
+                .map(|(after, _)| String::from_utf8(after).unwrap())
+                .map_err(|refusal| refusal.code)
+        };
+        let none = "\\ No newline at end of file\n";
+        for (content, hunks, expected) in [
+            // The line break at the end of the file is itself a change.
+            (
+                "a\nb",
+                format!("@@ -1,2 +1,2 @@\n a\n-b\n{none}+b\n"),
+                "a\nb\n",
+            ),
+            (
+                "a\nb\n",
+                format!("@@ -1,2 +1,2 @@\n a\n-b\n+b\n{none}"),
+                "a\nb",
+            ),
+            (
+                "a\nb",
+                format!("@@ -1,2 +1,2 @@\n-a\n+c\n b\n{none}"),
+                "c\nb",
+            ),
+            ("a\nb", format!("@@ -2 +2 @@\n-b\n{none}+c\n{none}"), "a\nc"),
+            // Without a word about it, it stays as it is.
+            ("a\nb", "@@ -2 +2 @@\n-b\n+c\n".into(), "a\nc"),
+            // A removed line leaves no empty one.
+            ("a\nb\nc\n", "@@ -2 +1,0 @@\n-b\n".into(), "a\nc\n"),
+            // An empty context line without its blank, and padding.
+            (
+                "a\n\nb\n",
+                "@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n\n".into(),
+                "a\n\nc\n",
+            ),
+            // Equal places: the position of a counted hunk decides.
+            (
+                "x\ny\nx\ny\n",
+                "@@ -4 +4 @@\n-y\n+z\n".into(),
+                "x\ny\nx\nz\n",
+            ),
+            ("a\r\nb\r\n", "@@ -2 +2 @@\n-b\n+c\n".into(), "a\r\nc\r\n"),
+        ] {
+            assert_eq!(
+                apply(content, &hunks).unwrap(),
+                expected,
+                "{content:?} {hunks:?}"
+            );
+        }
+        for unclear in ["@@\n-y\n+z\n", "@@ -4,2 +4,2 @@\n-y\n+z\n"] {
+            assert_eq!(
+                apply("x\ny\nx\ny\n", unclear),
+                Err("patch_context"),
+                "{unclear:?}"
+            );
+        }
     }
 
     #[test]
