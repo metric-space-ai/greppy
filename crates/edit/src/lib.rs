@@ -15,6 +15,7 @@ pub mod journal;
 pub mod plan;
 pub mod publish;
 pub mod shadow;
+mod syntax_view;
 pub mod txn;
 pub mod verbs;
 

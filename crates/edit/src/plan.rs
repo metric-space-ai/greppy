@@ -19,7 +19,7 @@ use crate::hash::sha256_hex;
 use crate::journal::{publish_journal_locked, FilePublication, WorkspaceLock};
 use crate::publish::require_inside_workspace;
 use crate::txn::{
-    apply_in_memory, outside_ranges_unchanged, syntax_counts, Applied, PlannedOp, Snapshot,
+    apply_in_memory, outside_ranges_unchanged, refusing_syntax_counts, Applied, PlannedOp, Snapshot,
 };
 use greppy_core::{Error, Result};
 
@@ -857,11 +857,11 @@ pub fn apply_plan(plan: &Plan, dry_run: bool) -> Result<Certificate> {
                 );
                 let syntax_before = language
                     .is_supported()
-                    .then(|| syntax_counts(language, &snapshot.content))
+                    .then(|| refusing_syntax_counts(language, &snapshot.content))
                     .flatten();
                 let syntax_after = language
                     .is_supported()
-                    .then(|| syntax_counts(language, &applied.content))
+                    .then(|| refusing_syntax_counts(language, &applied.content))
                     .flatten();
                 let (syntax, syntax_applicable) = syntax_delta(syntax_before, syntax_after);
                 let syntax_ok =

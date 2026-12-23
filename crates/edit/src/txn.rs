@@ -409,6 +409,13 @@ fn bash_validation_content(content: &[u8]) -> Cow<'_, [u8]> {
 /// expressions, and unrelated malformed code cannot qualify. The substituted
 /// span preserves length and every newline.
 fn syntax_validation_content(language: Language, content: &[u8]) -> Cow<'_, [u8]> {
+    match crate::syntax_view::view(language, content) {
+        Cow::Borrowed(content) => grammar_validation_content(language, content),
+        Cow::Owned(view) => Cow::Owned(grammar_validation_content(language, &view).into_owned()),
+    }
+}
+
+fn grammar_validation_content(language: Language, content: &[u8]) -> Cow<'_, [u8]> {
     if matches!(language, Language::C | Language::Cpp) {
         let mut view = guarded_linkage_validation_content(language, content);
         if language == Language::Cpp {
@@ -1257,6 +1264,15 @@ pub fn structural_context_preserved(
         (Some(b), Some(a)) => a == b,
         _ => true,
     }
+}
+
+pub use crate::syntax_view::refuses_edits;
+
+/// The counts an edit is refused by; none where the grammar is too narrow.
+pub fn refusing_syntax_counts(language: Language, content: &[u8]) -> Option<SyntaxCounts> {
+    refuses_edits(language)
+        .then(|| syntax_counts(language, content))
+        .flatten()
 }
 
 /// Parse `content` and count ERROR and MISSING nodes. `None` when the

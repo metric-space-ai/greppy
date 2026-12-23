@@ -1334,6 +1334,15 @@ fn edit_validate_syntax(
             diagnostic.as_deref(),
         )));
     }
+    if !greppy_edit::txn::refuses_edits(language) {
+        return Ok(diagnostic.map(|point| {
+            format!(
+                "written; the {} parser stops at {path}:{point}. It does not know every \
+                 dialect, so check only that place",
+                language.name()
+            )
+        }));
+    }
     let location = diagnostic
         .as_ref()
         .map(|item| format!("{path}:{item}"))

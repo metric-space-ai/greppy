@@ -11,7 +11,9 @@ use crate::certificate::{
 use crate::handle::EditHandle;
 use crate::hash::sha256_hex;
 use crate::publish::publish_atomic;
-use crate::txn::{apply_in_memory, outside_ranges_unchanged, syntax_counts, PlannedOp, Snapshot};
+use crate::txn::{
+    apply_in_memory, outside_ranges_unchanged, refusing_syntax_counts, PlannedOp, Snapshot,
+};
 use greppy_core::Result;
 use greppy_parser::Language;
 
@@ -2033,8 +2035,8 @@ fn plan_semantic_file(
     } else {
         language
     };
-    let syntax_before = syntax_counts(language, &snapshot.content);
-    let syntax_after = syntax_counts(language, &applied.content);
+    let syntax_before = refusing_syntax_counts(language, &snapshot.content);
+    let syntax_after = refusing_syntax_counts(language, &applied.content);
     let (syntax, applicable) = match (syntax_before, syntax_after) {
         (Some(before), Some(after)) => (
             SyntaxDelta {
@@ -2690,8 +2692,8 @@ fn run_pipeline(
             language
         }
     });
-    let syntax_before = language.and_then(|l| syntax_counts(l, &snapshot.content));
-    let syntax_after = language.and_then(|l| syntax_counts(l, &applied.content));
+    let syntax_before = language.and_then(|l| refusing_syntax_counts(l, &snapshot.content));
+    let syntax_after = language.and_then(|l| refusing_syntax_counts(l, &applied.content));
 
     let syntax = match (syntax_before, syntax_after) {
         (Some(b), Some(a)) => SyntaxDelta {
