@@ -548,10 +548,12 @@ fn rust(source: &[u8], view: &mut [u8]) {
                     view[at..end].copy_from_slice(b"use ");
                 }
             }
-            b"safe" if at < foreign => {
-                if source[next..].starts_with(b"fn ") || source[next..].starts_with(b"static ") {
-                    blank(view, at, end);
-                }
+            b"safe"
+                if at < foreign
+                    && (source[next..].starts_with(b"fn ")
+                        || source[next..].starts_with(b"static ")) =>
+            {
+                blank(view, at, end);
             }
             _ => {}
         }

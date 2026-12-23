@@ -368,7 +368,7 @@ impl greppy_indexer::CodeEmbeddingProvider for DaemonCodeEmbeddingProvider<'_> {
             .map(|(title, content)| Self::vector_key(*title, content))
             .collect::<Vec<_>>();
         let cached = if let Some(cache) = &mut self.cache {
-            let mut read = |keys: &[String]| {
+            let read = |keys: &[String]| {
                 cache
                     .get_many(
                         &self.model_key,

@@ -810,12 +810,14 @@ fn replace_macros(view: &mut [u8], defined: &std::collections::HashMap<Vec<u8>, 
             let end = reader.tokens[behind - 1].end;
             let next = reader.text(behind);
             // A loop macro: `list_for_each(p, h) use(p);`.
-            if scope == Scope::Code && loops(text) && next != b";" {
-                if put(view, token.start, end, b"if(1)") {
-                    begin = behind;
-                    index = behind;
-                    continue;
-                }
+            if scope == Scope::Code
+                && loops(text)
+                && next != b";"
+                && put(view, token.start, end, b"if(1)")
+            {
+                begin = behind;
+                index = behind;
+                continue;
             }
             if matches!(text, b"typeof" | b"__typeof__" | b"__typeof")
                 && put(view, token.start, end, b"int")
