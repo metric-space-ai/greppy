@@ -134,6 +134,9 @@ def check_clean(when):
 
 
 def prepare_machine():
+    # As on GitHub's runners. With 0002, which Ubuntu gives its users, a fresh
+    # home folder gets a ~/.local that greppy rightly keeps no proofs in.
+    os.umask(0o022)
     target = pathlib.Path(os.environ.setdefault("CARGO_TARGET_DIR", str(pathlib.Path("target").resolve())))
     target.mkdir(parents=True, exist_ok=True)
     if not pathlib.Path("target").exists():
