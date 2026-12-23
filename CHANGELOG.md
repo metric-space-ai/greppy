@@ -147,6 +147,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   constants in TypeScript, Python, PHP and Dart, enum members in Kotlin, Swift,
   PHP and Scala, and constants, variables and type aliases of a file in C, C++,
   Go, D, F#, Julia, Crystal and Gleam are definitions.
+- Classes that a variable or a property holds are classes, with their methods
+  and bases: `const Box = class {…}`, `exports.Late = class extends Box {…}`.
+- A Rust function in the body of a method is no method of the type around it.
 - Where TypeScript has a type and a constant of one name, a use counts for the
   one it means.
 - `search-symbol` takes the owner or the file before the name, as `read` does:

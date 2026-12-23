@@ -394,12 +394,16 @@ fn impl_type_name<'a>(source: &'a [u8], type_node: Node<'_>) -> &'a str {
 
 /// Walk `node`'s ancestors and return the owner type of the first impl/trait
 /// block it sits inside, if any. Used to qualify method / associated-item
-/// qnames.
+/// qnames. An item in the body of a method is none of the type's.
 fn enclosing_impl_type<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
+    let mut in_item = node.kind().ends_with("_item");
     let mut p = node.parent();
     while let Some(cur) = p {
         if matches!(cur.kind(), "impl_item" | "trait_item") {
             return impl_owner_type(source, cur);
+        }
+        if cur.kind() == "function_item" && std::mem::replace(&mut in_item, true) {
+            return None;
         }
         p = cur.parent();
     }
@@ -3779,6 +3783,7 @@ fn extract_js_ts(
     }
     let effect_import = js_ts_has_effect_import(root, source);
     extract_js_ts_variables(root, source, file_path, effect_import, &mut result);
+    extract_js_ts_class_expressions(root, source, file_path, &mut result);
     let twins = JsTwins::separate(root, source, file_path, &mut result);
 
     // CALLS — the shared spec engine hangs a call's source endpoint off the
@@ -4190,8 +4195,11 @@ fn js_ts_enclosing_qname(
         }
         if module_variable.is_none() && cur.kind() == "variable_declarator" {
             module_variable = js_ts_module_variable_name(cur, source).map(|name| {
+                let value = cur.child_by_field_name("value");
                 let label = if js_ts_effect_fn_binding(cur, source, effect_import) {
                     "Function"
+                } else if value.is_some_and(|value| value.kind() == "class") {
+                    "Class"
                 } else {
                     "Variable"
                 };
@@ -4341,7 +4349,11 @@ pub(crate) fn js_assignment_owner<'a>(assignment: Node<'_>, source: &'a [u8]) ->
             while let Some(node) = parent {
                 let named = JS_TS_CLASS_KINDS.contains(&node.kind())
                     || node.kind() == "function_declaration";
-                if let Some(name) = node.child_by_field_name("name").filter(|_| named) {
+                let name = match node.kind() {
+                    "class" => js_class(node).map(|(name, _)| name),
+                    _ => node.child_by_field_name("name").filter(|_| named),
+                };
+                if let Some(name) = name {
                     return Some(node_text(source, name)).filter(is_type);
                 }
                 parent = node.parent();
@@ -4352,15 +4364,49 @@ pub(crate) fn js_assignment_owner<'a>(assignment: Node<'_>, source: &'a [u8]) ->
     }
 }
 
+/// The name of a class and the node that defines it: `const Box = class {…}`,
+/// `exports.Box = class {…}` and `{ Box: class {…} }` define `Box`, whatever
+/// name the class has for itself.
+pub(crate) fn js_class(class: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let own = class.child_by_field_name("name").map(|name| (name, class));
+    if class.kind() != "class" {
+        return own;
+    }
+    let outside = || {
+        let parent = class.parent()?;
+        let (name, value) = match parent.kind() {
+            "variable_declarator" => ("name", "value"),
+            "assignment_expression" => ("left", "right"),
+            "pair" => ("key", "value"),
+            "field_definition" => ("property", "value"),
+            "public_field_definition" => ("name", "value"),
+            _ => return None,
+        };
+        if parent.child_by_field_name(value)?.id() != class.id() {
+            return None;
+        }
+        let mut name = parent.child_by_field_name(name)?;
+        if name.kind() == "member_expression" {
+            let object = name.child_by_field_name("object")?;
+            name = name.child_by_field_name("property")?;
+            // `module.exports = class {…}` is the module.
+            if object.kind() == "identifier" && object.end_byte() - object.start_byte() == 6 {
+                return None;
+            }
+        }
+        matches!(name.kind(), "identifier" | "property_identifier").then_some((name, parent))
+    };
+    outside().or(own)
+}
+
 /// The name of the nearest enclosing `class` of `node`, if any (drives
 /// `{file}::{Class}::{member}` ownership, matching `Owner::EnclosingName`).
 fn js_ts_enclosing_class_name<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     let mut p = node.parent();
     while let Some(cur) = p {
         if JS_TS_CLASS_KINDS.contains(&cur.kind()) {
-            return cur
-                .child_by_field_name("name")
-                .map(|n| node_text(source, n))
+            return js_class(cur)
+                .map(|(name, _)| node_text(source, name))
                 .filter(|s| !s.is_empty());
         }
         if JS_TS_FUNC_KINDS.contains(&cur.kind()) {
@@ -4984,6 +5030,32 @@ fn extract_js_ts_variables(
     }
 }
 
+/// Add the classes that a variable, a property or `module.exports` holds.
+fn extract_js_ts_class_expressions(
+    root: Node<'_>,
+    source: &[u8],
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if let Some((name, definition)) = js_class(node).filter(|_| node.kind() == "class") {
+            let name = node_text(source, name);
+            result.nodes.push(ExtractedNode {
+                label: "Class".into(),
+                name: name.to_owned(),
+                qualified_name: format!("{file_path}::Class::{name}"),
+                file_path: file_path.to_string(),
+                start_line: definition.start_position().row as u32 + 1,
+                end_line: crate::last_line(definition),
+                properties: serde_json::json!({}),
+            });
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+}
+
 /// Push one `Variable` node per non-function `variable_declarator` in a
 /// `lexical_declaration` / `variable_declaration`, expanding destructuring.
 fn emit_js_ts_declarators(
@@ -5002,7 +5074,7 @@ fn emit_js_ts_declarators(
         if let Some(value) = vd.child_by_field_name("value") {
             if matches!(
                 value.kind(),
-                "arrow_function" | "function_expression" | "generator_function"
+                "arrow_function" | "function_expression" | "generator_function" | "class"
             ) {
                 continue;
             }

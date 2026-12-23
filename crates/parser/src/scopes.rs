@@ -337,6 +337,18 @@ fn drop_twins(result: &mut ExtractionResult) {
             node.label != "Variable" || !fields.contains(&(node.name.clone(), node.start_line))
         });
     }
+    // Rust's `type Item = u8;` in an impl, as a type that stands alone.
+    let associated: HashSet<(String, u32)> = result
+        .nodes
+        .iter()
+        .filter(|node| node.label == "AssocType")
+        .map(|node| (node.name.clone(), node.start_line))
+        .collect();
+    if !associated.is_empty() {
+        result.nodes.retain(|node| {
+            node.label != "Type" || !associated.contains(&(node.name.clone(), node.start_line))
+        });
+    }
     let mut methods: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     for (at, node) in result.nodes.iter().enumerate() {
         if node.label == "Method" {

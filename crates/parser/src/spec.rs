@@ -1049,6 +1049,9 @@ fn enclosing_owner_name<'a>(source: &'a [u8], node: Node<'_>, kinds: &[&str]) ->
     let mut p = node.parent();
     while let Some(cur) = p {
         if kinds.contains(&cur.kind()) {
+            if cur.kind() == "class" && kinds.contains(&"class_declaration") {
+                return crate::extract::js_class(cur).map(|(name, _)| node_text(source, name));
+            }
             // PowerShell gives the name of a class no field.
             return cur
                 .child_by_field_name("name")

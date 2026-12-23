@@ -550,14 +550,22 @@ impl<'t> Pass<'t, '_> {
                 .and_then(|ty| self.type_of(ty, outer));
             return self.open(Some(outer), Kind::Type, target.map(|ty| ty.name));
         }
-        let name = node
-            .child_by_field_name("name")
+        let class = (self.lang == Lang::Js && node.kind() == "class")
+            .then(|| crate::extract::js_class(node))
+            .flatten();
+        let lines = class.map_or(node, |(_, definition)| definition);
+        let name = class
+            .map(|(name, _)| name)
+            .or_else(|| node.child_by_field_name("name"))
             .or_else(|| {
                 named(node)
                     .into_iter()
                     .find(|child| matches!(child.kind(), "identifier" | "type_identifier"))
             })
-            .and_then(|name| self.type_of(name, outer).map(|ty| ty.name))
+            .and_then(|name| match class {
+                Some(_) => Some(self.text(name).to_string()),
+                None => self.type_of(name, outer).map(|ty| ty.name),
+            })
             .filter(|_| node.kind() != "companion_object")
             // What a companion object holds is used as if it were the class's.
             .or_else(|| {
@@ -571,8 +579,8 @@ impl<'t> Pass<'t, '_> {
             let facts = self.types.entry(name).or_default();
             facts.scopes.push(inner);
             facts.declared.push((
-                node.start_position().row as u32 + 1,
-                node.end_position().row as u32 + 1,
+                lines.start_position().row as u32 + 1,
+                lines.end_position().row as u32 + 1,
                 bases.clone(),
             ));
             for base in bases {

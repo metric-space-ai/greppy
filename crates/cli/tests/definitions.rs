@@ -210,6 +210,14 @@ const USED: &[Uses] = &[
         ("job.hpp", "struct Job { void begin(); };\nstruct Other { void begin(); };\nstruct Line { Job job_; void run(); };\n"),
         ("job.cpp", "#include \"job.hpp\"\nvoid Job::begin() {}\nvoid Other::begin() {}\nvoid Line::run() { job_.begin(); }\n"),
     ], &[("Job::begin", &["job.cpp:4"]), ("Other::begin", &[])]),
+    // Classes that a variable or a property holds.
+    (&[("k.js", "const Box = class {\n  open() {\n    return this.low();\n  }\n  low() {\n    return 1;\n  }\n};\nexports.Late = class extends Box {\n  late() {\n    return this.low();\n  }\n};\nmodule.exports = class Main {\n  go() {\n    return new Box().open();\n  }\n};\nclass Other {\n  low() {\n    return 2;\n  }\n}\n")],
+     &[("Box", &["k.js:16", "k.js:9"]), ("Box.low", &["k.js:11", "k.js:3"]), ("Box.open", &["k.js:16"]), ("Other.low", &[])]),
+    (&[("k.ts", "const Box = class {\n  open() {\n    return this.low();\n  }\n  low() {\n    return 1;\n  }\n};\nexports.Late = class extends Box {\n  late() {\n    return this.low();\n  }\n};\nmodule.exports = class Main {\n  go() {\n    return new Box().open();\n  }\n};\nclass Other {\n  low() {\n    return 2;\n  }\n}\n")],
+     &[("Box", &["k.ts:16", "k.ts:9"]), ("Box.low", &["k.ts:11", "k.ts:3"]), ("Box.open", &["k.ts:16"]), ("Other.low", &[])]),
+    // A Rust function in the body of a method.
+    (&[("in.rs", "struct A;\nstruct B;\nimpl A {\n    fn go(&self) -> u8 {\n        fn inner() -> u8 {\n            1\n        }\n        inner()\n    }\n}\nimpl B {\n    fn go(&self) -> u8 {\n        fn inner() -> u8 {\n            2\n        }\n        inner()\n    }\n}\n")],
+     &[("A.go.inner", &["in.rs:8"]), ("B.go.inner", &["in.rs:16"])]),
     // A type and a value of one name.
     (&[("kind.ts", "export type Kind = keyof typeof Kind;\nexport const Kind = { a: 1 };\nexport function f(k: Kind) {\n  return g(Kind);\n}\nfunction g(k: object) {\n  return k;\n}\n")],
      &[("kind.ts::Variable::Kind", &["kind.ts:1", "kind.ts:4"]), ("kind.ts::Type::Kind", &["kind.ts:3"])]),
