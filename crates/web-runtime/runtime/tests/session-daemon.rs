@@ -67,6 +67,10 @@ fn unix_request(
             request.capability = token;
         }
     }
+    // As greppy itself sends it.
+    if let Some(payload) = request.payload.as_object_mut() {
+        payload.insert("waited_ms".into(), json!(0));
+    }
     raw_unix_request(socket, &request, timeout)
 }
 fn supervisor_lock() -> &'static Mutex<()> {
@@ -3819,6 +3823,8 @@ fn components_and_frames_are_part_of_the_page() {
         r##"<!DOCTYPE html><title>nested</title><style>html{margin:0}</style>
 <p>Outer words</p><cookie-box></cookie-box>
 <ul><li><a href="#first"><span>Only link</span></a></li></ul>
+<div style="display:none"><button onclick="log.push('hidden')">Reject all</button></div>
+<div><button onclick="log.push('reject')">Reject all</button></div>
 <div style="height:40px"></div>
 <iframe id=f style="width:400px;height:160px;border:3px solid"
  srcdoc="<p>Frame words</p><button onclick='parent.log.push(`frame`)'>In the frame</button><input aria-label='Frame field'>"></iframe>
@@ -3894,12 +3900,16 @@ customElements.define('cookie-box', class extends HTMLElement {
     on("web.click", json!({ "type": "text", "value": "Only link" }), json!({}));
     shows("location.hash", "#first");
 
+    // A page for two window sizes holds the button twice and shows one.
+    on("web.click", json!({ "type": "text", "value": "Reject all" }), json!({}));
+    shows("log.join()", "shadow,frame,reject");
+
     // The page as it is now, without loading it again.
     let read = call("web.read", json!({ "session_id": id }));
     let read = read.result.clone().unwrap_or_else(|| panic!("{read:?}"));
     let text = read["source"]["text"].as_str().unwrap_or_default();
     assert!(text.contains("Shadow words") && text.contains("Frame words"), "{read}");
-    shows("log.join()", "shadow,frame");
+    shows("log.join()", "shadow,frame,reject");
 
     let started = Instant::now();
     let missing = call(
@@ -4762,6 +4772,9 @@ fn top_level_204_terminates_without_replacing_the_document() {
     );
     let observed = call("web.observe", json!({"session_id":subresource_session}));
     assert_eq!(observed.status, "ok", "subresource isolation: {observed:?}");
+    // The page's status, not that of the picture which came last.
+    let read = call("web.read", json!({"session_id":subresource_session}));
+    assert_eq!(read.result.as_ref().unwrap()["source"]["http_status"], 200, "{read:?}");
 
     let controller_session = call("web.session.create", json!({"profile":"project"}));
     let controller_session = controller_session.result.as_ref().unwrap()["session_id"]

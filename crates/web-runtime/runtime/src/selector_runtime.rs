@@ -262,6 +262,14 @@ function greppyResolveNodes(selector) {
   }
   return nodes;
 }
+// For what needs exactly one element: pages carry a second, hidden copy of
+// their buttons for other window sizes, and only the shown one can be meant.
+function greppyResolveOne(selector) {
+  const nodes = greppyResolveNodes(selector);
+  if (nodes.length < 2) return nodes;
+  const shown = nodes.filter(greppyIsDisplayed);
+  return shown.length === 1 ? shown : nodes;
+}
 "#
 );
 

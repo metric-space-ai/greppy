@@ -4,12 +4,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
-### Agent
-
-- Two pages that the model opens in one answer stay open side by side, and so
-  does a page beside a text that it reads. The second took the place of the
-  first, and the references the model then used ended in `STALE_REF`.
-
 ## [0.4.10] — 2026-12-23
 
 ### Browser
@@ -103,6 +97,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `DOMParser`, as many consent dialogs do, no longer counts as loading for good.
 - `read` and `observe` no longer fail with a `SecurityError` when the page
   replaces its document at that moment.
+- Two pages that the model opens in one answer stay open side by side, and so
+  does a page beside a text that it reads.
+- A click finds the shown button where the page holds a second, hidden copy for
+  other window sizes, as Google's consent page does. It was refused as
+  ambiguous.
+- `http_status` of `web read` is the status of the page. It was that of the last
+  picture or script, so a missing page or a check for bots passed as 200.
 - One processor core keeps two pages where 2 GB of memory are free.
 
 ### Help

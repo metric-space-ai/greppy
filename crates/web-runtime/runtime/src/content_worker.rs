@@ -2910,7 +2910,7 @@ impl ContentEngine {
             .unwrap_or(serde_json::Value::Null);
         let (webview, _) = self.page(&page_id)?.clone();
         let source = format!(
-            "(function(selector) {{ {SELECTOR_RUNTIME} var nodes = greppyResolveNodes(selector); if (!greppyObservedRefMatches(selector, nodes)) throw new Error('STALE_REF: observed node no longer belongs to the active document'); if (nodes.length !== 1) throw new Error('strict mode: expected 1 node, got ' + nodes.length); {expr} }})({selector})"
+            "(function(selector) {{ {SELECTOR_RUNTIME} var nodes = greppyResolveOne(selector); if (!greppyObservedRefMatches(selector, nodes)) throw new Error('STALE_REF: observed node no longer belongs to the active document'); if (nodes.length !== 1) throw new Error('strict mode: expected 1 node, got ' + nodes.length); {expr} }})({selector})"
         );
         self.evaluate(webview, &source)
     }
@@ -5977,7 +5977,7 @@ fn resolve_script(selector: &serde_json::Value) -> String {
                document.documentElement.getAttribute('data-greppy-ref-snapshot') !== selector.snapshot)) {{
             return {{ staleRef: true, count: 0 }};
           }}
-          const nodes = greppyResolveNodes(selector);
+          const nodes = greppyResolveOne(selector);
           if (!greppyObservedRefMatches(selector, nodes)) {{
             return {{ staleRef: true, count: nodes.length }};
           }}
@@ -6030,7 +6030,7 @@ fn resolve_script(selector: &serde_json::Value) -> String {
 fn inner_text_script(selector: &serde_json::Value) -> String {
     format!(
         "(function(selector) {{ {SELECTOR_RUNTIME}
-          const nodes = greppyResolveNodes(selector);
+          const nodes = greppyResolveOne(selector);
           if (nodes.length !== 1) throw new Error('strict mode: expected 1 node, got ' + nodes.length);
           return greppyText(nodes[0]);
         }})({selector})"
@@ -6041,7 +6041,7 @@ fn fill_script(selector: &serde_json::Value, value: &str) -> String {
     let value = serde_json::to_string(value).expect("string JSON");
     format!(
         "(function(selector, value) {{ {SELECTOR_RUNTIME} {FIELD_RUNTIME}
-          const nodes = greppyResolveNodes(selector);
+          const nodes = greppyResolveOne(selector);
           if (nodes.length !== 1) throw new Error('strict mode: expected 1 node, got ' + nodes.length);
           return greppyFill(nodes[0], value);
         }})({selector}, {value})"

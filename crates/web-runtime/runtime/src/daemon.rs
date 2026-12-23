@@ -462,7 +462,7 @@ pub fn serve(config: DaemonConfig) -> io::Result<()> {
         );
     }
     loop {
-        let (mut stream, request, came) = match rx.recv_timeout(Duration::from_millis(200)) {
+        let (mut stream, mut request, came) = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(pending) => pending,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if daemon.exiting {
@@ -480,7 +480,9 @@ pub fn serve(config: DaemonConfig) -> io::Result<()> {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let waited = request.payload.get("waited_ms").and_then(Value::as_u64).unwrap_or(0);
+        // For the queue alone: operations with a closed set of fields refuse it.
+        let waited = request.payload.as_object_mut().and_then(|payload| payload.remove("waited_ms"));
+        let waited = waited.and_then(|ms| ms.as_u64()).unwrap_or(0);
         daemon.asked = came.checked_sub(Duration::from_millis(waited)).unwrap_or(came);
         daemon.serial += 1;
         let response = dispatch_request(request, |request| daemon.handle(request));
@@ -5386,8 +5388,10 @@ impl Daemon {
         } else {
             self.goto_past_a_stuck_page(session_id, page.to_owned(), goto_params)
         };
+        let mut arrival_status = None;
         let (page, error) = match arrival {
             Ok((page, arrived)) => {
+                arrival_status = arrived["status"].as_u64();
                 if arrived["stillLoading"] == json!(true) {
                     partial_reason = Some(crate::text_mode::SILENT_PART.to_owned());
                 }
@@ -5452,10 +5456,14 @@ impl Daemon {
             .and_then(|value| value.get("responses").cloned())
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default();
+        // The page's own answer; the last one may belong to one of its pictures.
+        let shown_url = tree["url"].as_str().and_then(|url| url.split('#').next());
         let http_status = responses
             .iter()
             .rev()
-            .find_map(|row| row.get("status").and_then(|value| value.as_u64()));
+            .filter(|row| row["url"].as_str().and_then(|url| url.split('#').next()) == shown_url)
+            .find_map(|row| row["status"].as_u64())
+            .or(arrival_status);
         if text.trim().is_empty() {
             if let Some(reason) = &partial_reason {
                 if crate::text_mode::degrade_reason(reason).is_none() {
