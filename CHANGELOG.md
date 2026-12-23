@@ -224,9 +224,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   method that happens to have its name.
 - Short definitions in Julia (`f(x) = …`) are functions, local variables in
   GDScript are not definitions, and a field access in Elixir is not a call.
-- The index of a large project needs less memory and time: Django 270 MB instead
-  of 1,340 and 9.5 seconds instead of 13, zod 170 MB instead of 430 and 1.6
-  seconds instead of 5.9.
+- The index of a large project needs less memory and time. On one core Django
+  takes 177 MB instead of 749 and 31 seconds instead of 35, zod 66 MB instead of
+  247 and 4.7 seconds instead of 10.9; on four cores Django takes 214 MB instead
+  of 1,299.
 - The folders of the index and of the caches are readable by their owner only,
   whatever the umask says.
 
