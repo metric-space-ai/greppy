@@ -282,6 +282,26 @@ mod response_tests {
     }
 
     #[test]
+    fn words_within_a_longer_text_are_whole_words() {
+        let condition = |query: &str, absent| Condition {
+            query: Some(query.to_owned()),
+            absent,
+            ..Condition::default()
+        };
+        let within = words_within(&condition("text=TRUMPF SE", false)).unwrap();
+        assert!(
+            super::super::see::validate_query(&within).is_ok(),
+            "{within}"
+        );
+        let pattern = within.trim_start_matches("text~/").trim_end_matches("/u");
+        let pattern = regex::Regex::new(pattern).unwrap();
+        assert!(pattern.is_match("Impressum der TRUMPF SE + Co. KG"));
+        assert!(!pattern.is_match("TRUMPF SEITEN"));
+        assert!(words_within(&condition("text=Saved", true)).is_none());
+        assert!(words_within(&condition("css=#go", false)).is_none());
+    }
+
+    #[test]
     fn typed_runtime_errors_are_preserved_without_inversion() {
         let request = Request::new("condition-test", "web.evaluate", json!({}));
         let response = Response::error(
@@ -301,7 +321,7 @@ mod response_tests {
     }
 }
 
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct Condition {
     /// Node query: css=, xpath=, text=, text~/re/, role=, id=, tag=.
     /// text= matches normalized whole-element text; text~/re/ matches a part.
@@ -633,19 +653,35 @@ fn part_match_hint(root: Option<&str>, condition: &Condition) -> Option<String> 
         return None;
     }
     let part = format!("text~/{}/i", regex::escape(&text));
-    let looser = Condition {
-        query: Some(part.clone()),
-        url: None,
-        title: None,
-        ..condition.clone()
-    };
-    let session = resolve_session(root, condition.session.clone()).ok()?;
-    let (holds, _) = ask_fixed_queries(root, &looser, &session).ok()??;
-    holds.then(|| {
+    query_holds(root, condition, part.clone()).then(|| {
         format!(
             "no element's whole text is {text:?}, but it is part of one: `greppy web wait '{part}'` holds now"
         )
     })
+}
+
+fn query_holds(root: Option<&str>, condition: &Condition, query: String) -> bool {
+    let looser = Condition {
+        query: Some(query),
+        url: None,
+        title: None,
+        ..condition.clone()
+    };
+    resolve_session(root, condition.session.clone())
+        .and_then(|session| ask_fixed_queries(root, &looser, &session))
+        .is_ok_and(|answer| answer.is_some_and(|(holds, _)| holds))
+}
+
+/// The words of a `text=` condition on their own within a longer text, as in
+/// "TRUMPF SE + Co. KG" for `text=TRUMPF`.
+fn words_within(condition: &Condition) -> Option<String> {
+    if condition.absent || condition.url.is_some() || condition.title.is_some() {
+        return None;
+    }
+    let query = super::see::normalize_node_query(condition.query.as_deref()?);
+    let words = super::see::containing(query.strip_prefix("text=")?.trim());
+    let edge = r"[^\p{L}\p{N}]";
+    (!words.is_empty()).then(|| format!("text~/(^|{edge}){words}($|{edge})/u"))
 }
 
 /// Playwright's load states, which agents write as a plain word. None of them
@@ -907,6 +943,10 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
     let deadline = Instant::now() + Duration::from_millis(timeout);
     let started = Instant::now();
     let mut last_detail = json!(null);
+    // An element that says just this comes first; a page that has the words
+    // elsewhere has them after ten seconds as well.
+    let within = words_within(&condition);
+    let mut look_within = started + Duration::from_millis(1_500);
     loop {
         match evaluate_condition(root, &condition, &source) {
             Err(error) => return emit_error(condition.json, error),
@@ -925,6 +965,17 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
                     );
                 }
             }
+        }
+        if let Some(query) = within.as_ref().filter(|_| Instant::now() >= look_within) {
+            if query_holds(root, &condition, query.clone()) {
+                let result = json!({
+                    "held": true,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                    "note": "the page says this as part of a longer text",
+                });
+                return ok_envelope(condition.json, "web.wait", result, 0);
+            }
+            look_within = Instant::now() + Duration::from_secs(1);
         }
         if Instant::now() >= deadline {
             let mut result = json!({

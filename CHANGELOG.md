@@ -31,6 +31,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Long work in one session no longer runs into lifetime limits: 256 page loads
   or 16 MB of screenshots and texts ended it. Stored pages and files are removed
   after a week, or earlier beyond 2 GB.
+- Pages go on loading between two commands. They stood still until the next one,
+  so waiting never helped and an agent asked again and again.
+- `select`, `click`, `press` and `js` return the page with what they asked the
+  server for, after at most five seconds: the reloaded list, or the file that a
+  form is answered with. They used to show the page from before.
+- A dialog that only says "please wait" is waited for, up to four seconds.
+- `observe` and `js` name the files that arrived as well.
+- `open` never takes the answer to a form that was sent before for its page.
+- `wait text=TRUMPF` holds when the page has the word in a longer text, and says
+  so. It used to wait ten seconds and fail.
+- Clicks and all other actions take patterns: `click 'text~/^Turck GmbH$/'`.
 - A page is freed as soon as the next one opens. Every page with an event
   listener, a timer or web fonts stayed in memory for good, a large one with
   about 100 MB, until its process was replaced at 1.3 GB.
@@ -283,6 +294,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Running commands
 
+- `bash-smart` shortens the long lines of a short output: fifty lines of 800
+  characters came to 42,000. The complete log is named above them.
 - `greppy bash-smart` no longer reports printed source with `panic!(` in it as a
   failure. (#43)
 - A CUDA build for GeForce RTX 50 cards alone sizes the shared memory for them.

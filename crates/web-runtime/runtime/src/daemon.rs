@@ -1101,6 +1101,22 @@ const STORED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// for it used to cost 30 seconds each time.
 const ABSENT_TARGET_MS: u64 = 6_000;
 
+/// How soon after an action its first request shows.
+const FIRST_REQUEST_MS: u64 = 40;
+
+/// How long a dialog that offers nothing is waited for.
+const WAITING_DIALOG: Duration = Duration::from_secs(4);
+
+/// Whether the page is covered by a dialog without anything to act on.
+fn is_waiting_dialog(state: &serde_json::Value) -> bool {
+    let scope = &state["working_scope"];
+    let its = scope["actionable_refs"].as_array();
+    scope["kind"] == "modal" && its.is_some_and(Vec::is_empty)
+}
+
+/// How long an action waits for what it asked the server.
+const SETTLE_MS: u64 = 5_000;
+
 struct Daemon {
     socket: PathBuf,
     run_id: String,
@@ -2761,6 +2777,12 @@ impl Daemon {
         page: &str,
         mut result: serde_json::Value,
     ) -> Response {
+        // Filling a field starts no request of its own most of the time.
+        let start = match request.operation.as_str() {
+            "web.fill" | "web.type" | "web.clear" | "web.scroll" | "web.hover" => 0,
+            _ => FIRST_REQUEST_MS,
+        };
+        self.settle(page, start, SETTLE_MS);
         // Consume only a terminal failure produced by this action's native
         // navigation. This check must run even when a workflow defers the
         // full page observation until a later step.
@@ -2822,8 +2844,11 @@ impl Daemon {
             result["new_tab"] = json!(format!("this link opened a new tab; {page} is still open"));
         }
         let page = adopted.as_deref().unwrap_or(page);
-        let observation = (!self.workflow_defer_observation && terminal_failure.is_none())
-            .then(|| self.observe_page(session_id, page));
+        let is_observed = !self.workflow_defer_observation && terminal_failure.is_none();
+        let observation = is_observed.then(|| {
+            self.observe_page(session_id, page)
+                .map(|state| self.observe_past_waiting(session_id, page, state))
+        });
         let navigation_error = terminal_failure.or_else(|| match observation.as_ref() {
             Some(Err(error))
                 if error.starts_with("navigation failed: ")
@@ -2867,6 +2892,30 @@ impl Daemon {
         }
         self.finish_session(session_id);
         Response::ok(request, result)
+    }
+
+    /// Gives the page time for what the last action asked the server. That it
+    /// does not finish is no failure: the page is shown as it is then.
+    fn settle(&mut self, page: &str, start: u64, limit: u64) {
+        let _ = self.engine_call(
+            "page.settle",
+            json!({ "page": page, "start": start, "limit": limit }),
+        );
+    }
+
+    /// "Please wait": a dialog over the page that offers nothing. It says that
+    /// the answer is still to come, so the page is looked at again.
+    fn observe_past_waiting(&mut self, session_id: &str, page: &str, state: Value) -> Value {
+        let mut state = state;
+        let began = Instant::now();
+        while is_waiting_dialog(&state) && began.elapsed() < WAITING_DIALOG {
+            self.settle(page, 250, SETTLE_MS);
+            match self.observe_page(session_id, page) {
+                Ok(next) => state = next,
+                Err(_) => break,
+            }
+        }
+        state
     }
 
     /// The window a click opened becomes the tab the next command works on,
@@ -3028,6 +3077,7 @@ impl Daemon {
         match self.with_session_page(request, "web.observe") {
             Err(response) => response,
             Ok((session_id, page)) => {
+                self.settle(&page, 0, SETTLE_MS);
                 match self.observe_page_scoped(
                     &session_id,
                     &page,
@@ -3036,7 +3086,14 @@ impl Daemon {
                     query,
                     format == "html",
                 ) {
-                    Ok(tree) => {
+                    Ok(mut tree) => {
+                        if query.is_none() && format == "agent-tree" {
+                            tree = self.observe_past_waiting(&session_id, &page, tree);
+                        }
+                        let files = self.take_downloads(request, &session_id, &page);
+                        if !files.is_empty() {
+                            tree["downloads"] = json!(files);
+                        }
                         if let Some(query) = query {
                             if greppy_web_client::observation_scope_roots(&tree, query).is_err() {
                                 self.finish_session(&session_id);
@@ -4274,17 +4331,21 @@ impl Daemon {
                 };
                 match self.engine_call("page.evaluate", json!({ "page": page, "source": source })) {
                     Ok(value) => {
+                        // A script can click and send a form as well.
+                        self.settle(&page, FIRST_REQUEST_MS, SETTLE_MS);
+                        let files = self.take_downloads(request, &session_id, &page);
                         self.finish_session(&session_id);
                         let tagged = value.get("serialized").cloned().unwrap_or(json!(null));
-                        Response::ok(
-                            request,
-                            json!({
-                                "session_id": session_id,
-                                "value": Self::plain_value(&tagged),
-                                "serialized": tagged,
-                                "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
-                            }),
-                        )
+                        let mut result = json!({
+                            "session_id": session_id,
+                            "value": Self::plain_value(&tagged),
+                            "serialized": tagged,
+                            "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
+                        });
+                        if !files.is_empty() {
+                            result["downloads"] = json!(files);
+                        }
+                        Response::ok(request, result)
                     }
                     Err(error) => {
                         self.finish_session(&session_id);

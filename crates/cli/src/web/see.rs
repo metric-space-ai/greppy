@@ -787,7 +787,7 @@ fn text_query(query: &str) -> Option<String> {
         return match value.chars().next() {
             None => None,
             Some('/') => (value.len() < rest.len()).then(|| format!("text~{value}")),
-            Some(_) => Some(containing(value.trim_matches('"'))),
+            Some(_) => Some(text_with(value.trim_matches('"'))),
         };
     }
     let quoted = trimmed
@@ -795,7 +795,7 @@ fn text_query(query: &str) -> Option<String> {
         .and_then(|rest| rest.strip_suffix('"'))
         .filter(|inner| !inner.trim().is_empty() && !inner.contains('"'));
     if let Some(inner) = quoted {
-        return Some(containing(inner));
+        return Some(text_with(inner));
     }
     if trimmed.is_empty()
         || trimmed.contains([
@@ -804,7 +804,11 @@ fn text_query(query: &str) -> Option<String> {
     {
         return None;
     }
-    (!trimmed.split_whitespace().all(names_elements)).then(|| containing(trimmed))
+    (!trimmed.split_whitespace().all(names_elements)).then(|| text_with(trimmed))
+}
+
+fn text_with(words: &str) -> String {
+    format!("text~/{}/i", containing(words))
 }
 
 /// Could this word of a bare query be a CSS selector for HTML?
@@ -835,7 +839,8 @@ fn names_elements(word: &str) -> bool {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
 }
 
-fn containing(words: &str) -> String {
+/// The pattern for these words with any space between them.
+pub(super) fn containing(words: &str) -> String {
     let mut pattern = String::new();
     for (index, word) in words.split_whitespace().enumerate() {
         if index > 0 {
@@ -848,7 +853,7 @@ fn containing(words: &str) -> String {
             pattern.push(ch);
         }
     }
-    format!("text~/{pattern}/i")
+    pattern
 }
 
 /// Build the expression for a query-based command.

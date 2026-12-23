@@ -4138,6 +4138,105 @@ fn a_page_that_reloads_itself_never_answers_for_the_next_address() {
     }
 }
 
+/// The list that a choice reloads and the file that a script sends for. An
+/// agent used to get the page from before, asked again and again, and the page
+/// stood still in between.
+#[test]
+fn an_action_waits_for_what_it_asked_the_server() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}/register", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let (kind, body) = if line.starts_with("POST") {
+                    thread::sleep(Duration::from_millis(700));
+                    let kind = "application/octet-stream\r\nContent-Disposition: attachment; filename=\"SI.xml\"";
+                    (kind, "<street>Witzlebenstrasse</street>")
+                } else if line.starts_with("GET /list") {
+                    thread::sleep(Duration::from_millis(700));
+                    ("text/html", "<a href=#>Firm 1</a> <a href=#>Firm 2</a>")
+                } else {
+                    (
+                        "text/html",
+                        "<!DOCTYPE html><title>Hits</title><select id=n \
+                         onchange=\"fetch('/list').then(r => r.text()).then(t => list.innerHTML = t)\">\
+                         <option>1</option><option>2</option></select><div id=list>Firm 1</div>\
+                         <form id=f method=post action=/register></form>\
+                         <a href=# onclick=\"setTimeout(() => f.submit(), 300)\">SI</a>\
+                         <button id=ask onclick=\"busy.style.display='block'; setTimeout(() => f.submit(), 500)\">\
+                         Ask</button><div id=busy role=dialog aria-modal=true style=display:none>Please wait</div>",
+                    )
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-settle-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_settle", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_settle", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let open = || call("web.goto", json!({ "session_id": id, "url": page })).to_string();
+    let start_download = || {
+        let source = "document.querySelector('a[onclick]').click()";
+        call("web.evaluate", json!({ "session_id": id, "source": source }))
+    };
+    open();
+    let chosen = call(
+        "web.select",
+        json!({ "session_id": id, "selector": { "type": "css", "value": "#n" }, "value": "2" }),
+    );
+    assert!(chosen.to_string().contains("Firm 2"), "{chosen}");
+    let clicked = call(
+        "web.click",
+        json!({ "session_id": id, "selector": { "type": "text", "value": "^firm 2$", "flags": "i" } }),
+    );
+    assert!(clicked["dispatch"].is_string(), "{clicked}");
+
+    // The page goes on while no command runs.
+    start_download();
+    thread::sleep(Duration::from_millis(1500));
+    let shown = call("web.observe", json!({ "session_id": id }));
+    assert!(shown.to_string().contains("Witzlebenstrasse"), "{shown}");
+    assert_eq!(shown["downloads"][0]["name"], "SI.xml", "{shown}");
+
+    // A dialog that only asks to wait is no answer.
+    open();
+    let asked = call(
+        "web.click",
+        json!({ "session_id": id, "selector": { "type": "css", "value": "#ask" } }),
+    );
+    assert!(asked.to_string().contains("Witzlebenstrasse"), "{asked}");
+
+    // What was under way before does not answer for the page asked for now.
+    open();
+    start_download();
+    thread::sleep(Duration::from_millis(400));
+    let opened = open();
+    assert!(opened.contains("Firm 1"), "{opened}");
+}
+
 /// Answers every path but those with "silent" in them, which it accepts and
 /// then leaves without a byte.
 fn serve_with_silent_paths(html: &'static str) -> String {

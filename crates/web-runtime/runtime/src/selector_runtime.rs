@@ -151,8 +151,15 @@ function greppyResolveAmong(pool, selector) {
     return pool.filter((el) => {
       if (greppyRoleOf(el) !== selector.role) return false;
       if (selector.name == null) return true;
+      if (selector.nameFlags != null) return new RegExp(selector.name, selector.nameFlags).test(greppyAccessibleName(el));
       return greppyAccessibleName(el) === selector.name;
     });
+  }
+  if (selector.type === 'text' && selector.flags != null) {
+    const wanted = new RegExp(selector.value, selector.flags);
+    const says = (el) => !el.closest('head,script,style,template,noscript')
+      && wanted.test(String(el.textContent || '').replace(/\s+/g, ' ').trim());
+    return greppyInnermost(pool.filter(says));
   }
   if (selector.type === 'text') {
     return greppyInnermost(greppyWithText(pool, selector.value));

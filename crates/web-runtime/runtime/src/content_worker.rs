@@ -139,6 +139,9 @@ fn call_timeout(params: &serde_json::Value) -> Duration {
 /// one core busy for the whole run and nobody saw the frames.
 const FRAMES_AFTER_LAST_CALL: Duration = Duration::from_secs(3);
 
+/// An answer that takes longer is one the server holds back until it has news.
+const LONGEST_ANSWER: Duration = Duration::from_secs(10);
+
 /// When this worker last served an engine call.
 struct LastCall(Mutex<CallState>);
 
@@ -434,6 +437,10 @@ struct Delegate {
     text_only: Cell<bool>,
     network_budget: Cell<u64>,
     observed_network: Cell<u64>,
+    /// Documents and data that were asked for and have not arrived, by fetch.
+    awaited_answers: RefCell<Vec<(String, Instant)>>,
+    /// When a command last did something to the page.
+    acted: Cell<Instant>,
     budget_exhausted: Cell<bool>,
     current_main_frame_request: RefCell<Option<String>>,
     main_frame_navigation_epoch: Cell<u64>,
@@ -518,6 +525,8 @@ impl Delegate {
             text_only: Cell::new(false),
             network_budget: Cell::new(crate::limits::DEFAULT_NETWORK_BUDGET),
             observed_network: Cell::new(0),
+            awaited_answers: RefCell::new(Vec::new()),
+            acted: Cell::new(Instant::now()),
             budget_exhausted: Cell::new(false),
             current_main_frame_request: RefCell::new(None),
             main_frame_navigation_epoch: Cell::new(0),
@@ -843,7 +852,10 @@ impl WebViewDelegate for Delegate {
             self.current_main_frame_request
                 .replace(Some(request_id.clone()));
             if let Some(awaited) = self.awaited_document.borrow_mut().as_mut() {
+                // A form sent before may be answered at the same address.
+            if load.request.is_redirect || load.request.method == http::Method::GET {
                 awaited.request(load.request.is_redirect, &load.request.url);
+            }
             }
             self.navigation_failure.replace(None);
             if NavTrace::enabled() {
@@ -902,6 +914,16 @@ impl WebViewDelegate for Delegate {
             load.intercept(WebResourceResponse::new(request_url))
                 .cancel();
             return;
+        }
+        // What scripts fetch has no destination.
+        if load.request.is_for_main_frame || matches!(kind.as_str(), "none" | "") {
+            let fetch = load.request.id.fetch_id.to_string();
+            let mut awaited = self.awaited_answers.borrow_mut();
+            let since = awaited
+                .iter()
+                .position(|(known, _)| *known == fetch)
+                .map_or_else(Instant::now, |at| awaited.swap_remove(at).1);
+            awaited.push((fetch, since));
         }
         let Some((action, body, status, content_type, continue_headers)) = matched else {
             let extras = extra_request_headers(&self.extra_headers.borrow());
@@ -993,6 +1015,10 @@ impl WebViewDelegate for Delegate {
         response: WebResourceResponseCompleted,
     ) {
         let request_id = format!("{}:{}", response.id.fetch_id, response.id.redirect_count);
+        let fetch = response.id.fetch_id.to_string();
+        self.awaited_answers
+            .borrow_mut()
+            .retain(|(known, _)| *known != fetch);
         if NavTrace::enabled() {
             eprintln!(
                 "web-runtime: nav-event phase=response-completed request_id={request_id} failure={:?} epoch={} url={}",
@@ -1706,6 +1732,40 @@ impl ContentEngine {
                 }
             }
         }
+    }
+
+    /// Lets the page finish what the last action started: the list that a
+    /// choice reloads, the document that a script asks for. `start` is how long
+    /// a first request may take to appear, `limit` ends the wait in any case.
+    fn settle(&self, page_id: &str, start: Duration, limit: Duration) -> io::Result<()> {
+        let (webview, delegate) = self.page(page_id)?.clone();
+        let wake = self.wake_for_webview(&webview);
+        let began = Instant::now();
+        let waits = || {
+            let acted = delegate.acted.get();
+            delegate.awaited_answers.borrow().iter().any(|(_, since)| {
+                *since >= acted && since.elapsed() < LONGEST_ANSWER
+            })
+        };
+        let left = || limit.saturating_sub(began.elapsed());
+        self.spin_until_on(&wake, start.min(limit), waits)?;
+        while waits() && !left().is_zero() {
+            self.spin_until_on(&wake, left(), || !waits())?;
+            if webview.load_status() != LoadStatus::Complete {
+                self.spin_until_on(&wake, left(), || {
+                    webview.load_status() == LoadStatus::Complete
+                })?;
+            }
+            // The answer still has to reach the script that asked, and that
+            // script may ask again.
+            let _ = self.evaluate_until(
+                webview.clone(),
+                "new Promise(done => setTimeout(done, 0)).then(() => 1)",
+                left().min(Duration::from_millis(250)),
+            );
+            self.spin_until_on(&wake, Duration::from_millis(20).min(left()), waits)?;
+        }
+        Ok(())
     }
 
     /// How far a navigation must get before `goto` returns.
@@ -2868,8 +2928,25 @@ impl ContentEngine {
             }
         }
         self.renderer_error.borrow_mut().take();
+        let acts = method == "page.evaluate"
+            || ["locator.", "page.keyboard", "page.mouse", "page.touchscreen"]
+                .iter()
+                .any(|group| method.starts_with(group));
+        if let (true, Some(page)) = (acts, params.get("page").and_then(|page| page.as_str())) {
+            if let Ok((_, delegate)) = self.page(page) {
+                delegate.acted.set(Instant::now());
+            }
+        }
         let result = (|| -> io::Result<serde_json::Value> {
             match method {
+            "page.settle" => {
+                let page_id = required_str(&params, "page")?;
+                let ms = |name: &str| {
+                    Duration::from_millis(params.get(name).and_then(|ms| ms.as_u64()).unwrap_or(0))
+                };
+                self.settle(&page_id, ms("start"), ms("limit"))?;
+                Ok(json!({}))
+            }
             "chromium.launch" => {
                 let browser = self.alloc_id("browser");
                 self.browsers.insert(
@@ -7828,13 +7905,9 @@ pub fn run() -> io::Result<()> {
             Err(RecvTimeoutError::Timeout) => {
                 if !engine.pages.is_empty() {
                     let started = Instant::now();
-                    if recorded_waiters.is_empty() {
-                        engine.servo.spin_event_loop();
-                    } else {
-                        // The awaiting page may belong to an isolated bundle;
-                        // its network completion does not arrive on root Servo.
-                        engine.spin_all_event_loops();
-                    }
+                    // Every session's pages live in a bundle of their own. They
+                    // go on loading while nobody asks.
+                    engine.spin_all_event_loops();
                     let elapsed = started.elapsed();
                     if elapsed >= Duration::from_millis(200) {
                         if crate::supervisor::phase_trace_enabled() {

@@ -2529,6 +2529,7 @@ pub(super) fn parse_target(
     let mut text = None;
     let mut role = None;
     let mut name = None;
+    let (mut text_flags, mut name_flags) = (None, None);
     let mut rest = trimmed;
     while !rest.is_empty() {
         let (atom, next) = parse_target_atom(rest)?;
@@ -2538,6 +2539,14 @@ pub(super) fn parse_target(
             TargetAtom::Text(value) => assign_once(&mut text, value, "text")?,
             TargetAtom::Role(value) => assign_once(&mut role, value, "role")?,
             TargetAtom::Name(value) => assign_once(&mut name, value, "name")?,
+            TargetAtom::TextPattern(value, flags) => {
+                assign_once(&mut text, value, "text")?;
+                text_flags = Some(flags);
+            }
+            TargetAtom::NamePattern(value, flags) => {
+                assign_once(&mut name, value, "name")?;
+                name_flags = Some(flags);
+            }
         }
         rest = next.trim_start();
     }
@@ -2563,13 +2572,20 @@ pub(super) fn parse_target(
     } else if let Some(value) = xpath {
         json!({ "type": "xpath", "value": value })
     } else if let Some(value) = text {
-        json!({ "type": "text", "value": value })
+        let mut object = json!({ "type": "text", "value": value });
+        if let Some(flags) = text_flags {
+            object["flags"] = json!(flags);
+        }
+        object
     } else {
         let mut object = serde_json::Map::new();
         object.insert("type".into(), json!("role"));
         object.insert("role".into(), json!(role.expect("role set")));
         if let Some(name) = name {
             object.insert("name".into(), json!(name));
+        }
+        if let Some(flags) = name_flags {
+            object.insert("nameFlags".into(), json!(flags));
         }
         serde_json::Value::Object(object)
     };
@@ -2593,6 +2609,9 @@ enum TargetAtom {
     Text(String),
     Role(String),
     Name(String),
+    /// A regular expression and its flags.
+    TextPattern(String, String),
+    NamePattern(String, String),
 }
 
 fn assign_once(
@@ -2624,10 +2643,20 @@ fn parse_target_atom(input: &str) -> std::result::Result<(TargetAtom, &str), Err
             return Ok((ctor(value), next));
         }
     }
-    if input.starts_with("text~/") || input.starts_with("name~/") {
-        return Err(query_syntax(
-            "regex targets (text~/…/, name~/…/) land with find/extract",
-        ));
+    for (prefix, ctor) in [
+        (
+            "text~",
+            TargetAtom::TextPattern as fn(String, String) -> TargetAtom,
+        ),
+        ("name~", TargetAtom::NamePattern),
+    ] {
+        if let Some(rest) = input.strip_prefix(prefix) {
+            let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+            let (pattern, flags, next) = parse_pattern(rest);
+            super::see::validate_query(&format!("text~/{pattern}/{flags}"))
+                .map_err(|message| query_syntax(&message))?;
+            return Ok((ctor(pattern, flags), next));
+        }
     }
     if input.is_empty() {
         return Err(query_syntax(
@@ -2638,6 +2667,26 @@ fn parse_target_atom(input: &str) -> std::result::Result<(TargetAtom, &str), Err
         ("text", value) => (TargetAtom::Text(value), ""),
         (_, value) => (TargetAtom::Css(value), ""),
     })
+}
+
+/// `/one|two/i`, or plain words that are to be contained, whatever the case.
+fn parse_pattern(input: &str) -> (String, String, &str) {
+    if let Some(body) = input.strip_prefix('/') {
+        let mut is_escaped = false;
+        for (at, ch) in body.char_indices() {
+            if ch == '/' && !is_escaped {
+                let after = &body[at + 1..];
+                let flags = after.trim_start_matches(|c: char| c.is_ascii_lowercase());
+                if flags.is_empty() || flags.starts_with(char::is_whitespace) {
+                    let length = after.len() - flags.len();
+                    return (body[..at].to_owned(), after[..length].to_owned(), flags);
+                }
+            }
+            is_escaped = ch == '\\' && !is_escaped;
+        }
+    }
+    let words = input.trim().trim_matches('"');
+    (super::see::containing(words), "i".to_owned(), "")
 }
 
 fn parse_selector_value(input: &str) -> std::result::Result<(String, &str), ErrorObject> {
@@ -3036,6 +3085,32 @@ mod scope_tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[cfg(unix)]
+    #[test]
+    fn a_target_can_be_a_pattern() {
+        for (typed, selector) in [
+            (
+                "text~/^TURCK GmbH$/",
+                json!({ "type": "text", "value": "^TURCK GmbH$", "flags": "" }),
+            ),
+            (
+                r"text~/a\/b c/i",
+                json!({ "type": "text", "value": r"a\/b c", "flags": "i" }),
+            ),
+            (
+                "text~=Turck GmbH",
+                json!({ "type": "text", "value": r"Turck\s+GmbH", "flags": "i" }),
+            ),
+            (
+                "role=link name~/save|apply/i",
+                json!({ "type": "role", "role": "link", "name": "save|apply", "nameFlags": "i" }),
+            ),
+        ] {
+            let parsed = parse_target(typed, false, false, None).expect(typed);
+            assert_eq!(parsed.selector, selector, "{typed}");
+        }
+        assert!(parse_target("text~/[bad/", false, false, None).is_err());
+    }
+
     #[test]
     fn screenshot_export_returns_file_receipt_without_inline_image() {
         let parent = artifact_store_root("placeholder")

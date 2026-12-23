@@ -530,6 +530,10 @@ pub(crate) fn run(argv: &[String], regexes: &[String], root: Option<&str>) -> Re
     // Keep its stream and bytes intact instead of printing those lines twice.
     // Interrupted output still uses the diagnostic prefix and recovery pack.
     let verbatim_short = short && !interrupted;
+    if short {
+        let lines = stdout_lines.iter().chain(&stderr_lines);
+        preview::fit_lines(lines.map(|line| line.raw.len()));
+    }
     render_answer_prefix(
         &stdout_lines,
         &stderr_lines,
