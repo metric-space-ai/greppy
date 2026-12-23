@@ -81,6 +81,14 @@ pub(crate) fn add(
                 && language != "crystal"
                 || matches!(node.kind(), "class_name_statement" | "list_lit");
             let around = if whole { root } else { node };
+            // Two modules of a file may each have an `area`.
+            // `module Box` at the top of an F# file is the file itself.
+            let is_file = whole || node.kind() == "named_module";
+            if !is_file && matches!(language, "ocaml" | "fsharp" | "julia") {
+                let lines = around.start_position().row..crate::last_line(around) as usize - 1;
+                let scope = crate::scopes::scope(file_path, &name, (lines.start, lines.end));
+                result.nodes.push(scope);
+            }
             let start = around.start_position().row as u32 + 1;
             declared.push((start, crate::last_line(around), name));
         }

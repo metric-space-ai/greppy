@@ -86,6 +86,7 @@ pub fn extract(
         let tree = crate::parse_once(language, source)?;
         let root = tree.root_node();
         crate::types::define(language.name(), source, root, file_path, &mut result);
+        crate::alias::define(language.name(), source, root, file_path, &mut result);
         crate::members::define(language.name(), source, root, file_path, &mut result);
         crate::values::add(language.name(), source, root, file_path, &mut result);
         crate::types::add_uses(language.name(), source, root, file_path, &mut result);
@@ -423,7 +424,7 @@ fn impl_type_name<'a>(source: &'a [u8], type_node: Node<'_>) -> &'a str {
 /// Walk `node`'s ancestors and return the owner type of the first impl/trait
 /// block it sits inside, if any. Used to qualify method / associated-item
 /// qnames. An item in the body of a method is none of the type's.
-fn enclosing_impl_type<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
+pub(crate) fn enclosing_impl_type<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
     let mut in_item = node.kind().ends_with("_item");
     let mut p = node.up();
     while let Some(cur) = p {
@@ -1950,15 +1951,35 @@ fn rust_deref_wrapper(name: &str) -> bool {
 
 /// The type whose methods a receiver of type `ty` calls: references and the
 /// `Deref` wrappers above are transparent, `Self` is the enclosing impl type,
-/// and `dyn Trait` / `impl Trait` name the trait.
-fn rust_receiver_type_owner<'a>(source: &'a [u8], ty: Node<'_>, at: Node<'_>) -> Option<&'a str> {
+/// and `dyn Trait` / `impl Trait` name the trait. `fs::File` of the standard
+/// library is `std::File`, so that it is no `File` of the project.
+pub(crate) fn rust_receiver_type_owner(
+    source: &[u8],
+    ty: Node<'_>,
+    at: Node<'_>,
+) -> Option<String> {
     let mut names = Vec::new();
     type_identifiers_in(source, ty, &mut names);
     let owner = names.into_iter().find(|name| !rust_deref_wrapper(name))?;
     if owner == "Self" {
-        return enclosing_impl_type(source, at);
+        return enclosing_impl_type(source, at).map(str::to_string);
     }
-    Some(owner)
+    fn path_to<'t>(source: &[u8], node: Node<'t>, owner: &str) -> Option<Node<'t>> {
+        if node.kind() == "scoped_type_identifier" {
+            let name = node.child_by_field_name("name")?;
+            return (node_text(source, name) == owner).then_some(node);
+        }
+        (0..node.named_child_count())
+            .filter_map(|index| node.named_child(index))
+            .find_map(|child| path_to(source, child, owner))
+    }
+    let is_std = path_to(source, ty, owner).is_some_and(|path| {
+        crate::rust_elements::is_std_path(source, path, node_text(source, path))
+    });
+    Some(match is_std {
+        true => format!("std::{owner}"),
+        false => owner.to_string(),
+    })
 }
 
 /// Methods that hand back their receiver's value, unwrapped or converted
@@ -2008,7 +2029,7 @@ fn rust_initializer_owner(
             let type_node = value
                 .child_by_field_name("name")
                 .or_else(|| value.named_child(0))?;
-            rust_receiver_type_owner(source, type_node, at).map(str::to_string)
+            rust_receiver_type_owner(source, type_node, at)
         }
         "identifier" => {
             let name = node_text(source, value);
@@ -2064,6 +2085,9 @@ fn rust_initializer_owner(
                         // `Arc::new(x)`, `Arc::clone(&x)`, `Box::pin(x)`.
                         return rust_initializer_owner(source, first_argument?, at, depth + 1);
                     }
+                    let is_std =
+                        crate::rust_elements::is_std_path(source, path, node_text(source, path));
+                    let library = if is_std { "std::" } else { "" };
                     let owner = if owner == "Self" {
                         enclosing_impl_type(source, at)?
                     } else {
@@ -2073,7 +2097,7 @@ fn rust_initializer_owner(
                         .chars()
                         .next()
                         .is_some_and(|first| first.is_ascii_uppercase())
-                        .then(|| format!("{owner}::{name}()"))
+                        .then(|| format!("{library}{owner}::{name}()"))
                 }
                 "identifier" => {
                     let name = node_text(source, function);
@@ -2181,7 +2205,7 @@ fn rust_named_value_owner(source: &[u8], at: Node<'_>, name: &str, depth: usize)
                     continue;
                 }
                 let ty = parameter.child_by_field_name("type")?;
-                return rust_receiver_type_owner(source, ty, at).map(str::to_string);
+                return rust_receiver_type_owner(source, ty, at);
             }
             return None;
         }
@@ -2226,9 +2250,7 @@ fn rust_local_binding_owner_at(
                     if text == receiver_name
                         || text.strip_prefix("mut ").map(str::trim) == Some(receiver_name)
                     {
-                        let owner = ty
-                            .and_then(|ty| rust_receiver_type_owner(source, ty, node))
-                            .map(str::to_string);
+                        let owner = ty.and_then(|ty| rust_receiver_type_owner(source, ty, node));
                         return (true, owner);
                     }
                     if rust_pattern_binds(source, pattern, receiver_name) {
@@ -2262,7 +2284,7 @@ fn rust_local_binding_owner_at(
                     continue;
                 }
                 if let Some(ty) = binding.child_by_field_name("type") {
-                    let owner = rust_receiver_type_owner(source, ty, binding).map(str::to_string);
+                    let owner = rust_receiver_type_owner(source, ty, binding);
                     return (true, owner);
                 }
                 let owner = binding
@@ -6255,10 +6277,10 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                                     }
                                 }
                                 Some(receiver) if receiver.kind() == "identifier" && !chained => {
-                                    let receiver = node_text(source, receiver);
-                                    if let Some(owner) =
-                                        rust_named_value_owner(source, node, receiver, 0)
-                                    {
+                                    let name = node_text(source, receiver);
+                                    let owner = rust_named_value_owner(source, node, name, 0)
+                                        .or_else(|| crate::rust_elements::owner(source, receiver));
+                                    if let Some(owner) = owner {
                                         let key = if owner.ends_with("()") {
                                             "receiver_return_of"
                                         } else {
@@ -7033,6 +7055,16 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             && receiver_factory_pattern.is_none()
                             && receiver_provenance.is_none()
                     });
+                // Weaker than all of these: what the list it comes from holds.
+                let element_owner = (callee_form == "receiver"
+                    && receiver_owner.is_none()
+                    && receiver_factory_pattern.is_none()
+                    && receiver_provenance.is_none()
+                    && receiver_return_of.is_none())
+                .then(|| node.up()?.child_by_field_name("value"))
+                .flatten()
+                .and_then(|receiver| crate::rust_elements::owner(source, receiver));
+                let receiver_owner = receiver_owner.or(element_owner.as_deref());
                 // The scoped path a direct call names (`store::f` for
                 // `store::f()`), so the indexer can honour an explicit module
                 // over a same-named function in the caller's own file.
@@ -7230,10 +7262,10 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                 == Some(node.id())
                     }) {
                         properties["rust_field_access"] = serde_json::json!(true);
-                        if let Some(owner) = access
-                            .child_by_field_name("value")
-                            .and_then(|value| rust_value_owner(source, value, node))
-                        {
+                        if let Some(owner) = access.child_by_field_name("value").and_then(|value| {
+                            rust_value_owner(source, value, node)
+                                .or_else(|| crate::rust_elements::owner(source, value))
+                        }) {
                             let key = if owner.ends_with("()") {
                                 "receiver_return_of"
                             } else {

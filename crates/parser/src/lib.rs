@@ -17,6 +17,7 @@
 #![allow(clippy::doc_overindented_list_items)]
 #![allow(clippy::doc_lazy_continuation)]
 
+mod alias;
 pub mod extract;
 pub mod grounded_hint;
 mod header;
@@ -31,6 +32,7 @@ pub mod query;
 pub mod receivers;
 pub(crate) mod references;
 pub mod registry;
+mod rust_elements;
 pub mod scopes;
 pub mod script;
 pub mod spec;

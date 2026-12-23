@@ -125,6 +125,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `Box` means the class together with its constructor in Java, C# and C++, and
   with its `@interface` in Objective-C. Every such name was "2 definitions" and
   took a second query.
+- What a list, a map or an `Option` holds is known: `boxes[0].area()`,
+  `boxes.forEach(b => b.area())`, `for (k, v) in boxes`, `if let Some(b) = …`,
+  also for a list in a map. Rust, Python, TypeScript, Go, Java, Kotlin, C#, C++,
+  Swift, Dart, Scala, PHP and Ruby. These were "possible callers" at best.
+- `using Fast = Table<int>` and `type Fast = Table` lead to the methods of
+  `Table`, from other files, too. In Go, Swift, Dart and Python such a name is a
+  definition now.
+- Rust: `fs::File` and `io::Error` of the standard library are no `File` and
+  `Error` of the project. Calls of `error.kind()` were callers of any type with
+  that name.
 - Objective-C sees the C functions and types that it uses.
 - Zig: a struct, enum or union is a type with methods and constants, also one
   that a function returns, and a call on a value reaches the method of its type.

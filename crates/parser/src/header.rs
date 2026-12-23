@@ -65,6 +65,7 @@ fn is_cpp(line: &[u8]) -> bool {
     }
     if let Some(rest) = after(b"class ") {
         return rest.iter().all(is_name)
+            || rest.ends_with(b" final")
             || rest.ends_with(b"{")
             || rest.ends_with(b";")
             || rest.ends_with(b"}")

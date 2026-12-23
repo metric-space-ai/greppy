@@ -1,0 +1,160 @@
+//! Other names of a type: `using Fast = Table<int>`, `type Fast = Table`. The
+//! definition of such a name says in `bases` which type it is, so that a call
+//! on a `Fast` leads to the methods of `Table`.
+
+use serde_json::json;
+use tree_sitter::Node;
+
+use crate::extract::{node_text, rust_receiver_type_owner};
+use crate::up::Up;
+use crate::{ExtractedNode, ExtractionResult};
+
+/// The new name and the type that it stands for.
+pub(crate) fn of<'t>(language: &str, node: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+    let field = |name: &str| node.child_by_field_name(name);
+    let children = || {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).collect::<Vec<_>>()
+    };
+    match (language, node.kind()) {
+        (_, "alias_declaration") => {
+            let ty = field("type")?;
+            Some((field("name")?, ty.child_by_field_name("type")?))
+        }
+        // `typedef Table Fast;`, not the name of the struct that it holds.
+        ("cpp" | "cuda", "type_definition") => {
+            let name = field("declarator").filter(|name| name.kind() == "type_identifier")?;
+            let ty = field("type").filter(|ty| ty.child_by_field_name("body").is_none())?;
+            Some((name, ty))
+        }
+        ("scala", "type_definition") | ("go", "type_alias") | ("rust", "type_item") => {
+            Some((field("name")?, field("type")?))
+        }
+        (_, "type_alias_declaration") => Some((field("name")?, field("value")?)),
+        ("kotlin" | "dart", "type_alias") | ("swift", "typealias_declaration") => {
+            let children = children();
+            let is_name = |child: &Node<'_>| {
+                matches!(
+                    child.kind(),
+                    "type_identifier" | "identifier" | "simple_identifier"
+                )
+            };
+            let name = children.iter().position(is_name)?;
+            let ty = *children.last().filter(|_| name + 1 < children.len())?;
+            Some((children[name], ty))
+        }
+        ("python", "type_alias_statement") => Some((
+            field("left")?.named_child(0)?,
+            field("right")?.named_child(0)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Say of every such name in the file what it stands for, and define those
+/// that are no definitions yet.
+pub(crate) fn define(
+    language: &str,
+    source: &[u8],
+    root: Node<'_>,
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let words: &[&str] = match language {
+        "cpp" | "cuda" => &["using ", "typedef "],
+        "swift" | "kotlin" => &["typealias "],
+        "dart" => &["typedef "],
+        "scala" | "go" | "rust" | "python" | "typescript" => &["type "],
+        _ => return,
+    };
+    // Only where such a word is: a walk over all nodes takes as long as the
+    // rest of the reading of a file.
+    let text = std::str::from_utf8(source).unwrap_or("");
+    let mut found = Vec::new();
+    for (at, word) in words.iter().flat_map(|word| text.match_indices(word)) {
+        let line = &text[text[..at].rfind('\n').map_or(0, |end| end + 1)..at];
+        let is_here = match language {
+            "python" => line.trim().is_empty(),
+            _ => !line.contains("//") && !line.trim_start().starts_with('*'),
+        };
+        if !is_here {
+            continue;
+        }
+        let mut near = root.descendant_for_byte_range(at, at + word.len() - 1);
+        for _ in 0..3 {
+            let Some(node) = near else { break };
+            if node.kind() == "type_declaration" {
+                // `type (` of Go holds several.
+                found.extend(node.named_children(&mut node.walk()));
+            }
+            found.push(node);
+            near = node.up().filter(|up| up.start_byte() + 64 > at);
+        }
+    }
+    found.sort_by_key(|node| (node.start_byte(), node.id()));
+    found.dedup_by_key(|node| node.id());
+    for node in found {
+        let Some((name, ty)) = of(language, node) else {
+            continue;
+        };
+        let name = node_text(source, name);
+        let base = match language {
+            // `type Shared = Arc<Table>` has the methods of a `Table`.
+            "rust" => rust_receiver_type_owner(source, ty, ty),
+            _ => base(node_text(source, ty)).map(str::to_string),
+        };
+        let base = base.filter(|base| base != name);
+        let line = node.start_position().row as u32 + 1;
+        let known = result
+            .nodes
+            .iter_mut()
+            .find(|known| known.name == name && known.start_line == line);
+        match (known, base) {
+            (Some(known), Some(base)) => {
+                if known.properties.is_object() {
+                    known.properties["bases"] = json!([base]);
+                }
+            }
+            (None, base) if matches!(language, "go" | "swift" | "dart" | "python") => {
+                result.nodes.push(ExtractedNode {
+                    label: "Type".into(),
+                    name: name.to_string(),
+                    qualified_name: format!("{file_path}::Type::{name}"),
+                    file_path: file_path.to_string(),
+                    start_line: line,
+                    end_line: crate::last_line(node),
+                    properties: match base {
+                        Some(base) => json!({ "bases": [base] }),
+                        None => json!({}),
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `Table` of `shop::Table<int>`; of a list, a union or a function nothing.
+fn base(ty: &str) -> Option<&str> {
+    let ty = ty.trim();
+    let is_path = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | ':');
+    let (path, rest) = ty.split_at(ty.find(|c| !is_path(c)).unwrap_or(ty.len()));
+    let is_type = rest.is_empty()
+        || rest.starts_with('<') && rest.ends_with('>')
+        || rest.starts_with('[') && rest.ends_with(']') && rest.len() > 2;
+    let name = path.rsplit([':', '.']).next()?;
+    (is_type && !name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_type_behind_a_name() {
+        assert_eq!(super::base("shop::Table<int>"), Some("Table"));
+        assert_eq!(super::base("shop.Table[Int]"), Some("Table"));
+        assert_eq!(super::base("Table"), Some("Table"));
+        assert_eq!(super::base("Table[]"), None);
+        assert_eq!(super::base("A | B"), None);
+        assert_eq!(super::base("(a: A) => B"), None);
+    }
+}

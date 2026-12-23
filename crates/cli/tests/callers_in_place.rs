@@ -592,3 +592,192 @@ fn a_class_and_its_constructor_are_one_answer() {
         );
     }
 }
+
+#[test]
+fn what_a_list_or_a_map_holds_has_its_methods() {
+    // Loops, functions of a list, an index and pairs of a map.
+    let cases: [(&str, &[(&str, &str)], &str); 10] = [
+        (
+            "Box.area",
+            &[
+                ("a.py", "class Box:\n    def area(self): return 1\nclass Other:\n    def area(self): return 2\ndef run(d: dict[str, Box]):\n    for k, v in d.items():\n        v.area()\n    for v in d.values():\n        v.area()\n    d['a'].area()\n    d.get('a').area()\n"),
+            ],
+            "a.py:7 a.py:9 a.py:10 a.py:11",
+        ),
+        (
+            "Box.area",
+            &[
+                ("a.ts", "class Box { area() { return 1 } }\nclass Other { area() { return 2 } }\nfunction run(m: Map<string, Box>, r: Record<string, Box>) {\n  for (const [k, v] of m) v.area();\n  for (const v of m.values()) v.area();\n  for (const [k, v] of m.entries()) v.area();\n  m.get('a')!.area();\n  r['a'].area();\n  const xs: Other[] = [];\n  xs.forEach((x) => x.area());\n}\n"),
+            ],
+            "a.ts:4 a.ts:5 a.ts:6 a.ts:7 a.ts:8",
+        ),
+        (
+            "Box.Area",
+            &[
+                ("a.go", "package a\ntype Box struct{}\nfunc (b Box) Area() int { return 1 }\ntype Other struct{}\nfunc (b Other) Area() int { return 2 }\nfunc run(m map[string]Box, l []*Box, o []Other) {\n\tfor _, v := range m { v.Area() }\n\tfor _, v := range l { v.Area() }\n\tfor _, v := range o { v.Area() }\n\tif v, ok := m[\"a\"]; ok { v.Area() }\n}\n"),
+            ],
+            "a.go:7 a.go:8 a.go:10",
+        ),
+        (
+            "Box.area",
+            &[
+                ("a.kt", "class Box { fun area() = 1 }\nclass Other { fun area() = 2 }\nfun run(m: Map<String, Box>, o: List<Other>) {\n  for ((k, v) in m) v.area()\n  for (v in m.values) v.area()\n  m[\"a\"]!!.area()\n  m[\"a\"]?.area()\n  o.forEach { it.area() }\n}\n"),
+            ],
+            "a.kt:4 a.kt:5 a.kt:6 a.kt:7",
+        ),
+        (
+            "Box.area",
+            &[
+                ("a.java", "class Box { int area() { return 1; } }\nclass Other { int area() { return 2; } }\nclass Run {\n  void run(java.util.Map<String, Box> m, java.util.List<Other> o) {\n    for (Box v : m.values()) v.area();\n    m.get(\"a\").area();\n    m.values().forEach(v -> v.area());\n    for (var v : m.values()) v.area();\n    o.get(0).area();\n  }\n}\n"),
+            ],
+            "a.java:5 a.java:6 a.java:7 a.java:8",
+        ),
+        (
+            "Box.area",
+            &[
+                ("a.cpp", "struct Box { int area() { return 1; } };\nstruct Other { int area() { return 2; } };\nvoid run() {\n  Box few[3];\n  std::map<int, Box> m;\n  std::vector<Other> o;\n  few[1].area();\n  m[1].area();\n  m.at(1).area();\n  for (auto &[k, v] : m) v.area();\n  for (auto &x : few) x.area();\n  o.back().area();\n}\n"),
+            ],
+            "a.cpp:7 a.cpp:8 a.cpp:9 a.cpp:10 a.cpp:11",
+        ),
+        (
+            "Box.area",
+            &[
+                ("a.cs", "class Box { public int area() { return 1; } }\nclass Other { public int area() { return 2; } }\nclass Run {\n  void Go(Dictionary<string, Box> m, List<Other> o) {\n    m[\"a\"].area();\n    foreach (var v in m.Values) v.area();\n    o.Select(x => x.area());\n    o.ForEach((x) => x.area());\n  }\n}\n"),
+            ],
+            "a.cs:5 a.cs:6",
+        ),
+        (
+            "Box.area",
+            &[
+                ("a.swift", "class Box { func area() -> Int { return 1 } }\nclass Other { func area() -> Int { return 2 } }\nfunc run(all: [Box], m: [String: Box], o: [Other]) {\n  all[0].area()\n  all.map { b in b.area() }\n  for v in m.values { v.area() }\n  m[\"a\"]?.area()\n  o.forEach { $0.area() }\n}\n"),
+            ],
+            "a.swift:4 a.swift:5 a.swift:6 a.swift:7",
+        ),
+        (
+            "Box1.area",
+            &[
+                ("a.rs", "struct Box1 { n: u8 }\nimpl Box1 { fn new() -> Self { Box1 { n: 1 } } fn area(&self) {} }\nstruct Other;\nimpl Other { fn area(&self) {} }\nuse std::collections::HashMap;\nfn run(all: Vec<Box1>, m: HashMap<String, Box1>, o: &[Other]) {\n    for b in &all { b.area(); }\n    all[0].area();\n    all.iter().for_each(|b| b.area());\n    for v in m.values() { v.area(); }\n    for (_, v) in &m { v.area(); }\n    m[\"a\"].area();\n    if let Some(v) = m.get(\"a\") { v.area(); }\n    if let Some(v) = all.first() { v.area(); }\n    let few = vec![Box1::new(), Box1::new()];\n    for b in few { b.area(); }\n    for x in o { x.area(); }\n    let n: Vec<_> = all.iter().map(|b| b.area()).collect();\n}\n"),
+            ],
+            "a.rs:7 a.rs:8 a.rs:9 a.rs:10 a.rs:11 a.rs:12 a.rs:13 a.rs:14 a.rs:16 a.rs:18",
+        ),
+        (
+            "File.take",
+            &[
+                ("a.rs", "use std::fs;\nstruct File;\nimpl File { fn take(&self) {} }\nfn a(f: &fs::File) { f.take(); }\nfn b(f: &File) { f.take(); }\nfn c(all: Vec<fs::File>, own: Vec<File>) {\n    for f in &all { f.take(); }\n    for f in &own { f.take(); }\n}\nfn d() { let f = fs::File::open(\"x\").unwrap(); f.take(); }\n"),
+            ],
+            "a.rs:5 a.rs:8",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        let files = files
+            .iter()
+            .map(|(file, text)| ((*file).into(), (*text).into()));
+        let project = Project::new(files);
+        assert_eq!(
+            places(&project.users(name)),
+            expected,
+            "{:?}",
+            project.users(name)
+        );
+    }
+}
+
+#[test]
+fn another_name_of_a_type_and_lists_in_lists() {
+    // `type F = Fixed<number>` of another file, `Map<String, List<F>>`.
+    let cases: [(&str, &[(&str, &str)], &str); 10] = [
+        (
+            "Fixed.area",
+            &[
+                ("f.h", "template<class T> struct Fixed { int area() { return 1; } };\nstruct Other { int area() { return 2; } };\nusing F = Fixed<int>;\ntypedef Fixed<int> G;\n"),
+                ("a.cpp", "#include \"f.h\"\n#include <vector>\n#include <memory>\nvoid run(F f, G &g, std::vector<std::unique_ptr<F>> all, std::vector<std::vector<F>> deep) {\n  f.area();\n  g.area();\n  all[0]->area();\n  for (auto &p : all) p->area();\n  deep[0][1].area();\n  F few[2]; few[0].area();\n}\n"),
+            ],
+            "a.cpp:5 a.cpp:6 a.cpp:7 a.cpp:8 a.cpp:9 a.cpp:10",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.ts", "export class Fixed<T> { area() { return 1 } }\nexport class Other { area() { return 2 } }\nexport type F = Fixed<number>;\nexport type Fs = Fixed<number>[];\n"),
+                ("a.ts", "import { F, Fixed } from './f';\ntype Many = F[];\nfunction run(f: F, all: Many, m: Map<string, Fixed<number>[]>) {\n  f.area();\n  all[0].area();\n  all.forEach((x) => x.area());\n  for (const [k, v] of m) v[0].area();\n  m.get('a')!.forEach((x) => x.area());\n}\n"),
+            ],
+            "a.ts:4 a.ts:5 a.ts:6 a.ts:7 a.ts:8",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.kt", "package a\nclass Fixed<T> { fun area() = 1 }\nclass Other { fun area() = 2 }\ntypealias F = Fixed<Int>\n"),
+                ("a.kt", "package a\ntypealias Fs = List<F>\nfun run(f: F, all: Fs, m: Map<String, List<F>>) {\n  f.area()\n  all[0].area()\n  all.forEach { it.area() }\n  for ((k, v) in m) v.first().area()\n  m.values.forEach { it[0].area() }\n}\n"),
+            ],
+            "a.kt:4 a.kt:5 a.kt:6 a.kt:7 a.kt:8",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.swift", "class Fixed<T> { func area() -> Int { return 1 } }\nclass Other { func area() -> Int { return 2 } }\ntypealias F = Fixed<Int>\n"),
+                ("a.swift", "func run(f: F, all: [[F]], m: [String: [F]]) {\n  f.area()\n  all[0][0].area()\n  all.forEach { $0[0].area() }\n  for (k, v) in m { v[0].area() }\n}\n"),
+            ],
+            "a.swift:2 a.swift:3 a.swift:4 a.swift:5",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.scala", "package a\nclass Fixed[T] { def area() = 1 }\nclass Other { def area() = 2 }\nobject T { type F = Fixed[Int] }\n"),
+                ("a.scala", "package a\nimport a.T.F\nobject Run {\n  def run(f: F, all: List[List[F]]) = {\n    f.area()\n    all.head.head.area()\n    all.map(_.head.area())\n  }\n}\n"),
+            ],
+            "a.scala:5 a.scala:6 a.scala:7",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.java", "class Fixed<T> { int area() { return 1; } }\nclass Other { int area() { return 2; } }\n"),
+                ("a.java", "import java.util.*;\nclass Run {\n  void run(Map<String, List<Fixed<Integer>>> m, Optional<Fixed<Integer>> o) {\n    m.get(\"a\").get(0).area();\n    m.values().forEach(v -> v.get(0).area());\n    for (var e : m.values()) for (var x : e) x.area();\n    o.get().area();\n    o.ifPresent(x -> x.area());\n  }\n}\n"),
+            ],
+            "a.java:4 a.java:5 a.java:6 a.java:7 a.java:8",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.py", "class Fixed:\n    def area(self): return 1\nclass Other:\n    def area(self): return 2\n"),
+                ("a.py", "from f import Fixed\ndef run(m: dict[str, list[Fixed]], all: list[list[Fixed]]):\n    m['a'][0].area()\n    for k, v in m.items():\n        v[0].area()\n        for x in v: x.area()\n    [x.area() for row in all for x in row]\n    for i, row in enumerate(all): row[0].area()\n"),
+            ],
+            "a.py:3 a.py:5 a.py:6 a.py:7 a.py:8",
+        ),
+        (
+            "Fixed.Area",
+            &[
+                ("f.go", "package a\ntype Fixed struct{}\nfunc (f *Fixed) Area() int { return 1 }\ntype Other struct{}\nfunc (f *Other) Area() int { return 2 }\ntype F = Fixed\n"),
+                ("a.go", "package a\nfunc run(f F, m map[string][]*Fixed, all [][]F) {\n\tf.Area()\n\tm[\"a\"][0].Area()\n\tfor _, v := range m { for _, x := range v { x.Area() } }\n\tall[0][0].Area()\n}\n"),
+            ],
+            "a.go:3 a.go:4 a.go:5 a.go:6",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.cs", "class Fixed<T> { public int area() { return 1; } }\nclass Other { public int area() { return 2; } }\n"),
+                ("a.cs", "class Run {\n  void Go(Dictionary<string, List<Fixed<int>>> m, List<Fixed<int>[]> all) {\n    m[\"a\"][0].area();\n    foreach (var v in m.Values) v[0].area();\n    all[0][0].area();\n    all.ForEach(x => x[0].area());\n    foreach (var (k, v) in m) v[0].area();\n    foreach (var e in m) e.Value[0].area();\n  }\n}\n"),
+            ],
+            "a.cs:3 a.cs:4 a.cs:5 a.cs:6 a.cs:7 a.cs:8",
+        ),
+        (
+            "Fixed.area",
+            &[
+                ("f.rs", "pub struct Fixed;\nimpl Fixed { pub fn area(&self) {} }\npub struct Other;\nimpl Other { pub fn area(&self) {} }\npub type F = Fixed;\n"),
+                ("a.rs", "use crate::f::{F, Fixed};\nuse std::collections::HashMap;\nfn run(f: &F, m: HashMap<String, Vec<Fixed>>, all: &[Vec<F>]) {\n    f.area();\n    m[\"a\"][0].area();\n    for (_, v) in &m { for x in v { x.area(); } }\n    all[0][0].area();\n    all.iter().flat_map(|v| v.iter()).for_each(|x| x.area());\n    for v in m.values() { v[0].area(); }\n}\n"),
+                ("lib.rs", "mod a;\npub mod f;\n"),
+            ],
+            "a.rs:4 a.rs:5 a.rs:6 a.rs:7 a.rs:8 a.rs:9",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        let files = files
+            .iter()
+            .map(|(file, text)| ((*file).into(), (*text).into()));
+        let project = Project::new(files);
+        assert_eq!(
+            places(&project.users(name)),
+            expected,
+            "{:?}",
+            project.users(name)
+        );
+    }
+}

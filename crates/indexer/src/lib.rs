@@ -6638,7 +6638,7 @@ impl GraphIndex {
                                 THEN json_extract(properties, '$.rust_trait_impl') END,
                             CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
                                 THEN json_extract(properties, '$.return_type') END,
-                            CASE WHEN file_path LIKE '%.rs' THEN NULL
+                            CASE WHEN file_path LIKE '%.rs' AND label != 'Type' THEN NULL
                                 WHEN label IN ('Method', 'Function')
                                     THEN json_extract(properties, '$.returns')
                                 WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
@@ -7870,6 +7870,9 @@ impl GraphIndex {
                 .and_then(|value| value.as_bool())
                 == Some(true)
             {
+                if let Some((there, same)) = self.rust_type_alias(&edge.file_path, owner) {
+                    return self.resolve_receiver_method(there, same, name);
+                }
                 let id = self.resolve_rust_type_path(&edge.file_path, owner)?;
                 let owner_file = self.file_of(id)?;
                 let owner_name = self.qname_for_id(id)?.rsplit("::").next()?;
@@ -9656,6 +9659,10 @@ impl GraphIndex {
         if !file.ends_with(".rs") {
             return false;
         }
+        // How the parser writes `fs::File`.
+        if owner.starts_with("std::") {
+            return true;
+        }
         // Cheap evidence first: most receivers name a project type that no
         // `use` of another crate mentions.
         let std_type = self
@@ -9768,7 +9775,10 @@ impl GraphIndex {
             .map(|node| (node.id, node.file_path.as_str()))
             .collect::<Vec<_>>();
         match matches.as_slice() {
-            [] => return None,
+            [] => {
+                let (there, same) = self.rust_type_alias(file_path, owner)?;
+                return self.resolve_receiver_method(there, same, name);
+            }
             [(id, _)] => return Some(*id),
             _ => {}
         }
@@ -9815,6 +9825,18 @@ impl GraphIndex {
                     in_crate(own)
                 }
             })
+    }
+
+    /// `Table` and the file that says `type Shared = Arc<Table>`, for `Shared`.
+    fn rust_type_alias(&self, file: &str, name: &str) -> Option<(&str, &str)> {
+        let imported = self.import_aliases_by_file.get(file);
+        let imported = imported.and_then(|names| names.get(name)).into_iter();
+        let imported = imported.flatten().filter_map(|id| self.by_id.get(id));
+        let own = self.by_qname(&format!("{file}::Type::{name}"));
+        let mut types = own.into_iter().chain(imported);
+        let ty = types.find(|node| node.label == "Type")?;
+        let same = self.type_facts.get(&ty.id)?.bases.first()?;
+        (same != name).then_some((ty.file_path.as_str(), same.as_str()))
     }
 
     /// The package directory of the crate a Rust file imports `name` from.

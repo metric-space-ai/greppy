@@ -3734,6 +3734,8 @@ fn rename_edge_identity(
     };
     let owner_relation = |candidate: &str| match owner {
         Some(selected) if candidate == selected => RenameEdgeIdentity::Related,
+        // A type of the standard library.
+        Some(_) if candidate.starts_with("std::") => RenameEdgeIdentity::Unrelated,
         Some(selected)
             if candidate.ends_with(&format!("::{selected}"))
                 || selected.ends_with(&format!("::{candidate}")) =>
