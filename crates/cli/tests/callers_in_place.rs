@@ -347,6 +347,36 @@ fn an_import_says_which_of_two_is_meant() {
 }
 
 #[test]
+fn new_means_the_own_class_also_without_a_constructor() {
+    let files = [
+        ("A.java", "package p;\nclass A {\n  void f() { new Base(); }\n  static class Base { int v; }\n}\n"),
+        ("B.java", "package p;\nclass B {\n  void g() { new Base(1); }\n  static class Base { Base(int b) {} }\n}\n"),
+        ("A.cs", "namespace P { class A {\n  void F() { new Base(); }\n  class Base { public int V; }\n} }\n"),
+        ("B.cs", "namespace P { class B {\n  void G() { new Base(1); }\n  class Base { public Base(int b) {} }\n} }\n"),
+        ("a.cpp", "namespace {\nstruct Base { int v; };\n}\nvoid f() { new Base(); }\n"),
+        ("b.cpp", "namespace {\nstruct Base { Base(int b) {} };\n}\nvoid g() { new Base(1); }\n"),
+        // The class of `far.h` has its constructor in `far.cpp`.
+        ("far.h", "struct Far { Far(int b); };\n"),
+        ("far.cpp", "#include \"far.h\"\nFar::Far(int b) {}\n"),
+        ("near.cpp", "namespace {\nstruct Far { int v; };\n}\nvoid n() { Far(); }\n"),
+        ("use.cpp", "#include \"far.h\"\nvoid h() { Far(2); }\n"),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.to_owned(), text.to_owned())));
+    for (name, caller) in [
+        ("A.java::Base", "A.java:3"),
+        ("B.java::Base", "B.java:3"),
+        ("A.cs::Base", "A.cs:2"),
+        ("B.cs::Base", "B.cs:2"),
+        ("a.cpp::Base", "a.cpp:4"),
+        ("b.cpp::Base", "b.cpp:4"),
+        ("far.cpp::Far", "use.cpp:2"),
+        ("near.cpp::Far", "near.cpp:4"),
+    ] {
+        assert_eq!(places(&project.users(name)), caller, "{name}");
+    }
+}
+
+#[test]
 fn a_go_interface_leads_to_the_types_that_have_its_methods() {
     let files = [
         ("a.go", "package a\n\ntype Shape interface {\n\tArea() int\n\tName() string\n}\n\ntype Square struct{}\n\nfunc (s Square) Area() int { return 1 }\nfunc (s Square) Name() string { return \"\" }\n\ntype Field struct{}\n\nfunc (f Field) Area() int { return 2 }\n"),

@@ -5450,6 +5450,8 @@ struct GraphIndex {
     methods_by_owner: Map<String, Map<String, Vec<i64>>>,
     /// What `method_with_overrides` found, by type, method and file.
     method_memo: std::sync::Mutex<MethodMemo>,
+    /// Which classes declare no constructor, by `class_without_constructor`.
+    constructor_memo: std::sync::Mutex<Map<i64, bool>>,
     step_memo: std::sync::Mutex<StepMemo>,
     any_name_memo: std::sync::Mutex<AnyNameMemo>,
     /// What `types_named` found, by file and name.
@@ -7050,6 +7052,7 @@ impl GraphIndex {
             named_modules,
             methods_by_owner,
             method_memo: std::sync::Mutex::default(),
+            constructor_memo: std::sync::Mutex::default(),
             step_memo: std::sync::Mutex::default(),
             any_name_memo: std::sync::Mutex::default(),
             types_memo: std::sync::Mutex::default(),
@@ -8097,6 +8100,9 @@ impl GraphIndex {
         if let Some(tgt) = self.by_qname(&edge.target_qualified_name) {
             return Some(tgt.id);
         }
+        if let Some(class) = self.class_without_constructor(name, src_id) {
+            return Some(class);
+        }
         match self.resolve_unique_status_with_imports(&CALLABLE_LABELS, name, src_id) {
             UniqueResolution::Unique(id) => Some(id),
             UniqueResolution::Unresolved => self
@@ -8104,6 +8110,42 @@ impl GraphIndex {
                 .or_else(|| self.resolve_unique_with_imports(&MACRO_LABELS, name, src_id)),
             UniqueResolution::Ambiguous => None,
         }
+    }
+
+    /// The class that `new Base()` means there, if it declares no constructor
+    /// while other classes of that name do.
+    fn class_without_constructor(&self, name: &str, src_id: i64) -> Option<i64> {
+        let classes = self.defs_named(&CONSTRUCTABLE_LABELS, name);
+        if classes.len() < 2 || !self.defs_named(&["Function"], name).is_empty() {
+            return None;
+        }
+        let constructors = self.defs_named(&["Method"], name);
+        if constructors.is_empty() {
+            return None;
+        }
+        let class = self.resolve_unique_with_imports(&CONSTRUCTABLE_LABELS, name, src_id)?;
+        let known = self.constructor_memo.lock().ok();
+        if let Some(without) = known.and_then(|memo| memo.get(&class).copied()) {
+            return without.then_some(class);
+        }
+        let own = self.file_of(class)?;
+        let files = classes.iter().map(|class| class.file_path.as_str());
+        let files = files.collect::<std::collections::HashSet<_>>();
+        let is_of_another = |constructor: &&NodeLite| {
+            let there = constructor.file_path.as_str();
+            if files.contains(there) {
+                return there != own;
+            }
+            // C++ may define it away from its class.
+            let labels = &CONSTRUCTABLE_LABELS;
+            let its = self.resolve_unique_with_imports(labels, name, constructor.id);
+            its.is_some_and(|its| its != class)
+        };
+        let without = constructors.iter().all(is_of_another);
+        if let Ok(mut memo) = self.constructor_memo.lock() {
+            memo.insert(class, without);
+        }
+        without.then_some(class)
     }
 
     /// The method `name` of `owner`, and what overrides it in subtypes unless

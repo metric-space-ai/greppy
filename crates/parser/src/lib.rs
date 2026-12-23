@@ -59,7 +59,7 @@ pub fn extraction_revision(language: Language) -> &'static str {
     match language {
         Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v4",
         Language::C => "greppy-extractor-c-cpp-v5",
-        Language::Cpp => "greppy-extractor-cpp-v6",
+        Language::Cpp => "greppy-extractor-cpp-v7",
         Language::Rust => "greppy-extractor-rust-v4",
         _ if receivers::supports(language) => "greppy-extractor-receivers-v2",
         // Calls name the function they stand in, more file names belong to

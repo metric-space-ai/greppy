@@ -17,6 +17,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `who-calls` lists files that import a name without using it otherwise, such as
   `pub use m::{P, Q};` and `export { X } from './a'`. It said `no callers`.
   With one name as with several: `who-calls A B`.
+- `new Base()` in Java, C# and C++ leads to the class `Base` of that file also if
+  it declares no constructor. It led to the constructor of another `Base`.
 
 ### Index
 
