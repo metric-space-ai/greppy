@@ -51,3 +51,29 @@ fn latin_1_source_is_read_searched_and_edited() {
     let expected = b"/* Gr\xf6\xdfe */\nint size(int x) { return 1; } /* \xf6 */\n\nint user(void)\n{\n  puts(\"f\xfcr\");\n  return size(2);\n}\n";
     assert_eq!(std::fs::read(&file).unwrap(), expected);
 }
+
+#[test]
+fn an_empty_file_and_an_empty_setting_are_said_and_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("empty.rs"), "").unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\nfn b() { a() }\n").unwrap();
+    let ask = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_greppy"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("HOME", dir.path().join("home"))
+            .env_remove("XDG_DATA_HOME")
+            .env("GREPPY_STORE_DIR", "")
+            .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr)
+    };
+    std::fs::create_dir_all(dir.path().join("home")).unwrap();
+    assert_eq!(
+        ask(&["read-file", "empty.rs"]),
+        "empty.rs: the file is empty\n"
+    );
+    assert!(ask(&["who-calls", "a"]).contains("a.rs:2  b"));
+}

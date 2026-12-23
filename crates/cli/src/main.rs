@@ -3,6 +3,17 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // `GREPPY_STORE_DIR=` in a script or a container means that nothing was
+    // chosen, not a folder without a name.
+    for name in [
+        "GREPPY_STORE_DIR",
+        "GREPPY_VERSIONS_DIR",
+        "GREPPY_MCP_CONFIG",
+    ] {
+        if std::env::var_os(name).is_some_and(|value| value.is_empty()) {
+            std::env::remove_var(name);
+        }
+    }
     #[cfg(debug_assertions)]
     if let Some(code) = greppy::base_build_owner_watchdog_descendant_probe() {
         return ExitCode::from(code);

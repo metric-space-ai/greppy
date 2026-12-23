@@ -2045,7 +2045,11 @@ fn read_render_file_page(
     with_handle: bool,
     root_path: &std::path::Path,
 ) -> Result<(String, Option<String>)> {
-    let mut out = format!("{path}:{start_line}-{end_line}\n");
+    let mut out = if end_line < start_line {
+        format!("{path}: the file is empty\n")
+    } else {
+        format!("{path}:{start_line}-{end_line}\n")
+    };
     out.push_str(&read_numbered_lines(
         read_line_slice(content, start_line, end_line),
         start_line,

@@ -19,6 +19,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Source files that are not UTF-8, such as old C, Java and PHP in Latin-1, are read,
   sketched and searched like all others, and edits keep their encoding. `read` said
   that there was no such symbol and proposed the same one.
+- An empty `GREPPY_STORE_DIR` counts as not set, and `read-file` says that a file is
+  empty.
 - `replace` and `delete` refuse to drop another definition that stands on the same
   line. In `fn a() {} fn b() {}`, `delete b` removed both and reported success, and
   deleting a method of a class written on one line removed the class.
