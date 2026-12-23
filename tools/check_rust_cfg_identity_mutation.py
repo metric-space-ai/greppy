@@ -99,13 +99,14 @@ try:
     finally:
         SCOPES.write_bytes(original[SCOPES])
 
+    # A call belongs to every sibling, as no source says which cfg is active.
     text = original[INDEXER].decode()
-    anchor = 'if referrer_file.ends_with(".rs")\n            && local'
+    anchor = "overloads.entry(first).or_default().push(id);"
     assert text.count(anchor) == 1
     try:
-        INDEXER.write_text(text.replace(anchor, 'if false && referrer_file.ends_with(".rs")\n            && local', 1))
-        run(red="incoming ambiguous call guessed a platform")
-        print("mutation: disabling only the same-file free-function ambiguity guard creates the false unique incoming edge; real graph/read contract red", flush=True)
+        INDEXER.write_text(text.replace(anchor, "let _ = (first, id);", 1))
+        run(red="a call is of both, not of a guessed platform")
+        print("mutation: disabling only the link between the siblings guesses one platform for the call; real graph/read contract red", flush=True)
     finally:
         INDEXER.write_bytes(original[INDEXER])
 
