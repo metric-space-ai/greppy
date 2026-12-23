@@ -138,14 +138,21 @@ def check_folders():
     """Say at once, and not after an hour, that the folders of this run do not
     fit: Unix sockets have short names, and greppy keeps proofs only where
     nobody else can write."""
-    temporary = os.environ.get("TMPDIR", "/tmp")
     home = pathlib.Path(os.environ["HOME"]).resolve()
-    print(f"TMPDIR={temporary} HOME={home}", flush=True)
-    if len(temporary) > 50:
-        raise SystemExit(f"TMPDIR has {len(temporary)} characters, too many for the names of Unix sockets")
+    # The home folder of this run alone, as fresh as on GitHub's runners.
+    own = home != pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    print(f"HOME={home} TMPDIR={os.environ.get('TMPDIR')}", flush=True)
+    if own and len(tempfile.gettempdir()) > 50:
+        short = home / "tmp"
+        short.mkdir(mode=0o700, exist_ok=True)
+        for name in ("TMPDIR", "TMP", "TEMP", "RUNNER_TEMP"):
+            os.environ[name] = str(short)
+        tempfile.tempdir = None
+        print(f"TMPDIR={short}, for the names of Unix sockets", flush=True)
+    if len(tempfile.gettempdir()) > 50:
+        raise SystemExit(f"{tempfile.gettempdir()} is too long for the names of Unix sockets")
     share = home / ".local/share"
-    if home != pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir).resolve():
-        # The home folder of this run alone, as fresh as on GitHub's runners.
+    if own:
         share.mkdir(parents=True, exist_ok=True)
         for folder in (share.parent, share):
             if folder.stat().st_mode & 0o022:
@@ -292,7 +299,7 @@ def main():
     target = None if args.gate == "dependency-review" else prepare_machine()
     os.environ["GITHUB_SHA"] = args.commit
     os.environ["GITHUB_WORKSPACE"] = context["github.workspace"]
-    os.environ["RUNNER_TEMP"] = context["runner.temp"]
+    context["runner.temp"] = os.environ.setdefault("RUNNER_TEMP", tempfile.gettempdir())
     if args.gate in SPECIAL:
         title = SPECIAL[args.gate]
         records = dependency_review(args.commit) if args.gate == "dependency-review" \
