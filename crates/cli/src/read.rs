@@ -1895,11 +1895,11 @@ fn read_resolve_file(
 }
 
 fn read_parse_file_range(raw: &str, line_count: usize) -> Result<(usize, usize)> {
-    let Some((start, end)) = raw.split_once(':') else {
-        return Err(Error::Invalid(format!(
-            "read-file --lines expects A:B, got `{raw}`"
-        )));
-    };
+    // `10-20` is how other tools write it, and `10` is one line.
+    let (start, end) = raw
+        .split_once(':')
+        .or_else(|| raw.split_once('-'))
+        .unwrap_or((raw, raw));
     let start = start
         .parse::<usize>()
         .map_err(|_| Error::Invalid(format!("read-file --lines expects A:B, got `{raw}`")))?;
@@ -2181,6 +2181,28 @@ pub(crate) fn dispatch_read_files(
     // File operands join against `file_base` (the explicit --root, if any);
     // shown paths, handles and continuation packs stay workspace-relative.
     let canonical_root = root_path.clone();
+    if let ([path], None, false) = (paths, lines, all) {
+        let is_file = |path: &str| read_resolve_file(&file_base, &canonical_root, path).is_some();
+        // `src/a.rs:10-20`, as results and other tools write a place.
+        let place = path
+            .match_indices(':')
+            .map(|(at, _)| (&path[..at], &path[at + 1..]))
+            .find(|(file, range)| {
+                read_parse_file_range(range, usize::MAX).is_ok() && is_file(file)
+            });
+        if let (Some((file, range)), false) = (place, is_file(path)) {
+            return dispatch_read_files(
+                &[file.to_owned()],
+                Some(range),
+                all,
+                outline,
+                with_handle,
+                json_output,
+                path_filter_args,
+                root,
+            );
+        }
+    }
     let mut project = None::<String>;
     let mut store = None;
     let mut failed = false;

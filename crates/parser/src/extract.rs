@@ -9797,6 +9797,9 @@ fn c_cpp_declarator_name<'a>(
 ) -> Option<(&'a str, Option<&'a str>)> {
     match declarator.kind() {
         "identifier" | "field_identifier" => Some((node_text(source, declarator), None)),
+        "operator_name" | "operator_cast" | "destructor_name" => {
+            Some((crate::spec::cpp_special_name(source, declarator)?, None))
+        }
         "qualified_identifier" => {
             let name = declarator.child_by_field_name("name")?;
             let owner = declarator

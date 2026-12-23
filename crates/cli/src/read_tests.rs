@@ -32,7 +32,7 @@ fn bounded_file_span_rejects_selected_encoding_and_reports_actual_eof() {
     let mut reader = std::io::Cursor::new(b"alpha\nbeta");
     let error = read_bounded_file_range(&mut reader, "3:4", "dump").unwrap_err();
     assert!(error.to_string().contains("file has 2 lines"));
-    for raw in ["0:1", "3:1", "1", "a:2"] {
+    for raw in ["0:1", "3:1", "a:2", "0", "", "-1", "3-1"] {
         let mut reader = std::io::Cursor::new(b"alpha\n");
         assert!(read_bounded_file_range(&mut reader, raw, "dump").is_err());
         assert_eq!(

@@ -58,8 +58,8 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
         Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v3",
-        Language::C => "greppy-extractor-c-cpp-v4",
-        Language::Cpp => "greppy-extractor-cpp-v5",
+        Language::C => "greppy-extractor-c-cpp-v5",
+        Language::Cpp => "greppy-extractor-cpp-v6",
         Language::Rust => "greppy-extractor-rust-v4",
         _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
         // Calls name the function they stand in, more file names belong to

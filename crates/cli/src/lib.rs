@@ -2840,7 +2840,7 @@ fn dispatch_subcommand(
             all,
             json,
         } => {
-            let targets = nav_targets(&symbols)?;
+            let targets = nav_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             // The prompt's signature is `impact S` — one symbol. The multi
             // note covers who-calls and callees only; a second symbol here is
@@ -2870,7 +2870,7 @@ fn dispatch_subcommand(
             all: _,
             json,
         } => {
-            let targets = nav_targets(&symbols)?;
+            let targets = nav_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             dispatch_briefs(&targets, &path_opts, json, root)
         }
@@ -2907,7 +2907,7 @@ fn dispatch_subcommand(
             json,
             path_opts,
         } => {
-            let subjects = read_targets(&symbols)?;
+            let subjects = read_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             dispatch_read(
                 &subjects,
@@ -2927,7 +2927,7 @@ fn dispatch_subcommand(
             handle,
             path_opts,
         } => {
-            let symbols = nav_targets(&symbols)?;
+            let symbols = nav_targets(&symbols, root)?;
             validate_path_filters(root, &path_opts, "--path")?;
             dispatch_read_smart(&symbols, depth, handle, &path_opts, root)
         }
@@ -3229,7 +3229,11 @@ fn dispatch_subcommand(
             json,
             code: _,
             all: _,
-        } => dispatch_path(from.as_deref(), to.as_deref(), &edge, json, root),
+        } => {
+            let named = |end: Option<String>| end.map(|name| symbol_as_named(&name, root));
+            let (from, to) = (named(from), named(to));
+            dispatch_path(from.as_deref(), to.as_deref(), &edge, json, root)
+        }
         Command::SearchPattern {
             query,
             json,
@@ -8526,7 +8530,9 @@ fn content_fallback(
 /// Path-shaped: it carries a directory separator and is not one of the
 /// `file.rs::Symbol` qualified names greppy itself prints.
 fn looks_like_path(target: &str) -> bool {
-    (target.contains('/') || target.contains('\\')) && !target.contains("::")
+    !names_an_operator(target)
+        && (target.contains('/') || target.contains('\\'))
+        && !target.contains("::")
 }
 
 /// Exit code of a multi-name search: a retryable refusal (75) or an error
@@ -8540,7 +8546,19 @@ fn combine_search_exit(previous: i32, status: i32) -> i32 {
     }
 }
 
+/// `operator[]`, `operator*` and `Box::operator/` of C++.
+fn names_an_operator(target: &str) -> bool {
+    let name = target.rsplit("::").next().unwrap_or(target);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.strip_prefix("operator")
+        .and_then(|sign| sign.trim_start().chars().next())
+        .is_some_and(|sign| sign.is_ascii_punctuation() && sign != '_' && sign != '"')
+}
+
 fn looks_like_glob(target: &str) -> bool {
+    if names_an_operator(target) {
+        return false;
+    }
     // In a qualified `file::Symbol` target the brackets of the file part are
     // literal: route files such as `api/[...path].js` or `app/[id]/page.tsx`
     // are ordinary names, and greppy prints them that way itself.
@@ -8582,6 +8600,13 @@ fn validate_nav_target(target: &str) -> Result<()> {
         )));
     }
     if looks_like_path(target) {
+        let line = target.rsplit_once(':').map(|(_, line)| line);
+        if line.is_some_and(|line| line.parse::<usize>().is_ok()) {
+            return Err(Error::Invalid(format!(
+                "`{target}` is a place, not a symbol. `greppy graph-locate {target}` names the \
+                 symbol there"
+            )));
+        }
         return Err(Error::Invalid(format!(
             "`{target}` is a path, but a positional argument is always a symbol. To restrict the \
              results to it write `--path {target}`"
@@ -8590,15 +8615,60 @@ fn validate_nav_target(target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Targets exactly as written, with `-` replaced by what arrived on the pipe.
-fn nav_targets(raw: &[String]) -> Result<Vec<String>> {
+/// The name in `value` where it is written the way code or a tool writes it:
+/// `fill()` for `fill`, Go's `(*Box).Area` for `Box.Area`, and an absolute file
+/// before `::` for the one in the workspace.
+fn symbol_as_named(value: &str, root: Option<&str>) -> String {
+    let mut name = value.trim();
+    if let Some(called) = name.strip_suffix("()") {
+        if !called.is_empty() && !called.ends_with("operator") {
+            name = called;
+        }
+    }
+    let (file, symbol) = name.rsplit_once("::").unwrap_or(("", name));
+    let receiver = symbol
+        .strip_prefix('(')
+        .and_then(|rest| rest.split_once(")."))
+        .map(|(owner, method)| (owner.trim_start_matches('*'), method))
+        .filter(|(owner, method)| !owner.is_empty() && !method.is_empty());
+    let symbol = receiver.map_or(symbol.to_owned(), |(owner, method)| {
+        format!("{owner}.{method}")
+    });
+    if file.is_empty() {
+        // `::name` keeps its colons: it is not the same as `name`.
+        return if name.starts_with("::") {
+            name.to_owned()
+        } else {
+            symbol
+        };
+    }
+    let inside = std::path::Path::new(file)
+        .is_absolute()
+        .then(|| resolve_root(root).ok())
+        .flatten()
+        .and_then(|root| {
+            Some(
+                std::path::Path::new(file)
+                    .strip_prefix(root)
+                    .ok()?
+                    .to_owned(),
+            )
+        });
+    let file = inside.map_or(file.to_owned(), |file| {
+        file.to_string_lossy().replace('\\', "/")
+    });
+    format!("{file}::{symbol}")
+}
+
+/// Targets as written, by the name they have in the index, with `-` replaced by what arrived on the pipe.
+fn nav_targets(raw: &[String], root: Option<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for value in raw {
         if value == "-" {
             out.extend(targets_from_stdin()?);
             continue;
         }
-        out.push(value.clone());
+        out.push(symbol_as_named(value, root));
     }
     for target in &out {
         validate_nav_target(target)?;
@@ -8610,13 +8680,13 @@ fn nav_targets(raw: &[String]) -> Result<Vec<String>> {
 /// meaning: either the spelling is path-shaped or it resolves to a real file.
 /// Keep every other target validation so empty input, globs, and mistyped flags
 /// still receive their precise usage status.
-fn read_targets(raw: &[String]) -> Result<Vec<String>> {
+fn read_targets(raw: &[String], root: Option<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for value in raw {
         if value == "-" {
             out.extend(targets_from_stdin()?);
         } else {
-            out.push(value.clone());
+            out.push(symbol_as_named(value, root));
         }
     }
     for target in &out {
@@ -9007,7 +9077,7 @@ fn dispatch_nav(
     json: bool,
     root: Option<&str>,
 ) -> Result<i32> {
-    let targets = nav_targets(symbols)?;
+    let targets = nav_targets(symbols, root)?;
     validate_path_filters(root, paths, "--path")?;
     if targets.len() > 1 {
         return dispatch_nav_multi(NavMultiRequest {

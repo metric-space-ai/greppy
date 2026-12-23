@@ -1447,7 +1447,7 @@ pub(crate) fn dispatch_search_code(
     paths: &[String],
     root: Option<&str>,
 ) -> Result<i32> {
-    let fixed = mode.fixed;
+    let mut mode = mode;
     let q = query.unwrap_or("").trim();
     if q.is_empty() {
         return Err(Error::Invalid(
@@ -1465,14 +1465,27 @@ pub(crate) fn dispatch_search_code(
     let status = "live-fallback";
     let local_progress =
         query_progress::LocalQueryProgress::start("search-pattern", "discovering_files", "files");
-    let mut all_hits = live_grep_code_hits_pattern_scoped(
-        q,
-        &root_path,
-        fixed,
-        mode.ignore_case,
-        &path_filters,
-        Some(&local_progress),
-    )?;
+    let scan = |fixed| {
+        live_grep_code_hits_pattern_scoped(
+            q,
+            &root_path,
+            fixed,
+            mode.ignore_case,
+            &path_filters,
+            Some(&local_progress),
+        )
+    };
+    let mut all_hits = match scan(mode.fixed) {
+        // `func (` is no regular expression, but it is text.
+        Err(Error::Invalid(_)) if !mode.fixed && regex::Regex::new(q).is_err() => {
+            let hits = scan(true)?;
+            eprintln!("note: `{q}` is not a valid regular expression; searched for it as text");
+            mode.fixed = true;
+            hits
+        }
+        hits => hits?,
+    };
+    let fixed = mode.fixed;
     // The path filter shapes the hit set BEFORE any count is taken — a count
     // from before the filter is a false number (the --kind discipline).
     all_hits.retain(|hit| {

@@ -20,6 +20,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   shows a way through such calls marked `possible` where no proven one exists,
   and `impact` names the callers that may have callers of their own. In 0.4.10
   the chain ended there without a word.
+- Symbols may be written the way code writes them: `fill()`, Go's `(*Box).Area`,
+  and an absolute file before `::`. `read-file` takes `--lines 10-20`, `--lines 10`
+  and `src/a.rs:10-20`.
+- C++ operators, conversions and destructors are in the index: `operator()`,
+  `operator==`, `operator bool`, `~Box`. Calls inside them name them as callers.
+- `search-pattern` searches for a pattern that is no valid regular expression, such
+  as `func (`, as text and says so.
 
 ## [0.4.10] — 2026-12-23
 

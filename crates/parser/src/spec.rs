@@ -1243,6 +1243,9 @@ fn c_declarator_name<'a>(
 ) -> Option<(&'a str, Option<&'a str>)> {
     match declarator.kind() {
         "identifier" | "field_identifier" => Some((node_text(source, declarator), None)),
+        "operator_name" | "operator_cast" | "destructor_name" => {
+            Some((cpp_special_name(source, declarator)?, None))
+        }
         "qualified_identifier" => {
             let name = declarator.child_by_field_name("name")?;
             let owner = declarator
@@ -1263,6 +1266,61 @@ fn c_declarator_name<'a>(
             c_declarator_name(source, inner)
         }
     }
+}
+
+/// `operator==`, `operator bool` and `~Box`: names that are no identifier. The
+/// space that some write before the sign is left out.
+pub(crate) fn cpp_special_name<'a>(source: &'a [u8], name: Node<'_>) -> Option<&'a str> {
+    const SIGNS: &[&str] = &[
+        "operator()",
+        "operator[]",
+        "operator->",
+        "operator->*",
+        "operator+",
+        "operator-",
+        "operator*",
+        "operator/",
+        "operator%",
+        "operator^",
+        "operator&",
+        "operator|",
+        "operator~",
+        "operator!",
+        "operator=",
+        "operator<",
+        "operator>",
+        "operator+=",
+        "operator-=",
+        "operator*=",
+        "operator/=",
+        "operator%=",
+        "operator^=",
+        "operator&=",
+        "operator|=",
+        "operator<<",
+        "operator>>",
+        "operator<<=",
+        "operator>>=",
+        "operator==",
+        "operator!=",
+        "operator<=",
+        "operator>=",
+        "operator<=>",
+        "operator&&",
+        "operator||",
+        "operator++",
+        "operator--",
+        "operator,",
+    ];
+    // The conversion has its parameters inside: `operator bool() const`.
+    let end = match name.kind() {
+        "operator_cast" => name.child_by_field_name("type")?.end_byte(),
+        _ => name.end_byte(),
+    };
+    let text = std::str::from_utf8(source.get(name.start_byte()..end)?).ok()?;
+    let dense: String = text.split_whitespace().collect();
+    let sign = SIGNS.iter().find(|sign| **sign == dense);
+    Some(sign.copied().unwrap_or(text)).filter(|text| !text.is_empty())
 }
 
 /// `(name, owner)` of a C / C++ `function_definition`.
