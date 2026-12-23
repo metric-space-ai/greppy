@@ -10,6 +10,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   It was refused.
 - A web command with too few arguments names the missing ones.
 
+### Navigation
+
+- `callees` lists what a call on an object of unknown type may reach, `path`
+  shows a way through such calls marked `possible` where no proven one exists,
+  and `impact` names the callers that may have callers of their own. In 0.4.10
+  the chain ended there without a word.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

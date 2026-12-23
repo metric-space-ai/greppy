@@ -1230,6 +1230,7 @@ pub(crate) fn dispatch_impact(
         };
         println!("{what}");
         print_possible_caller_note(&store, dir, &starts, query_symbol)?;
+        crate::possible::print_possible_impact(&store, dir, &starts, &[], query_symbol)?;
         return Ok(0);
     }
     let total = reached.len();
@@ -1397,6 +1398,9 @@ pub(crate) fn dispatch_impact(
         println!("… {omitted} more reached — greppy impact {query_symbol} --all");
     }
     print_possible_caller_note(&store, dir, &starts, query_symbol)?;
+    let mut ends: Vec<i64> = nodes.keys().copied().collect();
+    ends.retain(|id| !children.contains_key(id));
+    crate::possible::print_possible_impact(&store, dir, &starts, &ends, query_symbol)?;
     Ok(0)
 }
 
@@ -4455,6 +4459,10 @@ pub(crate) fn dispatch_callees(
             return Ok(0);
         }
         print_unresolved_factory_receivers(&unresolved_factories, query_symbol);
+        let keeps = |file: &str| path_filters.matches(file);
+        if crate::possible::print_possible_callees(&store, &callee_sources, keeps, all)? > 0 {
+            return Ok(0);
+        }
         if path_filters.is_empty() {
             println!("no resolved indexed callees; external or unresolved calls may still exist");
             println!("inspect source with: greppy read {query_symbol}");
@@ -4538,6 +4546,8 @@ pub(crate) fn dispatch_callees(
     }
     print_nav_rows(&repo_root, "callees", &mut rows, code, all);
     print_unresolved_factory_receivers(&unresolved_factories, query_symbol);
+    let keeps = |file: &str| path_filters.matches(file);
+    crate::possible::print_possible_callees(&store, &callee_sources, keeps, all)?;
     Ok(0)
 }
 
@@ -4999,7 +5009,12 @@ pub(crate) fn dispatch_path(
         &mut capped,
     )?;
     if paths.is_empty() {
-        println!("no path from {from} to {to}");
+        let names = (from, to);
+        if edge_upper != "CALLS"
+            || !crate::possible::print_possible_path(&store, &start, to_id, names, max_hops)?
+        {
+            println!("no path from {from} to {to}");
+        }
         return Ok(0);
     }
 

@@ -96,6 +96,7 @@ use search::*;
 mod read;
 use read::*;
 mod plus;
+mod possible;
 use plus::*;
 mod indexing;
 use indexing::*;
