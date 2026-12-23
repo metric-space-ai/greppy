@@ -234,6 +234,22 @@ impl<'a> DaemonCodeEmbeddingProvider<'a> {
         greppy_store::EmbeddingContentCache::input_sha256(&Self::prompt_input(title, content))
     }
 
+    /// The key of a vector: the prompt without the line range in its title
+    /// (`src/lib.rs:12-40 name`), so that a definition that only moved within
+    /// its file, in this checkout or another one, is not computed again.
+    fn vector_key(title: Option<&str>, content: &str) -> String {
+        let unplaced = title.and_then(|title| {
+            let (place, name) = title.split_once(' ')?;
+            let (path, lines) = place.rsplit_once(':')?;
+            let (first, last) = lines.split_once('-')?;
+            [first, last]
+                .iter()
+                .all(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| format!("{path} {name}"))
+        });
+        Self::cache_key(unplaced.as_deref().or(title), content)
+    }
+
     fn daemon_error<T>(&self, outcome: RequestOutcome<T>) -> greppy_core::Error {
         let detail = match outcome {
             RequestOutcome::DaemonBusy => "shared embedding daemon is busy",
@@ -349,17 +365,40 @@ impl greppy_indexer::CodeEmbeddingProvider for DaemonCodeEmbeddingProvider<'_> {
         let mut missing = Vec::new();
         let keys = docs
             .iter()
-            .map(|(title, content)| Self::cache_key(*title, content))
+            .map(|(title, content)| Self::vector_key(*title, content))
             .collect::<Vec<_>>();
         let cached = if let Some(cache) = &mut self.cache {
-            cache
-                .get_many(
-                    &self.model_key,
-                    greppy_embed_native::PROMPT_VERSION,
-                    greppy_embed_native::CODE_RETRIEVAL_PROFILE,
-                    &keys,
-                )
-                .unwrap_or_else(|_| vec![None; docs.len()])
+            let mut read = |keys: &[String]| {
+                cache
+                    .get_many(
+                        &self.model_key,
+                        greppy_embed_native::PROMPT_VERSION,
+                        greppy_embed_native::CODE_RETRIEVAL_PROFILE,
+                        keys,
+                    )
+                    .unwrap_or_else(|_| vec![None; keys.len()])
+            };
+            let mut cached = read(&keys);
+            // Entries of versions up to 0.4.9 are filed with their lines.
+            let absent: Vec<usize> = (0..docs.len())
+                .filter(|index| {
+                    cached[*index]
+                        .as_ref()
+                        .is_none_or(|hit| hit.vector.is_none())
+                })
+                .collect();
+            if !absent.is_empty() {
+                let placed: Vec<String> = absent
+                    .iter()
+                    .map(|index| Self::cache_key(docs[*index].0, docs[*index].1))
+                    .collect();
+                for (index, hit) in absent.into_iter().zip(read(&placed)) {
+                    if hit.is_some() {
+                        cached[index] = hit;
+                    }
+                }
+            }
+            cached
         } else {
             vec![None; docs.len()]
         };
@@ -755,6 +794,27 @@ mod tests {
             provider.content_cache_stats(),
             greppy_indexer::EmbeddingProviderCacheStats { hits: 1, misses: 0 }
         );
+    }
+
+    #[test]
+    fn a_vector_is_found_again_after_its_definition_moved() {
+        let key = DaemonCodeEmbeddingProvider::vector_key;
+        let here = key(Some("src/a b.rs:12-40 a b.rs::f"), "fn f() {}");
+        // A path with a space keeps its lines: only a clear range is left out.
+        assert_ne!(here, key(Some("src/a b.rs:13-41 a b.rs::f"), "fn f() {}"));
+        let here = key(Some("src/lib.rs:12-40 src/lib.rs::f"), "fn f() {}");
+        assert_eq!(
+            here,
+            key(Some("src/lib.rs:3-31 src/lib.rs::f"), "fn f() {}")
+        );
+        for other in [
+            key(Some("src/main.rs:12-40 src/lib.rs::f"), "fn f() {}"),
+            key(Some("src/lib.rs:12-40 src/lib.rs::g"), "fn f() {}"),
+            key(Some("src/lib.rs:12-40 src/lib.rs::f"), "fn f() { }"),
+            key(None, "fn f() {}"),
+        ] {
+            assert_ne!(here, other);
+        }
     }
 
     #[test]
