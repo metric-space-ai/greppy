@@ -29,13 +29,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "adobe-cmap-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae8abfa9a4688de8fc9f42b3f013b6fffec18ed8a554f5f113577e0b9b3212a3"
+dependencies = [
+ "pom",
+]
+
+[[package]]
 name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
  "crypto-common 0.2.2",
- "inout",
+ "inout 0.2.2",
 ]
 
 [[package]]
@@ -49,11 +58,22 @@ dependencies = [
 
 [[package]]
 name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8eb277bec05f56a0e0591f155a484cbd0f4f07ff2905051a48c72f004f7ed58"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.0",
  "zeroize",
@@ -66,8 +86,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
 dependencies = [
  "aead",
- "aes",
- "cipher",
+ "aes 0.9.2",
+ "cipher 0.5.2",
  "ctr",
  "ctutils",
  "ghash",
@@ -80,7 +100,7 @@ version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41ac571010bd60765c56085a4f1d412012a9be2663b1a2f2b19b49318653fd0d"
 dependencies = [
- "aes",
+ "aes 0.9.2",
  "const-oid",
  "zeroize",
 ]
@@ -612,6 +632,15 @@ dependencies = [
 
 [[package]]
 name = "block-padding"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
+name = "block-padding"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
@@ -774,11 +803,20 @@ dependencies = [
 
 [[package]]
 name = "cbc"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
+name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -801,6 +839,12 @@ checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
  "nom 7.1.3",
 ]
+
+[[package]]
+name = "cff-parser"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5810ca1a2b5870df2aab1c03e11c40c361ba51d6e3e361e56310f1cb3b4e087"
 
 [[package]]
 name = "cfg-if"
@@ -830,7 +874,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.5.2",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
  "zeroize",
@@ -844,7 +888,7 @@ checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead",
  "chacha20",
- "cipher",
+ "cipher 0.5.2",
  "poly1305",
  "zeroize",
 ]
@@ -876,13 +920,23 @@ dependencies = [
 
 [[package]]
 name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common 0.1.7",
+ "inout 0.1.4",
+]
+
+[[package]]
+name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
- "inout",
+ "inout 0.2.2",
  "zeroize",
 ]
 
@@ -1252,7 +1306,7 @@ version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
 dependencies = [
- "cipher",
+ "cipher 0.5.2",
 ]
 
 [[package]]
@@ -1709,6 +1763,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecb"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1925,9 +1988,18 @@ version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc89bf99e5dc15954a60f707c1e09d7540e5cd9af85fa75caa0b510bc08c5342"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
  "serde",
  "svg_fmt",
+]
+
+[[package]]
+name = "euclid"
+version = "0.20.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bb7ef65b3777a325d1eeefefab5b6d4959da54747e33bd6258e789640f307ad"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -2365,9 +2437,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2512,7 +2586,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b17e70c989c36bad147b27a58d148c0741c51448aa5653436547323e524d0ab"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
 ]
 
 [[package]]
@@ -3519,11 +3593,21 @@ dependencies = [
 
 [[package]]
 name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+dependencies = [
+ "block-padding 0.3.3",
+ "generic-array",
+]
+
+[[package]]
+name = "inout"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
- "block-padding",
+ "block-padding 0.4.2",
  "hybrid-array",
 ]
 
@@ -3779,7 +3863,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2"
 dependencies = [
  "arrayvec",
- "euclid",
+ "euclid 0.22.14",
  "polycool",
  "serde",
  "smallvec",
@@ -3908,6 +3992,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "lopdf"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25aab26d99567469098e64a02f42679f8965c6401263eefa31d8f2dcc37a221c"
+dependencies = [
+ "aes 0.8.4",
+ "bitflags 2.13.1",
+ "cbc 0.1.2",
+ "ecb",
+ "encoding_rs",
+ "flate2",
+ "getrandom 0.4.3",
+ "indexmap",
+ "itoa",
+ "log",
+ "md-5",
+ "nom 8.0.0",
+ "rand 0.10.2",
+ "rangemap",
+ "sha2 0.10.9",
+ "stringprep",
+ "thiserror 2.0.20",
+ "ttf-parser",
+ "weezl",
+]
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3952,6 +4063,16 @@ checksum = "8ea1f30cedd69f0a2954655f7188c6a834246d2bcf1e315e2ac40c4b24dc9519"
 dependencies = [
  "cfg-if",
  "rayon",
+]
+
+[[package]]
+name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -4435,7 +4556,7 @@ checksum = "1b07d573bb0b2f2f4158dadc1888df3bb55ae0a2e246c99af4d2870ee3892b17"
 dependencies = [
  "aead",
  "aead-stream",
- "cipher",
+ "cipher 0.5.2",
  "ctr",
  "dbl",
  "subtle",
@@ -4592,12 +4713,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 
 [[package]]
+name = "pdf-extract"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5c4820f5811e424ce037d08493ac87752ecc54339e0f1e40c3d17da93278861"
+dependencies = [
+ "adobe-cmap-parser",
+ "cff-parser",
+ "encoding_rs",
+ "euclid 0.20.14",
+ "log",
+ "lopdf",
+ "postscript",
+ "type1-encoding-parser",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "peek-poke"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef60922033e31835f6cf98b9b81b58368037b71d2a81928985cd9d0b3b3171fb"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
  "peek-poke-derive",
 ]
 
@@ -4789,7 +4927,7 @@ version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c1f7d82649829ecdef8e258790b0587acf0a8403f0ce963473d8e918acc1643"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
  "log",
  "smallvec",
 ]
@@ -4852,6 +4990,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pom"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60f6ce597ecdcc9a098e7fddacb1065093a3d66446fa16c675e7e71d1b5c28e6"
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4877,6 +5021,12 @@ dependencies = [
  "embedded-io 0.6.1",
  "serde",
 ]
+
+[[package]]
+name = "postscript"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78451badbdaebaf17f053fd9152b3ffb33b516104eacb45e7864aaa9c712f306"
 
 [[package]]
 name = "potential_utf"
@@ -5117,6 +5267,12 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rangemap"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "rav1e"
@@ -5768,7 +5924,7 @@ dependencies = [
  "crossbeam-channel",
  "dpi",
  "env_logger",
- "euclid",
+ "euclid 0.22.14",
  "gaol",
  "http 1.5.0",
  "image",
@@ -5892,7 +6048,7 @@ checksum = "094bfc67439cd13a1ddb8cf3cf9d5a8a1bccaf1fe54ae39167f1218e40933180"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "kurbo",
  "log",
  "peniko",
@@ -5917,7 +6073,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99c653bb513f20f79e194a89b06550c776636645e23b976790c981bd3bb9405b"
 dependencies = [
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "glow",
  "kurbo",
  "log",
@@ -5968,7 +6124,7 @@ dependencies = [
  "base64 0.23.1",
  "content-security-policy",
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "gaol",
  "ipc-channel",
  "keyboard-types",
@@ -6009,7 +6165,7 @@ dependencies = [
  "base64 0.23.1",
  "content-security-policy",
  "encoding_rs",
- "euclid",
+ "euclid 0.22.14",
  "http 1.5.0",
  "ipc-channel",
  "log",
@@ -6126,7 +6282,7 @@ dependencies = [
  "content-security-policy",
  "cookie",
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "http 1.5.0",
  "image",
  "inventory",
@@ -6160,7 +6316,7 @@ dependencies = [
  "byteorder",
  "content-security-policy",
  "dwrote",
- "euclid",
+ "euclid 0.22.14",
  "font-types 0.12.4",
  "fontsan",
  "freetype-sys",
@@ -6240,7 +6396,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "823b5350914272be4f6bc0a150dd7014e58b331986eeb0addd31d741599ba66d"
 dependencies = [
  "app_units",
- "euclid",
+ "euclid 0.22.14",
  "malloc_size_of_derive",
  "servo-malloc-size-of",
  "webrender",
@@ -6283,7 +6439,7 @@ dependencies = [
  "atomic_refcell",
  "bitflags 2.13.1",
  "data-url",
- "euclid",
+ "euclid 0.22.14",
  "icu_locid",
  "icu_properties 1.5.1",
  "icu_segmenter 1.5.0",
@@ -6340,7 +6496,7 @@ dependencies = [
  "app_units",
  "atomic_refcell",
  "bitflags 2.13.1",
- "euclid",
+ "euclid 0.22.14",
  "html5ever",
  "libc",
  "malloc_size_of_derive",
@@ -6378,7 +6534,7 @@ dependencies = [
  "crossbeam-channel",
  "data-url",
  "encoding_rs",
- "euclid",
+ "euclid 0.22.14",
  "http 1.5.0",
  "icu_locid",
  "indexmap",
@@ -6431,7 +6587,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22af364ec90d7d3e2f086358cb298f7f834510a51161c70e943996cea0483735"
 dependencies = [
  "byte-slice-cast",
- "euclid",
+ "euclid 0.22.14",
  "log",
  "malloc_size_of_derive",
  "num-complex",
@@ -6530,7 +6686,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a75ee5432548e9d6de6aeba7c749e7ff7075063cee68f4612a81af075431028"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
  "ipc-channel",
  "log",
  "malloc_size_of_derive",
@@ -6699,7 +6855,7 @@ dependencies = [
  "bitflags 2.13.1",
  "crossbeam-channel",
  "dpi",
- "euclid",
+ "euclid 0.22.14",
  "gleam",
  "image",
  "ipc-channel",
@@ -6737,7 +6893,7 @@ dependencies = [
  "bitflags 2.13.1",
  "crossbeam-channel",
  "dpi",
- "euclid",
+ "euclid 0.22.14",
  "gleam",
  "glow",
  "image",
@@ -6770,7 +6926,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a862498e365271b3091ff061b94ac983cf1b480c9c51327950998fac43110a70"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
  "image",
  "log",
  "malloc_size_of_derive",
@@ -6820,7 +6976,7 @@ dependencies = [
 name = "servo-script"
 version = "0.5.0"
 dependencies = [
- "aes",
+ "aes 0.9.2",
  "aes-gcm",
  "aes-kw",
  "app_units",
@@ -6834,7 +6990,7 @@ dependencies = [
  "bitflags 2.13.1",
  "brotli",
  "buf-read-ext",
- "cbc",
+ "cbc 0.2.1",
  "chacha20poly1305",
  "chardetng",
  "chrono",
@@ -6852,7 +7008,7 @@ dependencies = [
  "ed448-goldilocks",
  "elliptic-curve",
  "encoding_rs",
- "euclid",
+ "euclid 0.22.14",
  "flate2",
  "glow",
  "headers",
@@ -6961,8 +7117,6 @@ dependencies = [
 [[package]]
 name = "servo-script-bindings"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f649d23df2bcf9f46284b98d5fecd8dc1c2d579bb65f04e2d7a8d50c8e9ef9c"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.1",
@@ -7005,7 +7159,7 @@ version = "0.5.0"
 dependencies = [
  "accesskit",
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "keyboard-types",
  "malloc_size_of_derive",
  "rustc-hash 2.1.3",
@@ -7127,7 +7281,7 @@ dependencies = [
  "bitflags 2.13.1",
  "byteorder",
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "glow",
  "half",
  "itertools 0.15.0",
@@ -7160,7 +7314,7 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c6af8432785adff60b5d7d3f3b904167de1ef128e403e73bb1512593347fbdb"
 dependencies = [
- "euclid",
+ "euclid 0.22.14",
  "ipc-channel",
  "log",
  "malloc_size_of_derive",
@@ -7543,6 +7697,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72abeda133c49d7bddece6c154728f83eec8172380c80ab7096da9487e20d27c"
 
 [[package]]
+name = "stringprep"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b4df3d392d81bd458a8a621b8bffbd2302a12ffe288a9d931670948749463b1"
+dependencies = [
+ "unicode-bidi",
+ "unicode-normalization",
+ "unicode-properties",
+]
+
+[[package]]
 name = "strum"
 version = "0.27.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7598,7 +7763,7 @@ dependencies = [
  "cssparser",
  "derive_more",
  "encoding_rs",
- "euclid",
+ "euclid 0.22.14",
  "icu_segmenter 2.3.0",
  "indexmap",
  "itertools 0.14.0",
@@ -7682,7 +7847,7 @@ checksum = "5a1ee5ec323e0207ebaafff2210fec808214575d67cfe25e288d34a12010e2b3"
 dependencies = [
  "app_units",
  "cssparser",
- "euclid",
+ "euclid 0.22.14",
  "selectors",
  "servo_arc",
  "smallbitvec",
@@ -7710,7 +7875,7 @@ dependencies = [
  "app_units",
  "bitflags 2.13.1",
  "cssparser",
- "euclid",
+ "euclid 0.22.14",
  "malloc_size_of_derive",
  "selectors",
  "serde",
@@ -7738,7 +7903,7 @@ dependencies = [
  "bitflags 2.13.1",
  "cfg_aliases",
  "cgl",
- "euclid",
+ "euclid 0.22.14",
  "fnv",
  "gl_generator",
  "glow",
@@ -7912,7 +8077,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -8362,6 +8527,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
 name = "tungstenite"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8388,6 +8559,15 @@ dependencies = [
  "digest 0.11.3",
  "keccak",
  "sponge-cursor",
+]
+
+[[package]]
+name = "type1-encoding-parser"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa10c302f5a53b7ad27fd42a3996e23d096ba39b5b8dd6d9e683a05b01bee749"
+dependencies = [
+ "pom",
 ]
 
 [[package]]
@@ -8475,6 +8655,15 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"
@@ -8821,6 +9010,7 @@ dependencies = [
  "greppy-web-client",
  "http 1.5.0",
  "libc",
+ "pdf-extract",
  "png 0.17.16",
  "rayon",
  "serde",
@@ -8903,7 +9093,7 @@ dependencies = [
  "byteorder",
  "derive_more",
  "etagere",
- "euclid",
+ "euclid 0.22.14",
  "gleam",
  "glslopt",
  "lazy_static",
@@ -8937,7 +9127,7 @@ dependencies = [
  "bitflags 2.13.1",
  "byteorder",
  "crossbeam-channel",
- "euclid",
+ "euclid 0.22.14",
  "malloc_size_of_derive",
  "peek-poke",
  "serde",
@@ -9422,7 +9612,7 @@ dependencies = [
  "core-graphics",
  "core-text",
  "dwrote",
- "euclid",
+ "euclid 0.22.14",
  "freetype",
  "lazy_static",
  "libc",
@@ -9445,7 +9635,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "482308b684f11723b200a32808094bb460b5ac4840903ccbcb78ad92a6354a1f"
 dependencies = [
  "app_units",
- "euclid",
+ "euclid 0.22.14",
 ]
 
 [[package]]

@@ -23,6 +23,8 @@ servo-net-traits = { path = "vendor/servo-net-traits" }
 # One render worker pool per live process generation, shared by isolated Painters.
 servo-paint = { path = "vendor/servo-paint" }
 servo-script = { path = "vendor/servo-script" }
+# Callbacks and promises no longer keep their closed page alive.
+servo-script-bindings = { path = "vendor/servo-script-bindings" }
 servo-script-traits = { path = "vendor/servo-script-traits" }
 
 # Preserve the pinned Servo API while using patched bundled SQLite.

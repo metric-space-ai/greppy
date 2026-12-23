@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::ServoUrl;
-use timers::{BoxedTimerCallback, TimerEventRequest};
+use timers::{BoxedTimerCallback, TimerEventRequest, TimerId};
 
 use crate::dom::bindings::callback::ExceptionHandling::Report;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -92,6 +92,10 @@ pub(crate) struct OneshotTimers {
     ///    original timer is rescheduled when it is the next one to get called.
     #[no_trace]
     expected_event_id: Cell<TimerEventId>,
+    /// The request that was scheduled for the expected event. It holds on to
+    /// the global scope, so it is taken back once nobody expects it.
+    #[no_trace]
+    scheduled: Cell<Option<TimerId>>,
     /// <https://html.spec.whatwg.org/multipage/#map-of-active-timers>
     /// TODO this should also be used for the other timers
     /// as per <html.spec.whatwg.org/multipage/#map-of-settimeout-and-setinterval-ids>Z.
@@ -195,6 +199,7 @@ impl OneshotTimers {
             suspended_since: Cell::new(None),
             suspension_offset: Cell::new(Duration::ZERO),
             expected_event_id: Cell::new(TimerEventId(0)),
+            scheduled: Cell::new(None),
             map_of_active_timers: Default::default(),
             runsteps_queues: Default::default(),
             next_runsteps_key: Cell::new(1),
@@ -508,10 +513,21 @@ impl OneshotTimers {
             duration: timer.scheduled_for - self.base_time(),
         };
 
-        self.global_scope.schedule_timer(event_request);
+        self.scheduled
+            .set(self.global_scope.schedule_timer(event_request));
+    }
+
+    /// The page is closed: its timers will not fire any more.
+    pub(crate) fn stop(&self) {
+        self.invalidate_expected_event_id();
+        let timers = std::mem::take(&mut *self.timers.borrow_mut());
+        drop(timers);
     }
 
     fn invalidate_expected_event_id(&self) -> TimerEventId {
+        if let Some(timer_id) = self.scheduled.take() {
+            self.global_scope.cancel_timer(timer_id);
+        }
         let TimerEventId(currently_expected) = self.expected_event_id.get();
         let next_id = TimerEventId(currently_expected + 1);
         debug!(

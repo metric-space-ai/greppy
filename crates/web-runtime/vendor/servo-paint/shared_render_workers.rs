@@ -350,6 +350,12 @@ mod tests {
             done_tx.send(()).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The second worker of this pool may still be starting on a busy host.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while events.live.load(SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "first pool did not start");
+            thread::yield_now();
+        }
         drop(pool);
         let next_registry = registry.clone();
         let (enter_tx, enter_rx) = mpsc::channel();
