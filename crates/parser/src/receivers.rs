@@ -2430,8 +2430,8 @@ impl<'t> Pass<'t, '_> {
             return None;
         }
         let written = named(node).into_iter();
-        let written = written.filter(|child| child.kind() == "type_arguments");
-        let written = written.last().and_then(|types| types.named_child(0));
+        let mut written = written.filter(|child| child.kind() == "type_arguments");
+        let written = written.next_back().and_then(|types| types.named_child(0));
         let arg = match written.and_then(|ty| self.type_of(ty, scope)) {
             Some(ty) => Some(Box::new(ty)),
             None => {

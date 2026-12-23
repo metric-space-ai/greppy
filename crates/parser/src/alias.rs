@@ -110,10 +110,8 @@ pub(crate) fn define(
             .iter_mut()
             .find(|known| known.name == name && known.start_line == line);
         match (known, base) {
-            (Some(known), Some(base)) => {
-                if known.properties.is_object() {
-                    known.properties["bases"] = json!([base]);
-                }
+            (Some(known), Some(base)) if known.properties.is_object() => {
+                known.properties["bases"] = json!([base]);
             }
             (None, base) if matches!(language, "go" | "swift" | "dart" | "python") => {
                 result.nodes.push(ExtractedNode {
