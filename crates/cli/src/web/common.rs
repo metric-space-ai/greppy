@@ -951,7 +951,12 @@ pub(super) fn export_regular_file(
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&dest)
-            .map_err(|error| invalid(&format!("cannot create --output: {error}")))?;
+            .map_err(|error| {
+                invalid(&format!(
+                    "cannot create --output {}: {error}",
+                    dest.display()
+                ))
+            })?;
         file.write_all(bytes)
             .map_err(|error| invalid(&format!("cannot write --output: {error}")))?;
         file.flush()

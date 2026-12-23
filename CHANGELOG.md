@@ -45,6 +45,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `fill @12 Turck GmbH :: click @14`.
 - An empty answer with the type of a file, as consent pages send before they lead
   on, is not reported as a download, and the click waits for the next page.
+- A command run by `greppy bash-smart` can call `greppy` also where greppy was
+  started by its path and is not installed.
 - An answer always belongs to the address asked for. When the page read before
   reloaded itself or moved on at that moment, `web read` returned that page with
   success, and every later answer was one page behind.

@@ -1787,6 +1787,7 @@ fn command_for_argv(argv: &[String]) -> Result<std::process::Command> {
         {
             let mut command = std::process::Command::new("bash");
             command.args(["-o", "pipefail", "-c"]).arg(&argv[0]);
+            keep_greppy_callable(&mut command);
             return Ok(command);
         }
     }
@@ -1810,11 +1811,39 @@ fn command_for_argv(argv: &[String]) -> Result<std::process::Command> {
 
     let mut command = std::process::Command::new(&command_argv[0]);
     command.args(&command_argv[1..]);
+    keep_greppy_callable(&mut command);
     for assignment in &argv[..assignment_count] {
         let (name, value) = env_assignment(assignment).expect("counted assignment");
         command.env(name, value);
     }
     Ok(command)
+}
+
+/// A command may call greppy itself, also where greppy was started by its path
+/// and is not installed. Its directory then comes last, so it hides nothing.
+fn keep_greppy_callable(command: &mut std::process::Command) {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(path) = path_with_greppy(std::env::var_os("PATH"), &executable) {
+        command.env("PATH", path);
+    }
+}
+
+fn path_with_greppy(
+    path: Option<std::ffi::OsString>,
+    executable: &std::path::Path,
+) -> Option<std::ffi::OsString> {
+    let name = executable.file_name()?;
+    if executable.file_stem()? != "greppy" {
+        return None;
+    }
+    let mut directories: Vec<_> = std::env::split_paths(&path?).collect();
+    if directories.iter().any(|dir| dir.join(name).is_file()) {
+        return None;
+    }
+    directories.push(executable.parent()?.to_path_buf());
+    std::env::join_paths(directories).ok()
 }
 
 fn env_assignment(arg: &str) -> Option<(&str, &str)> {
