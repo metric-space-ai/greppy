@@ -183,7 +183,7 @@ impl GraphIndex {
             .filter_map(|path| modules::relative(folder, path))
             .collect();
         let named = |node: &&NodeLite| exact.contains(without_extension(&node.file_path));
-        if language != "go" && candidates.iter().any(|node| named(node)) {
+        if language != "go" && candidates.iter().any(&named) {
             return nearest(file, candidates.into_iter().filter(named).collect());
         }
         if is_c(file) {

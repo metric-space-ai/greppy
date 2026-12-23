@@ -1171,14 +1171,6 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
                         .map(str::trim)
                 }),
             ) {
-                // `trace` names its start with `--symbol`. Dropping the name
-                // would trace from an arbitrary first node instead.
-                if sub == "trace" {
-                    println!(
-                        "`trace` takes its start symbol as `--symbol S`; nothing was traced: greppy trace --symbol {stray}"
-                    );
-                    return 64;
-                }
                 println!("note: `{sub}` takes no argument; ignoring `{stray}`");
                 return run_os(reduced);
             }
@@ -2812,13 +2804,18 @@ fn dispatch_subcommand(
             }
             dispatch_search_graph(q, name_filter, json, root)
         }
-        Command::Trace { symbol: None, .. } => {
+        Command::Trace {
+            start: None,
+            symbol: None,
+            ..
+        } => {
             // A trace without a start would begin at whatever node comes
             // first in the store (a manifest entry), which answers nothing.
-            println!("`trace` needs its start symbol: greppy trace --symbol S");
+            println!("`trace` needs its start symbol: greppy trace SYMBOL");
             Ok(64)
         }
         Command::Trace {
+            start,
             symbol,
             direction,
             edge,
@@ -2826,7 +2823,7 @@ fn dispatch_subcommand(
             code,
             json,
         } => dispatch_trace(
-            symbol.as_deref(),
+            symbol.or(start).as_deref(),
             &direction,
             &edge,
             depth,

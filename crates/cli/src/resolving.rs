@@ -362,11 +362,14 @@ pub(crate) fn resolve_symbol_id(
     store: &greppy_store::Store,
     symbol: Option<&str>,
 ) -> Result<Option<i64>> {
-    if symbol.is_some_and(|query| split_path_qualified(query).is_some()) {
+    let is_whole = |query: &str| {
+        split_path_qualified(query).is_some() || overloads::split_number(query).is_some()
+    };
+    if symbol.is_some_and(is_whole) {
         // Reuse the same file-qualified selector contract as read/callees.
         // Treating the file as an owner made impact/path reject valid targets.
         let mut candidates = Vec::new();
-        for id in resolve_symbol_nodes(store, symbol)? {
+        for id in resolve_exact_symbol_nodes(store, symbol)? {
             if let Some(node) = store.get_node(id)? {
                 candidates.push(node);
             }
@@ -652,7 +655,7 @@ pub(crate) fn resolve_exact_symbol_nodes(
             .map(|r| r.id)
             .collect();
     }
-    if ids.is_empty() {
+    if ids.is_empty() && overloads::split_number(s).is_none() {
         // No definition — fall back to the single best match
         // (e.g. a name that only exists as a Call/Import pseudo-node).
         if let Some(id) = resolve_symbol_id(store, Some(s))? {

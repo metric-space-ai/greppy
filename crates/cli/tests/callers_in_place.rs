@@ -193,12 +193,16 @@ impl Project {
         self.dir.path().join("repo")
     }
 
-    /// The lines of the answer to `who-calls`.
     fn users(&self, name: &str) -> Vec<String> {
+        self.ask(&["who-calls", name])
+    }
+
+    /// The lines of the answer.
+    fn ask(&self, arguments: &[&str]) -> Vec<String> {
         let store: &Path = &self.dir.path().join("store");
         std::fs::create_dir_all(store).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_greppy"))
-            .args(["who-calls", name])
+            .args(arguments)
             .current_dir(self.root())
             .env("GREPPY_STORE_DIR", store)
             .env("GREPPY_TEST_SKIP_INFERENCE", "1")
@@ -359,4 +363,42 @@ fn a_go_interface_leads_to_the_types_that_have_its_methods() {
     assert!(listed("Square.Area"));
     // `Field` has no `Name`, so it is no `Shape`.
     assert!(!listed("Field.Area"));
+}
+
+#[test]
+fn a_struct_literal_and_a_pattern_use_the_fields_they_name() {
+    let source = "pub struct Size {\n    pub high: u8,\n    pub wide: u8,\n}\nfn make(high: u8) -> Size {\n    Size { high, wide: 1 }\n}\nfn get(s: Size) -> u8 {\n    let Size { wide, .. } = s;\n    wide\n}\nimpl Size {\n    fn own() -> u8 {\n        Self { high: 1, wide: 2 }.wide\n    }\n}\nenum Kind {\n    A { deep: u8 },\n}\nfn take(kind: Kind) {\n    let Kind::A { deep: _ } = kind;\n}\n";
+    let other =
+        "pub struct Size {\n    pub wide: u8,\n}\nfn other() -> Size {\n    Size { wide: 1 }\n}\n";
+    let caller = "mod b;\nfn named() -> b::Size {\n    b::Size { wide: 3 }\n}\n";
+    let files = [("a.rs", source), ("b.rs", other), ("lib.rs", caller)];
+    let project = Project::new(files.map(|(file, text)| (format!("src/{file}"), text.into())));
+    for (name, expected) in [
+        ("src/a.rs::Size.high", "src/a.rs:6 src/a.rs:14"),
+        ("src/a.rs::Size.wide", "src/a.rs:6 src/a.rs:9 src/a.rs:14"),
+        ("src/a.rs::deep", "src/a.rs:21"),
+        ("src/b.rs::Size.wide", "src/b.rs:5 src/lib.rs:3"),
+    ] {
+        let answer = project.users(name);
+        let places = answer
+            .iter()
+            .filter_map(|line| line.split_whitespace().next());
+        let places: Vec<_> = places.filter(|place| place.contains(':')).collect();
+        assert_eq!(places.join(" "), expected, "{name}\n{}", answer.join("\n"));
+    }
+}
+
+#[test]
+fn one_overload_is_asked_for_by_its_number() {
+    let source = "int over(int x) {\n  return 1;\n}\nint over(double x) {\n  return 2;\n}\nint run() {\n  return over(1);\n}\n";
+    let project = Project::new([("a.cpp".to_string(), source.to_string())]);
+    let ask = |arguments: &[&str]| project.ask(arguments).join("\n");
+    assert_eq!(ask(&["impact", "over#2"]), "a.cpp:7  run");
+    assert_eq!(ask(&["impact", "over"]), "a.cpp:7  run");
+    assert!(ask(&["path", "--from", "run", "--to", "over#2"]).contains("over#2"));
+    let brief = ask(&["brief", "over#2"]);
+    assert!(
+        brief.contains("double x") && !brief.contains("int over(int x)"),
+        "{brief}"
+    );
 }

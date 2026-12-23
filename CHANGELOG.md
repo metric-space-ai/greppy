@@ -207,6 +207,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   all as possible targets.
 - Terraform blocks go by their address: `aws_vpc.main`, `var.region`,
   `module.net`. Two resources called `main` could not be told apart.
+- A field that a Rust struct literal sets or a pattern takes apart is used
+  there: `Size { wide: 1 }`, `let Size { wide } = size`, `Kind::A { deep }`. In
+  greppy's own source 4,500 uses were missing.
+- `impact`, `path`, `trace` and `brief` take one overload by its number,
+  `over#2`, and `impact` lists a caller of two overloads once. `trace NAME`
+  works without `--symbol`.
+- Data sets, database dumps and minified bundles are searched as text and have
+  no definitions. A JSON file of 33 MB took 1 GB of memory to index.
 - `read LIMIT` and other questions about a constant that several files define
   list all of them, not the first one alone.
 - A local variable, a parameter or a label is no longer a use of the function or

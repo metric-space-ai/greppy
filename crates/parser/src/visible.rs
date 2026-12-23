@@ -125,7 +125,12 @@ fn go_import(line: &str) -> Option<Row> {
 
 /// What stands in quotes or in `<>`.
 fn quoted(text: &str) -> Option<&str> {
-    let inside = text.split(['"', '\'', '<', '>']).nth(1)?;
+    let start = text.find(['"', '\'', '<'])?;
+    let close = match text.as_bytes()[start] {
+        b'<' => '>',
+        quote => quote as char,
+    };
+    let (inside, _) = text[start + 1..].split_once(close)?;
     (!inside.is_empty()).then_some(inside)
 }
 
@@ -143,7 +148,7 @@ fn names(language: &str, text: &str, rows: &mut Vec<Row>) {
     for word in ["static ", "function ", "const ", "given "] {
         rest = rest.strip_prefix(word).unwrap_or(rest).trim();
     }
-    let using = rest.split_once('=').filter(|(_, to)| !to.starts_with('>'));
+    let using = rest.split_once('=').filter(|_| !rest.contains('{'));
     if let Some((alias, name)) = using {
         let name = dotted(name);
         let (module, there) = name.rsplit_once('.').unwrap_or(("", &name));
@@ -234,6 +239,8 @@ mod tests {
         );
         let scala = "package a\nimport p.{A, B => C}\nimport p._\n";
         assert_eq!(rows("scala", scala), ["a", "*|p|*", "A|p|A", "C|p|B"]);
+        let kotlin = "package a\nimport p.Box as Kiste\nimport p.half\n";
+        assert_eq!(rows("kotlin", kotlin), ["a", "Kiste|p|Box", "half|p|half"]);
         let csharp = "using P.Sub;\nusing X = P.Box;\nnamespace R {\n";
         assert_eq!(rows("csharp", csharp), ["R", "*|P.Sub|*", "X|P|Box"]);
     }

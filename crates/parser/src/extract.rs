@@ -77,6 +77,9 @@ pub fn extract(
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
     crate::forget_tree();
+    if !is_written_by_hand(language.name(), source) {
+        return Ok(ExtractionResult::default());
+    }
     let mut result = extract_language(language, source, file_path)?;
     if !language.holds_script() {
         let tree = crate::parse_once(language, source)?;
@@ -107,6 +110,22 @@ pub fn extract(
     }
     crate::forget_tree();
     Ok(result)
+}
+
+/// Whether the definitions of a file are worth their memory, which is 30 to 90
+/// times the size of the file. A data set, a database dump or a minified bundle
+/// has thousands of names that nobody asks for; it is searched as text.
+fn is_written_by_hand(language: &str, source: &[u8]) -> bool {
+    const DATA: usize = 1 << 20;
+    const CODE: usize = 16 << 20;
+    const SHORT: usize = 64 << 10;
+    const LONG_LINES: usize = 1_000;
+    let most = match language {
+        "json" | "yaml" | "sql" => DATA,
+        _ => CODE,
+    };
+    let lines = || source.iter().filter(|byte| **byte == b'\n').count() + 1;
+    source.len() <= SHORT || (source.len() <= most && source.len() / lines() < LONG_LINES)
 }
 
 /// Several passes note every call and use as one of the file. Who calls is the
@@ -1904,6 +1923,10 @@ fn rust_value_owner(source: &[u8], receiver: Node<'_>, at: Node<'_>) -> Option<S
     let receiver_text = node_text(source, receiver).trim();
     if receiver_text == "self" {
         return enclosing_impl_type(source, at).map(str::to_string);
+    }
+    if receiver.kind() == "struct_expression" {
+        let name = receiver.child_by_field_name("name")?;
+        return rust_literal_owner(source, name).map(str::to_string);
     }
     if receiver.kind() != "identifier" || receiver_text.is_empty() {
         return rust_slice_iterator_owner(source, receiver, at).map(str::to_string);
@@ -6015,6 +6038,69 @@ fn rust_token_macros_admitted<'s>(
     }
 }
 
+/// The type that has the fields of a struct literal or pattern: `a::Size` of
+/// `a::Size::<u8>`, the enum of `Kind::A`, the type around `Self`.
+fn rust_literal_owner<'a>(source: &'a [u8], name: Node<'_>) -> Option<&'a str> {
+    let path = node_text(source, name).split('<').next()?;
+    let path = path.trim_end_matches("::");
+    let is_type = |path: &str| {
+        let last = path.rsplit("::").next().unwrap_or(path);
+        last.starts_with(char::is_uppercase)
+    };
+    let owner = match path.rsplit_once("::") {
+        Some((owner, _)) if is_type(owner) => owner,
+        _ => path,
+    };
+    match owner {
+        "Self" => enclosing_impl_type(source, name),
+        owner => Some(owner),
+    }
+}
+
+/// The fields that `Size { wide: 1, high }` sets or takes apart are uses of
+/// them, as `size.wide` is.
+fn rust_named_fields(
+    source: &[u8],
+    root: Node<'_>,
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let mut open = vec![root];
+    while let Some(node) = open.pop() {
+        open.extend(node.named_children(&mut node.walk()));
+        let field = match node.kind() {
+            "field_initializer" => node.child_by_field_name("field"),
+            "shorthand_field_initializer" => node.named_child(node.named_child_count() - 1),
+            "field_pattern" => node.child_by_field_name("name"),
+            _ => continue,
+        };
+        let whole = match node.kind() {
+            "field_pattern" => node.up().and_then(|all| all.child_by_field_name("type")),
+            _ => node
+                .up()
+                .and_then(|list| list.up())
+                .and_then(|all| all.child_by_field_name("name")),
+        };
+        let (Some(field), Some(whole)) = (field, whole) else {
+            continue;
+        };
+        let name = node_text(source, field);
+        let caller = enclosing_function_qname(source, node, file_path);
+        result.edges.push(ExtractedEdge {
+            edge_type: "USAGE".into(),
+            source_qualified_name: caller.unwrap_or_else(|| format!("{file_path}::__file__")),
+            target_qualified_name: format!("{file_path}::__ref__::{name}"),
+            file_path: file_path.to_string(),
+            line: field.start_position().row as u32 + 1,
+            properties: serde_json::json!({
+                "ref_name": name,
+                "rust_field_access": true,
+                "receiver_owner": rust_literal_owner(source, whole).unwrap_or(""),
+            }),
+        });
+    }
+}
+
 /// Calls and plain argument references inside macro token trees, which
 /// tree-sitter does not parse into expressions: `tokio::select!` arms,
 /// `tokio::join!`, `json!` and any other macro. The scan reads the token
@@ -7170,6 +7256,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         };
         walk_rust_usages(source, tree.root_node(), &mut emit);
     }
+    rust_named_fields(source, tree.root_node(), file_path, &mut result);
 
     // PASS 6 — declared-type assignments (a variable's declared type). For each
     // `let x: T = …`, `const C: T = …`, `static S: T = …`, and struct
@@ -26715,6 +26802,22 @@ fn greet(name: i32) i32 {
         let b = zig("fn shared() i32 { return 1; }", "b.zig");
         assert_eq!(first_callee(&a).as_deref(), Some("shared"));
         assert!(b.nodes.iter().any(|n| n.name == "shared"));
+    }
+
+    #[test]
+    fn data_sets_and_minified_files_have_no_definitions() {
+        let names = |file: &str, source: &str| {
+            let language = crate::language_for_path(std::path::Path::new(file));
+            let result = extract(language, source.as_bytes(), file).unwrap();
+            result.nodes.len()
+        };
+        let row = "\"key\": {\"other\": \"text\", \"third\": 3},\n";
+        let data = |rows: usize| format!("{{\n{}\"last\": 1}}\n", row.repeat(rows));
+        assert!(names("a.json", &data(10)) > 0);
+        assert_eq!(names("a.json", &data(40_000)), 0);
+        let code = "function f(a) { return a; }\n".repeat(4_000);
+        assert!(names("a.js", &code) > 0);
+        assert_eq!(names("a.js", &code.replace('\n', "")), 0);
     }
 
     #[test]

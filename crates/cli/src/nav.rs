@@ -1448,9 +1448,11 @@ pub(crate) fn print_impact_tree(
     ids.sort_by_key(|id| {
         nodes
             .get(id)
-            .map(|n| (n.file_path.clone(), n.start_line))
+            .map(|n| (n.file_path.clone(), n.start_line, *id))
             .unwrap_or_default()
     });
+    // One caller of two overloads, or a call that is also passed on.
+    ids.dedup();
     for id in ids {
         let Some(node) = nodes.get(&id) else {
             continue;
@@ -1682,7 +1684,7 @@ pub(crate) fn dispatch_brief(
     )? {
         return Ok(code);
     }
-    let targets = resolve_symbol_nodes(&store, symbol)?;
+    let targets = resolve_exact_symbol_nodes(&store, symbol)?;
     if json {
         // `brief` is graph-first and must remain useful when EmbeddingGemma
         // cannot be resolved. Probe configuration only (never load the model)

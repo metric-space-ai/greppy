@@ -9584,6 +9584,13 @@ impl GraphIndex {
         }
         note_edge_resolution_work(1);
         if let Some((owner, owner_file)) = self.receiver_owner_type(src_id, edge) {
+            // `config::Size { wide: 1 }` names the module, too.
+            if let Some((_, simple)) = owner.rsplit_once("::") {
+                let file = self.file_of(self.resolve_rust_type_path(&owner_file, &owner)?)?;
+                let key = (simple.to_string(), name.to_string());
+                let mut there = self.rust_fields_by_owner.get(&key)?.iter().copied();
+                return there.find(|id| self.file_of(*id) == Some(file));
+            }
             if self.rust_std_type(&owner_file, &owner) {
                 return None;
             }
@@ -9592,8 +9599,8 @@ impl GraphIndex {
                 .get(&(owner.clone(), name.to_string()))?;
             return match owned.as_slice() {
                 [id] => Some(*id),
-                // Two packages each define `Type::field`: the crate of the
-                // type this file sees, else the caller's own.
+                // Two files each define `Type::field`: the one of the type
+                // this file sees, its crate, else the caller's own.
                 _ => {
                     let in_crate = |crate_dir: &str| {
                         let mut found = owned.iter().copied().filter(|id| {
@@ -9603,9 +9610,13 @@ impl GraphIndex {
                         let first = found.next()?;
                         found.next().is_none().then_some(first)
                     };
-                    self.resolve_bare_rust_type_name(&owner_file, &owner)
-                        .and_then(|type_id| self.file_of(type_id))
-                        .and_then(|type_file| in_crate(rust_crate_dir(type_file)))
+                    let type_file = self
+                        .resolve_bare_rust_type_name(&owner_file, &owner)
+                        .and_then(|type_id| self.file_of(type_id));
+                    let mut there = owned.iter().copied();
+                    there
+                        .find(|id| type_file.is_some() && self.file_of(*id) == type_file)
+                        .or_else(|| in_crate(rust_crate_dir(type_file?)))
                         .or_else(|| in_crate(rust_crate_dir(&edge.file_path)))
                 }
             };

@@ -169,7 +169,11 @@ pub enum Command {
     /// edge type (CALLS, USES, TYPE_REF, IMPORTS); the default is CALLS.
     /// `--depth` caps the BFS hop count.
     Trace {
-        #[arg(long)]
+        /// The symbol to start from.
+        #[arg(value_name = "SYMBOL")]
+        start: Option<String>,
+        /// The same, as an option.
+        #[arg(long, conflicts_with = "start")]
         symbol: Option<String>,
         /// outgoing (what S calls) | incoming (who calls S).
         #[arg(long, default_value = "outgoing")]

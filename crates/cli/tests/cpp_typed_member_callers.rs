@@ -154,7 +154,7 @@ fn cpp_ambiguous_field_or_payload_owner_is_not_guessed() {
         "struct AmbiguousPipeline { OtherJob job_; };\nstruct DuplicateJob { void begin(); };\n",
     )
     .unwrap();
-    std::fs::write(repo.join("caller.cpp"), format!("{CALLER}\nvoid AmbiguousPipeline::ambiguous() {{ job_.begin(); }}\nvoid PayloadPipeline::ambiguous_payload() {{ job_.begin(); }}\n")).unwrap();
+    std::fs::write(repo.join("caller.cpp"), format!("{CALLER}\nvoid AmbiguousPipeline::ambiguous() {{ job_.begin(); }}\nvoid PayloadPipeline::ambiguous_payload() {{ job_.begin(); }}\n#include \"duplicates.hpp\"\n")).unwrap();
     std::fs::write(
         repo.join("duplicate.cpp"),
         "#include \"jobs.hpp\"\nvoid DuplicateJob::begin() {}\n",
@@ -182,6 +182,26 @@ fn cpp_ambiguous_field_or_payload_owner_is_not_guessed() {
         0,
         "ambiguous payload owner was guessed: {value}"
     );
+}
+
+#[test]
+fn an_include_says_which_of_two_types_is_meant() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (repo, store) = fixture(scratch.path());
+    std::fs::write(repo.join("two.hpp"), "struct Two { OtherJob job_; };\n").unwrap();
+    std::fs::write(
+        repo.join("one.hpp"),
+        "#include \"jobs.hpp\"\nstruct Two { PrimaryJob job_; void go(); };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("go.cpp"),
+        "#include \"one.hpp\"\nvoid Two::go() { job_.begin(); }\n",
+    )
+    .unwrap();
+    let callers = |name: &str| run(&repo, &store, &["who-calls", name]).1;
+    assert!(callers("PrimaryJob::begin").contains("go.cpp:2"));
+    assert!(!callers("OtherJob::begin").contains("go.cpp"));
 }
 
 fn run_overlay(
