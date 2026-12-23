@@ -3947,7 +3947,9 @@ fn files_and_new_tabs_reach_the_reader() {
             let (kind, body): (&str, Vec<u8>) = match path.as_str() {
                 "/" => ("text/html", br##"<!DOCTYPE html><title>start</title><p>Start page</p>
 <a href="/other" target="_blank">New window</a><a href="/Bericht%202025.pdf">Report</a>
-<a href="/table.xlsx">Table</a><button onclick="window.open('/third')">Script window</button>"##.to_vec()),
+<a href="/table.xlsx">Table</a><button onclick="window.open('/third')">Script window</button>
+<a href="/save">Accept</a>Loose words<div id="host"></div>
+<script>var code = "Start page, Loose words"; host.attachShadow({mode: "open"}).innerHTML = "<i>In a component</i>"</script>"##.to_vec()),
                 "/other" => ("text/html", b"<title>other</title><p>Other page</p>".to_vec()),
                 "/third" => ("text/html", b"<title>third</title><p>Third page</p>".to_vec()),
                 "/table.xlsx" => (
@@ -3956,6 +3958,13 @@ fn files_and_new_tabs_reach_the_reader() {
                 ),
                 _ => ("application/pdf", served.clone()),
             };
+            // As consent pages do: the way on, with the type of a file.
+            if path == "/save" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /other\r\nContent-Type: application/binary\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4021,6 +4030,27 @@ fn files_and_new_tabs_reach_the_reader() {
     assert!(table["downloads"][0]["path"].as_str().unwrap().ends_with("table.xlsx"), "{table}");
     let back = call("web.back", json!({ "session_id": id }));
     assert!(text(&back).contains("Start page"), "{back}");
+
+    // A text is found where it stands, not in everything around it or in code.
+    for (query, tag) in [
+        ("text~/start page/i", Some("p")),
+        ("text=Start page", Some("p")),
+        ("text~/loose words/i", Some("body")),
+        ("text~/in a component/i", Some("i")),
+        ("text~/var code/", None),
+    ] {
+        let payload =
+            json!({ "op": "find", "query": query, "fields": [], "limit": 9, "session_id": id });
+        let found = &call("web.structured_dom", payload)["value"];
+        let count = if tag.is_some() { 1.0 } else { 0.0 };
+        assert_eq!(found["count"].as_f64(), Some(count), "{query} {found}");
+        assert_eq!(found["nodes"][0]["tag"].as_str(), tag, "{query} {found}");
+    }
+
+    // A redirect that names the type of a file is no file.
+    let accepted = click("Accept");
+    assert!(text(&accepted).contains("Other page"), "{accepted}");
+    assert!(accepted.get("downloads").is_none(), "{accepted}");
 }
 
 /// Answers every path but those with "silent" in them, which it accepts and

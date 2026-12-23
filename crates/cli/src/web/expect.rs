@@ -253,6 +253,16 @@ mod response_tests {
     }
 
     #[test]
+    fn the_count_of_a_page_may_be_a_float() {
+        for (value, count) in [(json!(4.0), 4), (json!(0.0), 0), (json!(2), 2)] {
+            let response = reply(json!({ "value": { "count": value } }));
+            assert_eq!(value_of(response, match_count).unwrap(), count);
+        }
+        let response = reply(json!({ "value": { "count": null } }));
+        assert!(value_of(response, match_count).is_err());
+    }
+
+    #[test]
     fn valid_boolean_and_details_are_preserved() {
         for holds in [false, true] {
             let detail = json!({"matched": if holds { 1 } else { 0 }});
@@ -523,7 +533,7 @@ fn ask_fixed_queries(
         let Some(reply) = ask("web.structured_dom", request)? else {
             return Ok(None);
         };
-        let count = value_of(reply, |value| value.get("count")?.as_u64())?;
+        let count = value_of(reply, match_count)?;
         let detail = json!({ "matched": count });
         if count == 0 {
             return Ok(Some((false, detail)));
@@ -577,6 +587,11 @@ fn ask_fixed_queries(
         1 => (true, details.remove(0)),
         _ => (true, json!(details)),
     }))
+}
+
+/// Numbers of a page arrive as `4.0`.
+fn match_count(value: &serde_json::Value) -> Option<u64> {
+    value.get("count")?.as_f64().map(|count| count as u64)
 }
 
 /// One field of a query reply. A reply without it proves nothing.

@@ -730,7 +730,8 @@ impl download_staging::CapturedDownload {
         let binary = headers.get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| Self::is_file_type(value.split(';').next().unwrap_or("").trim()));
-        if !attachment && !binary { return None; }
+        // A redirect or an empty answer with such a type is not a file.
+        if !attachment && (!binary || body.is_empty()) { return None; }
         // Synthetic/intercepted responses retain their existing body record;
         // only a real request carrying native staging authority creates a file.
         let budget = budget?;

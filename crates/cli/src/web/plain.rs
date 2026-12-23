@@ -41,23 +41,36 @@ pub(crate) fn meant(words: &[String]) -> Option<Vec<String>> {
     joined_text(words)
 }
 
-/// `click text=Alle ablehnen`: the text goes on until the next option.
+/// `click text=Alle ablehnen`, `fill @12 Turck GmbH`, `find Turck GmbH`: the
+/// text goes on until the next option.
 pub(super) fn joined_text(step: &[String]) -> Option<Vec<String>> {
-    if !ONE_TARGET.contains(&step.first()?.as_str()) {
+    let start = match step.first()?.as_str() {
+        "find" | "extract" => 1,
+        "fill" | "type" => {
+            let target = step.get(1)?;
+            if !["@", "#", "css=", "id="]
+                .iter()
+                .any(|kind| target.starts_with(kind))
+            {
+                return None;
+            }
+            2
+        }
+        verb if ONE_TARGET.contains(&verb) => step.iter().position(|word| is_text_query(word))?,
+        _ => return None,
+    };
+    if step.get(start)?.starts_with('-') {
         return None;
     }
-    let start = step.iter().position(|word| is_text_query(word))?;
     let more = step[start + 1..]
         .iter()
         .take_while(|word| !word.starts_with('-'))
         .count();
     let end = start + 1 + more;
     // A second query beside the first is not part of its text.
-    if more == 0
-        || step[start + 1..end]
-            .iter()
-            .any(|word| word.contains(['=', '~', '@']))
-    {
+    let value = matches!(step[0].as_str(), "fill" | "type");
+    let query = |word: &String| word.contains(['=', '~', '@']);
+    if more == 0 || (!value && step[start + 1..end].iter().any(query)) {
         return None;
     }
     let mut joined = step[..start].to_vec();
@@ -78,6 +91,23 @@ mod tests {
 
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_value_of_several_words_needs_no_quotes() {
+        for (line, joined) in [
+            (
+                "fill @18 TURCK GmbH --session s",
+                vec!["fill", "@18", "TURCK GmbH", "--session", "s"],
+            ),
+            ("type css=#q a b@c", vec!["type", "css=#q", "a b@c"]),
+            ("find TURCK GmbH", vec!["find", "TURCK GmbH"]),
+        ] {
+            assert_eq!(joined_text(&words(line)).unwrap(), joined, "{line}");
+        }
+        // Where the target ends is not known.
+        assert_eq!(joined_text(&words("fill label=Firma Name Turck")), None);
+        assert_eq!(joined_text(&words("fill @18 TURCK")), None);
     }
 
     #[test]

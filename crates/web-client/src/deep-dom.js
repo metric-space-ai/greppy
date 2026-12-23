@@ -28,6 +28,29 @@ function greppyHolds(box, node) {
   return false;
 }
 
+// The elements that say a text themselves, not everything around them. Code is
+// no text of the page. `pick` returns the elements that pass a test.
+function greppySaying(pick, says) {
+  var code = "script,style,noscript,template";
+  function text(node) {
+    var all = "";
+    for (node = node.firstChild; node; node = node.nextSibling) {
+      if (node.nodeType === 3) all += node.data;
+      else if (node.nodeType === 1 && !node.matches(code)) all += text(node);
+    }
+    return all;
+  }
+  var nodes = pick(function (node) {
+    return says(node.textContent) && !node.closest(code)
+      && (!node.querySelector(code) || says(text(node)));
+  });
+  var around = new Set();
+  nodes.forEach(function (node) {
+    for (node = greppyAbove(node); node && !around.has(node); node = greppyAbove(node)) around.add(node);
+  });
+  return nodes.filter(function (node) { return !around.has(node); });
+}
+
 // Whether the node belongs to `document` or to a frame in it.
 function greppyOnPage(document, node) {
   for (var doc = node.ownerDocument; doc; ) {

@@ -39,6 +39,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Downloads that take longer than 30 seconds are no longer cut, and pages that
   use many hosts load all of them; the 33rd connection used to get an error.
 - A closed session gives back its network thread and socket.
+- `web find`, `extract` and `wait` with a text name the element that says it, not
+  `html`, `body` and all others around it, and no longer match scripts.
+- Values and texts of several words need no quotes in the steps of `web do`:
+  `fill @12 Turck GmbH :: click @14`.
+- An empty answer with the type of a file, as consent pages send before they lead
+  on, is not reported as a download, and the click waits for the next page.
 - `web read --json` of a long page names the command that writes the full text to
   a file. (#342)
 
@@ -68,6 +74,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `greppy patch` deletes lines without leaving an empty one, changes a missing
   line break at the end of a file, and takes the place the `@@` line names when
   the same text stands in a file more than once.
+- `rename` of a method changes its declarations in the class, its bases and its
+  subclasses and the calls on objects of these. It used to rename the methods of
+  the same name of other classes in the file and their calls as well. Calls on
+  objects of unknown type stay and are listed.
 
 ### Navigation
 
@@ -83,6 +93,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - JavaScript and TypeScript functions of the same name in different scopes are
   separate definitions with their own callers. They used to overwrite each other.
 - Rust calls on a field of `self` that is an `Option` find their target. (#204)
+- `who-calls`, `callees` and `impact` know whose method a call means, in Python,
+  JavaScript, TypeScript, Go, Java, C#, C++, Kotlin, Swift, Scala, PHP, Ruby and
+  Dart. The type of the object comes from parameters, variables, fields, results
+  of functions in other files, loops, lambdas, base classes and imports. Before,
+  a method name that two classes share had no callers at all, and one that a
+  library has, too, got the calls of the library. In okhttp 16,400 calls are
+  resolved instead of 4,200, in gson 7,400 instead of 4,500.
+- A call whose object has no known type is listed as a possible caller.
+- A call in a chain over several lines is listed with its own line.
+- Abstract classes in TypeScript and one-line classes in Kotlin are classes.
 
 ### Running commands
 

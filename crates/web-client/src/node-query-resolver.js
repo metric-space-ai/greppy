@@ -45,8 +45,9 @@
     });
   }
   if (kind === "text") {
-    if (op === "~") { var re = reOf(val); return pick(function (e) { return re.test(norm(e.textContent)); }); }
-    return pick(function (e) { return norm(e.textContent) === norm(val); });
+    var re = op === "~" ? reOf(val) : null;
+    var says = function (text) { return re ? re.test(norm(text)) : norm(text) === norm(val); };
+    return greppySaying(pick, says);
   }
   return [];
 })
