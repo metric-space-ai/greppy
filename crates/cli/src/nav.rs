@@ -3768,6 +3768,35 @@ pub(crate) fn module_callers(
     Ok(callers)
 }
 
+/// The imports of `targets` in files that have no other use of them, such as
+/// `pub use m::{P, Q};`. In the others the uses say it already.
+fn imports_alone(
+    store: &greppy_store::Store,
+    targets: &[i64],
+    uses: &[greppy_store::Edge],
+) -> Result<Vec<greppy_store::Edge>> {
+    let mut imports = Vec::new();
+    for target in targets {
+        imports.extend(store.incoming_edges(*target, Some("IMPORTS"), 1024)?);
+    }
+    if imports.is_empty() {
+        return Ok(imports);
+    }
+    let mut files = std::collections::HashSet::new();
+    let of_uses = uses.iter().map(|edge| edge.source_id);
+    for id in of_uses.chain(targets.iter().copied()) {
+        files.extend(store.get_node(id)?.map(|node| node.file_path));
+    }
+    let mut alone = Vec::new();
+    for import in imports {
+        let file = store.get_node(import.source_id)?.map(|node| node.file_path);
+        if file.is_some_and(|file| !files.contains(&file)) {
+            alone.push(import);
+        }
+    }
+    Ok(alone)
+}
+
 pub(crate) fn dispatch_who_calls(
     symbol: Option<&str>,
     paths: &[String],
@@ -3866,6 +3895,7 @@ pub(crate) fn dispatch_who_calls(
             edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
         }
     }
+    edges.extend(imports_alone(&store, &edge_targets, &edges)?);
     let fetch_limit = unresolved_receiver_fetch_limit(code, all);
     let mut unresolved = unresolved_option_receivers(&store, &edge_targets, fetch_limit)?;
     unresolved.retain(|item| path_filters.matches(&item.file));

@@ -4,6 +4,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Navigation
+
+- Every name of an import is in the graph: `from a import X, Y`, several imports
+  of one Java or PHP package, `import a.{X, Y}` in Scala. Only one name of each
+  was. Django has 6,700 more import edges, Gson 650.
+- In Java, Kotlin, Scala, Groovy, C# and PHP an import means the type of the
+  package it names. `import java.lang.reflect.Type` counted as a use of any
+  `Type` in the project.
+- `who-calls` lists files that import a name without using it otherwise, such as
+  `pub use m::{P, Q};` and `export { X } from './a'`. It said `no callers`.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

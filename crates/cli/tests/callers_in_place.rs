@@ -548,6 +548,57 @@ fn a_module_that_only_hands_on_a_name_leads_to_it() {
     assert_eq!(places(&project.users("area")), "M.hs:3");
 }
 
+/// A file that only imports a name is a place to look at. Where the file uses
+/// it as well, the use says it.
+#[test]
+fn a_file_that_only_imports_a_name_is_listed() {
+    let cases: &[Case] = &[
+        (
+            "Q",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"k\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "mod m;\nmod n;\npub use m::{P, Q};\n"),
+                ("src/m.rs", "pub struct P;\npub struct Q;\n"),
+                ("src/n.rs", "use crate::m::Q;\nfn f(_: Q) {}\n"),
+            ],
+            "src/lib.rs:3 src/n.rs:2",
+        ),
+        (
+            "Y",
+            &[
+                ("a/X.java", "package a;\npublic class X {}\n"),
+                ("a/Y.java", "package a;\npublic class Y {}\n"),
+                (
+                    "c/U.java",
+                    "package c;\nimport a.X;\nimport a.Y;\nclass U {}\n",
+                ),
+            ],
+            "c/U.java:3",
+        ),
+        (
+            "Y",
+            &[
+                ("a.ts", "export class X {}\nexport class Y {}\n"),
+                ("u.ts", "export { X, Y } from './a';\n"),
+            ],
+            "u.ts:1",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, files, expected) in cases {
+        let files = files.iter();
+        let project = Project::new(files.map(|(file, text)| (file.to_string(), text.to_string())));
+        let answer = project.users(name);
+        if places(&answer) != *expected {
+            wrong.push(format!("{expected}\n{}", answer.join("\n")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_header_is_of_the_language_that_is_written_in_it() {
     let header = "#pragma once\nnamespace shop {\nclass Shape {\n public:\n  explicit Shape(int w);\n  int area() const;\n  int width() const { return w_; }\n  static Shape make();\n private:\n  int w_;\n};\nint total(const Shape& s);\n}\n";
