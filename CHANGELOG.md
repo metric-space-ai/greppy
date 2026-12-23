@@ -16,6 +16,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Editing
 
+- `patch` takes diffs that create and delete files, all or nothing with the rest,
+  file names with spaces and umlauts as Git writes them, files in Latin-1, and a
+  diff inside a Markdown fence.
+- `rename` says when the new name is already defined in the same place.
 - Source files that are not UTF-8, such as old C, Java and PHP in Latin-1, are read,
   sketched and searched like all others, and edits keep their encoding. `read` said
   that there was no such symbol and proposed the same one.

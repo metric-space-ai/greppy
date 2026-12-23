@@ -2995,9 +2995,23 @@ struct TrainedPatchFile {
     operation: TrainedPatchOperation,
 }
 
+/// The path of a `---` or `+++` line. Git ends a name that has a space with a
+/// tab and quotes one that is not ASCII; other tools add the time.
 fn trained_patch_path(header: &str) -> Option<String> {
-    let raw = header.split_whitespace().next()?;
-    if raw == "/dev/null" {
+    let raw = header.split('\t').next()?.trim_end();
+    let is_time = |word: &str| {
+        let mut parts = word.split('-');
+        let is_number = |part: Option<&str>| part.is_some_and(|part| part.parse::<u32>().is_ok());
+        is_number(parts.next()) && is_number(parts.next()) && is_number(parts.next())
+    };
+    let end = raw
+        .match_indices(' ')
+        .find(|(at, _)| raw[at + 1..].split(' ').next().is_some_and(is_time))
+        .map_or(raw.len(), |(at, _)| at);
+    let raw = raw[..end].trim_end();
+    let unquoted = git_unquoted(raw);
+    let raw = unquoted.as_deref().unwrap_or(raw);
+    if raw == "/dev/null" || raw.is_empty() {
         return None;
     }
     Some(
@@ -3006,6 +3020,36 @@ fn trained_patch_path(header: &str) -> Option<String> {
             .unwrap_or(raw)
             .to_string(),
     )
+}
+
+/// `"a/gr\\303\\266\\303\\237e.py"` as Git writes `a/größe.py`.
+fn git_unquoted(name: &str) -> Option<String> {
+    let inner = name.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut at = 0;
+    while at < inner.len() {
+        if inner[at] != b'\\' {
+            bytes.push(inner[at]);
+            at += 1;
+            continue;
+        }
+        let octal = inner.get(at + 1..at + 4).and_then(|digits| {
+            let digits = std::str::from_utf8(digits).ok()?;
+            u8::from_str_radix(digits, 8).ok()
+        });
+        if let Some(byte) = octal {
+            bytes.push(byte);
+            at += 4;
+            continue;
+        }
+        bytes.push(match inner.get(at + 1)? {
+            b'n' => b'\n',
+            b't' => b'\t',
+            other => *other,
+        });
+        at += 2;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Parse explicit file operations without dropping unknown markers or payload.
@@ -3031,8 +3075,12 @@ fn parse_marker_patch(text: &str) -> EditResult<Vec<TrainedPatchFile>> {
         } else {
             return Err(EditRefusal::new("invalid_patch", format!("unsupported marker `{header}`; expected Update File, Add File or Delete File; Move to and End of File are unsupported; nothing written"), 20));
         };
-        if path.is_empty() || path.trim() != path || path.chars().any(char::is_whitespace) {
-            return Err(EditRefusal::new("invalid_patch", "marker file operation requires one nonempty path without whitespace; nothing written", 20));
+        if path.is_empty() || path.trim() != path {
+            return Err(EditRefusal::new(
+                "invalid_patch",
+                "marker file operation requires one nonempty path; nothing written",
+                20,
+            ));
         }
         index += 1;
         let start = index;
@@ -3102,6 +3150,12 @@ fn parse_marker_patch(text: &str) -> EditResult<Vec<TrainedPatchFile>> {
 fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
     let text = std::str::from_utf8(diff)
         .map_err(|_| EditRefusal::new("invalid_patch", "the unified diff is not UTF-8", 20))?;
+    // An answer in Markdown brings its fence along.
+    let fenced = text.trim().strip_prefix("```").and_then(|rest| {
+        let (_, body) = rest.split_once('\n')?;
+        body.strip_suffix("```")
+    });
+    let text = fenced.unwrap_or(text);
     if text.starts_with("*** Begin Patch\n") || text.starts_with("*** Begin Patch\r\n") {
         return parse_marker_patch(text);
     }
@@ -3116,6 +3170,12 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
             // rename or mode-only section from an otherwise valid transaction.
             let section = lines[index];
             index += 1;
+            // The mode of an ordinary file says nothing that is not in the
+            // headers. Any other one would be lost.
+            let ordinary = ["new file mode 100644", "deleted file mode 100644"];
+            if lines.get(index).is_some_and(|line| ordinary.contains(line)) {
+                index += 1;
+            }
             if lines
                 .get(index)
                 .is_some_and(|line| line.starts_with("index "))
@@ -3130,7 +3190,7 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 return Err(EditRefusal::new(
                     "invalid_patch",
                     format!(
-                        "Git patch section `{section}` requires textual ---/+++ headers after its optional index line; found `{found}`. Patch only edits existing file contents, not binary data, modes, renames or Git file creation/deletion metadata. Supply a text-only existing-file patch and handle unsupported operations separately; nothing written"
+                        "Git patch section `{section}` requires textual ---/+++ headers after its optional index line; found `{found}`. Patch edits, creates and deletes text files, not binary data, modes or renames. Handle those separately; nothing written"
                     ),
                     20,
                 ));
@@ -3140,7 +3200,9 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
             index += 1;
             continue;
         }
-        let creates_file = lines[index][4..].split_whitespace().next() == Some("/dev/null");
+        let is_nothing = |header: &str| header.split_whitespace().next() == Some("/dev/null");
+        let old_path = trained_patch_path(&lines[index][4..]);
+        let creates_file = is_nothing(&lines[index][4..]);
         index += 1;
         let Some(next) = lines.get(index).filter(|line| line.starts_with("+++ ")) else {
             return Err(EditRefusal::new(
@@ -3149,22 +3211,16 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 20,
             ));
         };
-        let Some(path) = trained_patch_path(&next[4..]) else {
+        let new_path = trained_patch_path(&next[4..]);
+        let deletes_file = is_nothing(&next[4..]);
+        let named = if deletes_file { old_path } else { new_path };
+        let Some(path) = named else {
             return Err(EditRefusal::new(
                 "invalid_patch",
-                "patch only edits existing files; file deletion is not supported — nothing written",
+                "a file header names no file — nothing written",
                 20,
             ));
         };
-        if creates_file {
-            return Err(EditRefusal::new(
-                "invalid_patch",
-                format!(
-                    "{path}: patch only edits existing files; to create a file, use `greppy write PATH` with its content on stdin. This is a separate transaction, not atomic with edits in this patch — nothing written"
-                ),
-                20,
-            ));
-        }
         index += 1;
         let mut hunks = Vec::new();
         while index < lines.len()
@@ -3294,7 +3350,7 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 previous = line.as_bytes().first().copied();
                 index += 1;
             }
-            if old_lines.is_empty() {
+            if old_lines.is_empty() && !(creates_file && !new_lines.is_empty()) {
                 return Err(EditRefusal::new(
                     "invalid_patch",
                     if new_lines.is_empty() {
@@ -3328,10 +3384,38 @@ fn parse_trained_patch(diff: &[u8]) -> EditResult<Vec<TrainedPatchFile>> {
                 20,
             ));
         }
+        let operation = if creates_file {
+            let [hunk] = &hunks[..] else {
+                return Err(EditRefusal::new(
+                    "invalid_patch",
+                    format!("{path}: a new file has exactly one hunk — nothing written"),
+                    20,
+                ));
+            };
+            if !hunk.old_lines.is_empty() {
+                return Err(EditRefusal::new(
+                    "invalid_patch",
+                    format!(
+                        "{path}: every line of a new file must start with '+' — nothing written"
+                    ),
+                    20,
+                ));
+            }
+            let mut content = hunk.new_lines.join("\n");
+            if hunk.final_newline != Some(false) {
+                content.push('\n');
+            }
+            hunks.clear();
+            TrainedPatchOperation::Add(content.into_bytes())
+        } else if deletes_file {
+            TrainedPatchOperation::Delete
+        } else {
+            TrainedPatchOperation::Update
+        };
         files.push(TrainedPatchFile {
             path,
             hunks,
-            operation: TrainedPatchOperation::Update,
+            operation,
         });
     }
     if files.is_empty() {
@@ -3349,9 +3433,6 @@ fn apply_trained_patch_file(
     content: &[u8],
     hunks: &[TrainedPatchHunk],
 ) -> EditResult<EditedContent> {
-    let text = std::str::from_utf8(content)
-        .map_err(|_| EditRefusal::new("invalid_patch", format!("{path} is not UTF-8"), 20))?;
-    let line_texts: Vec<&str> = text.lines().collect();
     let mut line_ranges = Vec::new();
     let mut cursor = 0usize;
     while cursor < content.len() {
@@ -3363,6 +3444,17 @@ fn apply_trained_patch_file(
         line_ranges.push((cursor, end));
         cursor = end;
     }
+    let line_texts: Vec<&[u8]> = line_ranges
+        .iter()
+        .map(|(start, end)| {
+            let mut line = &content[*start..*end];
+            line = line.strip_suffix(b"\n").unwrap_or(line);
+            while let Some(rest) = line.strip_suffix(b"\r") {
+                line = rest;
+            }
+            line
+        })
+        .collect();
     let ending = if content.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
     } else {
@@ -3370,14 +3462,19 @@ fn apply_trained_patch_file(
     };
     let mut edits = Vec::new();
     for hunk in hunks {
+        let old_lines: Vec<Vec<u8>> = hunk
+            .old_lines
+            .iter()
+            .map(|line| source_text::encode_like(content, line.as_bytes()))
+            .collect();
         let candidates: Vec<usize> = line_texts
-            .windows(hunk.old_lines.len())
+            .windows(old_lines.len())
             .enumerate()
             .filter(|(_, window)| {
                 window
                     .iter()
-                    .zip(&hunk.old_lines)
-                    .all(|(actual, expected)| actual.trim_end_matches('\r') == expected)
+                    .zip(&old_lines)
+                    .all(|(actual, expected)| *actual == &expected[..])
             })
             .map(|(index, _)| index)
             .collect();
@@ -3438,7 +3535,8 @@ fn apply_trained_patch_file(
             Some(stated) if end == content.len() => stated,
             _ => content[start..end].ends_with(b"\n"),
         };
-        let mut replacement = hunk.new_lines.join(ending).into_bytes();
+        let replacement = hunk.new_lines.join(ending);
+        let mut replacement = source_text::encode_like(content, replacement.as_bytes());
         if final_ending && !hunk.new_lines.is_empty() {
             replacement.extend_from_slice(ending.as_bytes());
         }
@@ -3565,7 +3663,23 @@ fn run_trained_patch_with_publish_hook(
                         }
                         (rel, abs, Some(content), Some(after), changed)
                     }
-                    TrainedPatchOperation::Delete => (rel, abs, Some(content), None, vec![(0, 0)]),
+                    TrainedPatchOperation::Delete => {
+                        // A diff that deletes a file lists all of it.
+                        if !file.hunks.is_empty()
+                            && !apply_trained_patch_file(&rel, &content, &file.hunks)?
+                                .0
+                                .is_empty()
+                        {
+                            return Err(EditRefusal::new(
+                                "patch_context",
+                                format!(
+                                    "{rel} has more lines than the patch removes — nothing written"
+                                ),
+                                13,
+                            ));
+                        }
+                        (rel, abs, Some(content), None, vec![(0, 0)])
+                    }
                     TrainedPatchOperation::Add(_) => unreachable!(),
                 }
             }
@@ -4343,6 +4457,22 @@ pub(crate) fn run_trained_rename(
         def_nodes.clear();
         plan.notes
     });
+    // Where a language has overloads this is what was meant; elsewhere it is not.
+    let place = |file: &str, name: &str| {
+        let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
+        (file.to_owned(), owner.to_owned())
+    };
+    for row in symbol_candidate_rows(&store, Some(new_name))? {
+        let same_place = |def: &greppy_store::Node| {
+            place(&def.file_path, &def.qualified_name) == place(&row.file_path, &row.qualified_name)
+        };
+        if row.name == new_name && selected.iter().any(same_place) {
+            notes.push(format!(
+                "`{new_name}` was already defined at {}:{}",
+                row.file_path, row.start_line
+            ));
+        }
+    }
     for def in &def_nodes {
         let owner = def.qualified_name.rsplit("::").nth(1);
         if !rust_inventory_eligible {

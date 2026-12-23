@@ -529,11 +529,10 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Apply a unified diff to existing files as one transaction.
+    /// Apply a unified diff to all its files as one transaction.
     ///
-    /// File creation and deletion are not supported. To create a file, use
-    /// `greppy write PATH` with content on stdin; it is a separate transaction,
-    /// not atomic with edits in a patch.
+    /// A diff from or to `/dev/null` creates or deletes that file. Modes, renames
+    /// and binary data are refused.
     #[command(after_help = EDIT_VERIFY_HELP)]
     Patch {
         #[arg(value_name = "DIFF", allow_hyphen_values = true)]

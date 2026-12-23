@@ -1567,40 +1567,83 @@ fn write_accepts_borrow_of_raw_identifier_and_still_rejects_broken_rust() {
 }
 
 #[test]
-fn patch_creation_refusal_explains_recovery_and_preserves_transaction() {
+fn patch_creates_and_deletes_files_with_the_rest_or_not_at_all() {
     let fixture = Fixture::new("patch-create");
-    std::fs::write(fixture.repo.join("existing.txt"), "before\n").unwrap();
-    let creation = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+new\n";
-    let mixed = format!(
-        "--- a/existing.txt\n+++ b/existing.txt\n@@ -1,1 +1,1 @@\n-before\n+after\n{creation}"
+    let (existing, new) = (
+        fixture.repo.join("existing.txt"),
+        fixture.repo.join("sub/new.txt"),
     );
-    for diff in [creation, mixed.as_str()] {
-        for args in [vec!["patch", "--dry-run"], vec!["patch"]] {
-            let output = fixture.run_with_stdin(&args, diff.as_bytes());
-            let text = combined(&output);
-            assert_eq!(output.status.code(), Some(20), "{text}");
-            assert!(text.contains("patch only edits existing files"), "{text}");
-            assert!(text.contains("greppy write"), "{text}");
-            assert!(text.contains("separate transaction"), "{text}");
-            assert!(text.contains("nothing written"), "{text}");
-            assert!(!fixture.repo.join("new.txt").exists());
-            assert_file(&fixture.repo.join("existing.txt"), "before\n");
-        }
-    }
+    let gone = fixture.repo.join("alt größe.txt");
+    std::fs::write(&existing, "before\n").unwrap();
+    std::fs::write(&gone, "one\ntwo\n").unwrap();
+    let edit = "diff --git a/existing.txt b/existing.txt\nindex 1111111..2222222 100644\n--- a/existing.txt\n+++ b/existing.txt\n@@ -1 +1 @@\n-before\n+after\n";
+    let create = "diff --git a/sub/new.txt b/sub/new.txt\nnew file mode 100644\nindex 0000000..3333333\n--- /dev/null\n+++ b/sub/new.txt\n@@ -0,0 +1,2 @@\n+new\n+text\n\\ No newline at end of file\n";
+    let name = "alt gr\\303\\266\\303\\237e.txt";
+    let delete = |lines: &str| {
+        format!("diff --git \"a/{name}\" \"b/{name}\"\ndeleted file mode 100644\nindex 4444444..0000000\n--- \"a/{name}\"\n+++ /dev/null\n@@ -1,2 +0,0 @@\n{lines}")
+    };
+    let untouched = || {
+        assert_file(&existing, "before\n");
+        assert_file(&gone, "one\ntwo\n");
+        assert!(!new.exists());
+    };
+    // The deletion does not list the whole file: nothing of the patch is written.
+    let partial = format!("{edit}{create}{}", delete("-one\n"));
+    let refused = fixture.run_with_stdin(&["patch"], partial.as_bytes());
+    let text = combined(&refused);
+    assert_eq!(refused.status.code(), Some(13), "{text}");
+    assert!(text.contains("nothing written"), "{text}");
+    untouched();
+
+    let whole = format!("```diff\n{edit}{create}{}```\n", delete("-one\n-two\n"));
+    let preview = fixture.run_with_stdin(&["patch", "--dry-run"], whole.as_bytes());
+    assert!(preview.status.success(), "{}", combined(&preview));
+    untouched();
+    let applied = fixture.run_with_stdin(&["patch"], whole.as_bytes());
+    assert!(applied.status.success(), "{}", combined(&applied));
+    assert_file(&existing, "after\n");
+    assert_file(&new, "new\ntext");
+    assert!(!gone.exists());
+
+    // A file that is there is not overwritten by one that is to be new.
+    let again = fixture.run_with_stdin(&["patch"], create.as_bytes());
+    assert_eq!(again.status.code(), Some(20), "{}", combined(&again));
+    assert_file(&new, "new\ntext");
+
+    let undone = fixture.run(&["undo"]);
+    assert!(undone.status.success(), "{}", combined(&undone));
+    untouched();
 }
 
 #[test]
-fn patch_deletion_and_contextless_edit_remain_explicit_refusals() {
+fn patch_keeps_latin_1_and_rename_names_a_clash() {
+    let fixture = Fixture::new("patch-latin");
+    let path = fixture.repo.join("old.c");
+    std::fs::write(
+        &path,
+        b"int f(void)\n{\n  puts(\"\xfcber\");\n  return 1;\n}\n",
+    )
+    .unwrap();
+    let diff = "--- a/old.c\t2020-01-01\n+++ b/old.c 2020-01-02 10:00:00\n@@ -3,2 +3,2 @@\n   puts(\"über\");\n-  return 1;\n+  return 2; /* ö */\n";
+    let applied = fixture.run_with_stdin(&["patch"], diff.as_bytes());
+    assert!(applied.status.success(), "{}", combined(&applied));
+    let expected = b"int f(void)\n{\n  puts(\"\xfcber\");\n  return 2; /* \xf6 */\n}\n";
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+    std::fs::write(
+        fixture.repo.join("m.py"),
+        "def a():\n    pass\n\n\ndef b():\n    a()\n",
+    )
+    .unwrap();
+    let renamed = fixture.run(&["rename", "a", "b"]);
+    let text = combined(&renamed);
+    assert!(text.contains("`b` was already defined at m.py:5"), "{text}");
+}
+
+#[test]
+fn patch_contextless_edit_remains_an_explicit_refusal() {
     let fixture = Fixture::new("patch-delete");
     std::fs::write(fixture.repo.join("existing.txt"), "before\n").unwrap();
-    let deletion = "--- a/existing.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-before\n";
-    let output = fixture.run_with_stdin(&["patch"], deletion.as_bytes());
-    let text = combined(&output);
-    assert_eq!(output.status.code(), Some(20), "{text}");
-    assert!(text.contains("file deletion is not supported"), "{text}");
-    assert!(text.contains("nothing written"), "{text}");
-    assert_file(&fixture.repo.join("existing.txt"), "before\n");
-
     let insertion = "--- a/existing.txt\n+++ b/existing.txt\n@@ -0,0 +1,1 @@\n+new\n";
     let output = fixture.run_with_stdin(&["patch"], insertion.as_bytes());
     let text = combined(&output);
@@ -1635,14 +1678,13 @@ fn cpp_header_patch_accepts_valid_member_and_refuses_malformed_edit_atomically()
 }
 
 #[test]
-fn patch_help_discloses_existing_file_only_contract() {
+fn patch_help_says_what_it_takes() {
     let fixture = Fixture::new("patch-help");
     let output = fixture.run(&["patch", "--help"]);
     let text = combined(&output);
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("existing files"), "{text}");
-    assert!(text.contains("greppy write"), "{text}");
-    assert!(text.contains("separate transaction"), "{text}");
+    assert!(text.contains("creates or deletes that file"), "{text}");
+    assert!(text.contains("are refused"), "{text}");
 }
 
 #[test]
