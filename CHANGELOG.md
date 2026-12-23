@@ -22,6 +22,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `background index exited before successful publication`. The question looked
   whether the index was being written, at the moment the writer began.
 
+### Rename
+
+- A name in an `import { … }` that goes over several lines is renamed with the
+  rest, in JavaScript and TypeScript, Scala and PHP. It stayed, and the file did
+  not compile. In Scala and PHP such an import was not understood at all.
+
+### Update
+
+- `greppy update` replaces `greppy-workspace-provider` as well if it lies beside
+  the program.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

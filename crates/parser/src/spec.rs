@@ -1017,6 +1017,7 @@ fn spec_imports(
                 }
                 let line = node.start_position().row as u32 + 1;
                 for item in &items {
+                    let line = import_name_line(spec.imports, source, node, item).unwrap_or(line);
                     // NOTE: no `Import` pseudo-node (same rationale as Call,
                     // forensics F2). The IMPORTS edge's source is the real
                     // per-file `__file__` Module node and its target is resolved
@@ -1038,6 +1039,32 @@ fn spec_imports(
             }
         }
     }
+}
+
+/// The line that has the name of `item`, of an import that goes over several.
+/// Python finds the module of a name by the line where the statement starts.
+fn import_name_line(
+    strategy: ImportStrategy,
+    source: &[u8],
+    import: Node<'_>,
+    item: &ImportedItem,
+) -> Option<u32> {
+    let on_one_line = import.start_position().row == import.end_position().row;
+    if on_one_line || matches!(strategy, ImportStrategy::Python) {
+        return None;
+    }
+    let name = match item.original_name.as_str() {
+        "" => item.imported_name.as_str(),
+        name => name,
+    };
+    let mut open = vec![import];
+    while let Some(node) = open.pop() {
+        if node.child_count() == 0 && node_text(source, node) == name {
+            return Some(node.start_position().row as u32 + 1);
+        }
+        open.extend((0..node.child_count()).rev().filter_map(|i| node.child(i)));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

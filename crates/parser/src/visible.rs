@@ -23,7 +23,9 @@ pub(crate) fn of(language: &str, source: &[u8]) -> Imports {
         return found;
     };
     let mut in_block = false;
-    for line in String::from_utf8_lossy(source).lines() {
+    let text = String::from_utf8_lossy(source);
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
         let line = line.trim();
         if in_block {
             // `import (` of Go, one path on each line.
@@ -52,7 +54,25 @@ pub(crate) fn of(language: &str, source: &[u8]) -> Imports {
         } else if let Some(file) = quoted(rest) {
             found.imports.push(path(file));
         } else if has_packages(language) && !matches!(word, "require" | "include") {
-            names(language, rest, &mut found.imports);
+            // `import a.{` goes on to its `}`. A class that takes in a trait in
+            // PHP, `use A {`, names no package before the brace.
+            let start = rest.split_once('{');
+            let is_open = start.is_some_and(|(before, names)| {
+                before.trim_end().ends_with(['.', '\\']) && !names.contains('}')
+            });
+            if is_open {
+                let mut whole = without_comment(rest).to_string();
+                for line in lines.by_ref() {
+                    whole.push(' ');
+                    whole.push_str(without_comment(line));
+                    if line.contains('}') {
+                        break;
+                    }
+                }
+                names(language, &whole, &mut found.imports);
+            } else {
+                names(language, rest, &mut found.imports);
+            }
         } else {
             modules(rest, &mut found.imports);
         }
@@ -140,9 +160,13 @@ fn dotted(name: &str) -> String {
     name.replace("::", ".").replace(['\\', '/'], ".")
 }
 
+fn without_comment(line: &str) -> &str {
+    line.split("//").next().unwrap_or("").trim()
+}
+
 /// `static a.b.C.half;`, `a.b.*`, `a.b.{C, D => E}`, `X = a.b.C`.
 fn names(language: &str, text: &str, rows: &mut Vec<Row>) {
-    let text = text.split("//").next().unwrap_or("").trim();
+    let text = without_comment(text);
     let text = text.trim_end_matches(';').trim();
     let mut rest = text;
     for word in ["static ", "function ", "const ", "given "] {
@@ -239,6 +263,10 @@ mod tests {
         );
         let scala = "package a\nimport p.{A, B => C}\nimport p._\n";
         assert_eq!(rows("scala", scala), ["a", "*|p|*", "A|p|A", "C|p|B"]);
+        let scala = "package a\nimport p.{ // both\n  A,\n  B => C, // so called\n}\nclass D\n";
+        assert_eq!(rows("scala", scala), ["a", "A|p|A", "C|p|B"]);
+        let php = "<?php\nnamespace N;\nuse P\\{\n  A,\n  B as C,\n};\nclass D {\n  use T {\n    a as b;\n  }\n}\n";
+        assert_eq!(rows("php", php), ["N", "A|P|A", "C|P|B"]);
         let kotlin = "package a\nimport p.Box as Kiste\nimport p.half\n";
         assert_eq!(rows("kotlin", kotlin), ["a", "Kiste|p|Box", "half|p|half"]);
         let csharp = "using P.Sub;\nusing X = P.Box;\nnamespace R {\n";

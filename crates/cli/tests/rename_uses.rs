@@ -253,3 +253,55 @@ fn a_member_that_the_parser_saw_no_call_of_is_reported() {
     );
     assert!(said.contains("U.scala:5"), "{said}");
 }
+
+#[test]
+fn a_name_in_an_import_over_several_lines() {
+    let ts = "export class ‹Item› {}\nexport class Two {}\n";
+    let other = "export class Item {}\n";
+    rename(
+        "a.ts::Item",
+        &[
+            ("a.ts", ts),
+            ("b.ts", other),
+            ("u.ts", "import {\n  Two,\n  type ‹Item›,\n} from './a';\nexport function f(i: ‹Item›, t: Two) {}\n"),
+            ("v.ts", "import {\n  ‹Item› as It,\n} from './a';\nexport function g(i: It) {}\n"),
+            ("w.js", "const {\n  Two,\n  ‹Item›,\n} = require('./a');\nnew ‹Item›();\n"),
+        ],
+    );
+    rename(
+        "a.py::Item",
+        &[
+            ("a.py", "class ‹Item›: pass\nclass Two: pass\n"),
+            ("b.py", "class Item: pass\n"),
+            (
+                "u.py",
+                "from a import (\n    Two,\n    ‹Item›,\n)\nx = ‹Item›()\n",
+            ),
+        ],
+    );
+    rename(
+        "a.scala::Item",
+        &[
+            ("a.scala", "package a\nclass ‹Item›\nclass Two\n"),
+            ("b.scala", "package b\nclass Item\n"),
+            (
+                "u.scala",
+                "package u\nimport a.{\n  Two,\n  ‹Item›\n}\nclass U(x: ‹Item›)\n",
+            ),
+        ],
+    );
+    rename(
+        "a.php::Item",
+        &[
+            (
+                "a.php",
+                "<?php\nnamespace A;\nclass ‹Item› {}\nclass Two {}\n",
+            ),
+            ("b.php", "<?php\nnamespace B;\nclass Item {}\n"),
+            (
+                "u.php",
+                "<?php\nnamespace U;\nuse A\\{\n  Two,\n  ‹Item›\n};\nfunction f(‹Item› $x) {}\n",
+            ),
+        ],
+    );
+}
