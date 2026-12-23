@@ -23,6 +23,7 @@
 //! (field types), functions and methods `returns`, so that the index can
 //! follow a path.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::up::Up;
@@ -136,6 +137,8 @@ struct Binding<'t> {
     container: bool,
     /// `Box few[3]`: what is declared is the type of the elements.
     array: bool,
+    /// The parameter of a test, which the fixture of its name gives.
+    fixture: bool,
 }
 
 #[derive(Default)]
@@ -175,7 +178,9 @@ struct Returns<'t> {
     name: String,
     owner: Option<String>,
     row: usize,
-    ty: Node<'t>,
+    ty: Option<Node<'t>>,
+    /// Without a written type: what its `return` statements give.
+    made: Vec<(Node<'t>, usize)>,
     scope: usize,
 }
 
@@ -249,6 +254,8 @@ impl Ty {
 enum Start {
     Type(Ty),
     Function(String),
+    /// What a pytest fixture of this name gives.
+    Fixture(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -257,6 +264,8 @@ struct Of {
     path: Vec<String>,
     /// The expression is the type's name, not a value of it.
     named: bool,
+    /// A step was told a type: `context.get(Box)` may give a `Box`.
+    told: bool,
 }
 
 impl Of {
@@ -265,6 +274,7 @@ impl Of {
             start: Start::Type(ty),
             path: Vec::new(),
             named: false,
+            told: false,
         }
     }
 
@@ -285,6 +295,11 @@ struct Pass<'t, 's> {
     returns: Vec<Returns<'t>>,
     /// (owner or "", name) → index into `returns`
     returns_of: HashMap<(String, String), usize>,
+    /// Functions without a written result: node → index into `returns`
+    untyped: HashMap<usize, usize>,
+    /// What they give, once it was asked for. `None` while it is worked out:
+    /// functions that call each other end there.
+    made: RefCell<HashMap<usize, Option<Of>>>,
     functions: HashSet<String>,
     calls: Vec<Call<'t>>,
     /// What this file calls an imported name: alias → its real name.
@@ -314,6 +329,8 @@ pub(crate) fn annotate(
         types: HashMap::new(),
         returns: Vec::new(),
         returns_of: HashMap::new(),
+        untyped: HashMap::new(),
+        made: RefCell::default(),
         functions: HashSet::new(),
         calls: Vec::new(),
         aliases: HashMap::new(),
@@ -380,6 +397,10 @@ impl<'t> Pass<'t, '_> {
                 self.aliases.insert(self.text(node).to_string(), last);
             }
             let inner = self.enter(node, outer);
+            self.add_returned(node, outer);
+            if self.lang == Lang::Js {
+                self.add_named_lambda(node, inner);
+            }
             self.bind(node, outer, inner);
             if let Some((name, receiver)) = self.callee(node) {
                 self.calls.push(Call {
@@ -552,6 +573,9 @@ impl<'t> Pass<'t, '_> {
                     .or_else(|| self.python_or_go_owner(node, outer));
                 let inner = self.open(Some(outer), kind, owner);
                 self.define(node, outer, inner);
+                if self.lang == Lang::Python {
+                    self.bind_fixtures(node, inner);
+                }
                 inner
             }
             "function_expression" | "function" | "generator_function" if self.lang == Lang::Js => {
@@ -841,26 +865,140 @@ impl<'t> Pass<'t, '_> {
                     }),
                 _ => None,
             });
-        if let Some(ty) = ty {
-            // Go: the first of several results.
-            let ty = if ty.kind() == "parameter_list" {
-                ty.named_child(0)
-                    .and_then(|first| first.child_by_field_name("type"))
-            } else {
-                Some(ty)
-            };
-            if let Some(ty) = ty {
-                self.returns_of.insert(
-                    (owner.clone().unwrap_or_default(), text.clone()),
-                    self.returns.len(),
-                );
-                self.returns.push(Returns {
-                    name: text,
-                    owner,
-                    row,
-                    ty,
-                    scope: inner,
-                });
+        // Go: the first of several results.
+        let ty = match ty.filter(|ty| ty.kind() == "parameter_list") {
+            Some(several) => {
+                let first = several.named_child(0);
+                match first.and_then(|first| first.child_by_field_name("type")) {
+                    Some(ty) => Some(ty),
+                    None => return,
+                }
+            }
+            None => ty,
+        };
+        self.add_result(node, text, owner, row, ty, inner);
+    }
+
+    fn add_result(
+        &mut self,
+        node: Node<'t>,
+        name: String,
+        owner: Option<String>,
+        row: usize,
+        ty: Option<Node<'t>>,
+        scope: usize,
+    ) {
+        let mut made = Vec::new();
+        if ty.is_none() {
+            if !matches!(
+                self.lang,
+                Lang::Python | Lang::Js | Lang::Ruby | Lang::Php | Lang::Kotlin | Lang::Scala
+            ) {
+                return;
+            }
+            self.untyped.insert(node.id(), self.returns.len());
+            let body = node.child_by_field_name("body");
+            let body = body.or_else(|| {
+                let mut children = named(node).into_iter();
+                children.find(|child| child.kind() == "function_body")
+            });
+            made.extend(
+                body.and_then(|body| self.last_value(body))
+                    .map(|v| (v, scope)),
+            );
+        }
+        let key = (owner.clone().unwrap_or_default(), name.clone());
+        self.returns_of.insert(key, self.returns.len());
+        self.returns.push(Returns {
+            name,
+            owner,
+            row,
+            ty,
+            made,
+            scope,
+        });
+    }
+
+    /// What a body gives without a `return`: `() => new Box()`, `fun f() = Box()`,
+    /// the last line in Ruby and Scala.
+    fn last_value(&self, body: Node<'t>) -> Option<Node<'t>> {
+        let last = || named(body).pop();
+        match (self.lang, body.kind()) {
+            (Lang::Js, "statement_block") | (Lang::Python | Lang::Php, _) => None,
+            (Lang::Js, _) => Some(body),
+            (Lang::Kotlin, _) => last().filter(|_| self.text(body).starts_with('=')),
+            (Lang::Ruby, "body_statement") | (Lang::Scala, "block") => last(),
+            (Lang::Scala, _) => Some(body),
+            _ => None,
+        }
+    }
+
+    /// `return Box()`, and `yield Box()` in a fixture.
+    fn add_returned(&mut self, node: Node<'t>, scope: usize) {
+        let is_yield = node.kind() == "yield";
+        if node.kind() != "return_statement" && node.kind() != "return" && !is_yield {
+            return;
+        }
+        let mut around = node.up();
+        while let Some(function) = around {
+            if let Some(index) = self.untyped.get(&function.id()) {
+                if is_yield && !self.is_fixture(function) {
+                    return;
+                }
+                let mut value = node.named_child(0);
+                if let Some(list) = value.filter(|value| value.kind() == "argument_list") {
+                    value = list.named_child(0);
+                }
+                if let Some(value) = value {
+                    self.returns[*index].made.push((value, scope));
+                }
+                return;
+            }
+            // A function in it, which has no name.
+            if function.kind().contains("function") || function.kind().contains("lambda") {
+                return;
+            }
+            around = function.up();
+        }
+    }
+
+    /// `const make = () => new Box();`
+    fn add_named_lambda(&mut self, node: Node<'t>, inner: usize) {
+        if !matches!(node.kind(), "arrow_function" | "function_expression") {
+            return;
+        }
+        let around = node.up().filter(|up| up.kind() == "variable_declarator");
+        let name = around.and_then(|around| around.child_by_field_name("name"));
+        if let Some(name) = name.filter(|name| name.kind() == "identifier") {
+            let ty = node.child_by_field_name("return_type");
+            let (text, row) = (self.text(name).to_string(), name.start_position().row);
+            self.add_result(node, text, None, row, ty, inner);
+        }
+    }
+
+    fn is_fixture(&self, function: Node<'t>) -> bool {
+        let around = function
+            .up()
+            .filter(|up| up.kind() == "decorated_definition");
+        let mut decorators = around.map(named).unwrap_or_default().into_iter();
+        decorators.any(|part| part.kind() == "decorator" && self.text(part).contains("fixture"))
+    }
+
+    /// The names of the parameters that pytest fills in.
+    fn bind_fixtures(&mut self, function: Node<'t>, scope: usize) {
+        let name = function.child_by_field_name("name");
+        let is_test = name.is_some_and(|name| self.text(name).starts_with("test"));
+        if !is_test && !self.is_fixture(function) {
+            return;
+        }
+        let parameters = function.child_by_field_name("parameters");
+        for parameter in parameters.map(named).unwrap_or_default() {
+            let name = self.text(parameter).to_string();
+            if parameter.kind() == "identifier" && name != "self" && name != "cls" {
+                self.declare(scope, &name, None, None);
+                if let Some(binding) = self.scopes[scope].names.get_mut(&name) {
+                    binding.fixture = true;
+                }
             }
         }
     }
@@ -906,6 +1044,7 @@ impl<'t> Pass<'t, '_> {
                 opaque: false,
                 container: false,
                 array: false,
+                fixture: false,
             });
         if binding.declared.is_none() {
             binding.declared = declared;
@@ -1296,6 +1435,14 @@ impl<'t> Pass<'t, '_> {
                     return;
                 };
                 let declared = field("type");
+                // `copy.__class__ = self.__class__`
+                if left.kind() == "attribute" && self.text(left).ends_with(".__class__") {
+                    let object = left.child_by_field_name("object");
+                    if let Some(object) = object.filter(|object| object.kind() == "identifier") {
+                        let name = text(self, object);
+                        self.declare(inner, &name, None, None);
+                    }
+                }
                 match (right, declared) {
                     (Some(right), _) => self.assign(inner, left, right, declared),
                     // `shape: Shape` in a class body.
@@ -1955,6 +2102,10 @@ impl<'t> Pass<'t, '_> {
     fn super_type(&self, scope: usize) -> Option<Of> {
         let this = self.this_type(scope)?;
         let base = self.types.get(&this.known()?.name)?.bases.first()?;
+        // `def manager(superclass): class Manager(superclass): …`
+        if self.lang == Lang::Python && self.lookup(base, scope).is_some_and(|b| b.opaque) {
+            return None;
+        }
         Some(Of::ty(Ty::plain(base.clone())))
     }
 
@@ -2008,6 +2159,16 @@ impl<'t> Pass<'t, '_> {
                 return None;
             }
         }
+        if binding.fixture && binding.values.is_empty() {
+            let name = self.name_of(binding)?;
+            let start = Start::Fixture(name.to_string());
+            return Some(Of {
+                start,
+                path: Vec::new(),
+                named: false,
+                told: false,
+            });
+        }
         if binding.opaque {
             return None;
         }
@@ -2024,6 +2185,12 @@ impl<'t> Pass<'t, '_> {
             }
         }
         found
+    }
+
+    fn name_of(&self, binding: &Binding<'t>) -> Option<&str> {
+        let mut names = self.scopes[binding.scope].names.iter();
+        let found = names.find(|(_, other)| std::ptr::eq(*other, binding));
+        found.map(|(name, _)| name.as_str())
     }
 
     /// The value itself or an element of it.
@@ -2103,7 +2270,7 @@ impl<'t> Pass<'t, '_> {
             if let Some(function) = name.strip_suffix("()") {
                 let key = (ty.name.clone(), function.to_string());
                 if let Some(index) = self.returns_of.get(&key) {
-                    return self.returned(*index, Some(ty));
+                    return self.returned(*index, Some(ty), depth);
                 }
                 if self
                     .types
@@ -2114,6 +2281,9 @@ impl<'t> Pass<'t, '_> {
                 }
             } else if let Some(member) = self.member(&ty.name, &name) {
                 return self.binding_type(member, depth + 1);
+            } else if let Some(index) = self.returns_of.get(&(ty.name.clone(), name.clone())) {
+                // A property.
+                return self.returned(*index, Some(ty), depth);
             }
         }
         if of.path.len() >= MAX_STEPS {
@@ -2125,17 +2295,57 @@ impl<'t> Pass<'t, '_> {
             start: of.start,
             path,
             named: false,
+            told: false,
         })
     }
 
     /// What a function of this file is declared to return.
-    fn returned(&self, index: usize, receiver: Option<&Ty>) -> Option<Of> {
+    fn returned(&self, index: usize, receiver: Option<&Ty>, depth: usize) -> Option<Of> {
         let returns = &self.returns[index];
-        let ty = self.type_of(returns.ty, returns.scope)?;
-        if ty.name == "Self" {
+        let of = match returns.ty {
+            Some(ty) => Of::ty(self.type_of(ty, returns.scope)?),
+            None => self.made(index, depth)?,
+        };
+        if of.known().is_some_and(|ty| ty.name == "Self") {
             return receiver.map(|ty| Of::ty(ty.clone()));
         }
-        Some(Of::ty(ty))
+        Some(of)
+    }
+
+    /// What all `return` statements of a function give.
+    fn made(&self, index: usize, depth: usize) -> Option<Of> {
+        const MOST: usize = 8;
+        let made = &self.returns[index].made;
+        if made.len() > MOST || depth > MAX_DEPTH {
+            return None;
+        }
+        if let Some(known) = self.made.borrow().get(&index) {
+            return known.clone();
+        }
+        self.made.borrow_mut().insert(index, None);
+        let found = self.made_by(made, depth);
+        self.made.borrow_mut().insert(index, found.clone());
+        found
+    }
+
+    fn made_by(&self, made: &[(Node<'t>, usize)], depth: usize) -> Option<Of> {
+        let mut found: Option<Of> = None;
+        for (value, scope) in made {
+            if is_null(value.kind()) || matches!(self.text(*value), "null" | "nil" | "undefined") {
+                continue;
+            }
+            // Functions that call each other end here.
+            let of = match self.is_this(*value) {
+                true => Of::ty(Ty::plain("Self")),
+                false => self.infer(*value, *scope, depth + 2)?,
+            };
+            match &found {
+                _ if of.named => return None,
+                Some(before) if *before != of => return None,
+                _ => found = Some(of),
+            }
+        }
+        found
     }
 
     fn infer(&self, node: Node<'t>, scope: usize, depth: usize) -> Option<Of> {
@@ -2161,6 +2371,9 @@ impl<'t> Pass<'t, '_> {
                 let name = self.text(node);
                 if let Some(binding) = self.lookup(name, scope) {
                     return self.binding_type(binding, depth + 1);
+                }
+                if self.lang == Lang::Ruby && name.starts_with(char::is_lowercase) {
+                    return self.ruby_call(name, scope, depth);
                 }
                 let name = self.real_name(name);
                 (name.starts_with(char::is_uppercase) || self.types.contains_key(name)).then(|| {
@@ -2446,6 +2659,26 @@ impl<'t> Pass<'t, '_> {
         Some(Of::ty(Ty { name, arg }))
     }
 
+    /// `make` is `make()` where no variable has that name.
+    fn ruby_call(&self, name: &str, scope: usize, depth: usize) -> Option<Of> {
+        if let Some(this) = self.this_type(scope) {
+            let methods = this.known().and_then(|ty| self.types.get(&ty.name));
+            if methods.is_some_and(|facts| facts.methods.contains(name)) {
+                return self.step(this, format!("{name}()"), depth);
+            }
+        }
+        match self.returns_of.get(&(String::new(), name.to_string())) {
+            Some(index) => self.returned(*index, None, depth),
+            None if self.functions.contains(name) => None,
+            None => Some(Of {
+                start: Start::Function(name.to_string()),
+                path: Vec::new(),
+                named: false,
+                told: false,
+            }),
+        }
+    }
+
     fn infer_call(&self, node: Node<'t>, scope: usize, depth: usize) -> Option<Of> {
         let (callee, receiver) = self.callee(node)?;
         // `std::make_unique<Shape>()`, `static_cast<Shape *>(p)`.
@@ -2465,8 +2698,14 @@ impl<'t> Pass<'t, '_> {
                 let ty = node.child_by_field_name("arguments")?.named_child(0)?;
                 return self.type_of(ty, scope).map(Of::ty);
             }
-            if self.lookup(name, scope).is_some() {
-                return None;
+            if let Some(binding) = self.lookup(name, scope) {
+                let [(value, _, From::Value)] = binding.values.as_slice() else {
+                    return None;
+                };
+                let index = self.returns_of.get(&(String::new(), name.to_string()))?;
+                let is_it = self.returns[*index].row == value.start_position().row
+                    && matches!(value.kind(), "arrow_function" | "function_expression");
+                return is_it.then(|| self.returned(*index, None, depth))?;
             }
             // `for index, box in enumerate(boxes)`, `sorted(boxes)`
             let same = matches!(
@@ -2497,7 +2736,7 @@ impl<'t> Pass<'t, '_> {
                 }
             }
             if let Some(index) = self.returns_of.get(&(String::new(), name.to_string())) {
-                return self.returned(*index, None);
+                return self.returned(*index, None, depth);
             }
             if self.functions.contains(name) {
                 return None;
@@ -2512,6 +2751,7 @@ impl<'t> Pass<'t, '_> {
                 start: Start::Function(name.to_string()),
                 path: Vec::new(),
                 named: false,
+                told: false,
             });
         }
         // `shapes.NewShape()` of an imported module is a function there.
@@ -2528,6 +2768,7 @@ impl<'t> Pass<'t, '_> {
                     start: Start::Function(format!("{}.{name}", self.text(object))),
                     path: Vec::new(),
                     named: false,
+                    told: false,
                 });
             }
         }
@@ -2535,7 +2776,25 @@ impl<'t> Pass<'t, '_> {
         if self.lang == Lang::Ruby && name == "new" {
             return of.named.then_some(Of { named: false, ..of });
         }
-        self.step(of, format!("{name}()"), depth)
+        let told = of.told || self.is_told_a_type(node, scope);
+        let of = self.step(of, format!("{name}()"), depth)?;
+        Some(Of { told, ..of })
+    }
+
+    /// `get(Box)`, `getBean(Box.class)`
+    fn is_told_a_type(&self, call: Node<'t>, scope: usize) -> bool {
+        let list = call.child_by_field_name("arguments").map(named);
+        list.unwrap_or_default().into_iter().any(|argument| {
+            let name = match argument.kind() {
+                "class_literal" => argument.named_child(0).unwrap_or(argument),
+                _ => argument,
+            };
+            let text = self.text(name);
+            name.named_child_count() == 0
+                && text.starts_with(char::is_uppercase)
+                && text.contains(char::is_lowercase)
+                && self.lookup(text, scope).is_none()
+        })
     }
 
     fn real_name<'n>(&'n self, name: &'n str) -> &'n str {
@@ -2925,9 +3184,15 @@ impl<'t> Pass<'t, '_> {
             },
         };
         let mut member = serde_json::Map::new();
+        // What a method of a `Stream<Box>` gives may be a `Box`.
+        let holds = matches!(&of.start, Start::Type(ty) if ty.arg.is_some());
+        if !of.path.is_empty() && (holds || of.told) {
+            member.insert("holds".into(), json!(true));
+        }
         match of.start {
             Start::Type(ty) => member.insert("of".into(), json!(ty.name)),
             Start::Function(name) => member.insert("fn".into(), json!(name)),
+            Start::Fixture(name) => member.insert("fixture".into(), json!(name)),
         };
         if !of.path.is_empty() {
             member.insert("path".into(), json!(of.path));
@@ -2976,14 +3241,17 @@ impl<'t> Pass<'t, '_> {
 
     fn write_definitions(&self, result: &mut ExtractionResult) {
         let mut returns: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
-        for found in &self.returns {
-            if let Some(ty) = self.type_of(found.ty, found.scope) {
-                if is_project_name(&ty.name) && found.owner.as_deref() != Some("") {
-                    returns
-                        .entry(found.name.as_str())
-                        .or_default()
-                        .push((found.row + 1, ty.name));
-                }
+        for (index, found) in self.returns.iter().enumerate() {
+            let of = match found.ty {
+                Some(ty) => self.type_of(ty, found.scope).map(Of::ty),
+                None => self.made(index, 0),
+            };
+            let Some(result) = of.and_then(written) else {
+                continue;
+            };
+            if found.owner.as_deref() != Some("") {
+                let lines = returns.entry(found.name.as_str()).or_default();
+                lines.push((found.row + 1, result));
             }
         }
         let mut extends: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
@@ -3046,6 +3314,23 @@ impl<'t> Pass<'t, '_> {
             }
         }
     }
+}
+
+/// A result as a definition says it: `Box`, or for one that another file knows
+/// the way to it: `App>client()`, `make()>first`, `@app>client()`.
+fn written(of: Of) -> Option<String> {
+    let start = match of.start {
+        Start::Type(ty) if !is_project_name(&ty.name) => return None,
+        Start::Type(ty) => ty.name,
+        Start::Function(name) => format!("{name}()"),
+        Start::Fixture(name) => format!("@{name}"),
+    };
+    let mut result = start;
+    for step in of.path {
+        result.push('>');
+        result.push_str(&step);
+    }
+    Some(result)
 }
 
 fn is_type_label(label: &str) -> bool {

@@ -129,6 +129,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `boxes.forEach(b => b.area())`, `for (k, v) in boxes`, `if let Some(b) = …`,
   also for a list in a map. Rust, Python, TypeScript, Go, Java, Kotlin, C#, C++,
   Swift, Dart, Scala, PHP and Ruby. These were "possible callers" at best.
+- What a function gives is known without a written type: `make().area()` after
+  `const make = () => new Box()`, `def make(): return Box()` and the like in
+  Python, JavaScript, Ruby, PHP, Kotlin and Scala, also from another file, for
+  properties and for what a pytest fixture hands to a test.
 - `using Fast = Table<int>` and `type Fast = Table` lead to the methods of
   `Table`, from other files, too. In Go, Swift, Dart and Python such a name is a
   definition now.

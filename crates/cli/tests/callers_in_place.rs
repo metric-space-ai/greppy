@@ -788,3 +788,89 @@ fn another_name_of_a_type_and_lists_in_lists() {
         );
     }
 }
+
+#[test]
+fn what_a_function_without_a_written_type_gives() {
+    // `make().post()`, `local()`, a property, and what a pytest fixture gives;
+    // a chain on a type from elsewhere is no caller, not even a possible one.
+    let cases: [Case; 8] = [
+        (
+            "Client.post",
+            &[
+                ("shop.py", "class Client:\n    def post(self): return 1\nclass Other:\n    def post(self): return 2\nclass App:\n    def client(self): return Client()\n    @property\n    def main(self): return Client()\n"),
+                ("conftest.py", "import pytest\nfrom shop import App\n@pytest.fixture\ndef app():\n    app = App()\n    return app\n@pytest.fixture\ndef client(app):\n    return app.client()\n@pytest.fixture\ndef late(app):\n    c = app.client()\n    yield c\n"),
+                ("sub/test_a.py", "def make(app):\n    return app\ndef test_one(client):\n    client.post()\ndef test_two(app, late):\n    app.client().post()\n    late.post()\n    app.main.post()\ndef test_three(monkeypatch, tmp_path):\n    monkeypatch.post()\nclass TestA:\n    def test_x(self, client):\n        client.post()\n"),
+            ],
+            "sub/test_a.py:4 sub/test_a.py:6 sub/test_a.py:7 sub/test_a.py:8 sub/test_a.py:13",
+        ),
+        (
+            "Client.post",
+            &[
+                ("shop.js", "export class Client { post() { return this } get next() { return new Client() } }\nexport class Other { post() { return 2 } }\nexport const make = () => new Client();\nexport function build(a) { if (a) return null; return make(); }\n"),
+                ("a.js", "import { make, build } from './shop'\nconst local = () => { return make() }\nfunction run() {\n  make().post();\n  build(1).post();\n  local().post().post();\n  const c = build(2);\n  c.post();\n  c.next.post();\n}\n"),
+            ],
+            "a.js:4 a.js:5 a.js:6 a.js:8 a.js:9",
+        ),
+        (
+            "Client.post",
+            &[
+                ("shop.rb", "class Client\n  def post\n    self\n  end\nend\nclass Other\n  def post\n    1\n  end\nend\ndef make\n  Client.new\nend\n"),
+                ("a.rb", "require_relative 'shop'\ndef run\n  make.post\n  c = make()\n  c.post\nend\n"),
+            ],
+            "a.rb:3 a.rb:5",
+        ),
+        (
+            "Client.post",
+            &[
+                ("shop.kt", "package a\nclass Client { fun post() = this }\nclass Other { fun post() = 2 }\nfun make() = Client()\n"),
+                ("a.kt", "package a\nfun local() = make()\nfun run() {\n  make().post().post()\n  local().post()\n}\n"),
+            ],
+            "a.kt:4 a.kt:5",
+        ),
+        (
+            "Client.post",
+            &[
+                ("shop.scala", "package a\nclass Client { def post() = this }\nclass Other { def post() = 2 }\nobject M { def make() = new Client() }\n"),
+                ("a.scala", "package a\nobject Run {\n  def local() = { val x = 1; M.make() }\n  def run() = {\n    M.make().post()\n    local().post()\n  }\n}\n"),
+            ],
+            "a.scala:5 a.scala:6",
+        ),
+        (
+            "Client.post",
+            &[
+                ("shop.php", "<?php\nclass Client { function post() { return $this; } }\nclass Other { function post() { return 2; } }\nfunction make() { return new Client(); }\n"),
+                ("a.php", "<?php\nfunction run() {\n  make()->post()->post();\n  $c = make();\n  $c->post();\n}\n"),
+            ],
+            "a.php:3 a.php:5",
+        ),
+        (
+            "Client.append",
+            &[
+                ("shop.java", "class Client { Client append(int a) { return this; } }\nclass Other { Other append(int a) { return this; } }\n"),
+                ("a.java", "class Run {\n  void run() {\n    StringBuilder sb = new StringBuilder();\n    sb.append(1).append(2);\n    new Client().append(1).append(2);\n  }\n}\n"),
+            ],
+            "a.java:5",
+        ),
+        // A copy of another class, a class that is handed over, a default.
+        (
+            "Query.set_limits",
+            &[
+                ("q.py", "class Empty: pass\nclass Query:\n    def set_limits(self): pass\n    def clone(self):\n        obj = Empty()\n        obj.__class__ = self.__class__\n        return obj\n    def first(self):\n        q = self.clone()\n        q.set_limits()\n"),
+                ("a.py", "import click\nfrom q import Query\ndef pick(r):\n    return getattr(r, 'query', None)\ndef run(ctx: click.Context, r):\n    ctx.ensure_object(Query).set_limits()\n    pick(r).set_limits()\n"),
+            ],
+            "q.py:10 a.py:6 a.py:7",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        let files = files
+            .iter()
+            .map(|(file, text)| ((*file).into(), (*text).into()));
+        let project = Project::new(files);
+        assert_eq!(
+            places(&project.users(name)),
+            expected,
+            "{:?}",
+            project.users(name)
+        );
+    }
+}

@@ -151,14 +151,23 @@ fn field_reads_are_found_across_crates_in_closures_and_in_macros() {
         "a field read is not a call; got:\n{out}"
     );
 
-    // A closure parameter has no spelled type: the read is listed as a
-    // possible use, never as a proven one.
+    // The parameter of a closure on an `Option<SourceState>` is one. Where the
+    // source does not tell, the read is listed as a possible use, never as a
+    // proven one.
     let out = who_calls(&repo, &store, "src/calls.rs::SourceState::next_page");
-    let row = format!(
-        "possible use: src/calls.rs:{} resume",
-        line_of(CALLS_RS, "next-page-closure")
-    );
-    assert!(out.contains(&row), "missing {row}; got:\n{out}");
+    for (row, caller) in [
+        ("next-page-closure", "\nsrc/calls.rs:{}  resume\n"),
+        (
+            "next-page-unproven",
+            "possible use: src/calls.rs:{} resume_elsewhere",
+        ),
+    ] {
+        let row = caller.replace("{}", &line_of(CALLS_RS, row).to_string());
+        assert!(
+            format!("\n{out}").contains(&row),
+            "missing {row}; got:\n{out}"
+        );
+    }
 
     let out = who_calls(&repo, &store, "src/calls.rs::Source::article_type");
     let row = format!(

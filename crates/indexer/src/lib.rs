@@ -5234,6 +5234,11 @@ fn module_names(path: &str) -> [Option<&str>; 2] {
 }
 
 /// Types of the standard libraries that a project hardly ever extends.
+/// A type whose methods give what it holds.
+fn holds_others(name: &str) -> bool {
+    is_container_type(name) && !matches!(name, "String" | "Date" | "RegExp" | "Error")
+}
+
 fn is_container_type(name: &str) -> bool {
     matches!(
         name,
@@ -5311,6 +5316,14 @@ impl TypesMemo {
 
 /// `(type, method, file)` → the method and what overrides it.
 type MethodMemo = Map<(String, String, String), Option<(i64, std::sync::Arc<[i64]>)>>;
+
+/// `(type, step, file)` → the type that the step leads to and its file.
+type StepMemo = Map<(String, String, String), Option<(String, String)>>;
+
+thread_local! {
+    /// How many results of functions are being worked out within each other.
+    static RESULT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// `(file, deferred owner)` → `(type name, file that spells it)`.
 type ReturnOwnerMemo = Map<(String, String), Option<(String, String)>>;
@@ -5398,6 +5411,7 @@ struct GraphIndex {
     methods_by_owner: Map<String, Map<String, Vec<i64>>>,
     /// What `method_with_overrides` found, by type, method and file.
     method_memo: std::sync::Mutex<MethodMemo>,
+    step_memo: std::sync::Mutex<StepMemo>,
     /// What `types_named` found, by file and name.
     types_memo: std::sync::Mutex<TypesMemo>,
     /// Extension functions by (extended type, name).
@@ -7017,6 +7031,7 @@ impl GraphIndex {
             named_modules,
             methods_by_owner,
             method_memo: std::sync::Mutex::default(),
+            step_memo: std::sync::Mutex::default(),
             types_memo: std::sync::Mutex::default(),
             extensions,
             subtypes,
@@ -7046,6 +7061,9 @@ impl GraphIndex {
     /// Record a resolved IMPORTS target for `file` so the reference
     /// resolver can read the file's imports back for disambiguation.
     fn record_import(&mut self, file: &str, target_id: i64) {
+        if let Ok(memo) = self.step_memo.get_mut() {
+            *memo = StepMemo::default();
+        }
         if let Ok(memo) = self.types_memo.get_mut() {
             *memo = TypesMemo::default();
         }
@@ -8152,7 +8170,12 @@ impl GraphIndex {
                 Some((module, function)) => (Some(module), function),
                 None => (None, function),
             };
-            foreign = self.defs_named(&CALLABLE_LABELS, function).is_empty();
+            // These give what they are given.
+            let passes_on = matches!(
+                function,
+                "getattr" | "next" | "copy" | "deepcopy" | "max" | "min" | "reduce" | "cast"
+            );
+            foreign = !passes_on && self.defs_named(&CALLABLE_LABELS, function).is_empty();
             let there = module.and_then(|module| {
                 self.member_of_module(file, module, function).or_else(|| {
                     let named = self.defs_named(&CALLABLE_LABELS, function).into_iter();
@@ -8168,10 +8191,14 @@ impl GraphIndex {
                     self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
                         .unique_id()
                 })
-                .and_then(|id| {
-                    let file = self.by_id.get(&id)?.file_path.clone();
-                    Some((self.result_types.get(&id)?.clone(), file))
-                });
+                .and_then(|id| self.result_of(id));
+        } else if let Some(name) = text("fixture") {
+            start = self.fixture(file, name).and_then(|id| self.result_of(id));
+            // Those that come with pytest.
+            foreign = matches!(
+                name,
+                "capfd" | "caplog" | "capsys" | "monkeypatch" | "recwarn" | "tmp_path" | "tmpdir"
+            );
         }
         let steps = member
             .get("path")
@@ -8181,7 +8208,16 @@ impl GraphIndex {
             .filter_map(|step| step.as_str());
         let mut owner = start;
         for step in steps {
-            owner = owner.and_then(|(owner, file)| self.member_type(&owner, step, &file));
+            let Some((ty, file)) = &owner else { break };
+            let next = self.member_type(ty, step, file);
+            // What a type gives that is not of this project is not either. But a
+            // list gives what is in it, and macros hide types of C++.
+            foreign |= next.is_none()
+                && member.get("holds").is_none()
+                && resolution_language_family(file) != "c"
+                && !holds_others(ty)
+                && self.types_named(ty, file).is_empty();
+            owner = next;
         }
         let mut free = false;
         if let Some((owner, file)) = &owner {
@@ -8221,7 +8257,11 @@ impl GraphIndex {
             if declared && (1..=MAX_POSSIBLE).contains(&unproven.len()) {
                 return MemberCall::Possible(unproven.iter().map(|node| node.id).collect());
             }
-            if declared || is_container_type(owner) || self.is_from_outside(file, owner) {
+            // No class above has it either: the value is of another type.
+            let mistaken = declared && !free && self.is_all_known(owner, file);
+            if !mistaken
+                && (declared || is_container_type(owner) || self.is_from_outside(file, owner))
+            {
                 return MemberCall::Outside;
             }
         }
@@ -8259,6 +8299,77 @@ impl GraphIndex {
             _ if !(unknown || free) || candidates.len() > MAX_POSSIBLE => MemberCall::Outside,
             several => MemberCall::Possible(several.iter().map(|node| node.id).collect()),
         }
+    }
+
+    /// Whether all classes above `owner` are of this project, in a language
+    /// where a value may turn out to be of another type.
+    fn is_all_known(&self, owner: &str, file: &str) -> bool {
+        const MOST: usize = 32;
+        let family = resolution_language_family(file);
+        if ![".py", ".rb", ".php"].iter().any(|end| file.ends_with(end)) && family != "javascript" {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = vec![(owner.to_string(), file.to_string())];
+        while let Some((owner, file)) = queue.pop() {
+            let types = self.types_named(&owner, &file);
+            if (types.is_empty() && owner != "object") || seen.len() > MOST {
+                return false;
+            }
+            for ty in types.into_iter().filter(|ty| seen.insert(ty.id)) {
+                let bases = self.type_facts.get(&ty.id).map(|facts| &facts.bases);
+                let bases = bases.into_iter().flatten();
+                queue.extend(bases.map(|base| (base.clone(), ty.file_path.clone())));
+            }
+        }
+        true
+    }
+
+    /// The type that a function gives, and the file where its name stands.
+    fn result_of(&self, id: i64) -> Option<(String, String)> {
+        const MOST: usize = 3;
+        let result = self.result_types.get(&id)?;
+        let file = &self.by_id.get(&id)?.file_path;
+        if !result.contains(['>', '@', '(']) {
+            return Some((result.clone(), file.clone()));
+        }
+        // `make()>first`: two of them may lead to each other.
+        let depth = RESULT_DEPTH.get();
+        if depth == MOST {
+            return None;
+        }
+        RESULT_DEPTH.set(depth + 1);
+        let mut steps = result.split('>');
+        let start = steps.next().unwrap_or("");
+        let mut ty = if let Some(name) = start.strip_prefix('@') {
+            self.fixture(file, name).and_then(|id| self.result_of(id))
+        } else if let Some(function) = start.strip_suffix("()") {
+            self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, id)
+                .unique_id()
+                .and_then(|id| self.result_of(id))
+        } else {
+            Some((start.to_string(), file.clone()))
+        };
+        for step in steps {
+            ty = ty.and_then(|(ty, file)| self.member_type(&ty, step, &file));
+        }
+        RESULT_DEPTH.set(depth);
+        ty
+    }
+
+    /// The pytest fixture `name` of a test in `file`: of the file itself, else
+    /// of the nearest `conftest.py`.
+    fn fixture(&self, file: &str, name: &str) -> Option<i64> {
+        let functions = self.defs_named(&["Function"], name).into_iter();
+        let near = functions.filter_map(|node| {
+            let folder = node.file_path.strip_suffix("conftest.py");
+            match folder {
+                _ if node.file_path == file => Some((usize::MAX, node.id)),
+                Some(folder) if file.starts_with(folder) => Some((folder.len(), node.id)),
+                _ => None,
+            }
+        });
+        near.max().map(|(_, id)| id)
     }
 
     /// The types called `name` that `file` most likely means: those it
@@ -8545,6 +8656,26 @@ impl GraphIndex {
     /// The type of `owner.step`, where a step is a field, `method()` or a
     /// nested type, and the file it is written in.
     fn member_type(&self, owner: &str, step: &str, file: &str) -> Option<(String, String)> {
+        // Within the result of a function the depth may cut the way short.
+        if RESULT_DEPTH.get() > 0 {
+            return self.find_member_type(owner, step, file);
+        }
+        let key = (owner.to_string(), step.to_string(), file.to_string());
+        let memo = self.step_memo.lock().ok();
+        if let Some(known) = memo.and_then(|memo| memo.get(&key).cloned()) {
+            return known;
+        }
+        let found = self.find_member_type(owner, step, file);
+        if let Ok(mut memo) = self.step_memo.lock() {
+            if memo.len() >= TypesMemo::MOST {
+                *memo = StepMemo::default();
+            }
+            memo.insert(key, found.clone());
+        }
+        found
+    }
+
+    fn find_member_type(&self, owner: &str, step: &str, file: &str) -> Option<(String, String)> {
         let nested = step.strip_suffix("()").unwrap_or(step);
         if let Some(ty) = self.nested_type(owner, nested, file) {
             let path = self.qname_for_id(ty.id).and_then(|q| member_path(ty, q));
@@ -8553,11 +8684,10 @@ impl GraphIndex {
         }
         if let Some(method) = step.strip_suffix("()") {
             let id = self.method_of(owner, method, file)?;
-            let result = self.result_types.get(&id)?;
-            return Some(if result == "Self" {
-                (owner.to_string(), file.to_string())
-            } else {
-                (result.clone(), self.by_id.get(&id)?.file_path.clone())
+            let (result, there) = self.result_of(id)?;
+            return Some(match result == "Self" {
+                true => (owner.to_string(), file.to_string()),
+                false => (result, there),
             });
         }
         let mut seen = std::collections::HashSet::new();
@@ -8586,7 +8716,12 @@ impl GraphIndex {
                 }
             }
         }
-        None
+        // A property.
+        let (result, there) = self.result_of(self.method_of(owner, step, file)?)?;
+        Some(match result == "Self" {
+            true => (owner.to_string(), file.to_string()),
+            false => (result, there),
+        })
     }
 
     /// Resolve a qualified method or enum member only when its owner resolves in the
