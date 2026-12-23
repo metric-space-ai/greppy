@@ -93,8 +93,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   closed its side right after the request, which Go and nginx take for a reader
   who left: they broke off the work on the page. Answers without a length no
   longer take 30 seconds to end.
-- A page into which a script puts a `body` later, as many consent dialogs do, no
-  longer counts as loading for good.
+- A page whose scripts put a `body` into it later or parse HTML with a
+  `DOMParser`, as many consent dialogs do, no longer counts as loading for good.
+- `read` and `observe` no longer fail with a `SecurityError` when the page
+  replaces its document at that moment.
 - One processor core keeps two pages where 2 GB of memory are free.
 
 ### Help

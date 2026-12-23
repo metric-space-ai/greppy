@@ -4205,6 +4205,7 @@ fn a_body_added_later_does_not_make_the_page_load_for_good() {
                     "<!DOCTYPE html><title>Page</title><p id=out>none</p><script>onload = () => \
                      setTimeout(() => { const box = document.createElement('div'); \
                      box.append(document.createElement('body')); document.body.append(box); \
+                     new DOMParser().parseFromString('<p>part</p>', 'text/html'); \
                      fetch('/late').then(it => it.text()).then(it => { out.textContent = it }); \
                      }, 0)</script>"
                 };

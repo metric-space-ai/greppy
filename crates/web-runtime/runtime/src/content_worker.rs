@@ -3947,9 +3947,10 @@ impl ContentEngine {
                 // bounded text transfer. Do not build an unused observation
                 // (layout text, headings, links, scopes and refs) for them.
                 if params.get("metadata_only").and_then(|value| value.as_bool()) == Some(true) {
+                    // `location` refuses to answer while another document takes over.
                     return match self.evaluate(
                         webview,
-                        "JSON.stringify({url: location.href, title: document.title})",
+                        "JSON.stringify({url: document.URL, title: document.title})",
                     )? {
                         JSValue::String(encoded) => serde_json::from_str(&encoded)
                             .map_err(|error| io::Error::other(format!("page metadata json: {error}"))),
@@ -7438,7 +7439,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
   const scopedHeadings = selectedScope ? selectedScope.collect(headingNodes, 20) : null;
   const scopedLinks = selectedScope ? selectedScope.collect(linkNodes, 20) : null;
   const tree = {
-    url: location.href,
+    url: document.URL,
     title: document.title,
     text: text.slice(0, 8000),
     headings: (scopedHeadings ? scopedHeadings.nodes : headingNodes).map(function(h) {

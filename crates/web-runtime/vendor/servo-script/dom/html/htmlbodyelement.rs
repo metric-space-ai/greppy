@@ -128,10 +128,13 @@ impl VirtualMethods for HTMLBodyElement {
 
         let window = self.owner_window();
         window.prevent_layout_until_load_event();
-        // A script may add a body to a page that has loaded, as consent dialogs do.
-        // No `Complete` follows then, so the page would count as loading for good.
-        let is_loaded = self.owner_document().ReadyState() == DocumentReadyState::Complete;
-        if window.is_top_level() && !is_loaded {
+        // A script may add a body to a page that has loaded, as consent dialogs do,
+        // or parse HTML with a `DOMParser`, whose document shares this window. No
+        // `Complete` follows then, so the page would count as loading for good.
+        let document = self.owner_document();
+        let is_loading_page = document.has_browsing_context()
+            && document.ReadyState() != DocumentReadyState::Complete;
+        if window.is_top_level() && is_loading_page {
             window.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
                 window.webview_id(),
                 LoadStatus::HeadParsed,
