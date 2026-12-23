@@ -4,6 +4,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Navigation
+
+- Rust: the type of a receiver is followed through fields, function results,
+  locks, lists, maps, iterators, closures, tuples, patterns, constants and type
+  aliases, also from another file. `home.shared.lock().unwrap().ping()` is a
+  caller of the one `ping` it means and no longer a possible one of all. In
+  greppy's own source 9,133 calls and uses have a certain target now, and 2,083
+  possible ones that were wrong are gone.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

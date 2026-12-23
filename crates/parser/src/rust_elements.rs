@@ -11,6 +11,8 @@ use crate::extract::{enclosing_impl_type, rust_receiver_type_owner};
 use crate::up::{by_name, Up};
 
 const MAX_DEPTH: usize = 12;
+/// Of a way, which may lead through a whole function.
+const MAX_WAY_DEPTH: usize = 48;
 
 #[derive(Clone)]
 enum Ty<'t> {
@@ -25,19 +27,201 @@ enum Ty<'t> {
     Option(Box<Ty<'t>>),
     /// A map or its entries, or what `enumerate` gives, with no type for the key.
     Pairs(Option<Node<'t>>, Box<Ty<'t>>),
+    /// The way to a value, for [`chain`].
+    Way(Vec<String>),
 }
 
 /// The type of `value` as the owner of its methods.
 pub(crate) fn owner(source: &[u8], value: Node<'_>) -> Option<String> {
-    match (Pass { source }).value(value, 0)? {
+    let pass = Pass {
+        source,
+        ways: false,
+    };
+    match pass.value(value, 0)? {
         Ty::One(ty) => rust_receiver_type_owner(source, ty, value),
         Ty::Named(name) => Some(name),
-        Ty::Many(_) | Ty::Option(_) | Ty::Pairs(..) => None,
+        Ty::Many(_) | Ty::Option(_) | Ty::Pairs(..) | Ty::Way(_) => None,
+    }
+}
+
+/// The way to `value`, for the index, which knows the types of all files: a
+/// type as it is written, or `path()` for what a function gives, and then one
+/// step after the other:
+///
+/// - `name` a field, or a place in a tuple; `name()` a method, `name(|)` one
+///   that is given a closure
+/// - `*` an element of a list, a map or an `Option`; `[]` what an index gives
+/// - `?` what `?`, `Some(…)` and `Ok(…)` take out, `!` what `Err(…)` does
+/// - `+Vec` a list of it, and so on
+/// - `const NAME` what another file declares, `variant Kind::One` the values in
+///   a variant, and after U+001F the ways to the
+///   parts of a tuple, or to the other side of `zip()`, as JSON
+pub(crate) fn chain(source: &[u8], value: Node<'_>) -> Option<Vec<String>> {
+    way(Pass { source, ways: true }.value(value, 0)?)
+}
+
+/// [`chain`] of the receiver that ends before `end` in the tokens of a macro.
+pub(crate) fn chain_of_tokens(
+    source: &[u8],
+    tokens: &[Node<'_>],
+    end: usize,
+) -> Option<Vec<String>> {
+    way_of_tokens(source, tokens, end, 0)
+}
+
+fn way_of_tokens(
+    source: &[u8],
+    tokens: &[Node<'_>],
+    end: usize,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > MAX_WAY_DEPTH {
+        return None;
+    }
+    let pass = Pass { source, ways: true };
+    let mut steps = Vec::new();
+    let mut at = end;
+    loop {
+        at = at.checked_sub(1)?;
+        let token = tokens[at];
+        let text = pass.text(token);
+        let before = at.checked_sub(1).map_or("", |at| pass.text(tokens[at]));
+        let is_call = token.kind() == "token_tree" && text.starts_with('(');
+        match token.kind() {
+            _ if text == "?" => steps.push("?".to_string()),
+            "token_tree" if text.starts_with('[') => steps.push("[]".to_string()),
+            "token_tree" if is_call => {
+                at = at.checked_sub(1)?;
+                let name = pass.text(tokens[at]);
+                if tokens[at].kind() != "identifier" {
+                    return None;
+                }
+                let before = at.checked_sub(1).map_or("", |at| pass.text(tokens[at]));
+                if before != "." {
+                    let mut path = name.to_string();
+                    while at >= 2 && pass.text(tokens[at - 1]) == "::" {
+                        at -= 2;
+                        path = format!("{}::{path}", pass.text(tokens[at]));
+                    }
+                    let is_path = path
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "_:".contains(c));
+                    if !is_path
+                        || at
+                            .checked_sub(1)
+                            .is_some_and(|at| pass.text(tokens[at]) == ">")
+                    {
+                        return None;
+                    }
+                    steps.push(format!("{}()", pass.with_self(token, &path)));
+                    break;
+                }
+                let closure = text[1..].trim_start().starts_with(['|', 'm']);
+                steps.push(format!("{name}{}", if closure { "(|)" } else { "()" }));
+                at -= 1;
+            }
+            "identifier" | "self" | "integer_literal" if before == "." => {
+                steps.push(text.to_string());
+                at -= 1;
+            }
+            "identifier" | "self" if before != "::" => {
+                let start = match pass.closure_in_tokens(token, text, depth) {
+                    Some(start) => start?,
+                    None => way(pass.value(token, depth + 1)?)?,
+                };
+                steps.extend(start.into_iter().rev());
+                break;
+            }
+            _ => return None,
+        }
+    }
+    steps.reverse();
+    way(Ty::Way(steps))
+}
+
+fn around<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    (0..node.child_count())
+        .filter_map(|at| node.child(at))
+        .collect()
+}
+
+/// Nobody writes more steps than that, and the index follows them all.
+const MAX_STEPS: usize = 16;
+
+fn way(ty: Ty<'_>) -> Option<Vec<String>> {
+    match ty {
+        Ty::Way(steps) if steps.len() <= MAX_STEPS && steps[0] != "_" => Some(steps),
+        _ => None,
     }
 }
 
 struct Pass<'s> {
     source: &'s [u8],
+    /// Write down ways instead of looking types up in this file.
+    ways: bool,
+}
+
+/// Whether the closure that `method` is given gets the elements one by one.
+fn asks_elements(method: &str) -> bool {
+    matches!(
+        method,
+        "map"
+            | "for_each"
+            | "try_for_each"
+            | "filter"
+            | "filter_map"
+            | "flat_map"
+            | "find"
+            | "find_map"
+            | "any"
+            | "all"
+            | "position"
+            | "rposition"
+            | "partition"
+            | "inspect"
+            | "skip_while"
+            | "take_while"
+            | "map_while"
+            | "max_by_key"
+            | "min_by_key"
+            | "sort_by_key"
+            | "sort_by_cached_key"
+            | "sort_unstable_by_key"
+            | "max_by"
+            | "min_by"
+            | "sort_by"
+            | "sort_unstable_by"
+            | "dedup_by_key"
+            | "dedup_by"
+            | "retain"
+            | "retain_mut"
+            | "and_then"
+            | "is_some_and"
+            | "is_none_or"
+            | "is_ok_and"
+            | "map_or"
+            | "map_or_else"
+            | "and_modify"
+    )
+}
+
+/// A tuple by the ways to its parts.
+fn tuple<'t>(parts: Vec<Option<Vec<String>>>) -> Option<Ty<'t>> {
+    let is_known = parts.iter().any(Option::is_some);
+    let parts = serde_json::to_string(&parts).ok().filter(|_| is_known)?;
+    Some(Ty::Way(vec![format!("\u{1f}{parts}")]))
+}
+
+impl<'t> Ty<'t> {
+    fn then(self, step: impl Into<String>) -> Self {
+        match self {
+            Ty::Way(mut steps) => {
+                steps.push(step.into());
+                Ty::Way(steps)
+            }
+            ty => ty,
+        }
+    }
 }
 
 fn named<'t>(node: Node<'t>) -> Vec<Node<'t>> {
@@ -55,7 +239,131 @@ impl Pass<'_> {
         std::str::from_utf8(&self.source[node.byte_range()]).unwrap_or("")
     }
 
+    /// The way to a value that a macro is given as `tokens`.
+    fn way_of_part(&self, tokens: &[Node<'_>], depth: usize) -> Option<Vec<String>> {
+        let mut tokens = tokens;
+        while let [first, rest @ ..] = tokens {
+            if !matches!(self.text(*first), "&" | "mut" | "*") {
+                break;
+            }
+            tokens = rest;
+        }
+        match tokens {
+            // `Shape { … }`
+            [name, body] if self.text(*body).starts_with('{') => {
+                let name = self.text(*name);
+                let is_type = name.starts_with(char::is_uppercase);
+                is_type.then(|| vec![self.with_self(*body, name)])
+            }
+            [all] if all.kind() == "token_tree" && self.text(*all).starts_with('(') => {
+                let mut inside = around(*all);
+                inside.pop();
+                let inside: Vec<_> = inside.into_iter().skip(1).collect();
+                let parts = inside.split(|token| self.text(*token) == ",");
+                let parts = parts.filter(|part| !part.is_empty());
+                let parts = parts.map(|part| self.way_of_part(part, depth + 1));
+                way(tuple(parts.collect())?)
+            }
+            _ => way_of_tokens(self.source, tokens, tokens.len(), depth + 1),
+        }
+    }
+
+    /// The `h` in `assert!(hits.iter().all(|h| h.id > 0))`, if a closure in the
+    /// macro binds the name.
+    fn closure_in_tokens(
+        &self,
+        name: Node<'_>,
+        wanted: &str,
+        depth: usize,
+    ) -> Option<Option<Vec<String>>> {
+        let mut tree = name.up()?;
+        while tree.kind() == "token_tree" {
+            let inside = around(tree);
+            let bars = |token: &&Node<'_>| self.text(**token) == "|";
+            let starts = inside.iter().take(3).position(|token| bars(&token));
+            let ends = starts.and_then(|start| {
+                let after = inside
+                    .iter()
+                    .skip(start + 1)
+                    .position(|token| bars(&token))?;
+                Some((start + 1, start + 1 + after))
+            });
+            let up = tree.up()?;
+            if let Some((from, to)) = ends {
+                let given = &inside[from..to];
+                let binds = |token: &Node<'_>| {
+                    let words = self.text(*token);
+                    let mut words = words.split(|c: char| !c.is_alphanumeric() && c != '_');
+                    words.any(|word| word == wanted)
+                };
+                if given.iter().any(binds) {
+                    let tokens = around(up);
+                    let at = tokens.iter().position(|token| *token == tree)?;
+                    return Some(self.given_to_closure(&tokens, at, given, wanted, depth));
+                }
+            }
+            tree = up;
+        }
+        None
+    }
+
+    fn given_to_closure(
+        &self,
+        tokens: &[Node<'_>],
+        at: usize,
+        given: &[Node<'_>],
+        wanted: &str,
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        let method = self.text(*tokens.get(at.checked_sub(1)?)?);
+        let end = at.checked_sub(2)?;
+        if self.text(tokens[end]) != "." || !asks_elements(method) {
+            return None;
+        }
+        let mut way = way_of_tokens(self.source, tokens, end, depth + 1)?;
+        way.push("*".to_string());
+        let given: Vec<_> = given
+            .iter()
+            .filter(|token| !matches!(self.text(**token), "&" | "mut" | "ref"))
+            .collect();
+        let [one] = given.as_slice() else {
+            // Both that `sort_by` compares.
+            let alike = given.iter().any(|token| self.text(**token) == wanted);
+            return (alike && method.contains("_by") && given.len() == 3).then_some(way);
+        };
+        if self.text(**one) != wanted {
+            let inside = around(**one);
+            let place = inside
+                .iter()
+                .position(|token| self.text(*token) == wanted)?;
+            let commas = inside[..place].iter();
+            let commas = commas.filter(|token| self.text(**token) == ",");
+            way.push(commas.count().to_string());
+        }
+        Some(way)
+    }
+
+    /// `Self` by its name.
+    fn with_self(&self, at: Node<'_>, text: &str) -> String {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let is_part = |c: char| c.is_alphanumeric() || c == '_';
+        if !text.split(|c| !is_part(c)).any(|word| word == "Self") {
+            return text;
+        }
+        match enclosing_impl_type(self.source, at) {
+            Some(own) => text.replace("Self", own),
+            None => text,
+        }
+    }
+
+    fn of_type<'t>(&self, at: Node<'_>, text: &str) -> Ty<'t> {
+        Ty::Way(vec![self.with_self(at, text)])
+    }
+
     fn written<'t>(&self, ty: Node<'t>) -> Option<Ty<'t>> {
+        if self.ways {
+            return Some(self.of_type(ty, self.text(ty)));
+        }
         match ty.kind() {
             "reference_type" => self.written(field(ty, "type")?),
             "array_type" => {
@@ -94,16 +402,243 @@ impl Pass<'_> {
         match ty {
             Ty::Many(element) | Ty::Option(element) => Some(*element),
             pairs @ Ty::Pairs(..) => Some(pairs),
+            way @ Ty::Way(_) => Some(way.then("*")),
             _ => None,
         }
     }
 
+    /// What the last line of a block, one side of an `if` or an arm of a
+    /// `match` gives.
+    fn result<'t>(&self, node: Node<'t>, depth: usize) -> Option<Ty<'t>> {
+        if depth > MAX_WAY_DEPTH {
+            return None;
+        }
+        match node.kind() {
+            "block" | "unsafe_block" | "else_clause" => {
+                let last = named(node).pop()?;
+                match last.kind() {
+                    "expression_statement" if self.text(last).ends_with(';') => None,
+                    "expression_statement" => self.result(last.named_child(0)?, depth + 1),
+                    _ => self.result(last, depth + 1),
+                }
+            }
+            "if_expression" => {
+                let sides = ["consequence", "alternative"];
+                let mut sides = sides.into_iter().filter_map(|side| field(node, side));
+                sides.find_map(|side| self.result(side, depth + 1))
+            }
+            "match_expression" => {
+                let arms = named(field(node, "body")?);
+                let mut values = arms.into_iter().filter_map(|arm| field(arm, "value"));
+                values.find_map(|value| self.result(value, depth + 1))
+            }
+            _ => self.value(node, depth + 1),
+        }
+    }
+
+    /// [`Self::value`] of what only a way can say something about.
+    fn way_of<'t>(&self, node: Node<'t>, depth: usize) -> Option<Ty<'t>> {
+        let deeper = |node: Node<'t>| self.value(node, depth + 1);
+        let foreign = |name: &str| Some(Ty::Way(vec![name.to_string()]));
+        match node.kind() {
+            "self" => Some(Ty::Way(vec![
+                enclosing_impl_type(self.source, node)?.to_string()
+            ])),
+            // The place in a macro where `self` stands.
+            "identifier" if self.text(node) == "self" => {
+                Some(Ty::Way(vec![
+                    enclosing_impl_type(self.source, node)?.to_string()
+                ]))
+            }
+            "identifier" => match self.binding(node, depth + 1) {
+                Some(ty) => Some(ty),
+                None => {
+                    let name = self.text(node);
+                    let is_constant = name.starts_with(char::is_uppercase);
+                    let key = format!("const {name}");
+                    let found = match is_constant {
+                        true => by_name(node, &key, |root| items(self.source, root)),
+                        false => Vec::new(),
+                    };
+                    if let [constant] = &*found {
+                        return self.written(field(*constant, "type")?);
+                    }
+                    // `thread_local!` is not parsed.
+                    let access = node.up().and_then(|access| field(access, "field"));
+                    let is_local =
+                        is_constant && access.is_some_and(|field| self.text(field) == "with");
+                    let name = self.text(node);
+                    match () {
+                        _ if is_local => foreign("std::LocalKey"),
+                        _ if is_constant && !name.contains(char::is_lowercase) => {
+                            Some(Ty::Way(vec![format!("const {name}")]))
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            "try_expression" => Some(deeper(node.named_child(0)?)?.then("?")),
+            "index_expression" => Some(deeper(node.named_child(0)?)?.then(
+                match node.named_child(1)?.kind() {
+                    "range_expression" => "[..]",
+                    _ => "[]",
+                },
+            )),
+            "field_expression" => {
+                let object = deeper(field(node, "value")?)?;
+                let name = self.text(field(node, "field")?);
+                // `struct Kid(Child)`, whose `0` is no definition of its own.
+                if let (Ok(at), Ty::Way(steps)) = (name.parse::<usize>(), &object) {
+                    let ty = steps[0].trim_start_matches('&').trim_start_matches("mut ");
+                    let key = format!("struct {}", ty.trim_end_matches("()"));
+                    let found = by_name(node, &key, |root| items(self.source, root));
+                    if let ([item], 1) = (&*found, steps.len()) {
+                        let parts = named(field(*item, "body")?).into_iter();
+                        let mut types = parts.filter(|part| {
+                            !matches!(part.kind(), "visibility_modifier" | "attribute_item")
+                        });
+                        return self.written(types.nth(at)?);
+                    }
+                }
+                Some(object.then(name))
+            }
+            "array_expression" => {
+                let first = named(node).into_iter().next()?;
+                Some(deeper(first)?.then("+Vec"))
+            }
+            "tuple_expression" => {
+                let parts = named(node).into_iter().map(|part| way(deeper(part)?));
+                tuple(parts.collect())
+            }
+            "scoped_identifier" => {
+                let path = self.text(node);
+                let name = path.rsplit("::").next().unwrap_or(path);
+                let is_constant = name.len() > 1 && !name.contains(char::is_lowercase);
+                is_constant.then(|| Ty::Way(vec![format!("const {path}")]))
+            }
+            "struct_expression" => {
+                let name = field(node, "name")?;
+                Some(self.of_type(node, self.text(name)))
+            }
+            "type_cast_expression" => self.written(field(node, "type")?),
+            "string_literal" | "raw_string_literal" => foreign("str"),
+            "integer_literal" => foreign("u64"),
+            "float_literal" => foreign("f64"),
+            "boolean_literal" | "binary_expression" => foreign("bool"),
+            "char_literal" => foreign("char"),
+            "macro_invocation" => match self.text(field(node, "macro")?) {
+                "format" | "concat" | "env" | "stringify" => foreign("String"),
+                "vec" => {
+                    let mut inside = around(named(node).pop()?);
+                    inside.pop();
+                    let first: Vec<_> = inside.into_iter().skip(1).collect();
+                    let first = first.split(|token| matches!(self.text(*token), "," | ";"));
+                    let first = self.way_of_part(first.into_iter().next()?, depth)?;
+                    Some(Ty::Way(first).then("+Vec"))
+                }
+                _ => None,
+            },
+            "block" | "unsafe_block" | "if_expression" | "match_expression" => {
+                self.result(node, depth + 1)
+            }
+            "call_expression" => self.way_of_call(node, depth),
+            _ => None,
+        }
+    }
+
+    fn way_of_call<'t>(&self, node: Node<'t>, depth: usize) -> Option<Ty<'t>> {
+        let mut function = field(node, "function")?;
+        let arguments = field(node, "arguments").map(named).unwrap_or_default();
+        let told = match function.kind() {
+            "generic_function" => {
+                let told = field(function, "type_arguments")?;
+                function = field(function, "function")?;
+                named(told).into_iter().next()
+            }
+            _ => None,
+        };
+        if function.kind() == "field_expression" {
+            let method = self.text(field(function, "field")?);
+            // `text.parse::<Shape>()`
+            if let (Some(told), true) = (told, method != "collect") {
+                return Some(self.written(told)?.then("+Result"));
+            }
+            let object = || self.value(field(function, "value")?, depth + 1);
+            if let ("zip", [other]) = (method, &*arguments) {
+                let other = way(self.value(*other, depth + 1)?)?;
+                let other = serde_json::to_string(&other).ok()?;
+                return Some(object()?.then(format!("zip()\u{1f}{other}")));
+            }
+            let closure = arguments
+                .iter()
+                .find(|one| one.kind() == "closure_expression");
+            let Some(closure) = closure else {
+                return Some(object()?.then(format!("{method}()")));
+            };
+            // `boxes.iter().map(|b| b.lid())` holds what `b.lid()` gives.
+            let gives = || {
+                let ty = field(*closure, "return_type").map(|ty| self.written(ty));
+                ty.unwrap_or_else(|| self.result(field(*closure, "body")?, depth + 1))
+            };
+            return Some(match method {
+                // Of an `Option` or a list, which the next step tells.
+                "map" => gives()?.then("+Iter"),
+                "query_map" => gives()?.then("+Iter").then("+Result"),
+                "query_row" => match gives() {
+                    Some(given) => given.then("+Result"),
+                    None => Ty::Way(vec!["std::Result".to_string()]),
+                },
+                "and_then" | "then" | "flat_map" | "filter_map" | "find_map" | "map_or"
+                | "map_or_else" => match (gives()?, method) {
+                    (given, "then") => given.then("+Option"),
+                    (given, "flat_map" | "filter_map") => given.then("*").then("+Iter"),
+                    (given, _) => given,
+                },
+                _ => object()?.then(format!("{method}(|)")),
+            });
+        }
+        let first = || self.value(*arguments.first()?, depth + 1);
+        let path = self.text(function);
+        let (owner, name) = path.rsplit_once("::").unwrap_or(("", path));
+        let owner = owner.split("::<").next().unwrap_or(owner);
+        match (owner.rsplit("::").next().unwrap_or(owner), name) {
+            ("", "Some") => return Some(first()?.then("+Option")),
+            ("", "Ok") => return Some(first()?.then("+Result")),
+            ("Arc" | "Rc" | "Box", "new" | "clone" | "from" | "pin")
+            | ("mem", "take" | "replace")
+            | ("cmp", "max" | "min") => return first(),
+            ("Mutex" | "RwLock" | "RefCell" | "Cell" | "OnceLock" | "Cow", "new" | "from") => {
+                let owner = owner.rsplit("::").next().unwrap_or(owner);
+                return Some(first()?.then(format!("+{owner}")));
+            }
+            _ => {}
+        }
+        // `<Shape as Area>::new()`
+        if path.contains('<') && !path.contains("::<") {
+            return None;
+        }
+        let plain = match owner.is_empty() {
+            true => name.to_string(),
+            false => format!("{owner}::{name}"),
+        };
+        Some(Ty::Way(vec![format!("{}()", self.with_self(node, &plain))]))
+    }
+
     fn value<'t>(&self, node: Node<'t>, depth: usize) -> Option<Ty<'t>> {
-        if depth > MAX_DEPTH {
+        if depth > if self.ways { MAX_WAY_DEPTH } else { MAX_DEPTH } {
             return None;
         }
         let deeper = |node: Node<'t>| self.value(node, depth + 1);
         match node.kind() {
+            "reference_expression"
+            | "parenthesized_expression"
+            | "unary_expression"
+            | "await_expression"
+                if self.ways =>
+            {
+                deeper(field(node, "value").or_else(|| node.named_child(0))?)
+            }
+            _ if self.ways => self.way_of(node, depth),
             "identifier" => self.binding(node, depth + 1),
             "reference_expression" => deeper(field(node, "value")?),
             "parenthesized_expression" | "unary_expression" | "await_expression" => {
@@ -307,7 +842,10 @@ impl Pass<'_> {
                     let value = || self.value(field(line, "value")?, depth + 1);
                     match field(line, "type").filter(|ty| !self.text(*ty).contains('_')) {
                         Some(ty) => self.written(ty),
-                        None => value(),
+                        None => match value() {
+                            Some(Ty::Way(steps)) => self.filled(line, name, steps, depth),
+                            ty => ty,
+                        },
                     }
                 });
                 if found.is_some() {
@@ -318,11 +856,69 @@ impl Pass<'_> {
         }
         // An item of the block has the name before and after its own line.
         let block = node.up().filter(|block| block.kind() == "block")?;
-        let is_item = |item: Node<'t>| {
-            let its = field(item, "name").map(|its| self.text(its));
+        let is_item = |item: &Node<'t>| {
+            let its = field(*item, "name").map(|its| self.text(its));
             item.kind().ends_with("_item") && its == Some(name)
         };
-        named(block).into_iter().any(is_item).then_some(None)
+        let item = named(block).into_iter().find(is_item)?;
+        // One that follows hides an outer name, but is no proof of its type.
+        let is_known = self.ways && item.start_byte() < node.start_byte();
+        let ty = field(item, "type").filter(|_| is_known);
+        Some(ty.and_then(|ty| self.written(ty)))
+    }
+
+    /// `let mut all = Vec::new();` holds what the first `all.push(…)` gives it.
+    fn filled<'t>(
+        &self,
+        line: Node<'t>,
+        name: &str,
+        steps: Vec<String>,
+        depth: usize,
+    ) -> Option<Ty<'t>> {
+        let [start] = &*steps else {
+            return Some(Ty::Way(steps));
+        };
+        let (ty, made) = start.rsplit_once("::").unwrap_or(("", ""));
+        let is_empty = matches!(made, "new()" | "with_capacity()" | "default()");
+        let ty = ty.rsplit("::").next().unwrap_or(ty).to_string();
+        let (method, at) = match ty.as_str() {
+            "Vec" | "BinaryHeap" => ("push", 0),
+            "VecDeque" => ("push_back", 0),
+            "HashSet" | "BTreeSet" => ("insert", 0),
+            "HashMap" | "BTreeMap" => ("insert", 1),
+            _ => return Some(Ty::Way(steps)),
+        };
+        if !is_empty {
+            return Some(Ty::Way(steps));
+        }
+        let mut open = Vec::new();
+        let mut after = line.next_named_sibling();
+        while let Some(line) = after {
+            open.push(line);
+            after = line.next_named_sibling();
+        }
+        open.reverse();
+        while let Some(node) = open.pop() {
+            let call = field(node, "function").filter(|_| node.kind() == "call_expression");
+            let is_fill = call.is_some_and(|call| {
+                call.kind() == "field_expression"
+                    && field(call, "value").is_some_and(|value| self.text(value) == name)
+                    && field(call, "field").is_some_and(|field| self.text(field) == method)
+            });
+            if is_fill {
+                let arguments = named(field(node, "arguments")?);
+                let value = self.value(*arguments.get(at)?, depth + 1);
+                return Some(match value {
+                    Some(value) if at == 1 => value.then("+Values"),
+                    Some(value) => value.then(format!("+{ty}")),
+                    None => Ty::Way(steps),
+                });
+            }
+            let mut inside = named(node);
+            inside.reverse();
+            open.extend(inside);
+        }
+        Some(Ty::Way(steps))
     }
 
     /// By the `let Some(x) = …` of a condition, up to `end`.
@@ -362,47 +958,19 @@ impl Pass<'_> {
             let call = closure.up()?.up()?;
             let function = field(call, "function")?;
             let object = field(function, "value")?;
-            let of_all = matches!(
-                self.text(field(function, "field")?),
-                "map"
-                    | "for_each"
-                    | "try_for_each"
-                    | "filter"
-                    | "filter_map"
-                    | "flat_map"
-                    | "find"
-                    | "find_map"
-                    | "any"
-                    | "all"
-                    | "position"
-                    | "rposition"
-                    | "partition"
-                    | "inspect"
-                    | "skip_while"
-                    | "take_while"
-                    | "map_while"
-                    | "max_by_key"
-                    | "min_by_key"
-                    | "sort_by_key"
-                    | "sort_by_cached_key"
-                    | "sort_unstable_by_key"
-                    | "max_by"
-                    | "min_by"
-                    | "sort_by"
-                    | "sort_unstable_by"
-                    | "dedup_by_key"
-                    | "retain"
-                    | "retain_mut"
-                    | "and_then"
-                    | "is_some_and"
-                    | "is_none_or"
-                    | "is_ok_and"
-                    | "map_or"
-                    | "map_or_else"
-                    | "and_modify"
+            let method = self.text(field(function, "field")?);
+            let folds = method == "fold" && at + 1 == count;
+            let of_error = matches!(
+                method,
+                "map_err" | "unwrap_or_else" | "or_else" | "is_err_and"
             );
-            let folds = self.text(field(function, "field")?) == "fold" && at + 1 == count;
-            if !of_all && !folds {
+            if self.ways && of_error {
+                return Some(self.value(object, depth + 1)?.then("!"));
+            }
+            if self.ways && matches!(method, "then" | "then_some" | "with") {
+                return None;
+            }
+            if !asks_elements(method) && !folds {
                 return None;
             }
             self.element(self.value(object, depth + 1)?)
@@ -420,7 +988,10 @@ impl Pass<'_> {
         if !self.binds(pattern, name) {
             return None;
         }
-        Some(ty().and_then(|ty| self.matched(pattern, name, ty)))
+        // Some patterns name the type themselves.
+        let unknown = || self.ways.then(|| Ty::Way(vec!["_".to_string()]));
+        let ty = ty().or_else(unknown);
+        Some(ty.and_then(|ty| self.matched(pattern, name, ty)))
     }
 
     fn binds(&self, pattern: Node<'_>, name: &str) -> bool {
@@ -440,8 +1011,27 @@ impl Pass<'_> {
             "mut_pattern" | "ref_pattern" | "reference_pattern" | "match_pattern"
             | "closure_parameters" => self.matched(parts[holding()?], name, ty),
             "tuple_struct_pattern" => {
-                let some = matches!(self.text(field(pattern, "type")?), "Some" | "Ok");
+                let kind = self.text(field(pattern, "type")?);
+                let some = matches!(kind, "Some" | "Ok");
                 match ty {
+                    // `Backend::Cpu(model)`
+                    Ty::Way(_) if !matches!(kind, "Some" | "Ok" | "Err") => {
+                        let part = parts[holding()?];
+                        let mut cursor = pattern.walk();
+                        let before = pattern.children(&mut cursor);
+                        let before = before.take_while(|child| *child != part);
+                        let at = before.filter(|child| child.kind() == ",").count();
+                        let variant = format!("variant {}", self.with_self(pattern, kind));
+                        self.matched(part, name, Ty::Way(vec![variant, at.to_string()]))
+                    }
+                    way @ Ty::Way(_) if parts.len() == 2 => {
+                        let step = match kind {
+                            "Some" | "Ok" => "?",
+                            "Err" => "!",
+                            _ => return None,
+                        };
+                        self.matched(parts[1], name, way.then(step))
+                    }
                     Ty::Many(inner) if some && parts.len() == 2 => {
                         self.matched(parts[1], name, *inner)
                     }
@@ -455,6 +1045,7 @@ impl Pass<'_> {
                 let before = pattern.children(&mut cursor);
                 let before = before.take_while(|child| *child != part);
                 let ty = match (ty, before.filter(|child| child.kind() == ",").count()) {
+                    (way @ Ty::Way(_), at) => way.then(at.to_string()),
                     (Ty::Pairs(key, _), 0) => self.written(key?)?,
                     (Ty::Pairs(_, value), 1) => *value,
                     (Ty::One(tuple), at) if tuple.kind() == "tuple_type" => {
@@ -464,6 +1055,24 @@ impl Pass<'_> {
                 };
                 self.matched(part, name, ty)
             }
+            // `Shape { wide, tall: height }`
+            "struct_pattern" if self.ways => {
+                let part = parts[holding()?];
+                if part.kind() != "field_pattern" {
+                    return None;
+                }
+                let of = self.of_type(pattern, self.text(field(pattern, "type")?));
+                let its = of.then(self.text(field(part, "name")?));
+                match field(part, "pattern") {
+                    Some(inner) => self.matched(inner, name, its),
+                    None => Some(its),
+                }
+            }
+            "slice_pattern" if self.ways => self.matched(parts[holding()?], name, ty.then("[]")),
+            "captured_pattern" if self.ways => match parts.first() {
+                Some(first) if self.text(*first) == name => Some(ty),
+                _ => self.matched(parts[holding()?], name, ty),
+            },
             _ => None,
         }
     }
@@ -501,7 +1110,10 @@ impl Pass<'_> {
 /// `struct Name`, `fn Owner::name`, `fn ::name` and, for what the file imports
 /// from the standard library, `std name`, with those of its inline modules.
 fn items<'t>(source: &[u8], root: Node<'t>) -> HashMap<String, Vec<Node<'t>>> {
-    let pass = Pass { source };
+    let pass = Pass {
+        source,
+        ways: false,
+    };
     let mut found: HashMap<String, Vec<Node<'t>>> = HashMap::new();
     let mut add = |key: String, node| found.entry(key).or_default().push(node);
     let mut all = named(root);
@@ -513,6 +1125,7 @@ fn items<'t>(source: &[u8], root: Node<'t>) -> HashMap<String, Vec<Node<'t>>> {
         match item.kind() {
             "mod_item" => all.extend(body),
             "struct_item" => add(format!("struct {name}"), item),
+            "const_item" | "static_item" => add(format!("const {name}"), item),
             "function_item" => add(format!("fn ::{name}"), item),
             "impl_item" => {
                 let ty = field(item, "type").map_or("", |ty| pass.text(ty));

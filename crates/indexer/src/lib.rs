@@ -111,6 +111,7 @@
 pub mod embedding;
 mod modules;
 mod named;
+mod rust_types;
 mod structural;
 mod visible;
 
@@ -3939,6 +3940,10 @@ fn def_fingerprint(store: &Store, project: &str) -> Result<std::collections::BTr
                             COALESCE(json_extract(properties, '$.return_type'), '')
                             || char(31)
                             || COALESCE(json_extract(properties, '$.generic_payload'), '')
+                        WHEN label IN ('Variable', 'EnumVariant') THEN
+                            COALESCE(json_extract(properties, '$.return_type'), '')
+                            || char(31)
+                            || COALESCE(json_extract(properties, '$.returns'), '')
                         WHEN label = 'Interface' THEN
                             COALESCE(json_extract(properties, '$.has_bounds'), '')
                             || char(31)
@@ -5432,6 +5437,8 @@ struct GraphIndex {
     /// `resolve_return_owner` answers by (file, deferred owner): every
     /// `let x = Type::new()` in a file asks the same question.
     return_owner_memo: std::sync::Mutex<ReturnOwnerMemo>,
+    /// Files, folders, packages and inline modules, for `rust_types`.
+    rust_module_names: std::sync::OnceLock<std::collections::HashSet<String>>,
     /// Package and library names (`_` for `-`) of every `Cargo.toml` in the
     /// project, with the package directory; read on first use.
     project_crates: std::sync::OnceLock<Map<String, String>>,
@@ -6632,7 +6639,8 @@ impl GraphIndex {
                     "SELECT id, name, qualified_name, label, file_path,
                             CASE
                                 WHEN label = 'Field' AND json_extract(properties, '$.generic_payload') = 1 THEN NULL
-                                WHEN label = 'Field' THEN json_extract(properties, '$.return_type')
+                                WHEN label = 'Field' OR (label IN ('Variable', 'EnumVariant') AND file_path LIKE '%.rs')
+                                    THEN json_extract(properties, '$.return_type')
                             END,
                             CASE WHEN label = 'Method' AND name = 'as_ref'
                                 THEN json_extract(properties, '$.params[0].type') END,
@@ -7042,6 +7050,7 @@ impl GraphIndex {
             rust_imported_paths_by_file: Map::default(),
             repo_root,
             return_owner_memo: std::sync::Mutex::new(Map::default()),
+            rust_module_names: std::sync::OnceLock::new(),
             project_crates: std::sync::OnceLock::new(),
         };
         index.bind_imports();
@@ -7845,18 +7854,21 @@ impl GraphIndex {
                 if kind == Some("cpp_direct_member") {
                     return self.resolve_cpp_member_receiver(fact, name);
                 }
-                if kind == Some("direct_self_field") || kind == Some("typed_field_chain") {
-                    return self.resolve_direct_self_field_receiver(src_id, fact, name);
+                if !matches!(kind, Some("direct_self_field" | "typed_field_chain")) {
+                    return self.resolve_option_field_receiver(src_id, edge, fact, name);
                 }
-                return self.resolve_option_field_receiver(src_id, edge, fact, name);
+                return self
+                    .resolve_direct_self_field_receiver(src_id, fact, name)
+                    .or_else(|| self.rust_chain_method(src_id, edge, name));
             }
             if edge.properties.get("receiver_owner").is_none() {
-                if let Some((owner, owner_file)) = edge
-                    .properties
-                    .get("receiver_return_of")
-                    .and_then(|_| self.receiver_owner_type(src_id, edge))
-                {
+                if let Some((owner, owner_file)) = self.return_owner(src_id, edge) {
                     return self.resolve_receiver_method(&owner_file, &owner, name);
+                }
+                // What an `anyhow` wrapper gives needs the proof below.
+                let wrapper = edge.properties.get("receiver_anyhow_factory_owner");
+                if wrapper.is_none() && self.rust_chain_owner(src_id, edge).is_some() {
+                    return self.rust_chain_method(src_id, edge, name);
                 }
             }
             let owner = edge
@@ -9729,9 +9741,12 @@ impl GraphIndex {
         if let Some(owner) = properties.get("receiver_owner").and_then(|v| v.as_str()) {
             return Some((owner.to_string(), edge.file_path.clone()));
         }
-        let deferred = properties
-            .get("receiver_return_of")
-            .and_then(|v| v.as_str())?;
+        self.return_owner(src_id, edge)
+            .or_else(|| self.rust_chain_owner(src_id, edge))
+    }
+
+    fn return_owner(&self, src_id: i64, edge: &ExtractedEdge) -> Option<(String, String)> {
+        let deferred = edge.properties.get("receiver_return_of")?.as_str()?;
         self.resolve_return_owner(src_id, &edge.file_path, deferred)
     }
 
@@ -9753,37 +9768,41 @@ impl GraphIndex {
                 let mut there = self.rust_fields_by_owner.get(&key)?.iter().copied();
                 return there.find(|id| self.file_of(*id) == Some(file));
             }
-            if self.rust_std_type(&owner_file, &owner) {
-                return None;
-            }
-            let owned = self
-                .rust_fields_by_owner
-                .get(&(owner.clone(), name.to_string()))?;
-            return match owned.as_slice() {
-                [id] => Some(*id),
-                // Two files each define `Type::field`: the one of the type
-                // this file sees, its crate, else the caller's own.
-                _ => {
-                    let in_crate = |crate_dir: &str| {
-                        let mut found = owned.iter().copied().filter(|id| {
-                            self.file_of(*id)
-                                .is_some_and(|file| rust_crate_dir(file) == crate_dir)
-                        });
-                        let first = found.next()?;
-                        found.next().is_none().then_some(first)
-                    };
-                    let type_file = self
-                        .resolve_bare_rust_type_name(&owner_file, &owner)
-                        .and_then(|type_id| self.file_of(type_id));
-                    let mut there = owned.iter().copied();
-                    there
-                        .find(|id| type_file.is_some() && self.file_of(*id) == type_file)
-                        .or_else(|| in_crate(rust_crate_dir(type_file?)))
-                        .or_else(|| in_crate(rust_crate_dir(&edge.file_path)))
-                }
-            };
+            return self.rust_field(&owner_file, &owner, name);
         }
         None
+    }
+
+    /// The field `name` of the type that `owner` is in `file`.
+    fn rust_field(&self, owner_file: &str, owner: &str, name: &str) -> Option<i64> {
+        if self.rust_std_type(owner_file, owner) {
+            return None;
+        }
+        let key = (owner.to_string(), name.to_string());
+        let owned = self.rust_fields_by_owner.get(&key)?;
+        match owned.as_slice() {
+            [id] => Some(*id),
+            // Two files each define `Type::field`: the one of the type
+            // this file sees, its crate, else the caller's own.
+            _ => {
+                let in_crate = |crate_dir: &str| {
+                    let mut found = owned.iter().copied().filter(|id| {
+                        self.file_of(*id)
+                            .is_some_and(|file| rust_crate_dir(file) == crate_dir)
+                    });
+                    let first = found.next()?;
+                    found.next().is_none().then_some(first)
+                };
+                let type_file = self
+                    .resolve_bare_rust_type_name(owner_file, owner)
+                    .and_then(|type_id| self.file_of(type_id));
+                let mut there = owned.iter().copied();
+                there
+                    .find(|id| type_file.is_some() && self.file_of(*id) == type_file)
+                    .or_else(|| in_crate(rust_crate_dir(type_file?)))
+                    .or_else(|| in_crate(rust_crate_dir(owner_file)))
+            }
+        }
     }
 
     /// True when `owner`, as spelled in `file`, is not a project type: a
@@ -9891,7 +9910,8 @@ impl GraphIndex {
         // A receiver typed with a standard-library type (imported from `std`,
         // or a prelude type) is not a project type that shares its name.
         if self.rust_std_type(file_path, owner) {
-            return None;
+            let owner = owner.strip_prefix("std::").unwrap_or(owner);
+            return self.rust_extension_method(owner, name);
         }
 
         let suffix = format!("::{owner}::{name}");

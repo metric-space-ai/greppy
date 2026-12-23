@@ -265,3 +265,76 @@ fn who_calls_finds_associated_function_calls_imported_from_another_package() {
         "root package's Dock::open must not get the call; got:\n{out}"
     );
 }
+
+/// Two types with a method of one name: each line says which is meant, and
+/// nothing but the way to the receiver tells.
+const WAYS_RS: &str = r#"
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+pub struct Kid { n: u8 }
+impl Kid { pub fn ping(&self) -> u8 { self.n } }
+pub struct Other;
+impl Other { pub fn ping(&self) {} }
+
+pub struct Home { kid: Kid, all: Vec<Kid>, by_name: HashMap<String, Kid>, shared: Arc<Mutex<Kid>> }
+pub enum Backend { Near(Kid), Far(Other) }
+pub type Shared = Arc<Kid>;
+const PAIRS: &[(&str, Kid)] = &[];
+static OTHERS: &[Other] = &[];
+
+impl Home {
+    fn first(&self) -> Option<&Kid> { self.all.first() }
+    fn load() -> Result<Home, String> { Err(String::new()) }
+    fn kids(&self) -> impl Iterator<Item = &Kid> { self.all.iter() }
+}
+fn pair() -> (Kid, Other) { todo!() }
+
+pub fn ways(home: &Home, backend: &Backend, alias: Shared) -> Result<(), String> {
+    home.kid.ping(); // kid
+    home.first().unwrap().ping(); // kid
+    Home::load()?.kid.ping(); // kid
+    home.shared.lock().unwrap().ping(); // kid
+    home.by_name.get("a").unwrap().ping(); // kid
+    home.by_name.values().for_each(|one| { one.ping(); }); // kid
+    alias.ping(); // kid
+    let (kid, other) = pair();
+    kid.ping(); // kid
+    other.ping(); // other
+    match backend {
+        Backend::Near(one) => { one.ping(); } // kid
+        Backend::Far(one) => one.ping(), // other
+    }
+    for (_, one) in PAIRS { one.ping(); } // kid
+    for one in OTHERS { one.ping(); } // other
+    for one in home.kids() { one.ping(); } // kid
+    let old = home.all.iter().filter(|one| one.ping() > 1).max_by_key(|one| one.n); // kid
+    if let Some(one) = old { one.ping(); } // kid
+    let mut some = Vec::new();
+    some.push(pair().1);
+    some[0].ping(); // other
+    let Some(one) = home.first() else { return Ok(()) };
+    one.ping(); // kid
+    Ok(())
+}
+"#;
+
+#[test]
+fn a_method_belongs_to_the_type_its_receiver_comes_to() {
+    let (repo, store) = indexed("ways");
+    std::fs::write(repo.join("src/ways.rs"), WAYS_RS).unwrap();
+    for (name, mark) in [("Kid", "// kid"), ("Other", "// other")] {
+        let out = who_calls(&repo, &store, &format!("src/ways.rs::{name}::ping"));
+        let sure = out.split("possible").next().unwrap_or(&out);
+        let listed: Vec<usize> = sure
+            .lines()
+            .filter_map(|line| line.strip_prefix("src/ways.rs:")?.split_once("  "))
+            .filter(|(_, caller)| caller.starts_with("ways"))
+            .filter_map(|(line, _)| line.parse().ok())
+            .collect();
+        let lines = WAYS_RS.lines().enumerate();
+        let marked = lines.filter(|(_, line)| line.ends_with(mark));
+        let expected: Vec<usize> = marked.map(|(at, _)| at + 1).collect();
+        assert_eq!(listed, expected, "{name}: {out}");
+    }
+}

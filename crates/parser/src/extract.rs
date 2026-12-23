@@ -6128,6 +6128,26 @@ fn rust_named_fields(
     }
 }
 
+/// Write down what the source says about the type of a receiver: its name, or
+/// the function that gives it, or else the way to it.
+fn rust_receiver_facts(
+    properties: &mut serde_json::Value,
+    owner: Option<String>,
+    chain: impl FnOnce() -> Option<Vec<String>>,
+) {
+    let is_known = owner.as_ref().is_some_and(|owner| !owner.ends_with("()"));
+    if let Some(owner) = owner {
+        let key = match is_known {
+            true => "receiver_owner",
+            false => "receiver_return_of",
+        };
+        properties[key] = serde_json::json!(owner);
+    }
+    if let Some(chain) = (!is_known).then(chain).flatten() {
+        properties["receiver_chain"] = serde_json::json!(chain);
+    }
+}
+
 /// Calls and plain argument references inside macro token trees, which
 /// tree-sitter does not parse into expressions: `tokio::select!` arms,
 /// `tokio::join!`, `json!` and any other macro. The scan reads the token
@@ -6195,6 +6215,9 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                                 "ref_name": text,
                                 "rust_field_access": true,
                             });
+                            let chain = || {
+                                crate::rust_elements::chain_of_tokens(source, &children, index - 1)
+                            };
                             let owner = match receiver {
                                 Some(receiver)
                                     if !chained && node_text(source, receiver) == "self" =>
@@ -6211,14 +6234,7 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                                 }
                                 _ => None,
                             };
-                            if let Some(owner) = owner {
-                                let key = if owner.ends_with("()") {
-                                    "receiver_return_of"
-                                } else {
-                                    "receiver_owner"
-                                };
-                                properties[key] = serde_json::json!(owner);
-                            }
+                            rust_receiver_facts(&mut properties, owner, chain);
                             edges.push(ExtractedEdge {
                                 edge_type: "USAGE".into(),
                                 source_qualified_name: caller.clone(),
@@ -6268,6 +6284,9 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                             let before_receiver = index.checked_sub(3).map(|i| children[i]);
                             let chained =
                                 before_receiver.is_some_and(|n| node_text(source, n) == ".");
+                            let chain = || {
+                                crate::rust_elements::chain_of_tokens(source, &children, index - 1)
+                            };
                             match receiver {
                                 Some(receiver)
                                     if node_text(source, receiver) == "self" && !chained =>
@@ -6280,14 +6299,7 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                                     let name = node_text(source, receiver);
                                     let owner = rust_named_value_owner(source, node, name, 0)
                                         .or_else(|| crate::rust_elements::owner(source, receiver));
-                                    if let Some(owner) = owner {
-                                        let key = if owner.ends_with("()") {
-                                            "receiver_return_of"
-                                        } else {
-                                            "receiver_owner"
-                                        };
-                                        properties[key] = serde_json::json!(owner);
-                                    }
+                                    rust_receiver_facts(&mut properties, owner, chain);
                                 }
                                 Some(receiver)
                                     if receiver.kind() == "identifier"
@@ -6311,10 +6323,16 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                                             properties["receiver_provenance"] = fact;
                                         }
                                     }
+                                    rust_receiver_facts(&mut properties, None, chain);
                                 }
-                                // A computed receiver (`format!(..).is_empty()`,
-                                // `a.b().c()`) has no type evidence here.
-                                _ => continue,
+                                // `format!(..).is_empty()`, `a.b().c()`: only
+                                // the index may know what they are.
+                                _ => {
+                                    rust_receiver_facts(&mut properties, None, chain);
+                                    if properties.get("receiver_chain").is_none() {
+                                        continue;
+                                    }
+                                }
                             }
                         } else {
                             if reparsed {
@@ -6661,7 +6679,13 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                         file_path: file_path.to_string(),
                         start_line: item.start_position().row as u32 + 1,
                         end_line: crate::last_line(item),
-                        properties: serde_json::json!({}),
+                        properties: match node
+                            .up()
+                            .and_then(|item| item.child_by_field_name("type"))
+                        {
+                            Some(ty) => serde_json::json!({ "return_type": node_text(source, ty) }),
+                            None => serde_json::json!({}),
+                        },
                     });
                     continue;
                 }
@@ -7065,6 +7089,10 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 .flatten()
                 .and_then(|receiver| crate::rust_elements::owner(source, receiver));
                 let receiver_owner = receiver_owner.or(element_owner.as_deref());
+                let receiver_chain = (callee_form == "receiver" && receiver_owner.is_none())
+                    .then(|| node.up()?.child_by_field_name("value"))
+                    .flatten()
+                    .and_then(|receiver| crate::rust_elements::chain(source, receiver));
                 // The scoped path a direct call names (`store::f` for
                 // `store::f()`), so the indexer can honour an explicit module
                 // over a same-named function in the caller's own file.
@@ -7137,6 +7165,9 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                     "receiver_return_of".into(),
                                     serde_json::Value::String(owner.to_string()),
                                 );
+                            }
+                            if let Some(chain) = receiver_chain {
+                                properties["receiver_chain"] = serde_json::json!(chain);
                             }
                             if let (Some(fact), Some(object)) =
                                 (receiver_provenance, properties.as_object_mut())
@@ -7262,17 +7293,13 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                 == Some(node.id())
                     }) {
                         properties["rust_field_access"] = serde_json::json!(true);
-                        if let Some(owner) = access.child_by_field_name("value").and_then(|value| {
+                        let value = access.child_by_field_name("value");
+                        let owner = value.and_then(|value| {
                             rust_value_owner(source, value, node)
                                 .or_else(|| crate::rust_elements::owner(source, value))
-                        }) {
-                            let key = if owner.ends_with("()") {
-                                "receiver_return_of"
-                            } else {
-                                "receiver_owner"
-                            };
-                            properties[key] = serde_json::json!(owner);
-                        }
+                        });
+                        let chain = || crate::rust_elements::chain(source, value?);
+                        rust_receiver_facts(&mut properties, owner, chain);
                     }
                     if let (Some(path), Some(object)) = (ref_path, properties.as_object_mut()) {
                         if rust_usage_has_local_type_binding(
@@ -7442,6 +7469,16 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                         let end_line = crate::last_line(item_cap.node);
                         let variant_qname = format!("{file_path}::{enum_name}::{variant_name}");
                         let enum_qname = format!("{file_path}::Enum::{enum_name}");
+                        let mut properties = serde_json::json!({ "enum": enum_name });
+                        let body = item_cap.node.child_by_field_name("body");
+                        let body = body.map(|body| node_text(source, body));
+                        // As a tuple, also with one value.
+                        if let Some(values) =
+                            body.and_then(|body| body.strip_prefix('(')?.strip_suffix(')'))
+                        {
+                            let values = values.trim().trim_end_matches(',');
+                            properties["return_type"] = serde_json::json!(format!("({values},)"));
+                        }
                         result.nodes.push(ExtractedNode {
                             label: "EnumVariant".into(),
                             name: variant_name.to_string(),
@@ -7449,9 +7486,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             file_path: file_path.to_string(),
                             start_line,
                             end_line,
-                            properties: serde_json::json!({
-                                "enum": enum_name,
-                            }),
+                            properties,
                         });
                         result.edges.push(ExtractedEdge {
                             edge_type: "DEFINES".into(),
