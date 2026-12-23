@@ -4,55 +4,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
-### Browser
-
-- `web session close` without an id closes the current session, as its help says.
-  It was refused.
-- A web command with too few arguments names the missing ones.
-- A selector that is no valid CSS or XPath is refused as `QUERY_SYNTAX` at once. A
-  click waited six seconds and said that nothing matched.
-- Failed actions say what is wrong in words. `type`, `press`, `scroll`, `find` and
-  `extract` printed the browser engine's internal record.
-
-### Index
-
-- A new version keeps the embeddings and the definitions that did not change
-  instead of computing the whole index anew.
-- An index that was updated is the same as one made from scratch. Which of two
-  definitions of a name a use belongs to depended on which one was read
-  first, and a file such as `dict` passed for a module of the project.
-
-### Editing
-
-- `patch` takes diffs that create and delete files, all or nothing with the rest,
-  file names with spaces and umlauts as Git writes them, files in Latin-1, and a
-  diff inside a Markdown fence.
-- `rename` says when the new name is already defined in the same place.
-- Source files that are not UTF-8, such as old C, Java and PHP in Latin-1, are read,
-  sketched and searched like all others, and edits keep their encoding. `read` said
-  that there was no such symbol and proposed the same one.
-- An empty `GREPPY_STORE_DIR` counts as not set, and `read-file` says that a file is
-  empty.
-- `replace` and `delete` refuse to drop another definition that stands on the same
-  line. In `fn a() {} fn b() {}`, `delete b` removed both and reported success, and
-  deleting a method of a class written on one line removed the class.
-
-### Navigation
-
-- `z.int()` on an imported module is the function `int`, not a method of that
-  name in the same file.
-- `callees` lists what a call on an object of unknown type may reach, `path`
-  shows a way through such calls marked `possible` where no proven one exists,
-  and `impact` names the callers that may have callers of their own. In 0.4.10
-  the chain ended there without a word.
-- Symbols may be written the way code writes them: `fill()`, Go's `(*Box).Area`,
-  and an absolute file before `::`. `read-file` takes `--lines 10-20`, `--lines 10`
-  and `src/a.rs:10-20`.
-- C++ operators, conversions and destructors are in the index: `operator()`,
-  `operator==`, `operator bool`, `~Box`. Calls inside them name them as callers.
-- `search-pattern` searches for a pattern that is no valid regular expression, such
-  as `func (`, as text and says so.
-
 ## [0.4.10] — 2026-12-23
 
 ### Browser
@@ -154,6 +105,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `http_status` of `web read` is the status of the page. It was that of the last
   picture or script, so a missing page or a check for bots passed as 200.
 - One processor core keeps two pages where 2 GB of memory are free.
+- `web session close` without an id closes the current session, as its help says.
+  It was refused.
+- A web command with too few arguments names the missing ones.
+- A selector that is no valid CSS or XPath is refused as `QUERY_SYNTAX` at once. A
+  click waited six seconds and said that nothing matched.
+- Failed actions say what is wrong in words. `type`, `press`, `scroll`, `find` and
+  `extract` printed the browser engine's internal record.
 
 ### Help
 
@@ -178,6 +136,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   run with changes failed.
 - `--append-system-prompt TEXT` adds instructions of the caller to a `greppy -p`
   run or an `agent stdio` session, after greppy's own prompt.
+
+### Index
+
+- A new version keeps the embeddings and the definitions that did not change
+  instead of computing the whole index anew.
+- An index that was updated is the same as one made from scratch. Which of two
+  definitions of a name a use belongs to depended on which one was read
+  first, and a file such as `dict` passed for a module of the project.
 
 ### Editing
 
@@ -213,6 +179,18 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   one name in a file, `read` could print one and `replace` overwrite another.
 - `rename` refuses a name that several unrelated definitions have, and says how
   to name the one that is meant. It used to rename all of them.
+- `patch` takes diffs that create and delete files, all or nothing with the rest,
+  file names with spaces and umlauts as Git writes them, files in Latin-1, and a
+  diff inside a Markdown fence.
+- `rename` says when the new name is already defined in the same place.
+- Source files that are not UTF-8, such as old C, Java and PHP in Latin-1, are read,
+  sketched and searched like all others, and edits keep their encoding. `read` said
+  that there was no such symbol and proposed the same one.
+- An empty `GREPPY_STORE_DIR` counts as not set, and `read-file` says that a file is
+  empty.
+- `replace` and `delete` refuse to drop another definition that stands on the same
+  line. In `fn a() {} fn b() {}`, `delete b` removed both and reported success, and
+  deleting a method of a class written on one line removed the class.
 
 ### Navigation
 
@@ -386,6 +364,19 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   longer possible callers of a `join` in the project.
 - Go: the second and third result of a function have their types, constants
   that follow `iota` have theirs, and so has `One | Two`.
+- `z.int()` on an imported module is the function `int`, not a method of that
+  name in the same file.
+- `callees` lists what a call on an object of unknown type may reach, `path`
+  shows a way through such calls marked `possible` where no proven one exists,
+  and `impact` names the callers that may have callers of their own. The
+  chain ended there without a word.
+- Symbols may be written the way code writes them: `fill()`, Go's `(*Box).Area`,
+  and an absolute file before `::`. `read-file` takes `--lines 10-20`, `--lines 10`
+  and `src/a.rs:10-20`.
+- C++ operators, conversions and destructors are in the index: `operator()`,
+  `operator==`, `operator bool`, `~Box`. Calls inside them name them as callers.
+- `search-pattern` searches for a pattern that is no valid regular expression, such
+  as `func (`, as text and says so.
 
 ### Running commands
 
