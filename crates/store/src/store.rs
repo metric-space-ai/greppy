@@ -384,13 +384,13 @@ fn sqlite_read_only_uri(path: &Path) -> Result<String> {
         ))
     })?;
     let mut encoded = String::with_capacity(raw.len() + 32);
-    for byte in raw.bytes() {
-        match byte {
-            b'%' => encoded.push_str("%25"),
-            b'?' => encoded.push_str("%3F"),
-            b'#' => encoded.push_str("%23"),
-            b' ' => encoded.push_str("%20"),
-            _ => encoded.push(byte as char),
+    for character in raw.chars() {
+        match character {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            ' ' => encoded.push_str("%20"),
+            _ => encoded.push(character),
         }
     }
     Ok(format!("file:{encoded}?mode=ro&immutable=1"))
@@ -686,6 +686,14 @@ impl<'a> Transaction<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_only_uri_keeps_every_letter_of_the_path() {
+        assert_eq!(
+            sqlite_read_only_uri(Path::new("/home/Jörg/Büro 1/100%/a#b?/数据.db")).unwrap(),
+            "file:/home/Jörg/Büro%201/100%25/a%23b%3F/数据.db?mode=ro&immutable=1"
+        );
+    }
 
     #[test]
     fn read_only_open_refuses_held_lifecycle_and_recovers_after_release() {

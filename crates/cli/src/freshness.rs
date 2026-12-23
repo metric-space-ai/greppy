@@ -884,7 +884,7 @@ pub(crate) fn try_auto_reindex_inline(root: Option<&str>) -> bool {
             false,
             None,
         )
-        .map(|snapshot| snapshot.index.is_clean())
+        .map(|snapshot| snapshot.index.is_clean() && !snapshot.changed_meanwhile)
         .unwrap_or(false)
     }
 }

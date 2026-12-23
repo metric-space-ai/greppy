@@ -225,11 +225,13 @@ pub fn adopt_project_identity(root: &Path, project: &str) -> std::io::Result<()>
     crate::cache::atomic_write(&dir.join(ADOPTED_PROJECT_FILE), project.as_bytes())
 }
 
-/// A linked worktree has an arbitrary directory basename, but every worktree
-/// in one repository must use the same logical project column when a shared
-/// immutable Base is overlaid with a private Delta. Resolve that stable name
-/// from Git's `commondir` metadata without spawning Git on every query.
-fn linked_worktree_project_identity(root: &Path) -> Option<String> {
+/// The checkout a linked worktree was made from, read from Git's `commondir`
+/// metadata without spawning Git.
+///
+/// `None` for everything that stands on its own: an ordinary clone, a
+/// submodule or a checkout with a separate Git directory (each has a `.git`
+/// file, too), and a worktree of a bare repository, which has no such checkout.
+pub fn primary_checkout(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     if !dot_git.is_file() {
         return None;
@@ -251,12 +253,18 @@ fn linked_worktree_project_identity(root: &Path) -> Option<String> {
         linked_git_dir.join(common)
     };
     let common = common.canonicalize().unwrap_or(common);
-    let repository_root = if common.file_name().and_then(|name| name.to_str()) == Some(".git") {
-        common.parent()?
-    } else {
+    if common.file_name().and_then(|name| name.to_str()) != Some(".git") {
         return None;
-    };
-    adopted_project_identity(repository_root).or_else(|| {
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
+/// A linked worktree has an arbitrary directory basename, but every worktree
+/// in one repository must use the same logical project column when a shared
+/// immutable Base is overlaid with a private Delta.
+fn linked_worktree_project_identity(root: &Path) -> Option<String> {
+    let repository_root = primary_checkout(root)?;
+    adopted_project_identity(&repository_root).or_else(|| {
         repository_root
             .file_name()
             .and_then(|name| name.to_str())

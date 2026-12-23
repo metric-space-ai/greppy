@@ -61,9 +61,10 @@ fn find(root: &Path) -> Option<SiblingSeed> {
     if std::env::var(ENV_SIBLING_SEED).ok().as_deref() == Some("0") {
         return None;
     }
-    // Linked worktrees share an immutable Base instead; a directory without
-    // Git has no repository to compare.
-    if !root.join(".git").is_dir()
+    // Worktrees of a checkout share an immutable Base instead; a directory
+    // without Git has no repository to compare.
+    if !root.join(".git").exists()
+        || workspace_locator::primary_checkout(root).is_some()
         || has_published_graph(&workspace_locator::store_path(root), root)
     {
         return None;
@@ -143,7 +144,8 @@ fn published_index(graph: &Path, indexer_version: &str) -> Option<(PathBuf, Stri
     // whole index.
     if state.indexer_version != indexer_version
         || state.git_dir.is_none()
-        || state.git_dir != state.git_common_dir
+        || (state.git_dir != state.git_common_dir
+            && workspace_locator::primary_checkout(Path::new(&state.root_path)).is_some())
         || project.root_path != state.root_path
         || !greppy_core::validate::is_valid_project_name(&project.name)
     {
@@ -158,7 +160,7 @@ fn published_index(graph: &Path, indexer_version: &str) -> Option<(PathBuf, Stri
 fn same_repository(root: &Path, head: &str, sibling_root: &Path, sibling_head: &str) -> bool {
     head == sibling_head
         || has_commit(root, sibling_head)
-        || (sibling_root.join(".git").is_dir() && has_commit(sibling_root, head))
+        || (sibling_root.join(".git").exists() && has_commit(sibling_root, head))
 }
 
 fn has_commit(root: &Path, oid: &str) -> bool {

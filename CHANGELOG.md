@@ -71,6 +71,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Navigation
 
+- A Git submodule and a worktree of a bare repository have an index. Every
+  command failed there with "does not identify a primary checkout". Worktrees of
+  a bare repository start from each other's index.
+- A repository that somebody works in while it is indexed gets its index. It was
+  built twice and then thrown away, so no query had an answer.
+- Worktrees and `greppy -p` work below a path with umlauts or other letters
+  outside ASCII.
 - A definition that only moved keeps its embedding. One inserted line made every
   definition below it be computed again.
 - JavaScript and TypeScript functions of the same name in different scopes are
@@ -81,6 +88,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 - `greppy bash-smart` no longer reports printed source with `panic!(` in it as a
   failure. (#43)
+- A CUDA build for GeForce RTX 50 cards alone sizes the shared memory for them.
 - The local summary model starts again after a GPU fault instead of failing every
   request until it was restarted by hand. (#366)
 

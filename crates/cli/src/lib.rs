@@ -12040,6 +12040,9 @@ struct IndexSnapshotReport {
     /// never cost the caller the graph index (nor the vectors that DID
     /// embed).
     embedding_degraded: Option<String>,
+    /// Files changed while the snapshot was built: it is published, but the
+    /// next query still has to refresh them.
+    changed_meanwhile: bool,
 }
 
 /// Outcome of the inline embedding pass over the freshly built temp store.

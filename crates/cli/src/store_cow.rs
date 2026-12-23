@@ -1675,7 +1675,7 @@ pub(crate) fn prepare_auto_linked_worktree_overlay(
         .as_deref()
         == Some("1")
         || std::env::var_os(ENV_MODE).is_some()
-        || !root.join(".git").is_file()
+        || crate::workspace_locator::primary_checkout(root).is_none()
     {
         return Ok(None);
     }
