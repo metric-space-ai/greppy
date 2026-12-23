@@ -88,6 +88,7 @@ mod vcs;
 use vcs::*;
 mod edit;
 use edit::*;
+mod member_rename;
 mod search;
 use search::*;
 mod read;

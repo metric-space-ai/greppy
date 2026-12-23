@@ -4212,6 +4212,12 @@ pub(crate) fn run_trained_rename(
     let short_name = def_nodes[0].name.clone();
     use std::collections::BTreeMap;
     let mut scopes: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let members =
+        match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
+            Some(Ok(plan)) => Some(plan),
+            Some(Err(refusal)) => return Ok(Err(refusal)),
+            None => None,
+        };
     let first_owner = def_nodes[0].qualified_name.rsplit("::").nth(1);
     let rust_method_inventory_eligible = first_owner.is_some()
         && def_nodes.iter().all(|def| {
@@ -4231,6 +4237,12 @@ pub(crate) fn run_trained_rename(
         .iter()
         .map(|def| def.file_path.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let exact = rust_inventory_eligible || members.is_some();
+    let notes = members.map_or_else(Vec::new, |plan| {
+        scopes = plan.scopes;
+        def_nodes.clear();
+        plan.notes
+    });
     for def in &def_nodes {
         let owner = def.qualified_name.rsplit("::").nth(1);
         if !rust_inventory_eligible {
@@ -4490,7 +4502,7 @@ pub(crate) fn run_trained_rename(
         expect_residual: Some(0),
         ..Default::default()
     };
-    let certificate = if rust_inventory_eligible {
+    let certificate = if exact {
         greppy_edit::verbs::rename_symbol_files_scoped(
             root_path,
             &scope_vec,
@@ -4559,6 +4571,7 @@ pub(crate) fn run_trained_rename(
         operations,
         published: !dry_run,
         already_as_sent: already && !dry_run,
+        notes,
         ..EditRecord::default()
     };
     if certificate.published {

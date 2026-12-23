@@ -117,7 +117,10 @@ fn worktrees_of_a_bare_repository_have_an_index_of_their_own() {
 fn a_linked_worktree_answers_below_a_path_with_umlauts() {
     let host = Host::new();
     let library = host.repository("library", LIBRARY);
-    host.git(&library, &["worktree", "add", "-q", "-b", "other", "../other"]);
+    host.git(
+        &library,
+        &["worktree", "add", "-q", "-b", "other", "../other"],
+    );
     host.answers_and_follows_edits(&host.root.join("other"));
 }
 

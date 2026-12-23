@@ -23,6 +23,7 @@ pub mod langs;
 pub mod language;
 pub mod provider;
 pub mod query;
+pub mod receivers;
 pub mod registry;
 pub mod spec;
 
@@ -41,9 +42,11 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
-        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v2",
-        Language::C | Language::Cpp => "greppy-extractor-c-cpp-v3",
+        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v3",
+        Language::C => "greppy-extractor-c-cpp-v3",
+        Language::Cpp => "greppy-extractor-cpp-v4",
         Language::Rust => "greppy-extractor-rust-v3",
+        _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
         _ => LEGACY_EXTRACTION_REVISION,
     }
 }
@@ -58,12 +61,13 @@ pub fn extraction_revision_matches(path: &std::path::Path, revision: &str) -> bo
 /// A freshness TTL proof must not survive a change in extraction compatibility.
 pub fn extraction_revision_policy_key() -> String {
     format!(
-        "default={};c={};cpp={};rust={};js_ts={}",
+        "default={};c={};cpp={};rust={};js_ts={};receivers={}",
         LEGACY_EXTRACTION_REVISION,
         extraction_revision(Language::C),
         extraction_revision(Language::Cpp),
         extraction_revision(Language::Rust),
-        extraction_revision(Language::JavaScript)
+        extraction_revision(Language::JavaScript),
+        extraction_revision(Language::Python)
     )
 }
 
@@ -93,6 +97,9 @@ fn parse_impl(language: Language, source: &[u8], validation: bool) -> Result<Tre
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| greppy_core::Error::Parse("tree-sitter parse returned None".into()))?;
+    if matches!(language, Language::Kotlin) {
+        return Ok(parse_kotlin_one_liners(&mut parser, source, tree));
+    }
     if !matches!(language, Language::C)
         || !source.windows(13).any(|token| token == b"_Thread_local")
     {
@@ -168,6 +175,89 @@ fn parse_impl(language: Language, source: &[u8], validation: bool) -> Result<Tre
             }
         }
     }
+}
+
+/// The Kotlin grammar wants a line break or `;` after the last member of a
+/// class: `class A { fun f() {} }` ends in an error, and `A` is lost. Give it
+/// the `;` in place of the space before the brace, which moves nothing.
+fn parse_kotlin_one_liners(parser: &mut Parser, source: &[u8], tree: Tree) -> Tree {
+    if !tree.root_node().has_error() {
+        return tree;
+    }
+    let mut view = source.to_vec();
+    // Whether each open brace is that of a class.
+    let mut open = Vec::new();
+    let mut header = 0;
+    let mut at = 0;
+    while at < source.len() {
+        let rest = &source[at..];
+        let skip_to = |start: usize, end: &[u8]| {
+            rest.get(start..)
+                .and_then(|rest| rest.windows(end.len()).position(|bytes| bytes == end))
+                .map_or(rest.len(), |found| start + found + end.len())
+        };
+        at += match rest[0] {
+            b'/' if rest.starts_with(b"//") => skip_to(2, b"\n"),
+            b'/' if rest.starts_with(b"/*") => skip_to(2, b"*/"),
+            b'"' if rest.starts_with(b"\"\"\"") => skip_to(3, b"\"\"\""),
+            quote @ (b'"' | b'\'') => {
+                let mut end = 1;
+                while end < rest.len() && rest[end] != quote && rest[end] != b'\n' {
+                    end += 1 + usize::from(rest[end] == b'\\');
+                }
+                end + 1
+            }
+            b'{' => {
+                open.push(kotlin_declares_type(&source[header..at]));
+                header = at + 1;
+                1
+            }
+            b'}' => {
+                let before = source[..at]
+                    .iter()
+                    .rposition(|byte| !matches!(byte, b' ' | b'\t'));
+                let last = before.map_or(b'{', |before| source[before]);
+                if open.pop() == Some(true)
+                    && matches!(source[at - 1], b' ' | b'\t')
+                    && !matches!(last, b'{' | b';' | b',' | b'\n' | b'\r')
+                {
+                    view[at - 1] = b';';
+                }
+                header = at + 1;
+                1
+            }
+            b';' => {
+                header = at + 1;
+                1
+            }
+            _ => 1,
+        };
+    }
+    let errors = |tree: &Tree| {
+        let mut count = 0;
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            count += usize::from(node.is_error() || node.is_missing());
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor).filter(|child| child.has_error()));
+        }
+        count
+    };
+    if view == source {
+        return tree;
+    }
+    match parser.parse(&view, None) {
+        Some(better) if errors(&better) < errors(&tree) => better,
+        _ => tree,
+    }
+}
+
+/// Whether what stands before a brace is `class A : B`, `object : C` or alike.
+fn kotlin_declares_type(header: &[u8]) -> bool {
+    String::from_utf8_lossy(header)
+        .replace("::class", "")
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| matches!(word, "class" | "interface" | "object"))
 }
 
 /// The C grammar treats all call operands as expressions. Validate the standard

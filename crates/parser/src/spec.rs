@@ -271,6 +271,8 @@ pub const TYPESCRIPT: LangSpec = LangSpec {
     defs: &[
         DefRule::func("function_declaration"),
         DefRule::ty("class_declaration", "Class"),
+        DefRule::ty("abstract_class_declaration", "Class"),
+        DefRule::method("abstract_method_signature"),
         DefRule::method("method_definition"),
         DefRule::method("variable_declarator"),
         DefRule::method("pair"),
@@ -283,6 +285,7 @@ pub const TYPESCRIPT: LangSpec = LangSpec {
     ],
     owner_kinds: &[
         "class_declaration",
+        "abstract_class_declaration",
         "class",
         "interface_declaration",
         "type_alias_declaration",
@@ -577,7 +580,16 @@ pub fn spec_extract(
         &mut spans,
         &mut result,
     );
-    spec_calls(spec, queries, root, source, file_path, &spans, &mut result);
+    spec_calls(
+        language,
+        spec,
+        queries,
+        root,
+        source,
+        file_path,
+        &spans,
+        &mut result,
+    );
     spec_imports(
         spec,
         queries,
@@ -810,7 +822,9 @@ fn adjusted_rule(rule: &DefRule, def_node: Node<'_>) -> Option<DefRule> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spec_calls(
+    language: Language,
     spec: &LangSpec,
     queries: &[CompiledQuery],
     root: Node<'_>,
@@ -820,6 +834,7 @@ fn spec_calls(
     result: &mut ExtractionResult,
 ) {
     let mut cpp_bindings = std::collections::HashMap::new();
+    let with_position = crate::receivers::supports(language);
     for cq in queries.iter().filter(|cq| cq.kind == QueryKind::Calls) {
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&cq.query, root, source);
@@ -854,6 +869,10 @@ fn spec_calls(
                         line: node.start_position().row as u32 + 1,
                         properties: {
                             let mut props = json!({ "callee_text": text, "callee_name": text });
+                            if with_position {
+                                // For `receivers::annotate`, which removes it.
+                                props["at"] = json!(node.start_byte());
+                            }
                             if matches!(spec.imports, ImportStrategy::Cpp)
                                 && node
                                     .parent()

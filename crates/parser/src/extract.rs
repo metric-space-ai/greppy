@@ -3589,6 +3589,7 @@ fn extract_js_ts(
     // unless unique, so unresolved references never become edges (no
     // over-emission).
     extract_js_ts_usages(root, source, file_path, effect_import, &twins, &mut result);
+    crate::receivers::annotate(language, source, root, &mut result);
     Ok(result)
 }
 
@@ -3780,6 +3781,7 @@ fn js_ts_scope_name(definition: Node<'_>, source: &[u8]) -> Option<String> {
             | "generator_function_declaration"
             | "method_definition"
             | "class_declaration"
+            | "abstract_class_declaration"
             | "variable_declarator" => node.child_by_field_name("name"),
             "pair" => node.child_by_field_name("key"),
             _ => None,
@@ -3813,7 +3815,7 @@ const JS_TS_FUNC_KINDS: &[&str] = &[
 
 /// JS/TS class node kinds: a method/arrow owned by one of
 /// these is qualified `{file}::{Class}::{name}`, matching the def pass.
-const JS_TS_CLASS_KINDS: &[&str] = &["class_declaration", "class"];
+const JS_TS_CLASS_KINDS: &[&str] = &["class_declaration", "abstract_class_declaration", "class"];
 
 /// JS/TS call node kinds.
 const JS_TS_CALL_KINDS: &[&str] = &["call_expression", "new_expression"];
@@ -4114,6 +4116,7 @@ fn extract_js_ts_calls(
                     let mut properties = serde_json::json!({
                         "callee_text": callee,
                         "callee_name": callee,
+                        "at": node.end_byte(),
                     });
                     match js_ts_library_member_call(node, source, callee, &imported) {
                         _ if twin.is_some() => {}
@@ -5135,6 +5138,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // if not unique, so no real target qname is needed.
     emit_python_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Python, source, root, &mut result);
     Ok(result)
 }
 
@@ -5365,6 +5369,7 @@ fn emit_python_module_scope_calls(
                     properties: serde_json::json!({
                         "callee_text": text,
                         "callee_name": text,
+                        "at": node.end_byte(),
                     }),
                 });
             }
@@ -7540,6 +7545,7 @@ fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionR
         }
     }
 
+    crate::receivers::annotate(Language::Go, source, tree.root_node(), &mut result);
     Ok(result)
 }
 
@@ -7626,6 +7632,7 @@ fn extract_ruby(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
     let file_module_qname = format!("{file_path}::__file__");
     ruby_emit_references(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Ruby, source, root, &mut result);
     Ok(result)
 }
 
@@ -7640,6 +7647,20 @@ fn ruby_annotate_receiver_calls(
     file_path: &str,
     result: &mut ExtractionResult,
 ) {
+    // The calls by line and name, the first one last.
+    let mut calls: std::collections::HashMap<(u32, String), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, edge) in result.edges.iter().enumerate().rev() {
+        let name = edge.properties.get("callee_name").and_then(|v| v.as_str());
+        if let Some(name) = name.filter(|_| edge.edge_type == "CALLS") {
+            if edge.properties.get("receiver_owner").is_none() {
+                calls
+                    .entry((edge.line, name.to_string()))
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut cursor = node.walk();
@@ -7664,18 +7685,13 @@ fn ruby_annotate_receiver_calls(
             continue;
         }
         let line = method.start_position().row as u32 + 1;
-        let Some(edge) = result.edges.iter_mut().find(|edge| {
-            edge.edge_type == "CALLS"
-                && edge.line == line
-                && edge
-                    .properties
-                    .get("callee_name")
-                    .and_then(|value| value.as_str())
-                    == Some(name)
-                && edge.properties.get("receiver_owner").is_none()
-        }) else {
+        let Some(index) = calls
+            .get_mut(&(line, name.to_string()))
+            .and_then(|indexes| indexes.pop())
+        else {
             continue;
         };
+        let edge = &mut result.edges[index];
         edge.target_qualified_name = format!("{file_path}::{owner}::{name}");
         if let Some(properties) = edge.properties.as_object_mut() {
             properties.insert(
@@ -8104,9 +8120,12 @@ fn extract_java(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
         source,
         file_path,
     )?;
-    java_member_pass(source, file_path, &mut result)?;
-    java_usage_pass(source, file_path, &mut result)?;
+    let tree = crate::parse(Language::Java, source)?;
+    let root = tree.root_node();
+    java_member_pass(source, root, file_path, &mut result)?;
+    java_usage_pass(source, root, file_path, &mut result)?;
     java_collapse_imports_per_package(&mut result);
+    crate::receivers::annotate(Language::Java, source, root, &mut result);
     Ok(result)
 }
 
@@ -8230,11 +8249,11 @@ fn java_type_label(kind: &str) -> Option<&'static str> {
 /// `DEFINES_METHOD` edge from each type to its methods.
 fn java_member_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::Java, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if let Some(label) = java_type_label(node.kind()) {
             java_type_members(source, file_path, node, label, result);
@@ -8576,11 +8595,11 @@ fn java_usage_source_qname(source: &[u8], node: Node<'_>, file_path: &str) -> St
 /// one edge.
 fn java_usage_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::Java, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         // Push every child (named + anonymous) so the walk visits every node.
         for i in 0..node.child_count() {
@@ -8695,7 +8714,8 @@ fn extract_c_cpp(
     //   * `#define` / function-like `#define` yield "Macro" nodes
     //     (incl. header-guard `#define X_H`).
     c_cpp_relabel_and_prune(&mut result);
-    c_cpp_member_pass(language, source, file_path, &mut result)?;
+    let tree = crate::parse(language, source)?;
+    c_cpp_member_pass(source, tree.root_node(), file_path, &mut result)?;
 
     // USAGE — a per-language reference pass: every `identifier` /
     // `type_identifier` that is NOT inside a call, NOT inside an import, NOT a
@@ -8705,6 +8725,7 @@ fn extract_c_cpp(
     // unless unique.
     c_cpp_usage_pass(source, file_path, &mut result)?;
 
+    crate::receivers::annotate(language, source, tree.root_node(), &mut result);
     Ok(result)
 }
 
@@ -8746,13 +8767,12 @@ fn c_cpp_type_label(kind: &str) -> Option<&'static str> {
 /// per struct/class/union field, a "Variable" per enum member, and a "Macro"
 /// per `#define`.
 fn c_cpp_member_pass(
-    language: Language,
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(language, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
             "type_definition" => {
@@ -9403,8 +9423,11 @@ fn extract_csharp(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
         file_path,
     )?;
     csharp_relabel_types_as_class(&mut result);
-    csharp_member_pass(source, file_path, &mut result)?;
-    csharp_reference_pass(source, file_path, &mut result)?;
+    let tree = crate::parse(Language::CSharp, source)?;
+    let root = tree.root_node();
+    csharp_member_pass(source, root, file_path, &mut result)?;
+    csharp_reference_pass(source, root, file_path, &mut result)?;
+    crate::receivers::annotate(Language::CSharp, source, root, &mut result);
     Ok(result)
 }
 
@@ -9448,11 +9471,11 @@ fn csharp_type_label(kind: &str) -> Option<&'static str> {
 /// member nodes and a `DEFINES_METHOD` edge per owned method.
 fn csharp_member_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::CSharp, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if let Some(label) = csharp_type_label(node.kind()) {
             csharp_type_members(source, file_path, node, label, result);
@@ -9665,11 +9688,11 @@ fn first_child_of_kind_csharp<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>
 /// excluded because their dedicated passes own those syntax positions.
 fn csharp_reference_pass(
     source: &[u8],
+    root: Node<'_>,
     file_path: &str,
     result: &mut ExtractionResult,
 ) -> greppy_core::Result<()> {
-    let tree = crate::parse(Language::CSharp, source)?;
-    let mut stack = vec![tree.root_node()];
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         for i in 0..node.named_child_count() {
             if let Some(child) = node.named_child(i) {
@@ -9940,6 +9963,7 @@ fn extract_php(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // a resolver choice outside this extractor.)
     collapse_php_imports(source, root, &mut result);
 
+    crate::receivers::annotate(Language::Php, source, root, &mut result);
     Ok(result)
 }
 
@@ -10167,6 +10191,7 @@ fn emit_php_module_scope_calls(
                     properties: serde_json::json!({
                         "callee_text": text,
                         "callee_name": text,
+                        "at": node.end_byte(),
                     }),
                 });
             }
@@ -10730,8 +10755,7 @@ fn extract_kotlin(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // pass and the IMPORTS pass. What the uniform template does NOT model is
     // added below: `object_declaration` is relabelled "Object" → "Class"; every
     // `type_alias` → a "Type" node; every body / module-level
-    // `property_declaration` → a "Variable" node; the companion-object method is
-    // removed; the DEFINES_METHOD edges; and the USAGE walk.
+    // `property_declaration` → a "Variable" node; the DEFINES_METHOD edges; and the USAGE walk.
     let mut result = crate::spec::spec_extract(
         Language::Kotlin,
         &crate::spec::KOTLIN,
@@ -10765,6 +10789,7 @@ fn extract_kotlin(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     let file_module_qname = format!("{file_path}::__file__");
     kotlin_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Kotlin, source, root, &mut result);
     Ok(result)
 }
 
@@ -10787,25 +10812,11 @@ fn kotlin_type_name<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
 ///     root's direct `property_declaration` children, both label "Variable").
 ///     Constructor-parameter `val`/`var`s (`class_parameter` inside
 ///     `primary_constructor`) are NOT `property_declaration` nodes, so they are
-///     not Variables. A `companion object`'s properties are inside its own
-///     `class_body`, which is never descended into (a name-less
-///     `object_declaration`/`companion_object` is skipped before its variables
-///     are extracted), so they are skipped here too.
+///     not Variables. The members of a `companion object` count as those of
+///     the class around it.
 ///   * DEFINES_METHOD: each type → every method it owns, pointing at the
 ///     spec-emitted Method node.
-///   * removal of the companion-object method the spec pass wrongly attributed
-///     to the enclosing class: only a class body's DIRECT `function_declaration`
-///     children are Methods, and a name-less `companion_object` is never
-///     descended into, so a `fun` declared in a companion object is neither a
-///     Method nor a Function.
 fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
-    // Collect the qnames of companion-object-nested methods the spec pass
-    // emitted so they can be removed (they are owned by the nearest enclosing
-    // *named* type, since `companion_object` is not one of the spec's
-    // `owner_kinds`). Also collect Variables and DEFINES_METHOD as we go.
-    let mut drop_method_qnames: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
@@ -10831,7 +10842,8 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                 let owner = kotlin_type_name(source, node);
                 if let (Some(owner), Some(body)) = (owner, kotlin_class_body(node)) {
                     let mut bc = body.walk();
-                    for member in body.named_children(&mut bc) {
+                    let mut members: Vec<_> = body.named_children(&mut bc).collect();
+                    while let Some(member) = members.pop() {
                         match member.kind() {
                             "function_declaration" => {
                                 if let Some(m) = kotlin_func_name(source, member) {
@@ -10854,32 +10866,13 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                             "property_declaration" => {
                                 kotlin_emit_variable(source, member, file_path, result);
                             }
+                            // Kotlin calls the members of a companion object
+                            // on the class (`Cache.empty()`), so they belong
+                            // to it.
                             "companion_object" => {
-                                // A (name-less) companion object is never
-                                // descended into: it is skipped before its
-                                // methods / variables are extracted. The spec
-                                // query, however, captured its `fun`s and
-                                // attributed them to THIS class (the nearest
-                                // named owner). Mark those for removal.
-                                let mut cc = member.walk();
-                                for inner in member.named_children(&mut cc) {
-                                    let cb = if inner.kind() == "class_body" {
-                                        Some(inner)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(cb) = cb {
-                                        let mut cbw = cb.walk();
-                                        for cm in cb.named_children(&mut cbw) {
-                                            if cm.kind() == "function_declaration" {
-                                                if let Some(m) = kotlin_func_name(source, cm) {
-                                                    drop_method_qnames.insert(format!(
-                                                        "{file_path}::{owner}::{m}"
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    }
+                                if let Some(body) = kotlin_class_body(member) {
+                                    let mut inner = body.walk();
+                                    members.extend(body.named_children(&mut inner));
                                 }
                             }
                             _ => {}
@@ -10910,12 +10903,6 @@ fn kotlin_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                 }
             }
         }
-    }
-
-    if !drop_method_qnames.is_empty() {
-        result
-            .nodes
-            .retain(|n| !(n.label == "Method" && drop_method_qnames.contains(&n.qualified_name)));
     }
 }
 
@@ -13874,6 +13861,7 @@ fn extract_scala(source: &[u8], file_path: &str) -> greppy_core::Result<Extracti
     let file_module_qname = format!("{file_path}::__file__");
     scala_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Scala, source, root, &mut result);
     Ok(result)
 }
 
@@ -15137,6 +15125,7 @@ fn extract_dart(
         &mut result,
     );
 
+    crate::receivers::annotate(language, source, root, &mut result);
     Ok(result)
 }
 
@@ -15337,6 +15326,11 @@ fn dart_emit_type(
 /// declaration. The grammar makes `function_signature` and `function_body`
 /// siblings, so the shared spec walk sees the callee but cannot find its caller.
 fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut seen: std::collections::HashSet<usize> = result
+        .edges
+        .iter()
+        .filter_map(|edge| Some(edge.properties.get("at")?.as_u64()? as usize))
+        .collect();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let mut cursor = node.walk();
@@ -15359,16 +15353,7 @@ fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
         let Some(source_qname) = dart_enclosing_qname(source, node, file_path) else {
             continue;
         };
-        if result.edges.iter().any(|edge| {
-            edge.edge_type == "CALLS"
-                && edge.line == callee.start_position().row as u32 + 1
-                && edge.source_qualified_name == source_qname
-                && edge
-                    .properties
-                    .get("callee_name")
-                    .and_then(|value| value.as_str())
-                    == Some(name)
-        }) {
+        if !seen.insert(callee.start_byte()) {
             continue;
         }
         result.edges.push(ExtractedEdge {
@@ -15380,6 +15365,7 @@ fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
             properties: serde_json::json!({
                 "callee_text": name,
                 "callee_name": name,
+                "at": callee.start_byte(),
             }),
         });
     }
@@ -15514,7 +15500,11 @@ fn dart_emit_usages(
 /// A bare direct call `foo()` leaves its callee `foo` as a plain `identifier`
 /// under `call_expression` (NOT inside either wrapper), so direct-call callees
 /// still count as usages while `obj.method()` selectors do not.
-const DART_CALL_SKIP_KINDS: &[&str] = &["member_expression", "new_expression"];
+const DART_CALL_SKIP_KINDS: &[&str] = &[
+    "member_expression",
+    "null_aware_member_expression",
+    "new_expression",
+];
 
 /// True if `node` is the *type qualifier* of a `constant_pattern` — the `X` in a
 /// `case X.member:` enum-value pattern (`constant_pattern > identifier(X) . name`).
@@ -15681,6 +15671,7 @@ fn extract_swift(source: &[u8], file_path: &str) -> greppy_core::Result<Extracti
     let file_module_qname = format!("{file_path}::__file__");
     swift_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Swift, source, root, &mut result);
     Ok(result)
 }
 
@@ -26548,19 +26539,17 @@ class Cache(val capacity: Int) : Store {
             by("Variable", "capacity").is_none(),
             "constructor-param val is not a property_declaration → no Variable"
         );
-        // The companion object's `const val MISS` is inside a name-less
-        // companion that is never descended into.
-        assert!(by("Variable", "MISS").is_none(), "companion const skipped");
+        // The members of a companion object are used as those of its class.
+        assert!(by("Variable", "MISS").is_some(), "companion const");
 
-        // Methods owned by their type; the companion `fun empty` is neither a
-        // Method nor a Function (the companion is never descended into).
+        // Methods owned by their type, those of the companion by its class.
         assert_eq!(
             by("Method", "make").expect("object method").qualified_name,
             "app/App.kt::Registry::make"
         );
         assert_eq!(count("Method", "peek"), 1);
         assert_eq!(count("Method", "put"), 2, "interface put + override put");
-        assert_eq!(count("Method", "empty"), 0, "companion fun is not a Method");
+        assert_eq!(count("Method", "empty"), 1, "companion fun");
         assert_eq!(count("Function", "empty"), 0, "…nor a free Function");
 
         // DEFINES_METHOD: owner Class node → its Method (including the object's).
@@ -26590,8 +26579,8 @@ class Cache(val capacity: Int) : Store {
             "{defm:?}"
         );
         assert!(
-            !defm.iter().any(|(_, t)| t == "app/App.kt::Cache::empty"),
-            "no DEFINES_METHOD for a companion fun: {defm:?}"
+            defm.iter().any(|(_, t)| t == "app/App.kt::Cache::empty"),
+            "DEFINES_METHOD for a companion fun: {defm:?}"
         );
 
         // IMPORTS: the final path segment is the imported name.

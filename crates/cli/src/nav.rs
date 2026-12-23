@@ -3517,6 +3517,18 @@ pub(crate) fn unresolved_receiver_line(item: &UnresolvedReceiver) -> String {
     if item
         .reasons
         .iter()
+        .any(|reason| reason == "receiver_subtype")
+    {
+        // `store.save()` with `store: Store` runs the `save` of whichever
+        // class the object has.
+        return format!(
+            "possible caller: {}:{} {} — calls it through a base type",
+            item.file, item.line, item.caller
+        );
+    }
+    if item
+        .reasons
+        .iter()
         .any(|reason| reason == "field_owner_unproven")
     {
         return format!(

@@ -2021,6 +2021,9 @@ fn resolve_edges_with_replacement(
         }
         resolved.push(new_edge(project, src_id, target_id, edge));
         push_rust_enum_owner_usage(&index, project, src_id, target_id, edge, &mut resolved);
+        if edge.properties.get("member").is_some() {
+            push_unproven_receiver_edges(&index, project, src_id, edge, &mut resolved);
+        }
     }
 
     greppy_core::profile::step("resolve: reference pass", step);
@@ -3852,10 +3855,22 @@ fn def_fingerprint(store: &Store, project: &str) -> Result<std::collections::BTr
                             COALESCE(json_extract(properties, '$.has_bounds'), '')
                             || char(31)
                             || COALESCE(json_extract(properties, '$.as_ref_receiver'), '')
+                            || char(31)
+                            || COALESCE(json_extract(properties, '$.bases'), '')
+                            || char(31)
+                            || COALESCE(json_extract(properties, '$.members'), '')
                         WHEN label IN ('Method', 'Function') THEN
                             COALESCE(json_extract(properties, '$.return_type'), '')
                             || char(31)
                             || COALESCE(json_extract(properties, '$.rust_trait_impl'), '')
+                            || char(31)
+                            || COALESCE(json_extract(properties, '$.returns'), '')
+                            || char(31)
+                            || COALESCE(json_extract(properties, '$.extends'), '')
+                        WHEN label IN ('Class', 'Enum', 'Struct', 'Trait', 'Type') THEN
+                            COALESCE(json_extract(properties, '$.bases'), '')
+                            || char(31)
+                            || COALESCE(json_extract(properties, '$.members'), '')
                         ELSE ''
                     END
              FROM nodes WHERE project = ?1
@@ -4104,6 +4119,9 @@ fn resolve_edges_incremental(
         }
         resolved.push(new_edge(project, src_id, target_id, edge));
         push_rust_enum_owner_usage(&index, project, src_id, target_id, edge, &mut resolved);
+        if edge.properties.get("member").is_some() {
+            push_unproven_receiver_edges(&index, project, src_id, edge, &mut resolved);
+        }
     }
 
     progress(IndexBuildProgress::new("writing_resolved_edges", 0, 1));
@@ -4262,6 +4280,14 @@ fn push_unproven_receiver_edges(
     resolved: &mut Vec<NewEdge>,
 ) {
     let (targets, reason) = match edge.edge_type.as_str() {
+        "CALLS" if edge.properties.get("member").is_some() => {
+            let name = edge.properties.get("callee_name").and_then(|v| v.as_str());
+            match index.resolve_member_call(src_id, edge, name.unwrap_or("")) {
+                MemberCall::Method { overrides, .. } => (overrides, "receiver_subtype"),
+                MemberCall::Possible(targets) => (targets, "receiver_type_unproven"),
+                MemberCall::Outside | MemberCall::ByName => return,
+            }
+        }
         "CALLS" => (
             index.unproven_receiver_candidates(src_id, edge),
             "receiver_type_unproven",
@@ -4275,6 +4301,7 @@ fn push_unproven_receiver_edges(
     for target_id in targets {
         let mut properties = edge.properties.clone();
         if let Some(map) = properties.as_object_mut() {
+            map.remove("member");
             map.insert("unresolved_reasons".into(), serde_json::json!([reason]));
             if edge.line > 0 {
                 map.insert("line".into(), serde_json::json!(edge.line));
@@ -4297,6 +4324,10 @@ fn push_unproven_receiver_edges(
 fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge) -> NewEdge {
     let mut edge_type = persisted_edge_label(edge).to_string();
     let mut props = edge.properties.clone();
+    if let Some(map) = props.as_object_mut() {
+        // Only the raw edge needs it, which every later run resolves again.
+        map.remove("member");
+    }
     if edge_type == "CALLS" {
         if let Some(reasons) = take_option_field_unresolved_for(edge) {
             edge_type = "UNRESOLVED_CALLS".to_string();
@@ -4967,6 +4998,136 @@ struct NodeLite {
     declared_type: Option<String>,
 }
 
+/// What a type declares about its members' types; see
+/// `greppy_parser::receivers`.
+#[derive(Default)]
+struct TypeFacts {
+    bases: Vec<String>,
+    members: std::collections::HashMap<String, String>,
+}
+
+/// Where a member call goes.
+enum MemberCall {
+    /// A method of the receiver's type, and those that override it.
+    Method { target: i64, overrides: Vec<i64> },
+    /// The receiver's type is not known: any of these.
+    Possible(Vec<i64>),
+    /// Not a call of anything in this project.
+    Outside,
+    /// The receiver says nothing; the name alone decides.
+    ByName,
+}
+
+impl MemberCall {
+    fn method(target: i64) -> Self {
+        Self::Method {
+            target,
+            overrides: Vec::new(),
+        }
+    }
+}
+
+/// `Builder` of `Request.Builder`.
+fn simple_type_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Whether the only method of this name in a project is most likely the one
+/// that a call means: `remap_extensions`, but not `add` or `toString`.
+fn is_telling_name(name: &str) -> bool {
+    let bytes = name.trim_matches('_').as_bytes();
+    let words = bytes.windows(2).any(|pair| {
+        pair[0] == b'_' || (pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+    });
+    const STANDARD: [&str; 28] = [
+        "addAll",
+        "charAt",
+        "compareTo",
+        "containsKey",
+        "forEach",
+        "getClass",
+        "getKey",
+        "getName",
+        "getType",
+        "getValue",
+        "hashCode",
+        "indexOf",
+        "isEmpty",
+        "lastIndexOf",
+        "orElse",
+        "putAll",
+        "removeAll",
+        "setValue",
+        "startsWith",
+        "endsWith",
+        "toArray",
+        "toList",
+        "toLowerCase",
+        "toString",
+        "toUpperCase",
+        "valueOf",
+        "to_s",
+        "to_string",
+    ];
+    words && !STANDARD.contains(&name)
+}
+
+/// Whether `module` names this file: `shapes.py`, `shapes/__init__.py` or, in
+/// Go, any file of the folder `shapes`.
+fn names_module(path: &str, module: &str) -> bool {
+    module_names(path).contains(&Some(module))
+}
+
+fn module_names(path: &str) -> [Option<&str>; 2] {
+    let (folder, base) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = base.split('.').next().unwrap_or(base);
+    let package = base.ends_with(".go") || matches!(stem, "__init__" | "index" | "mod");
+    let folder = folder.rsplit('/').next().filter(|_| package);
+    [Some(stem), folder]
+}
+
+/// Types of the standard libraries that a project hardly ever extends.
+fn is_container_type(name: &str) -> bool {
+    matches!(
+        name,
+        "[]" | "{}"
+            | "String"
+            | "List"
+            | "MutableList"
+            | "ArrayList"
+            | "Array"
+            | "Vec"
+            | "vector"
+            | "Map"
+            | "MutableMap"
+            | "HashMap"
+            | "Dictionary"
+            | "Set"
+            | "MutableSet"
+            | "HashSet"
+            | "Hash"
+            | "Seq"
+            | "Option"
+            | "Optional"
+            | "Promise"
+            | "Future"
+            | "Task"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "list"
+            | "dict"
+            | "set"
+            | "tuple"
+            | "bytes"
+            | "int"
+            | "float"
+            | "bool"
+            | "map"
+            | "string"
+    )
+}
+
 /// Rank graph labels exactly like CLI symbol navigation. When one source symbol
 /// has multiple persisted facets (for example Scala Method + Function twins),
 /// CALLS resolution and single-node navigation must choose the same facet or a
@@ -5044,6 +5205,8 @@ struct GraphIndex {
     /// the structural pass has created the File nodes.
     files_by_stem: std::collections::HashMap<String, Vec<i64>>,
     known_files: std::collections::HashSet<String>,
+    /// What the files can be imported as.
+    modules: std::collections::HashSet<String>,
     /// Rust defs that live in an inline `mod` (no `mod.rs` / `name.rs`).
     /// Keyed by node id. Absent for file-module items.
     rust_inline_scopes: std::collections::HashMap<i64, RustInlineScope>,
@@ -5053,6 +5216,14 @@ struct GraphIndex {
     open_traits: std::collections::HashSet<i64>,
     /// Rust methods of `impl Trait for Type`, by node id → trait name.
     rust_trait_impl_methods: std::collections::HashMap<i64, String>,
+    /// What `greppy_parser::receivers` found out about types, by node id.
+    type_facts: std::collections::HashMap<i64, TypeFacts>,
+    /// Declared result types of functions outside Rust, by node id.
+    result_types: std::collections::HashMap<i64, String>,
+    /// Extension functions by (extended type, name).
+    extensions: std::collections::HashMap<(String, String), Vec<i64>>,
+    /// Types by the name of a base they declare.
+    subtypes: std::collections::HashMap<String, Vec<i64>>,
     /// Declared return types of Rust functions and methods, by node id.
     rust_return_types: std::collections::HashMap<i64, String>,
     /// Rust fields by name, and by (owner type, name).
@@ -6307,6 +6478,12 @@ impl GraphIndex {
         let mut open_traits = std::collections::HashSet::new();
         let mut rust_trait_impl_methods = std::collections::HashMap::new();
         let mut rust_return_types = std::collections::HashMap::new();
+        let mut type_facts = std::collections::HashMap::new();
+        let mut result_types = std::collections::HashMap::new();
+        let mut extensions: std::collections::HashMap<(String, String), Vec<i64>> =
+            std::collections::HashMap::new();
+        let mut subtypes: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
         let mut rust_fields_by_name: std::collections::HashMap<String, Vec<i64>> =
             std::collections::HashMap::new();
         let mut rust_fields_by_owner: std::collections::HashMap<(String, String), Vec<i64>> =
@@ -6335,7 +6512,17 @@ impl GraphIndex {
                             CASE WHEN label = 'Method' AND file_path LIKE '%.rs'
                                 THEN json_extract(properties, '$.rust_trait_impl') END,
                             CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
-                                THEN json_extract(properties, '$.return_type') END
+                                THEN json_extract(properties, '$.return_type') END,
+                            CASE WHEN file_path LIKE '%.rs' THEN NULL
+                                WHEN label IN ('Method', 'Function')
+                                    THEN json_extract(properties, '$.returns')
+                                WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
+                                    THEN json_extract(properties, '$.bases') END,
+                            CASE WHEN file_path LIKE '%.rs' THEN NULL
+                                WHEN label IN ('Method', 'Function')
+                                    THEN json_extract(properties, '$.extends')
+                                WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
+                                    THEN json_extract(properties, '$.members') END
                      FROM nodes WHERE project = ?1 ORDER BY qualified_name",
                 )
                 .map_err(sqlite_err)?;
@@ -6356,6 +6543,8 @@ impl GraphIndex {
                         r.get::<_, Option<String>>(11)?,
                         r.get::<_, Option<String>>(12)?,
                         r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<String>>(15)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
@@ -6375,7 +6564,36 @@ impl GraphIndex {
                     rust_inline_module_vis,
                     rust_trait_impl,
                     rust_return_type,
+                    result_or_bases,
+                    extended_or_members,
                 ) = row.map_err(sqlite_err)?;
+                if matches!(label.as_str(), "Method" | "Function") {
+                    if let Some(result) = result_or_bases {
+                        result_types.insert(id, result);
+                    }
+                    if let Some(extended) = extended_or_members {
+                        extensions
+                            .entry((extended, name.clone()))
+                            .or_default()
+                            .push(id);
+                    }
+                } else if result_or_bases.is_some() || extended_or_members.is_some() {
+                    let facts = TypeFacts {
+                        bases: result_or_bases
+                            .and_then(|bases| serde_json::from_str(&bases).ok())
+                            .unwrap_or_default(),
+                        members: extended_or_members
+                            .and_then(|members| serde_json::from_str(&members).ok())
+                            .unwrap_or_default(),
+                    };
+                    for base in &facts.bases {
+                        subtypes
+                            .entry(simple_type_name(base).to_string())
+                            .or_default()
+                            .push(id);
+                    }
+                    type_facts.insert(id, facts);
+                }
                 if let Some(return_type) = rust_return_type.filter(|ty| !ty.is_empty()) {
                     rust_return_types.insert(id, return_type);
                 }
@@ -6598,11 +6816,21 @@ impl GraphIndex {
             id_to_file,
             id_to_qname,
             files_by_stem,
+            modules: known_files
+                .iter()
+                .flat_map(|path| module_names(path))
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
             known_files,
             rust_inline_scopes,
             as_ref_receivers,
             open_traits,
             rust_trait_impl_methods,
+            type_facts,
+            result_types,
+            extensions,
+            subtypes,
             rust_return_types,
             rust_fields_by_name,
             rust_fields_by_owner,
@@ -7269,6 +7497,26 @@ impl GraphIndex {
         if name.is_empty() {
             return None;
         }
+        match self.resolve_member_call(src_id, edge, name) {
+            MemberCall::Method { target, .. } => return Some(target),
+            MemberCall::Possible(_) | MemberCall::Outside => return None,
+            MemberCall::ByName => {}
+        }
+        let resolved = self.resolve_call_by_name(src_id, edge, name)?;
+        // In these languages a method is never called without its object.
+        let file = edge.file_path.as_str();
+        let explicit = [
+            ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".php",
+        ];
+        let bare = edge.properties.get("member").is_none()
+            && edge.properties.get("callee_form").is_none()
+            && edge.properties.get("js_member_method_only").is_none()
+            && explicit.iter().any(|ending| file.ends_with(ending));
+        let method = || matches!(self.by_id.get(&resolved), Some(node) if node.label == "Method");
+        (!(bare && method())).then_some(resolved)
+    }
+
+    fn resolve_call_by_name(&self, src_id: i64, edge: &ExtractedEdge, name: &str) -> Option<i64> {
         if edge
             .properties
             .get("js_member_method_only")
@@ -7469,6 +7717,376 @@ impl GraphIndex {
             }
             UniqueResolution::Ambiguous => None,
         }
+    }
+
+    /// Resolve a call by what `greppy_parser::receivers` wrote about its
+    /// receiver.
+    fn resolve_member_call(&self, src_id: i64, edge: &ExtractedEdge, name: &str) -> MemberCall {
+        const MAX_POSSIBLE: usize = 8;
+        let Some(member) = edge.properties.get("member") else {
+            return MemberCall::ByName;
+        };
+        let file = edge.file_path.as_str();
+        let text = |key: &str| member.get(key).and_then(|value| value.as_str());
+        // The receiver's type and the file whose names it is written in, and
+        // whether it is certainly nothing of this project.
+        let mut start = None;
+        let mut foreign = false;
+        if let Some(module) = text("module") {
+            let functions = self
+                .defs_named(&["Function", "Class", "Struct"], name)
+                .into_iter()
+                .filter(|node| self.same_family(&node.file_path, file))
+                .collect::<Vec<_>>();
+            let in_module = functions
+                .iter()
+                .filter(|node| names_module(&node.file_path, module))
+                .map(|node| node.id)
+                .collect::<Vec<_>>();
+            if let [target] = in_module.as_slice() {
+                return MemberCall::method(*target);
+            }
+            if module == "std" && resolution_language_family(file) == "c" {
+                return MemberCall::Outside;
+            }
+            if !functions.is_empty() {
+                return MemberCall::ByName;
+            }
+            // Every name in a Python or Go file is bound there or imported.
+            if (file.ends_with(".py") || file.ends_with(".go")) && !self.modules.contains(module) {
+                return MemberCall::Outside;
+            }
+        } else if let Some(owner) = text("of") {
+            if member.get("super").is_some() {
+                let target = self.types_named(owner, file).into_iter().find_map(|ty| {
+                    let bases = &self.type_facts.get(&ty.id)?.bases;
+                    bases
+                        .iter()
+                        .find_map(|base| self.method_of_except(base, name, &ty.file_path, ty.id))
+                });
+                return target.map_or(MemberCall::Outside, MemberCall::method);
+            }
+            start = Some((owner.to_string(), file.to_string()));
+        } else if let Some(function) = text("fn") {
+            foreign = self.defs_named(&CALLABLE_LABELS, function).is_empty();
+            start = self
+                .resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
+                .unique_id()
+                .and_then(|id| {
+                    let file = self.by_id.get(&id)?.file_path.clone();
+                    Some((self.result_types.get(&id)?.clone(), file))
+                });
+        }
+        let steps = member
+            .get("path")
+            .and_then(|path| path.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|step| step.as_str());
+        let mut owner = start;
+        for step in steps {
+            owner = owner.and_then(|(owner, file)| self.member_type(&owner, step, &file));
+        }
+        let mut free = false;
+        if let Some((owner, file)) = &owner {
+            if let Some(target) = self.method_of(owner, name, file) {
+                let mut overrides = self.overrides_of(owner, name, file);
+                overrides.retain(|id| *id != target);
+                if overrides.len() > MAX_POSSIBLE {
+                    overrides.clear();
+                }
+                return MemberCall::Method { target, overrides };
+            }
+            if let Some(ty) = self.nested_type(owner, name, file) {
+                return MemberCall::method(ty.id);
+            }
+            if member.get("implicit").is_some() {
+                return MemberCall::ByName;
+            }
+            // `Shapes.area()` may name a module or an object literal.
+            let declared = !self.types_named(owner, file).is_empty();
+            free = member.get("static").is_some() && !declared;
+            if free
+                && [".java", ".cs", ".kt", ".kts"]
+                    .iter()
+                    .any(|end| file.ends_with(end))
+            {
+                return MemberCall::Outside;
+            }
+            if free && !self.defs_named(&["Function"], name).is_empty() {
+                return MemberCall::ByName;
+            }
+            // A mixin or an abstract class calls what its subclasses define.
+            let below = self.overrides_of(owner, name, file);
+            if !below.is_empty() && below.len() <= MAX_POSSIBLE {
+                return MemberCall::Possible(below);
+            }
+            if declared || is_container_type(owner) {
+                return MemberCall::Outside;
+            }
+        }
+        let methods = self
+            .defs_named(&CALLABLE_LABELS, name)
+            .into_iter()
+            .filter(|node| self.same_family(&node.file_path, file))
+            .collect::<Vec<_>>();
+        // One symbol may be stored as a method and as a function.
+        let owned = methods
+            .iter()
+            .filter(|node| node.label == "Method")
+            .copied()
+            .collect::<Vec<_>>();
+        let mut candidates = if owned.is_empty() { methods } else { owned };
+        // The `this` of a function in an object literal or on a prototype.
+        let here = member.get("this").is_some();
+        if here && candidates.iter().any(|node| node.file_path == file) {
+            candidates.retain(|node| node.file_path == file);
+        }
+        if candidates.len() > MAX_POSSIBLE {
+            let imported = self.imports_by_file.get(file);
+            candidates.retain(|node| {
+                node.file_path == file || imported.is_some_and(|ids| ids.contains(&node.id))
+            });
+        }
+        let unknown = owner.is_none() && !foreign;
+        let telling = here || is_telling_name(name);
+        match candidates.as_slice() {
+            [] => MemberCall::Outside,
+            [only] if unknown && telling => MemberCall::method(only.id),
+            // Types of the standard library have methods of that name, too, or
+            // the receiver has a type, but none that this project declares.
+            [only] if unknown || telling => MemberCall::Possible(vec![only.id]),
+            _ if !(unknown || free) || candidates.len() > MAX_POSSIBLE => MemberCall::Outside,
+            several => MemberCall::Possible(several.iter().map(|node| node.id).collect()),
+        }
+    }
+
+    fn same_family(&self, one: &str, other: &str) -> bool {
+        resolution_language_family(one) == resolution_language_family(other)
+    }
+
+    /// The types called `name` that `file` most likely means: those it
+    /// declares or imports, else those next to it, else all.
+    fn types_named(&self, name: &str, file: &str) -> Vec<&NodeLite> {
+        self.types_named_except(name, file, 0)
+    }
+
+    fn types_named_except(&self, name: &str, file: &str, except: i64) -> Vec<&NodeLite> {
+        if let Some((outer, inner)) = name.rsplit_once('.') {
+            // `Request.Builder`; the outer name may also be a package.
+            if let Some(nested) = self.nested_type(outer, inner, file) {
+                return vec![nested];
+            }
+            return self.types_named_except(inner, file, except);
+        }
+        let mut types = self.defs_named(&TYPE_LABELS, name);
+        types.retain(|node| node.id != except && self.same_family(&node.file_path, file));
+        if types.len() < 2 {
+            return types;
+        }
+        let imported = self.imports_by_file.get(file);
+        let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).len();
+        let near: [&dyn Fn(&NodeLite) -> bool; 3] = [
+            &|node| node.file_path == file,
+            &|node| imported.is_some_and(|ids| ids.contains(&node.id)),
+            &|node| node.file_path[..folder(&node.file_path)] == file[..folder(file)],
+        ];
+        for is_near in near {
+            if types.iter().any(|node| is_near(node)) {
+                types.retain(|node| is_near(node));
+                break;
+            }
+        }
+        types
+    }
+
+    /// The type `inner` that is declared in the type `outer`.
+    fn nested_type(&self, outer: &str, inner: &str, file: &str) -> Option<&NodeLite> {
+        if !inner.starts_with(char::is_uppercase) || simple_type_name(outer) == inner {
+            return None;
+        }
+        let outer = self.types_named(outer, file);
+        self.defs_named(&TYPE_LABELS, inner)
+            .into_iter()
+            .find(|node| outer.iter().any(|ty| ty.file_path == node.file_path))
+    }
+
+    /// The method `name` of the type `owner`, declared there, in an extension
+    /// or in one of its bases.
+    fn method_of(&self, owner: &str, name: &str, file: &str) -> Option<i64> {
+        self.method_of_except(owner, name, file, 0)
+    }
+
+    /// As [`Self::method_of`]; a type may extend another of its own name, and
+    /// `except` is the one that is not meant.
+    fn method_of_except(&self, owner: &str, name: &str, file: &str, except: i64) -> Option<i64> {
+        let mut seen = std::collections::HashSet::new();
+        let start = (owner.to_string(), file.to_string(), except);
+        let mut queue = std::collections::VecDeque::from([start]);
+        // What an interface only declares, a base class may define.
+        let mut declared = None;
+        while let Some((owner, file, except)) = queue.pop_front() {
+            let types = self.types_named_except(&owner, &file, except);
+            let known = types.first().map_or(0, |ty| ty.id);
+            if seen.len() > 32 || !seen.insert((owner.clone(), known)) {
+                continue;
+            }
+            let owner = simple_type_name(&owner);
+            let methods = self.methods_declared_by(owner, name, &file);
+            if let Some(found) = self.nearest(&methods, &types, &file) {
+                let interface = matches!(types.as_slice(), [ty] if ty.label == "Interface");
+                if !interface || seen.len() == 1 {
+                    return Some(found);
+                }
+                declared = declared.or(Some(found));
+                continue;
+            }
+            if let Some(extensions) = self.extensions.get(&(owner.to_string(), name.to_string())) {
+                let nodes = extensions
+                    .iter()
+                    .filter_map(|id| self.by_id.get(id))
+                    .filter(|node| self.same_family(&node.file_path, &file))
+                    .collect::<Vec<_>>();
+                if let Some(found) = self.nearest(&nodes, &[], &file) {
+                    return Some(found);
+                }
+            }
+            for ty in types {
+                for base in self.type_facts.get(&ty.id).iter().flat_map(|f| &f.bases) {
+                    let except = if simple_type_name(base) == owner {
+                        ty.id
+                    } else {
+                        0
+                    };
+                    queue.push_back((base.clone(), ty.file_path.clone(), except));
+                }
+            }
+        }
+        declared
+    }
+
+    fn methods_declared_by(&self, owner: &str, name: &str, file: &str) -> Vec<&NodeLite> {
+        self.defs_named(&["Method"], name)
+            .into_iter()
+            .filter(|node| self.owner_of(node.id) == Some(owner))
+            .filter(|node| self.same_family(&node.file_path, file))
+            .collect()
+    }
+
+    fn owner_of(&self, id: i64) -> Option<&str> {
+        let mut segments = self.qname_for_id(id)?.rsplit("::");
+        segments.next()?;
+        segments.next()?.rsplit('.').next()
+    }
+
+    /// One of several methods of equal name and owner: in a file of the type
+    /// that is meant, next to it, or the first one. With several types of that
+    /// name, a method far from the one that is meant belongs to another.
+    fn nearest(&self, methods: &[&NodeLite], types: &[&NodeLite], file: &str) -> Option<i64> {
+        let stem = |path: &str| {
+            path.rsplit_once('.')
+                .map_or(path, |(stem, _)| stem)
+                .to_string()
+        };
+        let folder = |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+        let distance = |node: &NodeLite| {
+            if types.iter().any(|ty| ty.file_path == node.file_path) {
+                0
+            } else if types
+                .iter()
+                .any(|ty| stem(&ty.file_path) == stem(&node.file_path))
+            {
+                1
+            } else if types
+                .iter()
+                .any(|ty| folder(&ty.file_path) == folder(&node.file_path))
+            {
+                2
+            } else if node.file_path == file {
+                3
+            } else {
+                4
+            }
+        };
+        let named_alike = types.first().map_or(0, |ty| {
+            let qname = self.qname_for_id(ty.id).unwrap_or("");
+            let name = qname.rsplit("::").next().unwrap_or("");
+            self.defs_named(&TYPE_LABELS, name).len()
+        });
+        methods
+            .iter()
+            .map(|node| (distance(node), node.id))
+            .filter(|(distance, _)| *distance < 3 || named_alike <= types.len())
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    /// The methods `name` of the types below `owner`.
+    fn overrides_of(&self, owner: &str, name: &str, file: &str) -> Vec<i64> {
+        let owner = simple_type_name(owner);
+        let mut seen = std::collections::HashSet::from([owner.to_string()]);
+        let mut queue = vec![owner.to_string()];
+        let mut found = Vec::new();
+        while let Some(base) = queue.pop() {
+            for id in self.subtypes.get(&base).into_iter().flatten() {
+                let Some(ty) = self.by_id.get(id) else {
+                    continue;
+                };
+                if !self.same_family(&ty.file_path, file) {
+                    continue;
+                }
+                let Some(sub) = self.qname_for_id(*id).and_then(|q| q.rsplit("::").next()) else {
+                    continue;
+                };
+                if seen.len() > 256 || !seen.insert(sub.to_string()) {
+                    continue;
+                }
+                found.extend(self.nearest(
+                    &self.methods_declared_by(sub, name, &ty.file_path),
+                    &[ty],
+                    file,
+                ));
+                queue.push(sub.to_string());
+            }
+        }
+        found
+    }
+
+    /// The type of `owner.step`, where a step is a field, `method()` or a
+    /// nested type, and the file it is written in.
+    fn member_type(&self, owner: &str, step: &str, file: &str) -> Option<(String, String)> {
+        let nested = step.strip_suffix("()").unwrap_or(step);
+        if let Some(ty) = self.nested_type(owner, nested, file) {
+            return Some((nested.to_string(), ty.file_path.clone()));
+        }
+        if let Some(method) = step.strip_suffix("()") {
+            let id = self.method_of(owner, method, file)?;
+            let result = self.result_types.get(&id)?;
+            return Some(if result == "Self" {
+                (owner.to_string(), file.to_string())
+            } else {
+                (result.clone(), self.by_id.get(&id)?.file_path.clone())
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::from([(owner.to_string(), file.to_string())]);
+        while let Some((owner, file)) = queue.pop_front() {
+            for ty in self.types_named(&owner, &file) {
+                if seen.len() > 32 || !seen.insert(ty.id) {
+                    continue;
+                }
+                let Some(facts) = self.type_facts.get(&ty.id) else {
+                    continue;
+                };
+                if let Some(member) = facts.members.get(step) {
+                    return Some((member.clone(), ty.file_path.clone()));
+                }
+                for base in &facts.bases {
+                    queue.push_back((base.clone(), ty.file_path.clone()));
+                }
+            }
+        }
+        None
     }
 
     /// Resolve a qualified method or enum member only when its owner resolves in the
@@ -12912,21 +13530,24 @@ fn variant_shadow<Response>() { let _ = Response::Ready; let _ = Response::Tuple
         )
         .unwrap();
         index(&mut store, &repo, "test").unwrap();
-        assert!(
-            !calls_between(
-                &store,
-                "src/Pricing.java::Pricing::parsePrice",
-                "src/Cart.java::Cart::cartTotal",
-            ),
-            "two Java definitions stay ambiguous"
-        );
+        for (owner, called) in [("Pricing", true), ("Other", false)] {
+            assert_eq!(
+                calls_between(
+                    &store,
+                    &format!("src/{owner}.java::{owner}::parsePrice"),
+                    "src/Cart.java::Cart::cartTotal",
+                ),
+                called,
+                "`Pricing.parsePrice` names one of two Java definitions"
+            );
+        }
         assert!(
             calls_between(
                 &store,
                 "src/price.ts::Function::parsePrice",
                 "src/price.ts::Function::cartTotal",
             ),
-            "Java ambiguity must not suppress the unique TypeScript call"
+            "a second Java definition must not suppress the unique TypeScript call"
         );
         let _ = fs::remove_dir_all(&repo);
     }

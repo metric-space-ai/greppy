@@ -339,33 +339,24 @@ fn maybe_reindex_stale_with_capability(
         return Ok(());
     }
     let project = project_for(root)?;
-    let freshness = nav_freshness_json(store, root, &project);
-    if freshness_is_reindexable_stale(&freshness) {
-        if refresh_is_left_to_the_index_command(store, root, &project, &freshness) {
-            return Ok(());
-        }
-        if structural_only {
-            if refresh_deferred(wait_for_index_publication(
-                root,
-                &effective_root,
-                "structural-workspace-drift",
-            ))? {
-                return Ok(());
-            }
-            if let Ok(fresh) = open_default_store_query_writer(root) {
-                *store = fresh;
-            }
-            return Ok(());
-        }
-        let rebuilt =
-            freshness_within_inline_drift_cap(root, &freshness) && try_auto_reindex_inline(root);
-        if !rebuilt
-            && refresh_deferred(wait_for_index_publication(
-                root,
-                &effective_root,
-                "workspace-drift",
-            ))?
+    // The index run this query joined may have read the files before their
+    // last change. It is published all the same, so look once more.
+    for _ in 0..2 {
+        let freshness = nav_freshness_json(store, root, &project);
+        if !freshness_is_reindexable_stale(&freshness)
+            || refresh_is_left_to_the_index_command(store, root, &project, &freshness)
         {
+            return Ok(());
+        }
+        let rebuilt = !structural_only
+            && freshness_within_inline_drift_cap(root, &freshness)
+            && try_auto_reindex_inline(root);
+        let cause = if structural_only {
+            "structural-workspace-drift"
+        } else {
+            "workspace-drift"
+        };
+        if !rebuilt && refresh_deferred(wait_for_index_publication(root, &effective_root, cause))? {
             return Ok(());
         }
         if let Ok(fresh) = open_default_store_query_writer(root) {
