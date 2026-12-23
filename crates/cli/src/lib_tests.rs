@@ -3030,6 +3030,7 @@ fn trace_parses_direction_edge_depth_with_defaults() {
     let cli = Cli::try_parse_from(["greppy", "trace", "--symbol", "foo"]).unwrap();
     match cli.command {
         Some(Command::Trace {
+            start: None,
             symbol,
             direction,
             edge,
