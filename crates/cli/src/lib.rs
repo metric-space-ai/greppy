@@ -61,6 +61,7 @@ mod capabilities;
 mod cli_surface;
 mod delivery;
 mod desktop;
+mod help;
 mod json_schema;
 mod mcp;
 mod self_update;
@@ -1060,7 +1061,9 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
         Err(e) => {
             use clap::error::ErrorKind;
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-                let _ = e.print();
+                if !help::print(&argv) {
+                    let _ = e.print();
+                }
                 return 0;
             }
             let msg = e.to_string();

@@ -45,10 +45,12 @@ pub enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// The sessions that are open.
     List {
         #[arg(long)]
         json: bool,
     },
+    /// End a session and its browser.
     Close {
         session: String,
         #[arg(long)]

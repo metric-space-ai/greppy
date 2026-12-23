@@ -60,6 +60,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `web read --json` of a long page names the command that writes the full text to
   a file. (#342)
 
+### Help
+
+- `--help` of a command describes each of its options and names those that work
+  with every command in one line. 150 options had no description, and the help
+  of `web read` is a quarter as long as before.
+
 ### Agent
 
 - A tool call that was cut off says why: the response reached its output limit,
