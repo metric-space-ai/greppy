@@ -119,9 +119,13 @@ try:
 
     text = original[EXTRACT].decode()
     anchor = "                c_cpp_anonymous_compound_typedef(source, file_path, node, result);"
-    assert text.count(anchor) == 1
+    # The pass over all type names names the alias as well, without its members:
+    # only without both is the original omission back.
+    types = "        crate::types::define(language.name(), source, root, file_path, &mut result);\n"
+    assert text.count(anchor) == 1 and text.count(types) == 1
     try:
-        EXTRACT.write_text(text.replace(anchor, "                // Mutant: original anonymous typedef omission.", 1))
+        EXTRACT.write_text(text.replace(anchor, "                // Mutant: original anonymous typedef omission.", 1)
+                           .replace(types, "", 1))
         run("parser", "anonymous compound typedef alias missing")
         run("cli", "anonymous compound typedef read failed")
         print("mutation: removing actual typedef extraction makes parser and CLI read red at original omission", flush=True)
