@@ -5339,6 +5339,9 @@ impl TypesMemo {
 /// `(type, method, file)` → the method and what overrides it.
 type MethodMemo = Map<(String, String, String), Option<(i64, std::sync::Arc<[i64]>)>>;
 
+/// File and type → whether the type or a base answers to every name.
+type AnyNameMemo = Map<String, Map<String, bool>>;
+
 /// `(type, step, file)` → the type that the step leads to and its file.
 type StepMemo = Map<(String, String, String), Option<(String, String)>>;
 
@@ -5434,6 +5437,7 @@ struct GraphIndex {
     /// What `method_with_overrides` found, by type, method and file.
     method_memo: std::sync::Mutex<MethodMemo>,
     step_memo: std::sync::Mutex<StepMemo>,
+    any_name_memo: std::sync::Mutex<AnyNameMemo>,
     /// What `types_named` found, by file and name.
     types_memo: std::sync::Mutex<TypesMemo>,
     /// Extension functions by (extended type, name).
@@ -7067,6 +7071,7 @@ impl GraphIndex {
             methods_by_owner,
             method_memo: std::sync::Mutex::default(),
             step_memo: std::sync::Mutex::default(),
+            any_name_memo: std::sync::Mutex::default(),
             types_memo: std::sync::Mutex::default(),
             extensions,
             subtypes,
@@ -7099,6 +7104,9 @@ impl GraphIndex {
     fn record_import(&mut self, file: &str, target_id: i64) {
         if let Ok(memo) = self.step_memo.get_mut() {
             *memo = StepMemo::default();
+        }
+        if let Ok(memo) = self.any_name_memo.get_mut() {
+            memo.clear();
         }
         if let Ok(memo) = self.types_memo.get_mut() {
             *memo = TypesMemo::default();
@@ -8324,8 +8332,7 @@ impl GraphIndex {
                 return MemberCall::Possible(unproven.iter().map(|node| node.id).collect());
             }
             // One that answers to every name hands the call on to another.
-            let answers = |hook| self.method_of(owner, hook, file).is_some();
-            if declared && ANY_NAME_METHODS.into_iter().any(answers) {
+            if declared && self.answers_any_name(owner, file) {
                 hands_on = true;
             }
             // No class above has it either: the value is of another type.
@@ -8371,6 +8378,22 @@ impl GraphIndex {
             _ if !(unknown || free) || candidates.len() > MAX_POSSIBLE => MemberCall::Outside,
             several => MemberCall::Possible(several.iter().map(|node| node.id).collect()),
         }
+    }
+
+    /// Whether `owner` or a base takes calls of every name. A test class is
+    /// asked for each `assertEqual` in it, and its bases are many.
+    fn answers_any_name(&self, owner: &str, file: &str) -> bool {
+        let memo = self.any_name_memo.lock().ok();
+        if let Some(known) = memo.and_then(|memo| memo.get(file)?.get(owner).copied()) {
+            return known;
+        }
+        let answers = |hook| self.method_of(owner, hook, file).is_some();
+        let found = ANY_NAME_METHODS.into_iter().any(answers);
+        if let Ok(mut memo) = self.any_name_memo.lock() {
+            let owners = memo.entry(file.to_string()).or_default();
+            owners.insert(owner.to_string(), found);
+        }
+        found
     }
 
     /// Whether all classes above `owner` are of this project, in a language

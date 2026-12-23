@@ -5751,12 +5751,22 @@ fn publish_locked_background_job(path: &std::path::Path, value: &serde_json::Val
         .map_err(|error| Error::io(format!("create {}", temp.display()), error))?;
     file.write_all(&bytes)
         .map_err(|error| Error::io(format!("write {}", temp.display()), error))?;
-    file.sync_all()
-        .map_err(|error| Error::io(format!("sync {}", temp.display()), error))?;
+    // Progress is out of date after a power failure anyway. Waiting for the disk
+    // twice a second took a tenth of the time of an update.
+    let is_last_word = matches!(
+        value.get("state").and_then(serde_json::Value::as_str),
+        Some("cancelled" | "failed")
+    );
+    if is_last_word {
+        file.sync_all()
+            .map_err(|error| Error::io(format!("sync {}", temp.display()), error))?;
+    }
     drop(file);
     replace_background_job_file(&temp, path)
         .map_err(|error| Error::io(format!("publish {}", path.display()), error))?;
-    sync_parent_dir(path)?;
+    if is_last_word {
+        sync_parent_dir(path)?;
+    }
     Ok(())
 }
 
