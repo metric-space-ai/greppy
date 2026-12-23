@@ -91,7 +91,10 @@ impl GraphIndex {
         let best = fits.into_iter().filter(|(fit, _)| *fit == most);
         let best = super::visible::nearest(file, best.map(|(_, node)| node).collect());
         let one_file = best.iter().all(|node| node.file_path == best[0].file_path);
-        let first = best.iter().min_by_key(|node| node.id).filter(|_| one_file);
+        let first = best
+            .iter()
+            .min_by_key(|node| self.place(node))
+            .filter(|_| one_file);
         Some(first.map(|node| node.id))
     }
 
@@ -104,7 +107,7 @@ impl GraphIndex {
             let own = self.named_modules.of(node.id);
             node.file_path == from && own.is_some_and(|own| fit(own, &object) > 0)
         });
-        let first = there.iter().min_by_key(|node| node.id);
+        let first = there.iter().min_by_key(|node| self.place(node));
         first.map(|node| node.id)
     }
 

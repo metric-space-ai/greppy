@@ -39,6 +39,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Navigation
 
+- `z.int()` on an imported module is the function `int`, not a method of that
+  name in the same file.
 - `callees` lists what a call on an object of unknown type may reach, `path`
   shows a way through such calls marked `possible` where no proven one exists,
   and `impact` names the callers that may have callers of their own. In 0.4.10

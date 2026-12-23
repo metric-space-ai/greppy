@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use greppy_parser::imports::{Imports, Row};
 use greppy_parser::Language;
 
-use super::{navigation_label_rank, GraphIndex, Map};
+use super::{navigation_label_rank, GraphIndex, Map, NodeLite};
 
 /// How far a name is followed from one file that hands it on to the next.
 const MAX_HOPS: usize = 8;
@@ -467,11 +467,19 @@ impl GraphIndex {
         if hops > MAX_HOPS || !seen.insert((file.to_string(), name.to_string())) {
             return None;
         }
+        // `z.int()` is the function `int`, not the method of that name above it.
+        let is_inner = |node: &NodeLite| {
+            let qname = self.qname_for_id(node.id).unwrap_or("");
+            qname != format!("{file}::{}::{name}", node.label)
+        };
         let own = self
             .defs_named(labels, name)
             .into_iter()
             .filter(|node| node.file_path == file)
-            .min_by_key(|node| (navigation_label_rank(&node.label), node.id));
+            .min_by_key(|node| {
+                let rank = navigation_label_rank(&node.label);
+                (is_inner(node), rank, self.place(node))
+            });
         if let Some(own) = own {
             return Some(own.id);
         }

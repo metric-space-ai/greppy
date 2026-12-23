@@ -928,6 +928,15 @@ fn a_library_is_followed_from_its_package_to_the_chain_on_a_value() {
             ],
             "a.ts:2",
         ),
+        // The method of that name stands above it and cannot be imported.
+        (
+            "t.ts::Function::int",
+            &[
+                ("t.ts", "export class Num {\n  int() { return 1 }\n}\nexport function int() {\n  return 2;\n}\n"),
+                ("a.ts", "import * as z from './t';\nexport const run = () => z.int();\n"),
+            ],
+            "a.ts:2",
+        ),
     ];
     for (name, files, expected) in cases {
         let files = files
