@@ -518,6 +518,13 @@ fn a_name_after_its_module_is_the_one_of_that_module() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What is asked for, the files and the expected places.
+type Case = (
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
 /// The places of an answer, without the names.
 fn places(answer: &[String]) -> String {
     let places = answer
@@ -596,7 +603,7 @@ fn a_class_and_its_constructor_are_one_answer() {
 #[test]
 fn what_a_list_or_a_map_holds_has_its_methods() {
     // Loops, functions of a list, an index and pairs of a map.
-    let cases: [(&str, &[(&str, &str)], &str); 10] = [
+    let cases: [Case; 10] = [
         (
             "Box.area",
             &[
@@ -685,7 +692,7 @@ fn what_a_list_or_a_map_holds_has_its_methods() {
 #[test]
 fn another_name_of_a_type_and_lists_in_lists() {
     // `type F = Fixed<number>` of another file, `Map<String, List<F>>`.
-    let cases: [(&str, &[(&str, &str)], &str); 10] = [
+    let cases: [Case; 10] = [
         (
             "Fixed.area",
             &[
