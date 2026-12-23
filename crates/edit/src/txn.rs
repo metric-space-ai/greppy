@@ -146,7 +146,7 @@ pub struct SyntaxCounts {
 /// existing bytes strictly better without adding either kind of diagnostic.
 /// The same selected grammar must validate both sides of the transaction.
 pub fn syntax_language_for_path(path: &Path, before: &[u8]) -> Language {
-    let language = greppy_parser::language_for_path(path);
+    let language = greppy_parser::language_of(path, before);
     if language != Language::C || path.extension().and_then(|value| value.to_str()) != Some("h") {
         return language;
     }

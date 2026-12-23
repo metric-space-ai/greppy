@@ -428,3 +428,167 @@ fn a_zig_struct_has_methods_constants_and_typed_values() {
         assert_eq!(places.join(" "), expected, "{name}\n{}", answer.join("\n"));
     }
 }
+
+/// Each file `m` uses the `area` of `box` in the first line and that of `other`
+/// in the second, by the module that the language writes before it.
+#[test]
+fn a_name_after_its_module_is_the_one_of_that_module() {
+    let cases = [
+        [
+            ("box.ex", "defmodule App.Box do\n  def area(x), do: x\nend\n", "m.ex:5"),
+            ("other.ex", "defmodule App.Other do\n  def area(x), do: x\nend\n", "m.ex:8"),
+            ("m.ex", "defmodule App.Run do\n  alias App.{Box}\n  alias App.Other, as: O\n  def run do\n    Box.area(1)\n  end\n  def two do\n    1 |> O.area()\n  end\nend\n", ""),
+        ],
+        [
+            ("Box.hs", "module Box where\narea :: Int -> Int\narea x = x\n", "M.hs:4"),
+            ("Other.hs", "module Other where\narea :: Int -> Int\narea x = x\n", "M.hs:5"),
+            ("M.hs", "module M where\nimport qualified Box\nimport qualified Other as O\nrun = Box.area 1\ntwo = O.area 1\n", ""),
+        ],
+        [
+            ("src/Box.elm", "module Box exposing (area)\n\narea x =\n    x\n", "src/M.elm:7"),
+            ("src/Other.elm", "module Other exposing (area)\n\narea x =\n    x\n", "src/M.elm:10"),
+            ("src/M.elm", "module M exposing (..)\n\nimport Box\nimport Other as O\n\nrun =\n    Box.area 1\n\ntwo =\n    O.area 1\n", ""),
+        ],
+        [
+            ("src/box.clj", "(ns box)\n(defn area [x] x)\n", "src/m.clj:4"),
+            ("src/other.clj", "(ns other)\n(defn area [x] x)\n", "src/m.clj:5"),
+            ("src/m.clj", "(ns m\n  (:require [box :as b]\n            [other]))\n(defn run [] (b/area 1))\n(defn two [] (other/area 1))\n", ""),
+        ],
+        [
+            ("box.php", "<?php\nnamespace App\\Box;\nfunction area($x) {\n  return $x;\n}\n", "m.php:6"),
+            ("other.php", "<?php\nnamespace App\\Other;\nfunction area($x) {\n  return $x;\n}\n", "m.php:4 m.php:9"),
+            ("m.php", "<?php\nnamespace App;\nuse App\\Box;\nuse function App\\Other\\area;\nfunction run() {\n  return Box\\area(1);\n}\nfunction two() {\n  return area(1);\n}\n", ""),
+        ],
+        [
+            ("box.ml", "let area x = x\n", "m.ml:2"),
+            ("other.ml", "let area x = x\n", "m.ml:3"),
+            ("m.ml", "module O = Other\nlet run () = Box.area 1\nlet two () = O.area 1\n", ""),
+        ],
+        [
+            ("box.fs", "module Box\nlet area x = x\n", "m.fs:2"),
+            ("other.fs", "module Other\nlet area x = x\n", "m.fs:3"),
+            ("m.fs", "module M\nlet run () = Box.area 1\nlet two () = Other.area 1\n", ""),
+        ],
+        [
+            ("box.jl", "module Box\nfunction area(x)\n  x\nend\nend\n", "m.jl:4"),
+            ("other.jl", "module Other\nfunction area(x)\n  x\nend\nend\n", "m.jl:7"),
+            ("m.jl", "include(\"box.jl\")\ninclude(\"other.jl\")\nfunction run()\n  Box.area(1)\nend\nfunction two()\n  Other.area(1)\nend\n", ""),
+        ],
+        [
+            ("box.cr", "module Box\n  def self.area(x)\n    x\n  end\nend\n", "m.cr:2"),
+            ("other.cr", "module Other\n  def self.area(x)\n    x\n  end\nend\n", "m.cr:5"),
+            ("m.cr", "def run\n  Box.area(1)\nend\ndef two\n  Other.area(1)\nend\n", ""),
+        ],
+        [
+            ("box.h", "namespace box {\ninline int area(int x) { return x; }\n}\n", "m.cpp:5"),
+            ("other.h", "namespace other {\ninline int area(int x) { return x; }\n}\n", "m.cpp:8"),
+            ("m.cpp", "#include \"box.h\"\n#include \"other.h\"\nnamespace o = other;\nint run() {\n  return box::area(1);\n}\nint two() {\n  return o::area(1);\n}\n", ""),
+        ],
+        [
+            ("box.gd", "class_name Box\nstatic func area(x):\n\treturn x\n", "m.gd:2"),
+            ("other.gd", "class_name Other\nstatic func area(x):\n\treturn x\n", "m.gd:4"),
+            ("m.gd", "func run():\n\treturn Box.area(1)\nfunc two():\n\treturn Other.area(1)\n", ""),
+        ],
+        [
+            ("box.d", "module box;\nint area(int x) { return x; }\n", "m.d:4"),
+            ("other.d", "module other;\nint area(int x) { return x; }\n", "m.d:5"),
+            ("m.d", "module m;\nimport box;\nstatic import other;\nint run() { return box.area(1); }\nint two() { return other.area(1); }\n", ""),
+        ],
+        [
+            ("box.ts", "export namespace Box {\n  export function area(x: number) {\n    return x;\n  }\n}\n", "m.ts:4"),
+            ("other.ts", "export const Other = {\n  area(x: number) {\n    return x;\n  },\n};\n", "m.ts:7"),
+            ("m.ts", "import { Box } from './box';\nimport { Other } from './other';\nfunction run() {\n  return Box.area(1);\n}\nfunction two() {\n  return Other.area(1);\n}\n", ""),
+        ],
+        [
+            ("box.kt", "package a.box\nfun area(x: Int) = x\n", "m.kt:4"),
+            ("other.kt", "package a.other\nfun area(x: Int) = x\n", "m.kt:5"),
+            ("m.kt", "package a\nimport a.box.area\nimport a.other.area as b\nfun run() = area(1)\nfun two() = b(1)\n", ""),
+        ],
+    ];
+    let mut wrong = Vec::new();
+    for files in cases {
+        let project = Project::new(files.map(|(file, text, _)| (file.into(), text.into())));
+        for (file, _, expected) in &files[..2] {
+            let answer = project.users(&format!("{file}::area"));
+            if places(&answer) != *expected {
+                wrong.push(format!("{file}: {expected}\n{}", answer.join("\n")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The places of an answer, without the names.
+fn places(answer: &[String]) -> String {
+    let places = answer
+        .iter()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|place| place.contains(':'));
+    places.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn a_module_that_only_hands_on_a_name_leads_to_it() {
+    let files = [
+        ("Box.hs", "module Box (module Inner) where\nimport Inner\n"),
+        ("Inner.hs", "module Inner where\narea x = x\n"),
+        (
+            "M.hs",
+            "module M where\nimport qualified Box as B\nrun = B.area 1\n",
+        ),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    assert_eq!(places(&project.users("area")), "M.hs:3");
+}
+
+#[test]
+fn a_header_is_of_the_language_that_is_written_in_it() {
+    let header = "#pragma once\nnamespace shop {\nclass Shape {\n public:\n  explicit Shape(int w);\n  int area() const;\n  int width() const { return w_; }\n  static Shape make();\n private:\n  int w_;\n};\nint total(const Shape& s);\n}\n";
+    let source = "#include \"shape.h\"\nnamespace shop {\nShape::Shape(int w) : w_(w) {}\nint Shape::area() const { return width() * 2; }\nShape Shape::make() { return Shape(1); }\nint total(const Shape& s) { return s.area(); }\n}\n";
+    let main = "#include \"shape.h\"\nint main() {\n  shop::Shape s = shop::Shape::make();\n  return s.area() + shop::total(s) + s.width();\n}\n";
+    let files = [
+        ("shape.h", header),
+        ("shape.cpp", source),
+        ("main.cpp", main),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    for (name, expected) in [
+        ("width", "main.cpp:4 shape.cpp:4"),
+        ("area", "main.cpp:4 shape.cpp:6"),
+        ("make", "main.cpp:3"),
+        // The constructor in the other file is a part of the class.
+        ("Shape", "main.cpp:3 shape.cpp:4 shape.cpp:5 shape.cpp:6"),
+    ] {
+        let answer = project.users(name);
+        assert_eq!(places(&answer), expected, "{name}\n{}", answer.join("\n"));
+    }
+
+    let header = "#import <Foundation/Foundation.h>\n@interface Box : NSObject\n- (int)area;\n+ (Box *)make;\n@end\n";
+    let source = "#import \"Box.h\"\n@implementation Box\n- (int)area { return 2; }\n+ (Box *)make { return [[Box alloc] init]; }\n@end\n";
+    let main = "#import \"Box.h\"\nint main() {\n  Box *b = [Box make];\n  return [b area];\n}\n";
+    let files = [("Box.h", header), ("Box.m", source), ("main.m", main)];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    assert_eq!(places(&project.users("Box")), "Box.m:4 main.m:3");
+    assert_eq!(places(&project.users("area")), "main.m:4");
+}
+
+#[test]
+fn a_class_and_its_constructor_are_one_answer() {
+    let java = "class Box {\n  int w;\n  Box(int w) { this.w = w; }\n}\nclass Run {\n  int run() { return new Box(1).w; }\n  Box two() { return null; }\n}\n";
+    let cs = "class Box {\n  int w;\n  public Box(int w) { this.w = w; }\n}\nclass Run {\n  void Go() { var b = new Box(1); }\n  Box Two() { return null; }\n}\n";
+    for (file, text) in [("Box.java", java), ("box.cs", cs)] {
+        let project = Project::new([(file.to_string(), text.to_string())]);
+        let expected = format!("{file}:6 {file}:7");
+        assert_eq!(places(&project.users("Box")), expected);
+        let brief = project.ask(&["brief", "Box"]).join("\n");
+        assert!(brief.contains("class Box {"), "{brief}");
+        // The constructor alone is still there.
+        let alone = project
+            .ask(&["read", &format!("{file}::Box::Box")])
+            .join("\n");
+        assert!(
+            alone.contains("this.w = w") && !alone.contains("class Box"),
+            "{alone}"
+        );
+    }
+}

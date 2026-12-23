@@ -968,7 +968,7 @@ fn search_pattern_definition_entry(
         span.byte_start,
         span.byte_end,
     )?;
-    let language = greppy_edit::language_for_path(std::path::Path::new(&node.file_path));
+    let language = greppy_parser::language_of(node.file_path.as_ref(), &span.content);
     handle.signature_fingerprint = greppy_edit::verbs::signature_fingerprint(
         language,
         &span.content,

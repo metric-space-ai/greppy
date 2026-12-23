@@ -183,14 +183,21 @@ impl GraphIndex {
             .filter_map(|path| modules::relative(folder, path))
             .collect();
         let named = |node: &&NodeLite| exact.contains(without_extension(&node.file_path));
+        let reached = match is_c(file) {
+            true => self.reached(file, &candidates),
+            false => Vec::new(),
+        };
         if language != "go" && candidates.iter().any(&named) {
-            return nearest(file, candidates.into_iter().filter(named).collect());
-        }
-        if is_c(file) {
-            let reached = self.reached(file, &candidates);
-            if !reached.is_empty() {
-                return nearest(file, reached);
+            // `#import "Box.h"` is not the `Box.m` beside it.
+            let mut both = reached;
+            both.retain(&named);
+            if both.is_empty() {
+                both = candidates.into_iter().filter(named).collect();
             }
+            return nearest(file, both);
+        }
+        if !reached.is_empty() {
+            return nearest(file, reached);
         }
         let by_folder = matches!(language, "go" | "swift" | "r" | "protobuf") || is_c(file);
         if by_folder && candidates.iter().any(here) {
@@ -401,7 +408,7 @@ impl GraphIndex {
 }
 
 /// Those that share the most folders with `file`.
-fn nearest<'a>(file: &str, mut nodes: Vec<&'a NodeLite>) -> Vec<&'a NodeLite> {
+pub(super) fn nearest<'a>(file: &str, mut nodes: Vec<&'a NodeLite>) -> Vec<&'a NodeLite> {
     let near =
         |node: &NodeLite| common_start(modules::folder(file), modules::folder(&node.file_path));
     let most = nodes.iter().map(|node| near(node)).max();

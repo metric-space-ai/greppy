@@ -495,6 +495,32 @@ impl GraphIndex {
         targets.next().copied().filter(|_| targets.next().is_none())
     }
 
+    /// The file in which `local` of the JavaScript or TypeScript file `file`
+    /// is defined, and its name there.
+    pub(super) fn origin(&self, file: &str, local: &str) -> Option<(String, String)> {
+        if !is_js(file) {
+            return None;
+        }
+        let Some([_, module, there]) = self.modules.row(file, local) else {
+            return Some((file.to_string(), local.to_string()));
+        };
+        let (mut from, mut name) = (self.module_file(file, module)?, there.clone());
+        // `export { Box } from "./box"` on the way.
+        for _ in 0..8 {
+            let exports = self.modules.by_file.get(&from).map(|of| &of.exports);
+            let row = exports.and_then(|rows| rows.iter().find(|row| row[0] == name));
+            let Some([_, module, there]) = row else { break };
+            if !there.is_empty() {
+                name.clone_from(there);
+            }
+            if module.is_empty() {
+                break;
+            }
+            from = self.module_file(&from, module)?;
+        }
+        Some((from, name))
+    }
+
     /// What `name` is in the module that `file` calls `local`.
     pub(super) fn member_of_module(&self, file: &str, local: &str, name: &str) -> Option<i64> {
         let [_, module, there] = self.modules.row(file, local)?;

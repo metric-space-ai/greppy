@@ -625,7 +625,7 @@ pub(crate) fn edit_resolve_symbol(
             10,
         )
     })?;
-    let language = greppy_edit::language_for_path(std::path::Path::new(&node.file_path));
+    let language = greppy_parser::language_of(node.file_path.as_ref(), &content);
     let (start_line, end_line) = edit_live_definition_lines(language, &content, node)
         .unwrap_or((node.start_line as usize, node.end_line as usize));
     let range = line_range_to_bytes(&content, start_line, end_line);

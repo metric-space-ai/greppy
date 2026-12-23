@@ -115,6 +115,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Navigation
 
+- A `.h` file is read as what is written in it: C, C++ or Objective-C. All were
+  read as C, so classes in C++ headers had no methods, `who-calls Shape.area` no
+  answer, and a namespace was a function.
+- `Box.area()`, `box/area`, `Box\area()` and `o::area()` lead to the `area` of
+  that module, also behind an alias: in Elixir, Haskell, Elm, Clojure, PHP,
+  OCaml, F#, Julia, Crystal, D, GDScript, Kotlin, C++ and TypeScript namespaces.
+  With an `area` in two modules, both had "no callers".
+- `Box` means the class together with its constructor in Java, C# and C++, and
+  with its `@interface` in Objective-C. Every such name was "2 definitions" and
+  took a second query.
+- Objective-C sees the C functions and types that it uses.
 - Zig: a struct, enum or union is a type with methods and constants, also one
   that a function returns, and a call on a value reaches the method of its type.
   `Box.area` was not found, and two types with an `area` were mixed up.

@@ -1757,8 +1757,8 @@ pub(crate) fn dispatch_brief(
     let mut seen_def = std::collections::BTreeSet::new();
     let mut seen_span = std::collections::BTreeSet::new();
     let mut printed = 0usize;
-    for id in &targets {
-        let Some(node) = store.get_node(*id)? else {
+    for id in overloads::without_parts(&store, &targets)? {
+        let Some(node) = store.get_node(id)? else {
             continue;
         };
         if !path_filters.matches(&node.file_path) || !seen_def.insert(node.id) {
@@ -3194,8 +3194,8 @@ pub(crate) fn nav_refuse_ambiguous(
     }
     let path_qualified = split_path_qualified(target).is_some();
     let mut sites: Vec<(String, i64, String)> = Vec::new();
-    for id in ids {
-        let Some(node) = store.get_node(*id)? else {
+    for id in overloads::without_parts(store, ids)? {
+        let Some(node) = store.get_node(id)? else {
             continue;
         };
         if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {

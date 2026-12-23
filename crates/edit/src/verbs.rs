@@ -1247,7 +1247,7 @@ pub fn rename_identifier_sites(
     ranges: &[(usize, usize)],
     name: &str,
 ) -> Option<Vec<(usize, usize)>> {
-    let language = greppy_parser::language_for_path(path);
+    let language = greppy_parser::language_of(path, content);
     let mut sites = Vec::new();
     for &(start, end) in ranges {
         sites.extend(identifier_sites(
@@ -1269,7 +1269,7 @@ pub fn rename_definition_sites(
     range: (usize, usize),
     name: &str,
 ) -> Option<Vec<(usize, usize)>> {
-    let language = greppy_parser::language_for_path(path);
+    let language = greppy_parser::language_of(path, content);
     let (_, tree) = greppy_parser::script::code_tree(language, content)?;
     let mut sites = Vec::new();
     let mut cursor = tree.walk();

@@ -19,12 +19,14 @@
 
 pub mod extract;
 pub mod grounded_hint;
+mod header;
 pub mod imports;
 pub mod langs;
 pub mod language;
 mod lua;
 pub mod members;
 pub mod provider;
+pub mod qualified;
 pub mod query;
 pub mod receivers;
 pub(crate) mod references;
@@ -38,6 +40,7 @@ mod values;
 pub mod visible;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
+pub use header::language_of;
 pub use language::{language_for_path, Language, SUPPORTED_LANGUAGES};
 pub use provider::{
     manifest_for_language, EdgeClass, ProviderContractError, ProviderEdge, ProviderManifest,

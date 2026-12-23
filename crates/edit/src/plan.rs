@@ -495,7 +495,7 @@ pub fn resolve_replace_body_operation(
     file_content: &[u8],
     new_body: &str,
 ) -> Result<PlanOperation> {
-    let language = greppy_parser::language_for_path(Path::new(&resolved_file));
+    let language = greppy_parser::language_of(Path::new(&resolved_file), file_content);
     let body_range =
         plan_body_range_within(language, file_content, definition_range).ok_or_else(|| {
             Error::Invalid(format!(

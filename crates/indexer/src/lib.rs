@@ -110,6 +110,7 @@
 
 pub mod embedding;
 mod modules;
+mod named;
 mod structural;
 mod visible;
 
@@ -5392,6 +5393,7 @@ struct GraphIndex {
     type_facts: Map<i64, TypeFacts>,
     /// Declared result types of functions outside Rust, by node id.
     result_types: Map<i64, String>,
+    named_modules: named::Modules,
     /// Methods by the name of their type and their own, outside of Rust.
     methods_by_owner: Map<String, Map<String, Vec<i64>>>,
     /// What `method_with_overrides` found, by type, method and file.
@@ -5452,7 +5454,9 @@ fn resolution_language_family(path: &str) -> &'static str {
         }
         let family = match greppy_parser::language_for_path(Path::new(path)) {
             language if language.is_js_family() => "javascript",
+            // Objective-C is C with classes, and its headers end in `.h`.
             Language::C | Language::Cpp => "c",
+            other if other.name() == "objc" => "c",
             other => other.name(),
         };
         families.borrow_mut().insert(path.to_string(), family);
@@ -6602,6 +6606,7 @@ impl GraphIndex {
         let mut seen = Map::default();
         let mut methods_by_owner: Map<String, Map<String, Vec<i64>>> = Map::default();
         let mut result_types = Map::default();
+        let mut named_modules = named::Modules::default();
         let mut extensions: Map<(String, String), Vec<i64>> = Map::default();
         let mut subtypes: Map<String, Vec<i64>> = Map::default();
         let mut rust_fields_by_name: Map<String, Vec<i64>> = Map::default();
@@ -6625,7 +6630,8 @@ impl GraphIndex {
                                 THEN json_extract(properties, '$.rust_inline_module') END,
                             CASE WHEN file_path LIKE '%.rs'
                                     THEN json_extract(properties, '$.visibility')
-                                WHEN label = 'Module' THEN json_extract(properties, '$.package') END,
+                                WHEN label = 'Module' THEN json_extract(properties, '$.package')
+                                ELSE json_extract(properties, '$.module') END,
                             CASE WHEN file_path LIKE '%.rs'
                                 THEN json_extract(properties, '$.rust_inline_module_vis') END,
                             CASE WHEN label = 'Method' AND file_path LIKE '%.rs'
@@ -6689,6 +6695,11 @@ impl GraphIndex {
                     extended_or_members,
                 ) = row.map_err(sqlite_err)?;
                 let is_function = matches!(label.as_str(), "Method" | "Function");
+                if let Some(module) = visibility_or_package.as_ref() {
+                    if label != "Module" && !file_path.ends_with(".rs") {
+                        named_modules.insert(id, module);
+                    }
+                }
                 // By their names the first comes first.
                 let first = first_overload(&qname)
                     .filter(|_| is_function && extended_or_members.is_none())
@@ -7003,6 +7014,7 @@ impl GraphIndex {
             rust_trait_impl_methods,
             type_facts,
             result_types,
+            named_modules,
             methods_by_owner,
             method_memo: std::sync::Mutex::default(),
             types_memo: std::sync::Mutex::default(),
@@ -7647,6 +7659,9 @@ impl GraphIndex {
         {
             return None;
         }
+        if let Some(target) = self.of_named_module(edge) {
+            return target;
+        }
         if let Some(name) = edge
             .properties
             .get("rust_expression_macro")
@@ -8070,7 +8085,8 @@ impl GraphIndex {
             start = field;
         } else if let Some(module) = text("module") {
             let local = text("as").unwrap_or(module);
-            if let Some(target) = self.member_of_module(file, local, name) {
+            let member = self.member_of_module(file, local, name);
+            if let Some(target) = member.or_else(|| self.member_of_object(file, local, name)) {
                 return MemberCall::method(target);
             }
             if file.ends_with(".lua") {
@@ -8178,6 +8194,10 @@ impl GraphIndex {
             // `Shapes.area()` may name a module or an object literal.
             let declared = !self.types_named(owner, file).is_empty();
             free = member.get("static").is_some() && !declared;
+            let object = free.then(|| self.member_of_object(file, owner, name));
+            if let Some(target) = object.flatten() {
+                return MemberCall::method(target);
+            }
             if free
                 && [".java", ".cs", ".kt", ".kts"]
                     .iter()
@@ -9225,6 +9245,9 @@ impl GraphIndex {
     }
 
     fn resolve_used_name(&self, edge: &ExtractedEdge, src_id: i64) -> Option<i64> {
+        if let Some(target) = self.of_named_module(edge) {
+            return target;
+        }
         if let Some(target) = self.named_member(edge) {
             return target;
         }

@@ -16,6 +16,65 @@ pub(crate) fn are_overloads(nodes: &[Node]) -> bool {
     nodes.len() > 1 && nodes.iter().all(|node| family(node) == family(&nodes[0]))
 }
 
+/// Those of `nodes` that belong to a type among them: its constructors, which
+/// have its name in Java, C# and C++, and the `@interface` of an Objective-C
+/// class. Who says `Box` means the type.
+pub(crate) fn parts_of_types(nodes: &[Node]) -> std::collections::HashSet<i64> {
+    let is_type = |node: &&Node| {
+        ["Class", "Struct", "Interface", "Enum", "Type"].contains(&&*node.label)
+            && !node.qualified_name.contains('#')
+    };
+    let types: Vec<&Node> = nodes.iter().filter(is_type).collect();
+    let stem = |path: &str| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+        stem.to_ascii_lowercase()
+    };
+    let language = |node: &Node| greppy_parser::language_for_path(node.file_path.as_ref()).name();
+    let is_c = |node: &Node| matches!(language(node), "c" | "cpp" | "objc" | "cuda");
+    let near = |part: &Node, of: &Node| {
+        let same = part.file_path == of.file_path;
+        // `box.cpp` has the constructor of the class in `box.h`.
+        same || is_c(part)
+            && is_c(of)
+            && (types.len() == 1 || stem(&part.file_path) == stem(&of.file_path))
+    };
+    let mut parts = std::collections::HashSet::new();
+    for node in nodes {
+        if matches!(&*node.label, "Method" | "Function" | "Constructor") {
+            let owners = owners(&node.qualified_name, &node.file_path, &node.label);
+            let is_constructor = owners.last() == Some(&&*node.name);
+            if is_constructor && types.iter().any(|of| near(node, of)) {
+                parts.insert(node.id);
+            }
+        } else if node.label == "Class" && node.file_path.ends_with(".h") {
+            let implements =
+                |of: &&Node| language(of) == "objc" && stem(&of.file_path) == stem(&node.file_path);
+            if types.iter().any(implements) {
+                parts.insert(node.id);
+            }
+        }
+    }
+    parts
+}
+
+/// `ids` without what [`parts_of_types`] finds among them.
+pub(crate) fn without_parts(store: &Store, ids: &[i64]) -> Result<Vec<i64>> {
+    if ids.len() < 2 {
+        return Ok(ids.to_vec());
+    }
+    let mut nodes = Vec::with_capacity(ids.len());
+    for id in ids {
+        nodes.extend(store.get_node(*id)?);
+    }
+    let parts = parts_of_types(&nodes);
+    Ok(ids
+        .iter()
+        .copied()
+        .filter(|id| !parts.contains(id))
+        .collect())
+}
+
 /// `ids` with all overloads of each: a call is known by its name alone, and so
 /// is entered with the first of them.
 pub(crate) fn with_overloads(store: &Store, ids: Vec<i64>) -> Result<Vec<i64>> {

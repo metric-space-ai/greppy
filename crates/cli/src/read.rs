@@ -386,6 +386,8 @@ fn read_real_nodes(store: &greppy_store::Store, ids: &[i64]) -> Result<Vec<grepp
     if !nodes.iter().all(is_file) {
         nodes.retain(|node| !is_file(node));
     }
+    let parts = overloads::parts_of_types(&nodes);
+    nodes.retain(|node| !parts.contains(&node.id));
     Ok(nodes)
 }
 
@@ -1563,7 +1565,7 @@ fn read_render_smart_source(
     definition_root: bool,
     depth: usize,
 ) -> Result<String> {
-    let language = greppy_parser::language_for_path(std::path::Path::new(path));
+    let language = greppy_parser::language_of(path.as_ref(), content.as_bytes());
     if !language.is_supported() {
         return Ok(read_line_slice(content, shown_start, shown_end).to_string());
     }

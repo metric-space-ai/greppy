@@ -77,6 +77,7 @@ pub fn extract(
     file_path: &str,
 ) -> greppy_core::Result<ExtractionResult> {
     crate::forget_tree();
+    let language = crate::header::as_written(language, file_path.as_ref(), source);
     if !is_written_by_hand(language.name(), source) {
         return Ok(ExtractionResult::default());
     }
@@ -89,6 +90,7 @@ pub fn extract(
         crate::values::add(language.name(), source, root, file_path, &mut result);
         crate::types::add_uses(language.name(), source, root, file_path, &mut result);
         crate::members::add_uses(language.name(), source, root, file_path, &mut result);
+        crate::qualified::add(language.name(), source, root, file_path, &mut result);
     }
     if crate::references::covers(language.name()) {
         let tree = crate::parse_once(language, source)?;

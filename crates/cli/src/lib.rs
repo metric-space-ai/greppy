@@ -8856,8 +8856,8 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
     let path_qualified = split_path_qualified(target).is_some();
     let mut files: Vec<String> = Vec::new();
     let mut sites: Vec<(String, i64, String)> = Vec::new();
-    for id in ids {
-        let Some(node) = store.get_node(*id)? else {
+    for id in overloads::without_parts(store, ids)? {
+        let Some(node) = store.get_node(id)? else {
             continue;
         };
         if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
