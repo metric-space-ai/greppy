@@ -16430,22 +16430,38 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
         with_index_control_env_cleared(|| {
             let repo = setup_repo("later-like-first", "pub fn keep() {}\n");
             let module = repo.join("m.py");
-            let later = "class B:\n    tag = 1\n\n\ndef use(names):\n    return tag, dict.fromkeys(names)\n";
-            fs::write(&module, later).unwrap();
+            let using = "def use(names):\n    return dict.fromkeys(names)\n";
+            fs::write(&module, using).unwrap();
             fs::write(
                 repo.join("query.py"),
                 "class Query:\n    def fromkeys(self):\n        pass\n",
             )
             .unwrap();
+            fs::write(
+                repo.join("Reader.java"),
+                "class Reader {\n  Reader() {}\n}\n",
+            )
+            .unwrap();
+            fs::write(repo.join("Use.java"), "class Use {\n  Reader reader;\n}\n").unwrap();
             // No module, although it is called like one.
             fs::write(repo.join("dict"), "{{ errors }}\n").unwrap();
             let mut store = Store::open_memory().unwrap();
             index(&mut store, &repo, "p").unwrap();
-            // The first `tag` of the file is now the last that was read.
-            fs::write(&module, format!("class A:\n    tag = 0\n\n\n{later}")).unwrap();
+            fs::write(&module, format!("\n{using}")).unwrap();
             index(&mut store, &repo, "p").unwrap();
             let snapshot = graph_snapshot(&mut store, "p");
             assert_eq!(snapshot, full_reindex_snapshot(&repo));
+
+            // A new version finds the class, whose constructor the old one had.
+            let nodes = store.list_nodes_by_name("p", "Reader", 10).unwrap();
+            let first = nodes.iter().find(|node| node.label == "Class").unwrap();
+            store.delete_node(first.id).unwrap();
+            store
+                .conn()
+                .execute("UPDATE file_state SET extractor_version = 'older'", [])
+                .unwrap();
+            index(&mut store, &repo, "p").unwrap();
+            assert_eq!(graph_snapshot(&mut store, "p"), snapshot);
             let _ = fs::remove_dir_all(repo);
         });
     }
