@@ -4,6 +4,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Agent
+
+- Two pages that the model opens in one answer stay open side by side, and so
+  does a page beside a text that it reads. The second took the place of the
+  first, and the references the model then used ended in `STALE_REF`.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

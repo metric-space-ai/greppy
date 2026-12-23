@@ -537,6 +537,7 @@ pub fn run_agent_loop_with_history(
 
                 let mut result_parts: Vec<ContentPart> = Vec::with_capacity(tool_calls.len());
                 let mut cancel_remaining = false;
+                env.answer_received();
                 for (id, name, arguments) in tool_calls {
                     if cancel_remaining {
                         result_parts.push(cancelled_tool_result(id));

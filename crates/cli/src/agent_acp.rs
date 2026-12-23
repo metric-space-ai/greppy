@@ -1352,6 +1352,10 @@ struct GatingEnv {
 }
 
 impl ExecutionEnv for GatingEnv {
+    fn answer_received(&mut self) {
+        self.inner.answer_received();
+    }
+
     fn tool_definitions(&self) -> Vec<greppy_agent::ToolDefinition> {
         self.inner.tool_definitions()
     }

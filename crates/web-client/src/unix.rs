@@ -295,6 +295,28 @@ pub fn turned_away(response: &Response) -> bool {
         .is_some_and(|error| error.code == "resource_limit" && &*error.message == INBOX_FULL)
 }
 
+/// How long ago the agent asked for this command, where it says so. Of the
+/// commands in one answer of a model, it has seen the result of none.
+fn asked_before(named: Option<&str>, now_ms: u128) -> Duration {
+    let asked = named.and_then(|text| text.trim().parse::<u128>().ok());
+    let before = asked.map_or(0, |asked| now_ms.saturating_sub(asked));
+    // A clock that was set must not make a request older than any session.
+    Duration::from_millis(before.min(3_600_000) as u64)
+}
+
+/// `asked_before` for the first request of this process, and nothing for the
+/// others: those follow from what it has seen itself.
+fn asked_before_this_process() -> Duration {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    let mut before = Duration::ZERO;
+    TOLD.call_once(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let named = std::env::var("GREPPY_ASKED_MS").ok();
+        before = asked_before(named.as_deref(), now.map_or(0, |time| time.as_millis()));
+    });
+    before
+}
+
 thread_local! {
     /// When the command now running first asked whether the runtime is there.
     static ASKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -321,7 +343,10 @@ pub fn request_in_turn(
     timeout: Duration,
 ) -> Result<Response, UnixClientError> {
     let started = Instant::now();
-    let asked = asked_at(&message.operation, started);
+    let now = started
+        .checked_sub(asked_before_this_process())
+        .unwrap_or(started);
+    let asked = asked_at(&message.operation, now);
     let mut pause = Duration::from_millis(10);
     let mut message = message.clone();
     loop {
@@ -384,6 +409,14 @@ mod tests {
     use serde_json::json;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
+
+    #[test]
+    fn an_agent_says_when_it_asked() {
+        assert_eq!(asked_before(Some("1000"), 1900), Duration::from_millis(900));
+        assert_eq!(asked_before(None, 1900), Duration::ZERO);
+        assert_eq!(asked_before(Some("soon"), 1900), Duration::ZERO);
+        assert_eq!(asked_before(Some("2000"), 1900), Duration::ZERO);
+    }
 
     /// The question for the status waits behind a page being loaded. A request
     /// sent after it has waited as long, and the one after that has not.

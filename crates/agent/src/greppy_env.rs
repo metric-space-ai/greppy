@@ -105,6 +105,8 @@ pub struct GreppyEnv {
     run_scratch: PathBuf,
     sandbox: SandboxMode,
     context_status: Option<(String, ContextStatusHook)>,
+    /// When the answer arrived whose calls are running, in Unix milliseconds.
+    answered_ms: Option<u128>,
     /// Web and desktop manuals enabled for this run. Shared so `&self` tool
     /// calls (including a batch) can record `capabilities enable`.
     capabilities: Arc<std::sync::atomic::AtomicU8>,
@@ -143,6 +145,7 @@ impl GreppyEnv {
             run_scratch,
             sandbox: SandboxMode::Off,
             context_status: None,
+            answered_ms: None,
             capabilities: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prompted: 0,
             mcp: None,
@@ -457,6 +460,9 @@ impl GreppyEnv {
         if let Some((scope, _)) = self.context_status.as_ref() {
             cmd.env("GREPPY_CONTEXT_SCOPE", scope)
                 .env("GREPPY_CONTEXT_ENVELOPE", "1");
+        }
+        if let Some(answered) = self.answered_ms {
+            cmd.env("GREPPY_ASKED_MS", answered.to_string());
         }
         let caps = self.capabilities.load(Ordering::Relaxed);
         if caps & crate::prompt::CapabilitySet::WEB != 0 {
@@ -891,6 +897,11 @@ fn scrub_credential_env(cmd: &mut Command) {
 }
 
 impl ExecutionEnv for GreppyEnv {
+    fn answer_received(&mut self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.answered_ms = now.ok().map(|time| time.as_millis());
+    }
+
     fn tool_definitions(&self) -> Vec<ToolDefinition> {
         vec![Self::greppy_tool_def()]
     }
@@ -1729,6 +1740,23 @@ mod tests {
             "description={}",
             defs[0].description
         );
+    }
+
+    /// The browser keeps a page whose references the model has yet to see, so
+    /// all commands of one answer have to name the same moment.
+    #[test]
+    fn the_calls_of_one_answer_say_when_it_came() {
+        let (mut env, _, _) = env_with_stub("echo \"asked ${GREPPY_ASKED_MS:-never}\"");
+        let mut asked = || env.call_tool("greppy", &json!({"args": ["stats"]})).content;
+        assert_eq!(asked(), "asked never\n");
+        env.answer_received();
+        let mut asked = || env.call_tool("greppy", &json!({"args": ["stats"]})).content;
+        let first = asked();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(asked(), first);
+        env.answer_received();
+        let next = env.call_tool("greppy", &json!({"args": ["stats"]})).content;
+        assert!(next > first, "{next} after {first}");
     }
 
     #[test]

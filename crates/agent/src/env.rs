@@ -64,4 +64,8 @@ pub trait ExecutionEnv {
     /// [`ToolOutcome::unknown_tool`]); the loop relies on this instead of
     /// panicking.
     fn call_tool(&mut self, name: &str, arguments: &Value) -> ToolOutcome;
+
+    /// The model has answered, and the calls that follow are all of that
+    /// answer: it has seen the result of none of them.
+    fn answer_received(&mut self) {}
 }
