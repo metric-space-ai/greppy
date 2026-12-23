@@ -104,6 +104,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Navigation
 
+- Zig: a struct, enum or union is a type with methods and constants, also one
+  that a function returns, and a call on a value reaches the method of its type.
+  `Box.area` was not found, and two types with an `area` were mixed up.
 - A Git submodule and a worktree of a bare repository have an index. Every
   command failed there with "does not identify a primary checkout". Worktrees of
   a bare repository start from each other's index.

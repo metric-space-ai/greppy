@@ -50,6 +50,7 @@ enum Lang {
     Scala,
     Dart,
     Cpp,
+    Zig,
 }
 
 impl Lang {
@@ -66,6 +67,7 @@ impl Lang {
             Language::Swift => Self::Swift,
             Language::Scala => Self::Scala,
             Language::Cpp => Self::Cpp,
+            Language::Zig => Self::Zig,
             Language::Registered(d) if d.name == "dart" => Self::Dart,
             _ => return None,
         })
@@ -282,7 +284,14 @@ pub(crate) fn annotate(
         aliases: HashMap::new(),
         extensions: Vec::new(),
     };
-    pass.collect(root);
+    // A Zig file with fields is a struct itself.
+    let is_struct = lang == Lang::Zig && crate::extract::zig_file_is_struct(root);
+    let name = result
+        .nodes
+        .iter()
+        .find(|node| is_struct && node.properties["kind"].as_str() == Some("zig_file_namespace"));
+    let name = name.map(|node| node.name.clone());
+    pass.collect(root, name.as_deref());
     pass.write_calls(result);
     pass.write_definitions(result);
 }
@@ -303,8 +312,18 @@ impl<'t> Pass<'t, '_> {
         self.scopes.len() - 1
     }
 
-    fn collect(&mut self, root: Node<'t>) {
-        let file = self.open(None, Kind::File, None);
+    fn collect(&mut self, root: Node<'t>, struct_name: Option<&str>) {
+        let file = match struct_name {
+            Some(name) => {
+                let file = self.open(None, Kind::Type, Some(name.to_string()));
+                let facts = self.types.entry(name.to_string()).or_default();
+                facts.scopes.push(file);
+                let end = root.end_position().row as u32 + 1;
+                facts.declared.push((1, end, Vec::new()));
+                file
+            }
+            None => self.open(None, Kind::File, None),
+        };
         let mut stack = vec![(root, file)];
         while let Some((node, outer)) = stack.pop() {
             if let Some((alias, name)) = self.import_alias(node) {
@@ -354,6 +373,14 @@ impl<'t> Pass<'t, '_> {
             }
             (Lang::Js, "variable_declarator") => (field("name")?, self.required(node)?),
             (Lang::Go, "import_spec") => (field("name")?, field("path")?),
+            // `const shapes = @import("shape.zig");`
+            (Lang::Zig, "variable_declaration") => {
+                let found = children().pop()?;
+                let is_import =
+                    found.kind() == "builtin_function" && self.text(found).starts_with("@import");
+                let path = found.named_child(1).filter(|_| is_import)?;
+                (node.named_child(0)?, path.named_child(0)?)
+            }
             (Lang::CSharp, "using_directive") => (field("name")?, children().pop()?),
             (Lang::Php, "namespace_use_clause") => (
                 field("alias").or_else(|| children().into_iter().nth(1))?,
@@ -386,7 +413,7 @@ impl<'t> Pass<'t, '_> {
         let name = self.text(name).trim_matches(|c| c == '"' || c == '\'');
         let name = name.rsplit(['/', '\\', ':']).next()?;
         let name = match name.rsplit_once('.') {
-            Some((stem, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx" | "dart")) => stem,
+            Some((stem, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx" | "dart" | "zig")) => stem,
             Some((_, last)) => last,
             None => name,
         };
@@ -414,6 +441,8 @@ impl<'t> Pass<'t, '_> {
             | "class_specifier"
             | "struct_specifier"
             | "struct_declaration"
+            | "union_declaration"
+            | "opaque_declaration"
             | "record_declaration"
             | "record_struct_declaration"
             | "interface_declaration"
@@ -549,6 +578,21 @@ impl<'t> Pass<'t, '_> {
                 .find(|child| child.kind() == "type")
                 .and_then(|ty| self.type_of(ty, outer));
             return self.open(Some(outer), Kind::Type, target.map(|ty| ty.name));
+        }
+        if self.lang == Lang::Zig {
+            let name = crate::extract::zig_container_name(self.source, node);
+            let inner = self.open(Some(outer), Kind::Type, name.map(str::to_string));
+            if let Some(name) = name {
+                let around = node.up().unwrap_or(node);
+                let facts = self.types.entry(name.to_string()).or_default();
+                facts.scopes.push(inner);
+                facts.declared.push((
+                    around.start_position().row as u32 + 1,
+                    around.end_position().row as u32 + 1,
+                    Vec::new(),
+                ));
+            }
+            return inner;
         }
         let class = (self.lang == Lang::Js && node.kind() == "class")
             .then(|| crate::extract::js_class(node))
@@ -1130,6 +1174,64 @@ impl<'t> Pass<'t, '_> {
                 }
             }
             // ---- variables and fields
+            "variable_declaration" if self.lang == Lang::Zig => {
+                let parts = named(node);
+                let Some(name) = parts.first().filter(|name| name.kind() == "identifier") else {
+                    return;
+                };
+                let found = parts.last().copied().filter(|found| {
+                    parts.len() > 1 && Some(*found) != field("type") && !is_zig_type(*found)
+                });
+                let name = text(self, *name);
+                match found.filter(|found| found.kind() == "builtin_function") {
+                    // `const Box = @This();`
+                    Some(found) if self.text(found) == "@This()" => {
+                        if let Some(owner) = self.scopes[outer].owner.clone() {
+                            self.aliases.insert(name, owner);
+                        }
+                    }
+                    Some(found) if self.text(found).starts_with("@import") => {}
+                    _ => {
+                        // `const Box = shapes.Box;` is the type itself.
+                        let same = found.filter(|found| found.kind() == "field_expression");
+                        let same = same.and_then(|found| found.child_by_field_name("member"));
+                        let same = same.map(|same| self.text(same).to_string());
+                        match same.filter(|same| same.starts_with(char::is_uppercase)) {
+                            Some(same) if name.starts_with(char::is_uppercase) => {
+                                if same != name {
+                                    self.aliases.insert(name, same);
+                                }
+                            }
+                            _ if parts.last().copied().is_some_and(is_zig_type) => {}
+                            _ => self.declare(outer, &name, field("type"), value(found)),
+                        }
+                    }
+                }
+            }
+            "container_field" => {
+                if let Some(name) = field("name") {
+                    let name = text(self, name);
+                    self.declare(outer, &name, field("type"), None);
+                }
+            }
+            // `for (shapes) |shape|`, `if (found) |shape|`
+            "payload" => {
+                let Some(around) = node.up() else { return };
+                let over: Vec<_> = named(around)
+                    .into_iter()
+                    .take_while(|part| *part != node)
+                    .collect();
+                let from = match around.kind() {
+                    "for_statement" | "for_expression" => From::Element,
+                    _ => From::Value,
+                };
+                let is_error = around.kind().starts_with("catch");
+                for (index, name) in named(node).into_iter().enumerate() {
+                    let over = over.get(index).filter(|_| !is_error);
+                    let name = self.text(name).trim_start_matches('*').to_string();
+                    self.declare(outer, &name, None, over.map(|over| (*over, outer, from)));
+                }
+            }
             "assignment" | "assignment_expression" | "operator_assignment" => {
                 let (Some(left), right) = (
                     field("left").or_else(|| field("target")),
@@ -1627,6 +1729,9 @@ impl<'t> Pass<'t, '_> {
                 field("name")?,
             ),
             "selector_expression" => (field("operand"), field("field")?),
+            "field_expression" if self.lang == Lang::Zig => {
+                (Some(field("object")?), field("member")?)
+            }
             "field_expression" => (
                 field("value").or_else(|| field("argument")),
                 field("field")?,
@@ -1912,6 +2017,22 @@ impl<'t> Pass<'t, '_> {
                 let name = self.text(node).trim_start_matches('@');
                 self.binding_type(self.scopes[owner].names.get(name)?, depth + 1)
             }
+            "builtin_function" if self.text(node) == "@This()" => self.this_type(scope),
+            // `Box{ .size = 1 }`, `shape.*`, `found orelse return`
+            "struct_initializer" => {
+                let ty = self.type_of(node.named_child(0)?, scope)?;
+                Some(Of::ty(ty))
+            }
+            "dereference_expression" | "catch_expression" => {
+                self.infer(node.named_child(0)?, scope, depth + 1)
+            }
+            "binary_expression" if self.lang == Lang::Zig => {
+                let is_else = node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| matches!(self.text(operator), "orelse" | "catch"));
+                let first = node.named_child(0).filter(|_| is_else)?;
+                self.infer(first, scope, depth + 1)
+            }
             "parenthesized_expression"
             | "non_null_expression"
             | "postfix_expression"
@@ -2157,6 +2278,26 @@ impl<'t> Pass<'t, '_> {
             return None;
         }
         let field = |name: &str| node.child_by_field_name(name);
+        if self.lang == Lang::Zig {
+            match node.kind() {
+                "builtin_function" if self.text(node) == "@This()" => {
+                    return Some(Ty::plain("Self"));
+                }
+                // `shapes.Box`, `List(u8)`
+                "field_expression" => return self.written_type(field("member")?, depth + 1),
+                "call_expression" => {
+                    let mut ty = self.written_type(field("function")?, depth + 1)?;
+                    ty.arg = node
+                        .named_child(1)
+                        .and_then(|arg| self.written_type(arg, depth + 1))
+                        .map(|arg| arg.name);
+                    return Some(ty);
+                }
+                "error_union_type" => return self.written_type(field("ok")?, depth + 1),
+                "anonymous_struct_initializer" | "struct_declaration" => return None,
+                _ => {}
+            }
+        }
         match node.kind() {
             "type_identifier"
             | "identifier"
@@ -2378,7 +2519,7 @@ impl<'t> Pass<'t, '_> {
                     }
                     at = here.parent;
                 }
-                if !declares && self.functions.contains(&call.name) {
+                if !declares && (self.lang == Lang::Zig || self.functions.contains(&call.name)) {
                     return None;
                 }
                 implicit = true;
@@ -2566,6 +2707,18 @@ fn is_type_label(label: &str) -> bool {
     matches!(
         label,
         "Class" | "Interface" | "Struct" | "Trait" | "Enum" | "Type"
+    )
+}
+
+/// The value of `const Box = struct { … }`.
+fn is_zig_type(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "struct_declaration"
+            | "enum_declaration"
+            | "union_declaration"
+            | "opaque_declaration"
+            | "error_set_declaration"
     )
 }
 

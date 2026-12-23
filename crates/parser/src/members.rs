@@ -279,6 +279,7 @@ fn accesses_members(language: &str) -> bool {
             | "swift"
             | "tsx"
             | "typescript"
+            | "zig"
     )
 }
 

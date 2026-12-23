@@ -18646,6 +18646,7 @@ fn extract_zig(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // they are named from the test string). Emit one
     // "Function" per `test_declaration`, named by its string literal.
     emit_zig_test_functions(source, root, file_path, &mut result);
+    name_zig_methods(source, root, file_path, &mut result);
 
     // VARIABLE PASS.
     //
@@ -18691,6 +18692,7 @@ fn extract_zig(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // registry lookup. Source = enclosing function qname, else Module.
     emit_zig_usages(source, root, file_path, &file_module_qname, &mut result);
 
+    crate::receivers::annotate(Language::Zig, source, root, &mut result);
     Ok(result)
 }
 
@@ -18766,38 +18768,155 @@ fn normalize_zig_imports(file_path: &str, result: &mut ExtractionResult) {
     }
 }
 
-/// The nearest enclosing Zig callable qname for `node`, keyed on the func kinds
-/// {function_declaration,
-/// test_declaration}: the closest such ancestor, named by its `name:` field
-/// (`function_declaration`) or its test string (`test_declaration`). Because the
-/// class-qn branch cannot name tree-sitter-zig's unnamed container nodes, EVERY
-/// Zig function — free or a struct/enum/union method — is qualified as
-/// `{file}::Function::{name}`, matching the flattened Function nodes. Returns
-/// `None` at file / container scope (the caller substitutes the file Module
-/// qname), which is the source of those CALLS / USAGE edges.
+/// The nearest function around `node`, named as its definition is. A test is
+/// left to [`name_users`].
 fn zig_enclosing_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
     let mut p = node.up();
     while let Some(cur) = p {
         match cur.kind() {
-            "function_declaration" => {
-                let name = cur
-                    .child_by_field_name("name")
-                    .map(|n| node_text(source, n))?;
-                return Some(format!("{file_path}::Function::{name}"));
-            }
-            // A `test_declaration` IS an enclosing-func kind, but the qname is
-            // read from the `name:` FIELD — a `test_declaration` has none (its
-            // DEF name is derived separately from the test string). So the
-            // name lookup returns nothing and the enclosing scope falls back to
-            // the file Module node. Return `None` (→ Module) once the
-            // nearest enclosing callable is a test: a call / usage inside a test
-            // body is sourced from the Module, not the test Function.
+            "function_declaration" => return zig_function_qname(source, cur, file_path),
             "test_declaration" => return None,
             _ => {}
         }
         p = cur.up();
     }
     None
+}
+
+/// `a.zig::Box::area` for a function in `const Box = struct { … }`.
+fn zig_function_qname(source: &[u8], function: Node<'_>, file_path: &str) -> Option<String> {
+    let name = node_text(source, function.child_by_field_name("name")?);
+    let owner = zig_owner(source, function, file_path);
+    let owner = owner.unwrap_or_else(|| "Function".into());
+    Some(format!("{file_path}::{owner}::{name}"))
+}
+
+fn is_zig_container(kind: &str) -> bool {
+    matches!(
+        kind,
+        "struct_declaration" | "enum_declaration" | "union_declaration" | "opaque_declaration"
+    )
+}
+
+/// The name of a struct, enum or union: that of the constant which holds it,
+/// or of the function which returns it, as in `fn List(comptime T: type) type`.
+pub(crate) fn zig_container_name<'a>(source: &'a [u8], container: Node<'_>) -> Option<&'a str> {
+    let mut around = container.up()?;
+    if around.kind() == "variable_declaration" {
+        let name = find_child_of_kind(around, "identifier")?;
+        return Some(node_text(source, name));
+    }
+    while matches!(
+        around.kind(),
+        "return_expression" | "expression_statement" | "block"
+    ) {
+        around = around.up()?;
+    }
+    let is_function = around.kind() == "function_declaration";
+    let name = around.child_by_field_name("name").filter(|_| is_function)?;
+    Some(node_text(source, name))
+}
+
+/// Whether the file itself is a struct: its fields stand outside of any other.
+pub(crate) fn zig_file_is_struct(root: Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    let mut parts = root.named_children(&mut cursor);
+    parts.any(|part| part.kind() == "container_field")
+}
+
+/// The path of the types that `node` stands in: `Outer.Inner`.
+fn zig_owner(source: &[u8], node: Node<'_>, file_path: &str) -> Option<String> {
+    let mut path = Vec::new();
+    let mut at = node.up();
+    while let Some(around) = at {
+        if is_zig_container(around.kind()) {
+            path.extend(zig_container_name(source, around));
+        }
+        if around.up().is_none() && path.is_empty() && zig_file_is_struct(around) {
+            path.push(zig_module_basename(file_path));
+        }
+        at = around.up();
+    }
+    path.reverse();
+    (!path.is_empty()).then(|| path.join("."))
+}
+
+/// The types in `const Box = struct { … }`, their functions as methods, their
+/// constants, and the members of enums.
+fn name_zig_methods(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut functions = std::collections::HashMap::new();
+    let mut open = vec![root];
+    while let Some(node) = open.pop() {
+        open.extend(node.named_children(&mut node.walk()));
+        let line = node.start_position().row as u32 + 1;
+        let mut add = |label: &str, name: &str, qualified_name: String, line: Node<'_>| {
+            result.nodes.push(ExtractedNode {
+                label: label.into(),
+                name: name.to_string(),
+                qualified_name,
+                file_path: file_path.to_string(),
+                start_line: line.start_position().row as u32 + 1,
+                end_line: crate::last_line(line),
+                properties: serde_json::json!({}),
+            });
+        };
+        let owner = || zig_owner(source, node, file_path);
+        let within = |kind: &str| node.up().is_some_and(|around| around.kind() == kind);
+        match node.kind() {
+            "function_declaration" => {
+                if let (Some(name), Some(owner)) = (node.child_by_field_name("name"), owner()) {
+                    let name = node_text(source, name);
+                    functions.insert((line, name.to_string()), owner);
+                }
+            }
+            "variable_declaration" => {
+                let Some(name) = find_child_of_kind(node, "identifier") else {
+                    continue;
+                };
+                let name = node_text(source, name);
+                let value = node.named_child(node.named_child_count().saturating_sub(1));
+                let value = value.map_or("", |value| value.kind());
+                let owner = owner();
+                if is_zig_container(value) {
+                    let label = match value {
+                        "enum_declaration" => "Enum",
+                        _ => "Class",
+                    };
+                    let place = owner.unwrap_or_else(|| label.to_string());
+                    add(label, name, format!("{file_path}::{place}::{name}"), node);
+                } else if node
+                    .up()
+                    .is_some_and(|around| is_zig_container(around.kind()))
+                    && value != "builtin_function"
+                {
+                    if let Some(owner) = owner {
+                        add("Field", name, format!("{file_path}::{owner}::{name}"), node);
+                    }
+                }
+            }
+            "container_field" if within("enum_declaration") => {
+                if let (Some(name), Some(owner)) = (node.child_by_field_name("name"), owner()) {
+                    let name = node_text(source, name);
+                    add(
+                        "Variable",
+                        name,
+                        format!("{file_path}::{owner}::{name}"),
+                        node,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    for node in &mut result.nodes {
+        if node.label != "Function" {
+            continue;
+        }
+        if let Some(owner) = functions.get(&(node.start_line, node.name.clone())) {
+            node.label = "Method".into();
+            node.qualified_name = format!("{file_path}::{owner}::{}", node.name);
+        }
+    }
 }
 
 /// The name of a `test_declaration` — its string literal's `string_content`.
@@ -18861,10 +18980,19 @@ fn emit_zig_variables(
         if child.kind() != "variable_declaration" {
             continue;
         }
+        let last = child.named_child(child.named_child_count().saturating_sub(1));
+        if last.is_some_and(|value| is_zig_container(value.kind())) {
+            continue; // a type, see `name_zig_methods`
+        }
         let Some(name_node) = find_child_of_kind(child, "identifier") else {
             continue;
         };
         let vname = node_text(source, name_node);
+        // `const Box = shapes.Box;` only makes the name visible here.
+        let same = last.and_then(|value| value.child_by_field_name("member"));
+        if same.is_some_and(|same| node_text(source, same) == vname) {
+            continue;
+        }
         if vname.is_empty() || vname == "_" {
             continue;
         }
@@ -18944,6 +19072,7 @@ fn emit_zig_calls(
                         properties: serde_json::json!({
                             "callee_text": full,
                             "callee_name": callee,
+                            "at": node.end_byte(),
                         }),
                     });
                 }
@@ -18999,70 +19128,11 @@ fn emit_zig_usages(
     }
 }
 
-/// Zig keyword / literal filter — Zig runs through the generic
-/// keyword table. A reference or callee whose
-/// text is one of these never emits a usage / call.
+/// The words of Zig that name nothing, and `self`, which is always a parameter.
 fn is_zig_keyword(name: &str) -> bool {
     matches!(
         name,
-        "true"
-            | "false"
-            | "null"
-            | "nil"
-            | "None"
-            | "undefined"
-            | "void"
-            | "if"
-            | "else"
-            | "for"
-            | "while"
-            | "do"
-            | "switch"
-            | "case"
-            | "default"
-            | "break"
-            | "continue"
-            | "return"
-            | "throw"
-            | "try"
-            | "catch"
-            | "finally"
-            | "class"
-            | "struct"
-            | "enum"
-            | "interface"
-            | "trait"
-            | "impl"
-            | "import"
-            | "export"
-            | "package"
-            | "module"
-            | "use"
-            | "require"
-            | "include"
-            | "new"
-            | "delete"
-            | "this"
-            | "self"
-            | "super"
-            | "public"
-            | "private"
-            | "protected"
-            | "static"
-            | "const"
-            | "var"
-            | "let"
-            | "function"
-            | "def"
-            | "fn"
-            | "func"
-            | "fun"
-            | "proc"
-            | "sub"
-            | "method"
-            | "async"
-            | "await"
-            | "yield"
+        "true" | "false" | "null" | "undefined" | "unreachable" | "void" | "type" | "self"
     )
 }
 
@@ -26825,14 +26895,8 @@ fn greet(name: i32) i32 {
 
     #[test]
     fn zig_variables_members_member_calls_test_and_usages() {
-        // Exercises every pass `extract_zig` adds on top of the uniform
-        // spec path: every top-level `variable_declaration` → Variable (INCLUDING
-        // `const P = struct{…}`, `const std = @import(…)`, `var`); a
-        // `struct`-nested `function_declaration` flattened to a free Function
-        // (tree-sitter-zig's unnamed container nodes cannot be named); a
-        // `test_declaration` → a Function named by its string; member/qualified
-        // CALLS (`recv.method()` / `mod.func()`, resolved by the trailing name);
-        // and the USAGE walk (identifiers not in a call/import/def-name/keyword).
+        // A struct is a class with its functions as methods, every other
+        // constant and variable of the file a Variable, a test a Function.
         const SRC: &str = r#"
 const std = @import("std");
 const other = @import("other.zig");
@@ -26861,32 +26925,27 @@ test "builds a point" {
         let by =
             |label: &str, name: &str| r.nodes.iter().find(|n| n.label == label && n.name == name);
 
-        // Top-level `variable_declaration`s are Variables — struct binding,
-        // import bindings, `var`, and typed `const` alike.
-        for v in ["std", "other", "Point", "counter", "MAX"] {
+        for v in ["std", "other", "counter", "MAX"] {
             let n = by("Variable", v).unwrap_or_else(|| panic!("Variable {v} missing"));
             assert_eq!(n.qualified_name, format!("geo.zig::Variable::{v}"));
         }
-        // A `container_field` (`x` / `y`) is NEVER a node (class-def name
-        // resolution fails, so fields are never extracted).
-        assert!(by("Field", "x").is_none() && by("Variable", "x").is_none());
-        // The struct method flattens to a free Function (no Class/Method nodes).
         assert_eq!(
-            by("Function", "magnitude")
+            by("Method", "magnitude")
                 .expect("magnitude fn")
                 .qualified_name,
-            "geo.zig::Function::magnitude"
+            "geo.zig::Point::magnitude"
         );
-        assert!(by("Class", "Point").is_none() && by("Method", "magnitude").is_none());
+        assert!(by("Class", "Point").is_some() && by("Variable", "Point").is_none());
+        assert!(by("Function", "magnitude").is_none());
         // The test becomes a Function named by its string.
         assert!(by("Function", "builds a point").is_some(), "test fn");
 
         // Member/qualified CALLS resolve by the trailing segment; the source is
-        // the enclosing (flattened) Function; a call inside the test sources from
+        // the enclosing function; a call inside the test sources from
         // that test.
         let calls = calls_edges(&r);
         assert!(
-            calls.contains(&("geo.zig::Function::magnitude".into(), "absValue".into())),
+            calls.contains(&("geo.zig::Point::magnitude".into(), "absValue".into())),
             "member/qualified call other.absValue: {calls:?}"
         );
         assert!(

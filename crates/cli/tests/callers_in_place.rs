@@ -402,3 +402,29 @@ fn one_overload_is_asked_for_by_its_number() {
         "{brief}"
     );
 }
+
+#[test]
+fn a_zig_struct_has_methods_constants_and_typed_values() {
+    let shape = "const std = @import(\"std\");\npub const LIMIT = 9;\npub const Box = struct {\n    const Self = @This();\n    size: u8 = 1,\n    pub const LIMIT = 3;\n    pub fn make(n: u8) Box {\n        return Box{ .size = n };\n    }\n    pub fn area(self: *const Box) u8 {\n        return self.size + helper();\n    }\n    pub fn twice(self: Self) u8 {\n        return self.area() * 2;\n    }\n};\npub const Other = struct {\n    box: Box,\n    pub fn area(self: *Other) u8 {\n        return self.box.area();\n    }\n};\npub const Kind = enum { one, two };\npub fn List(comptime T: type) type {\n    return struct {\n        items: []T,\n        pub fn add(self: *@This()) void {\n            _ = self;\n        }\n    };\n}\nfn helper() u8 {\n    return 1;\n}\n";
+    let main = "const shapes = @import(\"shape.zig\");\nconst Box = shapes.Box;\nfn run(b: Box, o: *shapes.Other) u8 {\n    const c = Box.make(1);\n    const l: shapes.List(u8) = undefined;\n    l.add();\n    if (Box.LIMIT > 2) return o.area();\n    return b.area() + c.twice();\n}\nfn all(boxes: []Box) void {\n    for (boxes) |box| {\n        _ = box.area();\n    }\n}\ntest \"areas\" {\n    _ = Box.make(2).area();\n}\n";
+    let files = [("src/shape.zig", shape), ("src/main.zig", main)];
+    let project = Project::new(files.map(|(file, text)| (file.to_string(), text.to_string())));
+    for (name, expected) in [
+        (
+            "Box.area",
+            "src/shape.zig:14 src/shape.zig:20 src/main.zig:8 src/main.zig:12 src/main.zig:16",
+        ),
+        ("Other.area", "src/main.zig:7"),
+        ("Box.twice", "src/main.zig:8"),
+        ("List.add", "src/main.zig:6"),
+        ("Box.LIMIT", "src/main.zig:7"),
+        ("Box.make", "src/main.zig:4 src/main.zig:16"),
+    ] {
+        let answer = project.users(name);
+        let places = answer
+            .iter()
+            .filter_map(|line| line.split_whitespace().next());
+        let places: Vec<_> = places.filter(|place| place.contains(':')).collect();
+        assert_eq!(places.join(" "), expected, "{name}\n{}", answer.join("\n"));
+    }
+}

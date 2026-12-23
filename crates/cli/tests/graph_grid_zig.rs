@@ -1,8 +1,8 @@
 //! Graph-Zertifizierungs-Grid für ZIG — 12 Zellen.
 //!
 //! ZIG ist über alle zwölf Navigationszellen graph-zertifiziert. Das Grid hält
-//! insbesondere die sprachspezifische `@import`-Auflösung, flache Methoden und
-//! als Variablen modellierte `const X = struct { … }`-Deklarationen fest.
+//! insbesondere die sprachspezifische `@import`-Auflösung und Strukturen
+//! (`const X = struct { … }`) als Klassen fest.
 //!
 //! Fixture-Repo (`src/`):
 //! * `main.zig`  — `caller()`, `render()`, `uncalled()`; importiert
@@ -10,7 +10,7 @@
 //! * `helper.zig` — `doIt(x: u32)`, `HELPER_VALUE: u32`
 //!   (`pub const HELPER_VALUE = 7` ist ZIGs einzige Modul-„Variable"-Form).
 //! * `types.zig` — `pub const Widget = struct { value: u32 }`
-//!   (in ZIG: ein **Variable**, nicht „Type"/„Class" — siehe Zelle 12).
+//!   (eine Klasse — siehe Zelle 12).
 //!
 //! Soll-Kanten über Dateigrenzen:
 //! * `caller()`    --CALLS-->  `doIt`              (helper.zig, via resolve_call_target)
@@ -32,18 +32,7 @@
 //!   `type_identifier`-Referenzen als `USAGE`-Edges (über `ref_name`).
 //!   Der Resolver mappt sie auf `USAGE_LABELS` (Function/Method/Class/…
 //!   + Variable/Field) — `Widget` als type_identifier in `w: types.Widget`
-//!     landet damit auf `types.zig::Variable::Widget`.
-//! * **Variable vs. Type:** `pub const Widget = struct { … };` ist in ZIG
-//!   ein **Variable**-Knoten (`extract_zig::emit_zig_variables` fängt jede
-//!   `variable_declaration` am File-Root). Die Class-Knoten des Zig-Passes sind
-//!   ausschließlich Datei-/Paket-Namensräume; `struct { … }` bleibt ein
-//!   anonymes Init-Literal, kein deklarativer Container. Zelle 12 dokumentiert
-//!   diesen Sprung.
-//! * **Flattened Methods:** Struct-Methoden werden ebenfalls als freie
-//!   `Function`-Knoten emittiert, weil tree-sitter-zig's `struct_declaration`/
-//!   `enum_declaration`/`union_declaration` unbenannte Container-Knoten sind
-//!   und der class-def-Pfad damit nicht greift. In diesem Fixture nicht
-//!   ausgeübt (helper.zig exportiert keine Struct-Methoden).
+//!     landet damit auf `types.zig::Class::Widget`.
 //! * **builtin_function ohne CALLS-Edge:** `@import("…")` ist eine
 //!   `builtin_function`, nicht eine `call_expression`. Die `emit_zig_calls`-
 //!   Pass läuft nur über `call_expression` und emittiert deshalb **keine**
@@ -124,8 +113,8 @@ pub const HELPER_VALUE: u32 = 7;
     )
     .expect("write helper.zig");
 
-    // types.zig — `pub const Widget = struct { … };` ist in ZIG ein
-    // **Variable**-Knoten, nicht „Type" oder „Class".
+    // types.zig — `pub const Widget = struct { … };` ist eine
+    // Klasse.
     std::fs::write(
         src.join("types.zig"),
         r#"pub const Widget = struct {
@@ -404,26 +393,12 @@ pub const HELPER_VALUE: u32 = 7;
 }
 
 // ---------------------------------------------------------------------------
-// 12 — declarative_or_edge_case: ZIG-spezifischer Grenzfall.
-//
-// Begründung: In `crates/parser/src/extract.rs` (`emit_zig_variables`) wird
-// jede `variable_declaration` am File-Root als **Variable**-Knoten erfasst —
-// auch `pub const X = struct { … };`. Damit hat ZIG **keine** Type/Class/
-// Struct-Knoten; Typen leben als Variablen. `search-symbol Widget` muss
-// daher den Label **„Variable"** tragen (nicht „Type", „Struct" oder „Class"),
-// und das `file_path` muss `src/types.zig` sein — sonst fehlt die
-// Klassifikation, die der Resolver für die `USAGE`-Auflösung der
-// `type_identifier`-Referenz in `w: types.Widget` (Zelle 5) benötigt.
+// 12 — declarative_or_edge_case: `pub const X = struct { … };` ist eine Klasse.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn graph_grid_zig_declarative_struct_labelled_as_variable() {
-    let (repo, store) = index_fixture("struct-as-variable");
-    // `pub const Widget = struct { value: u32 };` is a Zig algebraic-data-
-    // type literal. The bespoke `extract_zig` emits it as a "Variable" node
-    // (`emit_zig_variables` walks every `variable_declaration` child of the
-    // file root, no class-def/struct-def path). `search-symbol` must
-    // surface it as a Variable in types.zig.
+fn graph_grid_zig_declarative_struct_is_a_class() {
+    let (repo, store) = index_fixture("struct-as-class");
     let (code, out, err) = run(
         &["search-symbol", "Widget", "--json", "--diagnostics"],
         &repo,
@@ -438,13 +413,13 @@ fn graph_grid_zig_declarative_struct_labelled_as_variable() {
     let hits = v["hits"].as_array().expect("search-symbol hits array");
     assert!(
         hits.iter().any(|hit| {
-            hit["label"] == "Variable"
+            hit["label"] == "Class"
                 && hit["name"] == "Widget"
                 && hit["file_path"]
                     .as_str()
                     .unwrap_or("")
                     .ends_with("types.zig")
         }),
-        "Zig `pub const Widget = struct {{ … }}` must surface as a Variable definition in types.zig; got: {v:?}"
+        "Zig `pub const Widget = struct {{ … }}` must surface as a Class in types.zig; got: {v:?}"
     );
 }
