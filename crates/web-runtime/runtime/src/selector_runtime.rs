@@ -76,7 +76,10 @@ function greppyQueryAll(root, sel) {
       var shown = greppyIsDisplayed(el);
       return visible ? shown : !shown;
     });
-  } catch (error) { return []; }
+  } catch (error) {
+    if (error.name === 'SyntaxError') throw new Error('INVALID_SELECTOR: this is no CSS selector: ' + sel);
+    return [];
+  }
 }
 function greppyCandidates(root) {
   return greppyQueryAll(root === document ? document : root, '*');

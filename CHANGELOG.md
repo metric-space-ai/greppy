@@ -9,6 +9,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `web session close` without an id closes the current session, as its help says.
   It was refused.
 - A web command with too few arguments names the missing ones.
+- A selector that is no valid CSS or XPath is refused as `QUERY_SYNTAX` at once. A
+  click waited six seconds and said that nothing matched.
+- Failed actions say what is wrong in words. `type`, `press`, `scroll`, `find` and
+  `extract` printed the browser engine's internal record.
 
 ### Navigation
 

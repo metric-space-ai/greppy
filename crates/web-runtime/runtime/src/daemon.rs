@@ -6797,6 +6797,9 @@ fn engine_error(request: &Request, message: impl Into<String>, exit_code: i32) -
     if let Some(reason) = message.strip_prefix("resource_limit: ") {
         return limit_error(request, reason);
     }
+    if message.starts_with(crate::locator_diagnostics::INVALID_SELECTOR) {
+        return locator_error(request, message);
+    }
     if let Some(reason) = message.strip_prefix("policy_denied:") {
         let mut error = ErrorObject::new(
             "policy_denied",

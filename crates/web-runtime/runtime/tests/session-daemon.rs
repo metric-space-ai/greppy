@@ -3918,6 +3918,23 @@ customElements.define('cookie-box', class extends HTMLElement {
     );
     assert_eq!(missing.error.expect("no such target").code, "NO_MATCH");
     assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+
+    // Refusals are words, not the engine's record, and a mistyped query is no
+    // element that may still appear.
+    let css = |value: &str| json!({ "type": "css", "value": value });
+    for (method, payload, code) in [
+        ("web.type", json!({ "selector": css("#none"), "text": "a" }), "NO_MATCH"),
+        ("web.click", json!({ "selector": css("a[") }), "QUERY_SYNTAX"),
+        ("web.structured_dom", json!({ "op": "find", "query": "css=a[", "fields": [], "limit": 1 }), "QUERY_SYNTAX"),
+        ("web.structured_dom", json!({ "op": "extract", "query": "xpath=//[", "fields": ["text"], "limit": 1 }), "QUERY_SYNTAX"),
+    ] {
+        let mut payload = payload;
+        payload["session_id"] = id.clone();
+        let error = call(method, payload).error.expect("a refusal");
+        assert_eq!(error.code, code, "{method}: {error:?}");
+        assert!(!error.message.contains("JavaScriptErrorInfo"), "{method}: {error:?}");
+        assert!(!error.next_action.contains("doctor"), "{method}: {error:?}");
+    }
 }
 
 #[test]

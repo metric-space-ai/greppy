@@ -2168,7 +2168,17 @@ impl ContentEngine {
             ));
         }
         let result = saved.borrow_mut().take().expect("evaluation completed");
-        result.map_err(|error| io::Error::other(format!("structured DOM query failed: {error:?}")))
+        result.map_err(|error| {
+            let refused = match &error {
+                servo::JavaScriptEvaluationError::EvaluationFailure(Some(info)) => {
+                    crate::locator_diagnostics::query_refusal(&info.message)
+                }
+                _ => None,
+            };
+            io::Error::other(
+                refused.unwrap_or_else(|| format!("structured DOM query failed: {error:?}")),
+            )
+        })
     }
 
     /// Playwright awaits a Promise returned by `page.evaluate`. Servo's
@@ -2418,8 +2428,11 @@ impl ContentEngine {
                         .to_owned(),
                 ),
                 servo::JavaScriptEvaluationError::EvaluationFailure(Some(info)) => {
-                    crate::locator_diagnostics::concise_selection_failure(&info.message)
-                        .map(str::to_owned)
+                    Some(crate::locator_diagnostics::raised(
+                        &info.message,
+                        info.line_number,
+                        info.column,
+                    ))
                 }
                 _ => None,
             };

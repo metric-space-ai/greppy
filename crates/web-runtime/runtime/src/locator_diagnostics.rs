@@ -9,7 +9,8 @@ pub(crate) fn take_timely_dom_reply<T>(
     reply.and_then(|(received, value)| (received <= deadline).then_some(value))
 }
 
-const SELECTION_RECOVERY: [(&str, &str, &str); 7] = [
+const SELECTION_RECOVERY: [(&str, &str, &str); 8] = [
+    (INVALID_SELECTOR, "QUERY_SYNTAX", "correct the query, or name the target as greppy web observe does: @N, text=… or role=button name=…"),
     ("OPTION_NOT_FOUND:", "OPTION_NOT_FOUND", "choose an exact value from the select_choices data, not its label; use greppy web select TARGET VALUE"),
     ("OPTION_DISABLED:", "OPTION_DISABLED", "choose an enabled option from the current select_choices data; do not force the page state"),
     ("INVALID_FILL_TARGET:", "INVALID_FILL_TARGET", "use greppy web click for a button or checkbox; fill takes an input, textarea or editor"),
@@ -18,6 +19,26 @@ const SELECTION_RECOVERY: [(&str, &str, &str); 7] = [
     ("SELECTION_NOT_APPLIED:", "SELECTION_NOT_APPLIED", "inspect the current page before retrying; the requested selection was not acknowledged"),
     ("SELECTION_CHANGED:", "SELECTION_CHANGED", "inspect the current page before retrying; page event handlers changed the selection, so do not blindly repeat the action"),
 ];
+
+/// How the refusal of a query begins that is no CSS selector or XPath.
+pub(crate) const INVALID_SELECTOR: &str = "INVALID_SELECTOR:";
+
+/// What a script of the page or of greppy raised, without the engine's record
+/// around it: our own refusals as they are, everything else with its place.
+pub(crate) fn raised(message: &str, line: u64, column: u64) -> String {
+    let ours = message.starts_with("strict mode:") || message.starts_with("STALE_REF:");
+    if ours || concise_selection_failure(message).is_some() {
+        return message.to_owned();
+    }
+    let message = message.strip_prefix("uncaught exception: ").unwrap_or(message);
+    format!("page JavaScript failed: {message} (line {line}, column {column})")
+}
+
+/// The same for `web find` and `web extract`, where only the query can be wrong.
+pub(crate) fn query_refusal(message: &str) -> Option<String> {
+    let (_, why) = message.split_once("SyntaxError: ")?;
+    Some(format!("{INVALID_SELECTOR} the query is no valid CSS or XPath: {why}"))
+}
 
 /// Only our explicit selection-contract diagnostics replace Servo's debug
 /// wrapper. Preserve the complete message, including its fenced page data;
@@ -144,6 +165,21 @@ mod tests {
             !next.contains("doctor") && !next.contains("retry"),
             "{next}"
         );
+    }
+
+    #[test]
+    fn a_failure_is_told_in_words() {
+        let missing = "strict mode: expected 1 node, got 0";
+        assert_eq!(raised(missing, 466, 206), missing);
+        assert_eq!(
+            raised("uncaught exception: TypeError: x is null", 3, 7),
+            "page JavaScript failed: TypeError: x is null (line 3, column 7)"
+        );
+        let refused = query_refusal("uncaught exception: SyntaxError: TrailingInput").unwrap();
+        let (code, next) = recovery_for_locator_error(&refused);
+        assert_eq!(code, "QUERY_SYNTAX");
+        assert!(!next.contains("doctor"), "{next}");
+        assert_eq!(query_refusal("TypeError: x is null"), None);
     }
 
     #[test]
