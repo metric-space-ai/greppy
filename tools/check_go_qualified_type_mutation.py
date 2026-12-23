@@ -11,9 +11,9 @@ FIXED = b"""                if is_definition_name(node)
                         .is_none_or(|parent| parent.kind() != "qualified_type")
                 {"""
 MUTANT = b"                if is_definition_name(node) {"
-# The pass over all type names finds these usages as well: only without either
+# The pass over all members finds these usages as well: only without either
 # of the two are they lost.
-TYPES = b"        crate::types::add_uses(language.name(), source, root, file_path, &mut result);\n"
+MEMBERS = b"        crate::members::add_uses(language.name(), source, root, file_path, &mut result);\n"
 CASES = [
     ("greppy-parser", "qualified_go_types_are_usages_not_definition_names",
      "qualified types must survive the definition-name filter"),
@@ -38,10 +38,10 @@ def run(package, exact=None):
 
 def main():
     original = SOURCE.read_bytes()
-    if original.count(FIXED) != 1 or original.count(TYPES) != 1:
+    if original.count(FIXED) != 1 or original.count(MEMBERS) != 1:
         raise SystemExit("mutation target must match exactly once")
     try:
-        SOURCE.write_bytes(original.replace(FIXED, MUTANT, 1).replace(TYPES, b"", 1))
+        SOURCE.write_bytes(original.replace(FIXED, MUTANT, 1).replace(MEMBERS, b"", 1))
         for package, exact, expected in CASES:
             red = run(package, exact)
             if (

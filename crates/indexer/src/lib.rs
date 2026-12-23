@@ -1515,6 +1515,8 @@ fn apply_file_nodes(
             .map(|node| (node.qualified_name.as_str(), node))
             .collect::<std::collections::HashMap<_, _>>();
         // Match the old cascade's edge boundary while retaining exact nodes.
+        // The same lines of the same bytes are the same text, and so is its
+        // embedding; what else is known about them, the insert below updates.
         // Raw rows below are replaced and the existing resolver regenerates
         // these relations against the new definition set.
         store
@@ -1534,7 +1536,6 @@ fn apply_file_nodes(
                         && old.name == new.name
                         && old.start_line == new.start_line
                         && old.end_line == new.end_line
-                        && old.properties == new.properties
                 });
             if !unchanged && old.id > 0 {
                 store.delete_node(old.id)?;
