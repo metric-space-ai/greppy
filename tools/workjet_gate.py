@@ -279,7 +279,13 @@ def dependency_review(commit):
         print(f"  {change['name']} {change['version']} in {change['manifest']}")
     if warnings:
         print("GitHub has no complete dependency graph for this commit")
-    return [{"step": "dependency review", "exit": int(bool(bad or warnings)), "seconds": 0}]
+    # For a commit that it does not know or has not read yet, GitHub answers with
+    # an empty list as well. That is no review if a lock file has changed.
+    unread = not changes and subprocess.run(
+        ["git", "diff", "--quiet", f"origin/main...{commit}", "--", "*Cargo.lock"]).returncode != 0
+    if unread:
+        print("a Cargo.lock differs from main, and GitHub lists no change: it has not read this commit yet")
+    return [{"step": "dependency review", "exit": int(bool(bad or warnings or unread)), "seconds": 0}]
 
 
 def main():
