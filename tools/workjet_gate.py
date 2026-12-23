@@ -154,7 +154,8 @@ def check_folders():
     share = home / ".local/share"
     if own:
         share.mkdir(parents=True, exist_ok=True)
-        for folder in (share.parent, share):
+        # Its parent is the folder of this run, which Workjet leaves at 775.
+        for folder in (home.parent, home, share.parent, share):
             if folder.stat().st_mode & 0o022:
                 print(f"{folder}: mode {folder.stat().st_mode & 0o777:o}, set to 755", flush=True)
                 folder.chmod(0o755)
