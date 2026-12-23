@@ -18,6 +18,11 @@ pub trait ModelStream {
         req: &ModelRequest,
         on_event: &mut dyn FnMut(StreamEvent),
     ) -> Result<TurnResult, ClientError>;
+
+    /// Prompt size in tokens that still fits `model`'s window, when known.
+    fn prompt_budget(&self, _model: &str) -> Option<u64> {
+        None
+    }
 }
 
 impl ModelStream for Client {
@@ -28,5 +33,9 @@ impl ModelStream for Client {
     ) -> Result<TurnResult, ClientError> {
         // Client::stream_turn takes &self; &mut self reborrows cleanly.
         Client::stream_turn(self, req, on_event)
+    }
+
+    fn prompt_budget(&self, model: &str) -> Option<u64> {
+        self.profile(model).prompt_budget()
     }
 }

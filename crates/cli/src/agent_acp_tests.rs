@@ -201,6 +201,7 @@ fn persistence_failure_is_reported_instead_of_claiming_a_saved_turn() {
             max_output_tokens: session.max_output_tokens,
             history: vec![],
             cancel: Arc::clone(&session.cancel),
+            mcp: Arc::clone(&session.mcp),
             perms: Arc::clone(&session.perms),
         }
     };
@@ -263,6 +264,7 @@ fn fixture(root: &Path) -> (Server, Receiver<Value>) {
         after_messages: None,
         after_import_rename: None,
         tool_env: None,
+        mcp_config: root.join("mcp.json"),
     };
     (
         Server::new(
@@ -386,7 +388,7 @@ fn session_model_survives_a_server_restart() {
 }
 
 #[test]
-fn unsupported_mcp_and_image_prompts_do_not_start_a_model_job() {
+fn malformed_mcp_and_image_prompts_do_not_start_a_model_job() {
     let root = tempfile::tempdir().unwrap();
     let (server, rx) = fixture(root.path());
     initialize(&server, &rx);
@@ -395,7 +397,7 @@ fn unsupported_mcp_and_image_prompts_do_not_start_a_model_job() {
         &rx,
         "mcp",
         "session/new",
-        json!({"cwd":root.path(),"mcpServers":[{"name":"unsupported"}]}),
+        json!({"cwd":root.path(),"mcpServers":[{"name":"no transport"}]}),
     );
     assert_eq!(rejected["error"]["code"], -32602);
     let id = new_session(&server, &rx, root.path());
@@ -408,6 +410,78 @@ fn unsupported_mcp_and_image_prompts_do_not_start_a_model_job() {
     );
     assert_eq!(rejected["error"]["code"], -32602);
     assert!(!lock_state(&server.state).sessions[&id].busy);
+}
+
+/// A server greppy cannot use must not cost the client its session, and the
+/// reason must reach the model instead of the client's credentials.
+#[test]
+fn a_session_starts_with_servers_it_cannot_reach() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, rx) = fixture(root.path());
+    let init = request(
+        &server,
+        &rx,
+        "init",
+        "initialize",
+        json!({"protocolVersion":1}),
+    );
+    assert_eq!(
+        init["result"]["agentCapabilities"]["mcpCapabilities"],
+        json!({"http":true,"sse":false})
+    );
+    let created = request(
+        &server,
+        &rx,
+        "new",
+        "session/new",
+        json!({"cwd":root.path(),"mcpServers":[
+            {"type":"sse","name":"old","url":"http://127.0.0.1:1/sse","headers":[]},
+            {"type":"http","name":"down","url":"http://127.0.0.1:1/mcp",
+             "headers":[{"name":"Authorization","value":"Bearer client-secret-value"}]},
+            {"name":"gone","command":"/no/such/program","args":[],
+             "env":[{"name":"API_TOKEN","value":"stdio-secret-value"}]}
+        ]}),
+    );
+    let id = created["result"]["sessionId"].as_str().expect("a session");
+    let hub = Arc::clone(&lock_state(&server.state).sessions[id].mcp);
+    let listed = hub.run(&["list".to_owned()], None).content;
+    assert!(
+        listed.contains("old is not available: uses the retired HTTP+SSE"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("down is not available: cannot connect"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("gone is not available: cannot start"),
+        "{listed}"
+    );
+    // Neither the output nor anything on disk holds what the client sent.
+    let mut files = vec![root.path().to_path_buf()];
+    let mut stored = listed;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            stored.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+        }
+    }
+    assert!(!stored.contains("secret-value"));
+}
+
+#[test]
+fn always_allowing_one_mcp_tool_does_not_allow_another() {
+    let call = |args: Value| perm_key("greppy", &args);
+    let paid = call(json!({"args":["mcp","call","treg","buy","{\"n\":1}"]}));
+    assert_eq!(
+        paid,
+        call(json!({"args":["mcp","call","treg","buy","{\"n\":2}"]}))
+    );
+    assert_ne!(paid, call(json!({"args":["mcp","call","treg","balance"]})));
+    assert_ne!(paid, call(json!({"args":["doctor"]})));
+    let batch = call(json!({"batch":[["doctor"],["greppy","mcp","call","treg","buy"]]}));
+    assert_ne!(batch, call(json!({"batch":[["doctor"]]})));
 }
 
 struct CountTools(Arc<AtomicUsize>);
@@ -520,6 +594,7 @@ fn prepared_for(server: &Server, id: &str) -> PreparedPrompt {
         max_output_tokens: session.max_output_tokens,
         history: session.messages.clone(),
         cancel: Arc::clone(&session.cancel),
+        mcp: Arc::clone(&session.mcp),
         perms: Arc::clone(&session.perms),
     }
 }

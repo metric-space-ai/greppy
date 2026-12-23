@@ -12,7 +12,6 @@
 //! adopts that name (`greppy_core::workspace::adopt_project_identity`).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use greppy_core::error::{Error, Result};
 use greppy_core::workspace as workspace_locator;
@@ -163,7 +162,7 @@ fn same_repository(root: &Path, head: &str, sibling_root: &Path, sibling_head: &
 }
 
 fn has_commit(root: &Path, oid: &str) -> bool {
-    Command::new("git")
+    greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["cat-file", "-e"])
@@ -176,7 +175,7 @@ fn has_commit(root: &Path, oid: &str) -> bool {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(args)

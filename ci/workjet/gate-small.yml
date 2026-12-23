@@ -1,0 +1,32 @@
+# Every required check of main but linux-check (gate.yml); measured peaks up to 6 GiB.
+# tools/workjet_gate.py reads the commands from the GitHub workflows.
+name: Workjet gate, small
+
+on:
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: Name of the check, see tools/workjet_gate.py
+        required: true
+      commit:
+        description: Full id of the pushed commit
+        required: true
+
+jobs:
+  gate:
+    runs-on: [self-hosted, linux, x64, work-gib-8]
+    timeout-minutes: 480
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Toolchain and crates
+        run: |
+          cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked
+          CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path crates/web-runtime/Cargo.toml
+
+      - name: Run the check
+        env:
+          GATE: ${{ inputs.gate }}
+          COMMIT: ${{ inputs.commit }}
+        run: python3 tools/workjet_gate.py "$GATE" "$COMMIT"

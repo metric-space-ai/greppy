@@ -52,7 +52,42 @@ const CI_QWEN_TOK_SHA: &str = "8a3b4f437b9ee58c2190c1e409e24c5b31c0b697041f22925
 #[path = "../../assets/prompts/contract.rs"]
 mod prompt_contract;
 
+fn git_commit() -> String {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                "unknown".to_string()
+            } else {
+                text
+            }
+        }
+        _ => "unknown".to_string(),
+    }
+}
+
+fn export_git_commit() {
+    println!("cargo:rustc-env=GREPPY_GIT_COMMIT={}", git_commit());
+    let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !dir.is_empty() {
+        println!("cargo:rerun-if-changed={dir}/HEAD");
+    }
+}
+
 fn main() {
+    export_git_commit();
     let prompt_root =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"))
             .join("../..");
@@ -60,17 +95,19 @@ fn main() {
     // Both build paths verify the signed manuals and all sixteen start variants.
     prompt_contract::write_snapshots(&prompt_root, &prompt_out).unwrap_or_else(|e| panic!("{e}"));
     let profile = std::env::var("PROFILE").expect("PROFILE");
-    let debug_info = std::env::var("DEBUG").as_deref() == Ok("true");
     println!("cargo:rustc-check-cfg=cfg(greppy_debug_profile)");
     if profile == "debug" {
         println!("cargo:rustc-cfg=greppy_debug_profile");
     }
-    if std::env::var_os("CARGO_FEATURE_CPU_ONLY").is_some()
-        && !build_policy::cpu_only_allowed(&profile, debug_info)
+    // `cpu` / `cpu-only` are release features. A host without nvcc builds the
+    // CPU product with `cargo build --release` or `--features cpu`.
+    if (std::env::var_os("CARGO_FEATURE_CPU").is_some()
+        || std::env::var_os("CARGO_FEATURE_CPU_ONLY").is_some())
+        && !build_policy::cpu_feature_allowed(&profile)
     {
         panic!(
-            "cpu-only is restricted to Cargo's debug profile; Greppy product builds require \
-             Metal on macOS or CUDA/nvcc on Linux x86_64"
+            "the cpu feature is supported in the debug, release, and release-cpu profiles; \
+             profile {profile} is not one of them"
         );
     }
 
@@ -83,6 +120,8 @@ fn main() {
     {
         println!("cargo:rustc-link-arg=/STACK:8388608");
     }
+
+    pack_web_runtime(&prompt_out);
 
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     if std::env::var_os("CARGO_FEATURE_CI_TEST_ASSETS").is_some() {
@@ -120,6 +159,38 @@ fn main() {
     export_path("GREPPY_EMBEDDED_QWEN35_GGUF_PATH", &qwen_gguf);
     export_qwen35_gguf_size(&qwen_gguf);
     export_path("GREPPY_EMBEDDED_QWEN35_TOK_PATH", &qwen_tokenizer);
+}
+
+/// `GREPPY_EMBED_WEB_RUNTIME` names a web-runtime executable to carry along, so
+/// that one file is a complete installation. Packages that install the browser
+/// beside greppy leave it unset.
+fn pack_web_runtime(out: &Path) {
+    use std::io::Write;
+
+    println!("cargo:rerun-if-env-changed=GREPPY_EMBED_WEB_RUNTIME");
+    let source = std::env::var_os("GREPPY_EMBED_WEB_RUNTIME").filter(|path| !path.is_empty());
+    let code = match source.map(PathBuf::from) {
+        None => "static PACKED: Option<Packed> = None;".to_owned(),
+        Some(source) => {
+            println!("cargo:rerun-if-changed={}", source.display());
+            let bytes = std::fs::read(&source)
+                .unwrap_or_else(|error| panic!("read web runtime {}: {error}", source.display()));
+            let packed = out.join("web-runtime.gz");
+            let file = std::fs::File::create(&packed).expect("create packed web runtime");
+            let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::new(7));
+            gzip.write_all(&bytes)
+                .and_then(|()| gzip.finish()?.sync_all())
+                .expect("pack web runtime");
+            format!(
+                "static PACKED: Option<Packed> = Some(Packed {{ gzip: include_bytes!({:?}), \
+                 sha256: {:?}, length: {} }});",
+                packed,
+                sha256_file(&source),
+                bytes.len()
+            )
+        }
+    };
+    std::fs::write(out.join("web_runtime.rs"), code).expect("write packed web runtime");
 }
 
 fn configure_ci_test_assets(manifest: &Path) {

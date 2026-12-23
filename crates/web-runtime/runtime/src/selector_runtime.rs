@@ -214,3 +214,15 @@ function greppyResolveNodes(selector) {
 }
 "#
 );
+
+/// True for an element beyond the left or top edge of the page, such as the
+/// entries of a closed slide-in menu. No scrolling ever reaches those.
+pub(crate) const OFF_PAGE_JS: &str = r#"function greppyOffPage(el) {
+  var rect = el.getBoundingClientRect();
+  var view = (el.ownerDocument || document).defaultView || window;
+  if (rect.right + view.scrollX > 0 && rect.bottom + view.scrollY > 0) return false;
+  for (var n = el.parentElement; n; n = n.parentElement) {
+    if (n.scrollLeft !== 0 || n.scrollTop > 0) return false;
+  }
+  return true;
+}"#;

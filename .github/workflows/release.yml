@@ -352,11 +352,33 @@ jobs:
           tools/build_winfsp_fork.ps1 -Destination $fork
           "GREPPY_WINFSP_FORK_ROOT=$fork" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # The CPU row is one static file with the browser inside. It runs on every
+      # x86-64 distribution and asks for no library, Git or font.
+      - name: Build the static binaries
+        if: matrix.static_asset != ''
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+        shell: bash
+        run: |
+          platform/linux/build-static.sh --features ${{ matrix.features }}
+          mkdir -p target/release crates/web-runtime/target/release
+          built=${{ matrix.rust_host }}/release
+          cp "target/$built/greppy" "target/$built/greppy-workspace-provider" target/release/
+          cp "crates/web-runtime/target/$built/web-runtime" crates/web-runtime/target/release/
+
       - name: Build release binary
+        if: matrix.static_asset == ''
+        env:
+          # Thin LTO and one codegen unit push rustc on the greppy crate past
+          # 8 GiB. The static CPU build splits codegen. GPU packages stay on the
+          # release profile in Cargo.toml (thin LTO, codegen-units = 1).
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.features == 'cpu' && 'off' || 'thin' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.features == 'cpu' && '16' || '1' }}
         run: cargo build --locked --release --bin greppy --bin greppy-workspace-provider --features ${{ matrix.features }}
 
       - name: Build the linked web runtime
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.static_asset == ''
         shell: bash
         run: |
           cargo build --locked --release \
@@ -575,7 +597,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') && runner.os != 'Windows'
         run: |
           want="${GITHUB_REF_NAME#v}"
-          got="$(target/release/greppy --version | awk '{print $NF}')"
+          got="$(target/release/greppy --version | awk '{print $2}')"
           echo "tag=$want binary=$got"
           [ "$want" = "$got" ] || { echo "::error::version mismatch"; exit 1; }
 
@@ -584,7 +606,7 @@ jobs:
         shell: pwsh
         run: |
           $want = $env:GITHUB_REF_NAME -replace '^v',''
-          $got = (& target/release/greppy.exe --version).Split(' ')[-1]
+          $got = (& target/release/greppy.exe --version).Split(' ')[1]
           Write-Host "tag=$want binary=$got"
           if ($want -ne $got) { Write-Error "version mismatch"; exit 1 }
 
@@ -673,7 +695,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          version="$(target/release/greppy --version | awk '{print $NF}')"
+          version="$(target/release/greppy --version | awk '{print $2}')"
           platform/linux/build-packages.sh \
             target/release/greppy \
             target/release/greppy-workspace-provider \
@@ -682,6 +704,12 @@ jobs:
               "${{ matrix.asset }}" \
               "${{ matrix.secondary_asset }}" \
               dist
+          if [ -n "${{ matrix.static_asset }}" ]; then
+            platform/linux/package-static.sh \
+              target/release/greppy \
+              target/release/greppy-workspace-provider \
+              "${{ matrix.static_asset }}"
+          fi
 
       - name: Import macOS installer identity
         if: (startsWith(github.ref, 'refs/tags/') || inputs.sign_dry_run) && runner.os == 'macOS'
@@ -711,7 +739,7 @@ jobs:
           SHOULD_SIGN: ${{ startsWith(github.ref, 'refs/tags/') || inputs.sign_dry_run }}
           INSTALLER_SIGNING_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGNING_IDENTITY }}
         run: |
-          version="$(target/release/greppy --version | awk '{print $NF}')"
+          version="$(target/release/greppy --version | awk '{print $2}')"
           installer_identity=
           if [ "$SHOULD_SIGN" = true ]; then
             test -n "$INSTALLER_SIGNING_IDENTITY"
@@ -772,7 +800,7 @@ jobs:
           Copy-Item tools/package_winfsp_source.py,tools/verify_winfsp_fork.py,tools/windows_driver_contract.py,tools/verify_windows_driver_signatures.ps1 dist/
           Copy-Item README.md,LICENSE,THIRD_PARTY.md,SECURITY.md,SUPPORT.md,CHANGELOG.md,Cargo.lock dist/
           Copy-Item licenses dist/licenses -Recurse
-          $version = (& target/release/greppy.exe --version).Split(' ')[-1]
+          $version = (& target/release/greppy.exe --version).Split(' ')[1]
           $arguments = @{
             DistDir = 'dist'
             OutputPath = '${{ matrix.asset }}'
@@ -840,9 +868,10 @@ jobs:
             MODEL-REDISTRIBUTION.lock.json; do
             test -s "$deb_licenses/$license"
           done
-          # Product builds refuse CPU inference and hosted Linux runners have no
-          # GPU: the inference smoke for the CUDA package runs on the self-hosted
-          # CUDA lane (gpu3), not here. Structural package checks stay above.
+          # CUDA inference smoke runs on the self-hosted CUDA lane. The CPU
+          # package is greppy-linux-x86_64-cpu.deb and greppy-linux-x86_64-cpu.rpm;
+          # this step also checks greppy-linux-x86_64.deb and greppy-linux-x86_64.rpm.
+          # Structural package checks stay above.
           "$deb_bin/greppy" --version
 
       - name: Smoke-test packaged artifact (macOS)
@@ -905,6 +934,19 @@ jobs:
             --target "${{ matrix.rust_host }}"
           if [ "${{ runner.os }}" = Linux ]; then
             cp "${{ matrix.asset }}.spdx.json" "${{ matrix.secondary_asset }}.spdx.json"
+            if [ -n "${{ matrix.static_asset }}" ]; then
+              # The same programs in another wrapping: described by its own files.
+              mkdir static-dist
+              tar -xzf "${{ matrix.static_asset }}" -C static-dist
+              cp "${{ matrix.asset }}.spdx.json" "${{ matrix.static_asset }}.spdx.json"
+              for action in augment-spdx verify-spdx; do
+                python tools/release_artifacts.py "$action" \
+                  --sbom "${{ matrix.static_asset }}.spdx.json" \
+                  --dist static-dist \
+                  --cargo-lock Cargo.lock \
+                  --target "${{ matrix.rust_host }}"
+              done
+            fi
           fi
 
       - name: Generate SHA256 checksum (Unix)
@@ -914,6 +956,9 @@ jobs:
           shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
           if [ "${{ runner.os }}" = Linux ]; then
             shasum -a 256 "${{ matrix.secondary_asset }}" > "${{ matrix.secondary_asset }}.sha256"
+          fi
+          if [ -n "${{ matrix.static_asset }}" ]; then
+            shasum -a 256 "${{ matrix.static_asset }}" > "${{ matrix.static_asset }}.sha256"
           fi
 
       - name: Generate SHA256 checksum (Windows)
@@ -961,6 +1006,14 @@ jobs:
         with:
           subject-path: ${{ matrix.secondary_asset }}.spdx.json
 
+      - name: Attest static Linux archive provenance
+        if: matrix.static_asset != ''
+        uses: actions/attest@f6bf1532d7d6793fce74eac584813a8eee607999
+        with:
+          subject-path: |
+            ${{ matrix.static_asset }}
+            ${{ matrix.static_asset }}.spdx.json
+
       - name: Attest runtime footprint evidence
         if: runner.os != 'Windows' && matrix.footprint_devices != '' && (startsWith(github.ref, 'refs/tags/') || inputs.measure_runtime_footprint)
         uses: actions/attest@f6bf1532d7d6793fce74eac584813a8eee607999
@@ -1003,6 +1056,7 @@ jobs:
             ${{ matrix.secondary_asset }}
             ${{ matrix.secondary_asset }}.sha256
             ${{ matrix.secondary_asset }}.spdx.json
+            greppy-linux-static-x86_64.tar.gz*
             runtime-footprint-*.json
             build-environment-${{ matrix.name }}.json
             greppy-winfsp-source.tar.gz
@@ -1097,7 +1151,7 @@ jobs:
             --target "${{ matrix.rust_host }}"
           docker run --rm -v "$PWD/package:/packages:ro" ubuntu:22.04 bash -ceu '
             apt-get update >/dev/null
-            apt-get install --yes /packages/greppy-linux-x86_64.deb >/dev/null
+            apt-get install --yes /packages/${{ matrix.asset }} >/dev/null
             greppy --version
             test -x /usr/lib/greppy/bin/greppy-workspace-provider
             apt-get remove --yes greppy >/dev/null
@@ -1105,13 +1159,27 @@ jobs:
             test ! -e /usr/lib/greppy
           '
           docker run --rm -v "$PWD/package:/packages:ro" fedora:latest bash -ceu '
-            dnf install --assumeyes /packages/greppy-linux-x86_64.rpm >/dev/null
+            dnf install --assumeyes /packages/${{ matrix.secondary_asset }} >/dev/null
             greppy --version
             test -x /usr/lib/greppy/bin/greppy-workspace-provider
             dnf remove --assumeyes greppy >/dev/null
             test ! -e /usr/bin/greppy
             test ! -e /usr/lib/greppy
           '
+          if [ -n "${{ matrix.static_asset }}" ]; then
+            (cd package && shasum -a 256 -c "${{ matrix.static_asset }}.sha256")
+            mkdir unpack-static
+            tar -xzf "package/${{ matrix.static_asset }}" -C unpack-static --strip-components 1
+            python3 -m http.server 8931 --bind 127.0.0.1 --directory "$(mktemp -d)" >/dev/null 2>&1 &
+            # Old and new C libraries, musl, and nothing installed on any of them.
+            for image in debian:12 rockylinux:9 ubuntu:20.04 alpine:3.20; do
+              docker run --rm --network host --security-opt seccomp=unconfined \
+                -v "$PWD/unpack-static/greppy:/usr/local/bin/greppy:ro" "$image" sh -ceu '
+                  greppy --version
+                  greppy web open http://127.0.0.1:8931/ | grep -q "Directory listing"
+                '
+            done
+          fi
 
       - name: Verify clean macOS installer
         if: runner.os == 'macOS'

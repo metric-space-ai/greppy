@@ -25,25 +25,18 @@ compile_error!("ci-test-assets is forbidden outside debug/test builds");
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(all(feature = "cpu-only", not(greppy_debug_profile)))]
-compile_error!(
-    "the Greppy CLI cannot be built outside Cargo's debug profile with `cpu-only`; supported product targets \
-     are macOS with Metal and Linux x86_64 with CUDA/nvcc. `cpu-only` is restricted to \
-     debug and numerical-reference use"
-);
-
 #[cfg(test)]
 mod build_policy;
 
-/// Product binaries require compiled GPU implementations for both inference
-/// workloads. The CUDA constants include the build-script signal emitted only
-/// after nvcc creates the shared backend, so a requested feature is not enough.
-#[cfg(not(feature = "cpu-only"))]
+/// A build that requests CUDA or Metal must contain the compiled backend.
+/// Plain `cargo build --release` requests neither and is the CPU product, as
+/// is `--features cpu` (and the older name `--features cpu-only`).
+#[cfg(all(any(feature = "cuda", feature = "metal"), not(feature = "cpu")))]
 const _: () = assert!(
     greppy_embed_native::HAS_GPU_BACKEND && greppy_qwen35_native::HAS_GPU_BACKEND,
-    "Greppy requires compiled GPU backends for both embeddings and summaries. \
-     Supported product targets are macOS with Metal and Linux x86_64 with CUDA/nvcc; \
-     `cpu-only` is restricted to debug and numerical-reference use"
+    "this build requests CUDA or Metal, but the compiled backend is missing. \
+     Install nvcc (Linux) or the Metal toolchain (macOS), or build the CPU release \
+     with --features cpu. A plain cargo build --release without those features is CPU."
 );
 
 // Route this module's stdout through one optional collector. Query commands
@@ -66,7 +59,10 @@ macro_rules! println {
 
 mod capabilities;
 mod cli_surface;
+mod delivery;
 mod desktop;
+mod json_schema;
+mod mcp;
 mod self_update;
 mod web;
 mod web_attach;
@@ -624,6 +620,8 @@ const SUBCOMMANDS: &[&str] = &[
     "web",
     "desktop",
     "capabilities",
+    "mcp",
+    "delivery",
     "trial",
     "stats",
     "diagnostics",
@@ -917,6 +915,23 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
         }
     }
 
+    // greppy's own Git, for machines without one: `greppy __git …`, or through
+    // the `git` link an agent run offers to the programs it starts.
+    let called_git = argv
+        .first()
+        .map(std::path::Path::new)
+        .and_then(|program| program.file_stem())
+        .is_some_and(|name| name == "git");
+    if called_git {
+        return greppy_git::run(argv.into_iter().skip(1)).clamp(0, 255) as u8;
+    }
+    if argv
+        .get(1)
+        .is_some_and(|word| word == greppy_git::BUILTIN_ARG)
+    {
+        return greppy_git::run(argv.into_iter().skip(2)).clamp(0, 255) as u8;
+    }
+
     // Invoked THROUGH a grep/rg filesystem name (symlink or shim to the
     // greppy binary): the caller wanted that tool, verbatim — argv[1..]
     // must never be parsed as greppy subcommands (`rg index .` is a
@@ -952,6 +967,17 @@ pub fn run_os(argv: Vec<std::ffi::OsString>) -> u8 {
             }
         };
     }
+    let argv = match take_max_ram_flag(argv) {
+        Ok((argv, Some(raw))) => {
+            std::env::set_var("GREPPY_MAX_RAM", raw);
+            argv
+        }
+        Ok((argv, None)) => argv,
+        Err(message) => {
+            println!("{message}");
+            return EXIT_USAGE;
+        }
+    };
     let argv = normalize_global_output_flags(argv);
     CLI_INVOCATION.with(|invocation| *invocation.borrow_mut() = argv.clone());
     // `greppy -p` and `greppy agent` are structured agent invocations. Intercept before
@@ -1480,6 +1506,8 @@ fn subcommand_usage(sub: &str) -> Option<&'static str> {
         }
         "desktop" => "greppy desktop status|snapshot|click|type|screenshot [--json]",
         "capabilities" => "greppy capabilities enable|show web|desktop",
+        "mcp" => "greppy mcp list|describe|call|add|remove",
+        "delivery" => "greppy delivery list|show|accept|reject|export [ID]",
         _ => return None,
     })
 }
@@ -1516,6 +1544,8 @@ fn command_skips_automatic_cache_maintenance(command: Option<&Command>) -> bool 
         // must be diagnosed before unrelated cache maintenance can do writes.
         Some(
             Command::Prompt { .. }
+            | Command::Mcp { .. }
+            | Command::Delivery { .. }
             | Command::ReadFile { .. }
             | Command::Cache { .. }
             | Command::ReplaceText { .. }
@@ -1995,6 +2025,111 @@ fn is_grep_passthrough(argv: &[std::ffi::OsString]) -> bool {
     false
 }
 
+/// `--max-ram` is the whole host, with the same K/M/G suffixes as `GREPPY_MAX_RAM`.
+pub fn parse_max_ram_flag(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (number, shift) = if raw.len() > 1 && raw.ends_with(|ch: char| matches!(ch, 'G' | 'g')) {
+        (&raw[..raw.len() - 1], 30u32)
+    } else if raw.len() > 1 && raw.ends_with(|ch: char| matches!(ch, 'M' | 'm')) {
+        (&raw[..raw.len() - 1], 20u32)
+    } else if raw.len() > 1 && raw.ends_with(|ch: char| matches!(ch, 'K' | 'k')) {
+        (&raw[..raw.len() - 1], 10u32)
+    } else {
+        (raw, 0u32)
+    };
+    let number: u64 = number.trim().parse().ok()?;
+    number.checked_shl(shift)
+}
+
+pub fn take_max_ram_flag(
+    argv: Vec<std::ffi::OsString>,
+) -> std::result::Result<(Vec<std::ffi::OsString>, Option<String>), String> {
+    let mut kept = Vec::with_capacity(argv.len());
+    let mut raw = None;
+    let mut args = argv.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            kept.push(arg);
+            kept.extend(args);
+            break;
+        }
+        if text == "--max-ram" {
+            let Some(next) = args.next() else {
+                return Err("--max-ram requires a size such as 4G".into());
+            };
+            let value = next.to_string_lossy().into_owned();
+            if parse_max_ram_flag(&value).is_none() {
+                return Err(format!(
+                    "--max-ram expects a byte count such as 4G, 4096M, or 4294967296, not {value}"
+                ));
+            }
+            raw = Some(value);
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("--max-ram=") {
+            if parse_max_ram_flag(value).is_none() {
+                return Err(format!(
+                    "--max-ram expects a byte count such as 4G, 4096M, or 4294967296, not {value}"
+                ));
+            }
+            raw = Some(value.to_owned());
+            continue;
+        }
+        kept.push(arg);
+    }
+    Ok((kept, raw))
+}
+
+#[cfg(test)]
+mod max_ram_flag_tests {
+    use super::{parse_max_ram_flag, take_max_ram_flag, Cli};
+    use clap::Parser;
+    use std::ffi::OsString;
+
+    #[test]
+    fn max_ram_is_removed_before_clap_and_documented() {
+        assert_eq!(parse_max_ram_flag("4G"), Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_max_ram_flag("4096M"), Some(4 * 1024 * 1024 * 1024));
+        assert!(parse_max_ram_flag("nope").is_none());
+        let argv = [
+            "greppy",
+            "--max-ram",
+            "4G",
+            "web",
+            "read",
+            "https://example.com",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let (kept, raw) = take_max_ram_flag(argv).unwrap();
+        assert_eq!(raw.as_deref(), Some("4G"));
+        assert_eq!(
+            kept,
+            ["greppy", "web", "read", "https://example.com"].map(OsString::from)
+        );
+        assert!(take_max_ram_flag(vec![
+            OsString::from("greppy"),
+            OsString::from("--max-ram=nope")
+        ])
+        .is_err());
+        let help = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                Cli::try_parse_from(["greppy", "--help"])
+                    .unwrap_err()
+                    .to_string()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(help.contains("--max-ram"), "{help}");
+    }
+}
+
 /// Dispatch a parsed CLI to the correct handler. Returns the desired exit
 /// code. Use `dispatch_to_code` to run the dispatcher and translate the
 /// result into a `u8` exit code for `ExitCode::from`.
@@ -2293,6 +2428,18 @@ fn dispatch_workspace_admin(command: WorkspaceCommand) -> Result<i32> {
         .map_err(|error| Error::Invalid(error.to_string()))?;
     match command {
         WorkspaceCommand::Setup => {
+            // Setup prepares the extension, so it works on the extension's own
+            // data root before anything is mounted.
+            #[cfg(target_os = "macos")]
+            let data_root = match (
+                std::env::var_os("GREPPY_WORKSPACE_DIR"),
+                std::env::var_os("HOME"),
+            ) {
+                (None, Some(home)) => {
+                    greppy_agent::workspace::macos_provider_data_root(std::path::Path::new(&home))
+                }
+                _ => data_root,
+            };
             let provider = workspace_setup::setup(&data_root).map_err(Error::Invalid)?;
             println!(
                 "portable workspace provider installed and healthy — {:?} at {}",
@@ -2480,25 +2627,25 @@ mod optional_workspace_status_tests {
 }
 
 fn embed_daemon_busy_message() -> &'static str {
-    #[cfg(feature = "cpu-only")]
+    #[cfg(feature = "cpu")]
     {
         "EmbeddingGemma daemon remained busy until the request deadline; \
          retry, or run with --device cpu to bypass the shared daemon"
     }
-    #[cfg(not(feature = "cpu-only"))]
+    #[cfg(not(feature = "cpu"))]
     {
         "EmbeddingGemma daemon remained busy until the request deadline; retry shortly"
     }
 }
 
 fn embed_daemon_failed_message() -> &'static str {
-    #[cfg(feature = "cpu-only")]
+    #[cfg(feature = "cpu")]
     {
         "EmbeddingGemma daemon answered faulted while holding the model; \
          it recovers on its idle TTL — retry shortly, or run with \
          --device cpu to bypass it"
     }
-    #[cfg(not(feature = "cpu-only"))]
+    #[cfg(not(feature = "cpu"))]
     {
         "EmbeddingGemma daemon answered faulted while holding the model; \
          it recovers on its idle TTL — retry shortly"
@@ -3021,6 +3168,8 @@ fn dispatch_subcommand(
             desktop::dispatch(json, command, CLI_MAX_BYTES.with(std::cell::Cell::get))
         }
         Command::Capabilities { command } => capabilities::dispatch(command),
+        Command::Mcp { command } => mcp::dispatch(command, root),
+        Command::Delivery { command } => delivery::dispatch(command),
         Command::WhoCalls {
             symbols,
             path_opts,
@@ -4978,7 +5127,7 @@ fn first_index_from_sources_of_large_repository(
 pub(crate) fn checkout_file_count(root: &std::path::Path) -> usize {
     use std::io::Read as _;
     let limit = large_repository_files();
-    let listed = std::process::Command::new("git")
+    let listed = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z"])
@@ -7090,6 +7239,60 @@ pub(crate) fn spawn_agent_background_index(
     spawn_background_job_handle(root, cause, "index", None)
 }
 
+/// The embedding configuration if this machine embeds on its processor.
+pub(crate) fn embeds_on_processor() -> Option<EmbeddingModelConfig> {
+    let cfg = embedding_config_for_daemon_probe(EmbeddingCliArgs {
+        device: None,
+        no_gpu: false,
+    })
+    .ok()
+    .flatten()?;
+    (embedding_backend_plan(&cfg).0 == "cpu").then_some(cfg)
+}
+
+/// Start the embedding daemon for a tool call of the agent that searches by
+/// meaning. The call itself is confined and could only wait for a daemon that
+/// never comes. Does not hold the call up: it waits for the daemon anyway.
+pub(crate) fn start_embed_daemon_for(args: &[String]) {
+    if !searches_by_meaning(args) {
+        return;
+    }
+    #[cfg(any(unix, windows))]
+    std::thread::spawn(|| {
+        let no_args = EmbeddingCliArgs {
+            device: None,
+            no_gpu: false,
+        };
+        if let Ok(Some(cfg)) = embedding_config_optional(no_args) {
+            embed_daemon::prewarm_from_env(&cfg, &embedding_query_cache_key(&cfg));
+        }
+    });
+}
+
+fn searches_by_meaning(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("search" | "plus") => true,
+        Some("bash-smart") => ["greppy search ", "greppy plus "]
+            .iter()
+            .any(|call| args.join(" ").contains(call)),
+        _ => false,
+    }
+}
+
+/// Embed the worktree of an agent in the background, unless it is so large
+/// that this is left to `greppy index --with-embeddings`, or empty.
+pub(crate) fn spawn_agent_background_embed(
+    worktree: &std::path::Path,
+    cfg: &EmbeddingModelConfig,
+) -> Option<BackgroundJobLaunch> {
+    let files = checkout_file_count(worktree);
+    if files == 0 || !may_index_by_itself(|| files) {
+        return None;
+    }
+    let root = worktree.to_string_lossy();
+    spawn_background_job_handle(Some(&root), "agent-startup", "embedding", Some(cfg))
+}
+
 /// Kick off the complete atomic graph + embedding snapshot as a detached
 /// child. The resolved inference policy is propagated so explicit CPU/Metal/
 /// CUDA choices and automatic GPU priority remain identical in the child.
@@ -7348,6 +7551,10 @@ fn summarize_source_cached(
         &inference_source,
     ) {
         inference_daemon::RequestOutcome::Response(bullets) if !bullets.is_empty() => bullets,
+        inference_daemon::RequestOutcome::NoDaemon => {
+            SUMMARIES_UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
         _ => return None,
     };
     if let Some(cache) = cache {
@@ -7367,6 +7574,8 @@ fn summarize_source_cached(
 /// A purpose line is a convenience; an `impact` tree over a few hundred
 /// definitions otherwise keeps the model busy for many minutes. Summaries
 /// already in a cache are not counted, so a repeated command shows more.
+/// A processor needs seconds for each of them, so there it is only asked when
+/// the variable says so.
 const ENV_SUMMARIES_PER_COMMAND: &str = "GREPPY_SUMMARIES_PER_COMMAND";
 const DEFAULT_SUMMARIES_PER_COMMAND: usize = 12;
 
@@ -7374,8 +7583,20 @@ fn summaries_per_command() -> usize {
     std::env::var(ENV_SUMMARIES_PER_COMMAND)
         .ok()
         .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_SUMMARIES_PER_COMMAND)
+        .unwrap_or_else(|| {
+            static ON_PROCESSOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ON_PROCESSOR.get_or_init(|| embeds_on_processor().is_some()) {
+                0
+            } else {
+                DEFAULT_SUMMARIES_PER_COMMAND
+            }
+        })
 }
+
+/// No daemon answered this command. Each further attempt would wait for one
+/// again, three seconds for every line of the output.
+static SUMMARIES_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn summary_inference_allowed() -> bool {
     // The unit tests of this crate share one process; none of them is a command.
@@ -7383,7 +7604,8 @@ fn summary_inference_allowed() -> bool {
         return true;
     }
     static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < summaries_per_command()
+    !SUMMARIES_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+        && ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < summaries_per_command()
 }
 
 /// Preserve a representative head and tail for very large single-line data
@@ -8126,7 +8348,7 @@ fn dirty_overlay_locking(
     root_path: &std::path::Path,
     allow_optional_locks: bool,
 ) -> Result<DirtyOverlay> {
-    let mut command = std::process::Command::new("git");
+    let mut command = greppy_git::command();
     if !allow_optional_locks {
         command.env("GIT_OPTIONAL_LOCKS", "0");
     }
@@ -10314,6 +10536,77 @@ fn prepare_query_path_filters(
     Ok(QueryPathFilters::from_args(&resolve_root(root)?, paths))
 }
 
+/// The browser of a one-file installation: packed into greppy, unpacked beside
+/// the models at its first use.
+mod embedded_web_runtime {
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+
+    pub const NAME: &str = "web-runtime";
+
+    struct Packed {
+        gzip: &'static [u8],
+        sha256: &'static str,
+        length: usize,
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/web_runtime.rs"));
+
+    /// `None` when this build carries no browser.
+    pub fn path() -> Option<std::io::Result<PathBuf>> {
+        PACKED.as_ref().map(unpack)
+    }
+
+    fn unpack(packed: &Packed) -> std::io::Result<PathBuf> {
+        let model_root = Path::new(NAME);
+        let ready = greppy_core::cache::ensure_model_entry(NAME, packed.sha256)?.join(NAME);
+        let marker = ready.with_extension("sha256");
+        if super::embedded_asset_marker_matches(&ready, &marker, packed.sha256, packed.length) {
+            return Ok(ready);
+        }
+        let mut bytes = Vec::with_capacity(packed.length);
+        flate2::read::GzDecoder::new(packed.gzip).read_to_end(&mut bytes)?;
+        super::extract_embedded_asset(model_root, packed.sha256, NAME, &bytes)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "could not unpack the browser to {} ({} MB); is the disk full or read-only?",
+                    ready.display(),
+                    packed.length / 1_000_000
+                ))
+            })
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn the_browser_is_unpacked_once_and_can_be_started() {
+        use std::io::Write;
+        let program = format!("#!/bin/sh\necho started-{}\n", std::process::id());
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(program.as_bytes()).unwrap();
+        let packed = Packed {
+            gzip: gzip.finish().unwrap().leak(),
+            sha256: super::embedded_asset_sha256(program.as_bytes()).leak(),
+            length: program.len(),
+        };
+        let path = unpack(&packed).unwrap();
+        let output = std::process::Command::new(&path).output().unwrap();
+        assert!(output.stdout.starts_with(b"started-"));
+
+        let written = path.metadata().unwrap().modified().unwrap();
+        assert_eq!(unpack(&packed).unwrap(), path);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), written);
+
+        // A damaged copy is replaced, not started.
+        std::fs::write(&path, "x".repeat(program.len())).unwrap();
+        assert_eq!(
+            std::fs::read(unpack(&packed).unwrap()).unwrap(),
+            program.as_bytes()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
 static EMBEDDED_ASSET_TMP_COUNTER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -10495,6 +10788,14 @@ fn embedded_asset_sha256_file(path: &std::path::Path) -> std::io::Result<String>
 }
 
 fn make_embedded_asset_private(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with(embedded_web_runtime::NAME)) {
+            return std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
     greppy_core::cache::secure_private_file(path)
 }
 

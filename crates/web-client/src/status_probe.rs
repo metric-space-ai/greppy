@@ -53,12 +53,29 @@ pub fn probe_runtime_status(
     run_id: &str,
     capability: &str,
 ) -> Result<RuntimeStatusProbe, StatusProbeError> {
+    probe_runtime_status_within(
+        socket,
+        run_id,
+        capability,
+        std::time::Duration::from_millis(400),
+    )
+}
+
+/// The runtime answers one request at a time, so a status question waits behind
+/// a page that is still loading. A runtime that is gone refuses at once.
+#[cfg(unix)]
+pub fn probe_runtime_status_within(
+    socket: &std::path::Path,
+    run_id: &str,
+    capability: &str,
+    patience: std::time::Duration,
+) -> Result<RuntimeStatusProbe, StatusProbeError> {
     use crate::{FrameError, Request, UnixClientError, SCHEMA};
     use std::io::ErrorKind;
     let mut request = Request::new(run_id, "web.status", serde_json::json!({}));
     request.capability = capability.to_owned();
-    let response = crate::unix_request(socket, &request, std::time::Duration::from_millis(400))
-        .map_err(|error| match error {
+    let response =
+        crate::unix_request(socket, &request, patience).map_err(|error| match error {
             UnixClientError::Connect(error)
                 if matches!(
                     error.kind(),
@@ -123,6 +140,13 @@ mod tests {
     fn exchange(
         handle: impl FnOnce(std::os::unix::net::UnixStream, Request) + Send + 'static,
     ) -> Result<RuntimeStatusProbe, StatusProbeError> {
+        exchange_within(Duration::from_millis(400), handle)
+    }
+
+    fn exchange_within(
+        patience: Duration,
+        handle: impl FnOnce(std::os::unix::net::UnixStream, Request) + Send + 'static,
+    ) -> Result<RuntimeStatusProbe, StatusProbeError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let directory = std::env::temp_dir().join(format!(
             "gp-status-{}-{}",
@@ -145,15 +169,29 @@ mod tests {
             assert_eq!(request.operation, "web.status");
             handle(stream, request);
         });
-        let result = probe_runtime_status(
+        let result = probe_runtime_status_within(
             &socket,
             "private-contract-run",
             "synthetic-contract-capability",
+            patience,
         );
         server.join().unwrap();
         std::fs::remove_file(socket).unwrap();
         std::fs::remove_dir(directory).unwrap();
         result
+    }
+
+    #[test]
+    fn a_busy_runtime_is_waited_for() {
+        let answer = |mut stream: std::os::unix::net::UnixStream, request: Request| {
+            thread::sleep(Duration::from_millis(900));
+            let _ = write_frame(
+                &mut stream,
+                &Response::ok(&request, json!({"runtime_build_id":"image"})),
+            );
+        };
+        assert_eq!(exchange(answer), Err(StatusProbeError::Transport));
+        assert!(exchange_within(Duration::from_secs(20), answer).is_ok());
     }
 
     #[test]

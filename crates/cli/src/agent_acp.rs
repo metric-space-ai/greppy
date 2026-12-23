@@ -20,6 +20,7 @@ use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
+use greppy_agent::mcp::{self, McpHub};
 use greppy_agent::{
     run_agent_loop_with_history, AgentConfig, BuiltinPromptMode, Client, ClientError, ExecutionEnv,
     GreppyEnv, LoopError, LoopEvent, LoopStop, Message, ModelRequest, ModelStream,
@@ -68,6 +69,8 @@ pub(crate) struct AcpConfig {
     #[cfg(test)]
     pub after_import_rename: Option<PersistenceFault>,
     pub tool_env: Option<ToolEnvFactory>,
+    /// The user's MCP servers. Servers a client names are added per session.
+    pub mcp_config: PathBuf,
 }
 
 impl Default for AcpConfig {
@@ -88,6 +91,7 @@ impl Default for AcpConfig {
             #[cfg(test)]
             after_import_rename: None,
             tool_env: None,
+            mcp_config: crate::mcp::config_path(),
         }
     }
 }
@@ -109,6 +113,10 @@ struct StdioArgs {
     /// Model changes discard it; a new route requires freshly verified metadata.
     #[arg(long, value_name = "N", requires = "model")]
     max_output_tokens: Option<OutputTokenLimit>,
+    /// How much the model thinks: low, medium, high, xhigh or max. Also a
+    /// setting (`effort`). Without either, the provider decides.
+    #[arg(long, env = "GREPPY_EFFORT", value_name = "LEVEL")]
+    effort: Option<greppy_agent::Effort>,
     /// Maximum assistant turns for one prompt.
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_name = "N")]
     max_turns: usize,
@@ -149,6 +157,7 @@ pub(crate) fn run(rest: &[std::ffi::OsString]) -> u8 {
             return EXIT_USAGE;
         }
     };
+    crate::agent::choose_effort(args.effort);
     let defaults = AcpConfig::default();
     let config = AcpConfig {
         endpoint: args.endpoint,
@@ -199,6 +208,8 @@ struct Session {
     max_output_tokens: Option<OutputTokenLimit>,
     import_ack: Vec<ImportAck>,
     cancel: Arc<AtomicBool>,
+    /// Lives as long as the session. Credentials a client sent exist only here.
+    mcp: Arc<McpHub>,
 
     busy: bool,
     closed: bool,
@@ -455,7 +466,7 @@ impl Server {
                         "embeddedContext": false
                     },
                     "mcpCapabilities": {
-                        "http": false,
+                        "http": true,
                         "sse": false
                     },
                     "sessionCapabilities": {
@@ -599,9 +610,10 @@ impl Server {
     }
 
     fn session_new(&self, id: &Value, params: &Value) -> Value {
-        if let Err(message) = require_empty_mcp(params, true) {
-            return rpc_error(id, -32602, &message);
-        }
+        let servers = match mcp::config::from_acp(params, true) {
+            Ok(servers) => servers,
+            Err(message) => return rpc_error(id, -32602, &message),
+        };
         let cwd = match require_cwd(params) {
             Ok(cwd) => cwd,
             Err(message) => return rpc_error(id, -32602, &message),
@@ -621,6 +633,8 @@ impl Server {
         if let Err(error) = store.create(&record) {
             return rpc_error(id, -32603, &format!("cannot persist session: {error}"));
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mcp = self.mcp_hub(servers, &cwd, &cancel);
         let session = Session {
             id: session_id.clone(),
             cwd,
@@ -630,7 +644,8 @@ impl Server {
             messages: Vec::new(),
             max_output_tokens: self.config.max_output_tokens,
             import_ack: Vec::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
+            mcp,
 
             busy: false,
             closed: false,
@@ -647,11 +662,25 @@ impl Server {
         rpc_ok(id, session_setup(&session_id, &model, true))
     }
 
+    /// The user's servers plus those of the client; the client's win by name.
+    fn mcp_hub(
+        &self,
+        servers: mcp::config::Servers,
+        cwd: &Path,
+        cancel: &Arc<AtomicBool>,
+    ) -> Arc<McpHub> {
+        Arc::new(
+            McpHub::from_file(&self.config.mcp_config, servers, cwd)
+                .with_cancel(Arc::clone(cancel)),
+        )
+    }
+
     fn session_load(&self, id: &Value, params: &Value, method: &str) -> Value {
         let mcp_required = method == "session/load";
-        if let Err(message) = require_empty_mcp(params, mcp_required) {
-            return rpc_error(id, -32602, &message);
-        }
+        let servers = match mcp::config::from_acp(params, mcp_required) {
+            Ok(servers) => servers,
+            Err(message) => return rpc_error(id, -32602, &message),
+        };
         let cwd = match require_cwd(params) {
             Ok(cwd) => cwd,
             Err(message) => return rpc_error(id, -32602, &message),
@@ -685,6 +714,8 @@ impl Server {
         } else {
             record.model.clone()
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mcp = self.mcp_hub(servers, &cwd, &cancel);
         let session = Session {
             id: session_id.to_string(),
             cwd,
@@ -696,7 +727,8 @@ impl Server {
             // The caller can supply freshly verified metadata via session config.
             max_output_tokens: None,
             import_ack: record.import_ack,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
+            mcp,
 
             busy: false,
             closed: false,
@@ -983,6 +1015,7 @@ impl Server {
                 history: session.messages.clone(),
                 max_output_tokens: session.max_output_tokens,
                 cancel: Arc::clone(&session.cancel),
+                mcp: Arc::clone(&session.mcp),
                 perms: Arc::clone(&session.perms),
             }
         };
@@ -1075,6 +1108,7 @@ struct PreparedPrompt {
     history: Vec<Message>,
     max_output_tokens: Option<OutputTokenLimit>,
     cancel: Arc<AtomicBool>,
+    mcp: Arc<McpHub>,
     perms: Arc<Mutex<PermMemory>>,
 }
 
@@ -1106,10 +1140,11 @@ fn run_prompt(
     pending: &Arc<Mutex<HashMap<String, PendingPermission>>>,
     next_request_id: &Arc<AtomicU64>,
 ) -> Result<PromptDone, String> {
-    let mut client = Client::new(&config.endpoint, &prepared.model);
-    if let Some(key) = &config.api_key {
-        client = client.with_api_key(key);
-    }
+    let client = crate::agent::client_for_endpoint(
+        &config.endpoint,
+        &prepared.model,
+        config.api_key.as_deref(),
+    );
     let mut client = CancelModel {
         client,
         cancel: Arc::clone(&prepared.cancel),
@@ -1121,7 +1156,8 @@ fn run_prompt(
         Box::new(
             GreppyEnv::new(prepared.cwd.clone())
                 .map_err(|error| format!("cannot build the tool environment: {error}"))?
-                .with_capabilities(config.capabilities),
+                .with_capabilities(config.capabilities)
+                .with_mcp(Arc::clone(&prepared.mcp)),
         )
     };
     let mut env = GatingEnv {
@@ -1231,6 +1267,10 @@ impl ModelStream for CancelModel {
     ) -> Result<TurnResult, ClientError> {
         self.client
             .stream_turn_interruptible(request, on_event, &self.cancel)
+    }
+
+    fn prompt_budget(&self, model: &str) -> Option<u64> {
+        self.client.prompt_budget(model)
     }
 }
 
@@ -1534,18 +1574,6 @@ fn require_cwd(params: &Value) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn require_empty_mcp(params: &Value, required: bool) -> Result<(), String> {
-    match params.get("mcpServers") {
-        None if required => Err("mcpServers is required".to_string()),
-        None => Ok(()),
-        Some(Value::Array(items)) if items.is_empty() => Ok(()),
-        Some(Value::Array(_)) => {
-            Err("MCP servers are not supported; send an empty mcpServers array".to_string())
-        }
-        Some(_) => Err("mcpServers must be an array".to_string()),
-    }
-}
-
 fn prompt_text(blocks: &[Value]) -> Result<String, String> {
     if blocks.is_empty() {
         return Err("prompt is empty".to_string());
@@ -1636,7 +1664,24 @@ fn active_tool_call_id(fallback: u64) -> String {
 }
 
 fn perm_key(name: &str, arguments: &Value) -> String {
-    format!("{name}:{}", tool_kind(name, arguments))
+    let mut key = format!("{name}:{}", tool_kind(name, arguments));
+    // "Always" for one MCP tool, or for other commands, must not cover a
+    // different tool: a call can cost money.
+    let batch = arguments.get("batch").and_then(Value::as_array);
+    for args in batch.into_iter().flatten().chain(arguments.get("args")) {
+        let words: Vec<&str> = args
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .skip_while(|word| *word == "greppy")
+            .take(4)
+            .collect();
+        if words.first() == Some(&"mcp") {
+            key.push_str(&format!(":{}", json!(words)));
+        }
+    }
+    key
 }
 
 fn tool_kind(name: &str, arguments: &Value) -> &'static str {

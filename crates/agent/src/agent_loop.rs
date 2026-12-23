@@ -321,6 +321,9 @@ pub fn run_agent_loop_with_history(
     let mut final_text = String::new();
     let mut turn_budget_advised = false;
     let mut deadline_advised = false;
+    // Set when the provider refused the prompt as too long: checkpoint now,
+    // whatever the trigger says, then ask again.
+    let mut prompt_refused = false;
 
     // An optional action cap reserves a final reporting response without tools.
     loop {
@@ -340,7 +343,13 @@ pub fn run_agent_loop_with_history(
 
         // Snapshot the pre-compaction window only when a checkpoint is due,
         // not on every turn.
-        if let Some(max_bytes) = compaction.due(&messages, system.as_deref()) {
+        compaction.prompt_budget = model.prompt_budget(&config.model);
+        let due = if prompt_refused {
+            compaction.half_of(&messages)
+        } else {
+            compaction.due(&messages, system.as_deref())
+        };
+        if let Some(max_bytes) = due {
             let template = ModelRequest {
                 model: config.model.clone(),
                 system: system.clone(),
@@ -438,14 +447,22 @@ pub fn run_agent_loop_with_history(
             max_tokens: config.max_tokens,
         };
 
-        let mut turn = match stream_turn_with_retry(model, &req, on_event) {
+        let mut turn = match stream_turn_with_retry(model, &req, config, on_event) {
             Ok(turn) => turn,
             Err(ClientError::Cancelled) => {
                 last_stop = LoopStop::Cancelled;
                 break;
             }
+            Err(error) if error.is_context_overflow() && !prompt_refused => {
+                prompt_refused = true;
+                if report_only {
+                    messages.pop();
+                }
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
+        prompt_refused = false;
         turns += 1;
         total_usage = sum_usage(total_usage, turn.usage);
         // A degenerate response (thousands of argument-less calls in one
@@ -725,20 +742,46 @@ const MODEL_RETRY_DELAYS: [std::time::Duration; 5] = [std::time::Duration::from_
 /// HTTP statuses (429 and the 5xx family, incl. Anthropic's 529). Client
 /// errors (4xx other than 429) are surfaced immediately — retrying a bad
 /// request or auth failure only burns quota.
+///
+/// The run's deadline and a cancellation end the waiting: whoever set a time
+/// limit gets the failure then, not a minute later.
 fn stream_turn_with_retry(
     model: &mut dyn ModelStream,
     req: &ModelRequest,
+    config: &AgentConfig,
     on_event: &mut dyn FnMut(LoopEvent),
 ) -> Result<TurnResult, ClientError> {
     let mut result = call_model(model, req, on_event);
     for delay in MODEL_RETRY_DELAYS {
         match &result {
-            Err(error) if is_retryable(error) => std::thread::sleep(delay),
+            Err(error) if is_retryable(error) && pause(delay, config) => {}
             _ => return result,
         }
         result = call_model(model, req, on_event);
     }
     result
+}
+
+/// Wait before a retry. `false` when the run ends before the wait does.
+fn pause(delay: std::time::Duration, config: &AgentConfig) -> bool {
+    let until = std::time::Instant::now() + delay;
+    if config.deadline.is_some_and(|deadline| until >= deadline) {
+        return false;
+    }
+    loop {
+        if config
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return false;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+    }
 }
 
 fn is_retryable(err: &ClientError) -> bool {
@@ -863,6 +906,10 @@ const FLOOR_BYTES_PER_TOKEN: usize = 6;
 /// overestimate of tool results appended since.
 struct CompactionTrigger {
     configured_tokens: Option<u64>,
+    /// What fits the model's window as far as greppy knows it. It only brings
+    /// a checkpoint forward: a large window is no reason to pay for a long
+    /// history on every turn.
+    prompt_budget: Option<u64>,
     threshold_tokens: u64,
     threshold_bytes: usize,
     /// Reported prompt tokens of the last turn and the history length after it.
@@ -874,6 +921,7 @@ impl CompactionTrigger {
         let configured_tokens = configured_tokens.filter(|tokens| *tokens > 0);
         Self {
             configured_tokens,
+            prompt_budget: None,
             threshold_tokens: configured_tokens.unwrap_or(u64::MAX),
             threshold_bytes: COMPACTION_BYTES,
             measured: None,
@@ -906,13 +954,25 @@ impl CompactionTrigger {
     /// The byte budget to plan the checkpoint with, when one is due.
     fn due(&self, messages: &[Message], system: Option<&str>) -> Option<usize> {
         if self.configured_tokens.is_none() {
-            return crate::context::compaction_due(messages, self.threshold_bytes)
-                .then_some(COMPACTION_BYTES);
+            if crate::context::compaction_due(messages, self.threshold_bytes) {
+                return Some(COMPACTION_BYTES);
+            }
+            // After a failed checkpoint `threshold_tokens` asks for growth.
+            let budget = self.prompt_budget?;
+            let estimated = self.estimated_tokens(messages, system);
+            let deferred = self.threshold_tokens != u64::MAX && estimated < self.threshold_tokens;
+            return (estimated >= budget && !deferred)
+                .then(|| self.half_of(messages))
+                .flatten();
         }
         if self.estimated_tokens(messages, system) < self.threshold_tokens {
             return None;
         }
-        // Keep about half of the current history, like the byte budget does.
+        self.half_of(messages)
+    }
+
+    /// Keep about half of the current history, like the byte budget does.
+    fn half_of(&self, messages: &[Message]) -> Option<usize> {
         let budget = crate::context::history_bytes(messages).saturating_sub(1);
         crate::context::compaction_due(messages, budget).then_some(budget)
     }
@@ -926,7 +986,7 @@ impl CompactionTrigger {
     fn deferred(&mut self, messages: &[Message], system: Option<&str>) {
         self.threshold_bytes =
             crate::context::history_bytes(messages).saturating_add(COMPACTION_RETRY_GROWTH_BYTES);
-        if self.configured_tokens.is_some() {
+        if self.configured_tokens.or(self.prompt_budget).is_some() {
             self.threshold_tokens = self
                 .estimated_tokens(messages, system)
                 .saturating_add(COMPACTION_RETRY_GROWTH_TOKENS);
@@ -1566,6 +1626,58 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_refused_as_too_long_is_compacted_once_and_sent_again() {
+        /// Refuses every prompt until it has been asked for a checkpoint.
+        struct SmallWindow {
+            actions: usize,
+            full: bool,
+            refused: usize,
+            checkpoints: usize,
+        }
+        impl ModelStream for SmallWindow {
+            fn stream_turn(
+                &mut self,
+                req: &ModelRequest,
+                _: &mut dyn FnMut(StreamEvent),
+            ) -> Result<TurnResult, ClientError> {
+                if req.tools.is_empty() {
+                    self.checkpoints += 1;
+                    self.full = false;
+                    let state = json!({"task":"Count", "constraints":[], "decisions":[],
+                        "changed_files":[], "tests_results":[], "open_work":["Report"],
+                        "recovery_ids":[]});
+                    return text_turn(&state.to_string(), usage(1, 1)).result;
+                }
+                if self.actions < 6 {
+                    self.actions += 1;
+                    let id = format!("call-{}", self.actions);
+                    return tool_turn(None, vec![(&id, "echo", json!({}))], usage(1, 1)).result;
+                }
+                if self.full {
+                    self.refused += 1;
+                    return Err(ClientError::Http {
+                        status: 400,
+                        body: "prompt is too long: 9000 tokens > 8000 maximum".into(),
+                    });
+                }
+                text_turn("Done", usage(1, 1)).result
+            }
+        }
+        let mut model = SmallWindow {
+            actions: 0,
+            full: true,
+            refused: 0,
+            checkpoints: 0,
+        };
+        let mut env = FakeEnv::new(vec![echo_tool()])
+            .with_outcome("echo", ToolOutcome::ok("evidence ".repeat(2000)));
+        let config = AgentConfig::default().with_model("fixture");
+        let (result, _) = run(&mut model, &mut env, &config, "Count").unwrap();
+        assert_eq!((model.refused, model.checkpoints), (1, 1));
+        assert_eq!(result.stop, LoopStop::EndTurn);
+    }
+
+    #[test]
     fn long_task_compacts_in_the_real_loop_and_resumes_with_its_checkpoint() {
         struct CheckpointModel {
             actions: usize,
@@ -1851,6 +1963,20 @@ mod tests {
         assert!(err.to_string().contains("still down"));
         // Initial attempt + one retry per backoff step.
         assert_eq!(model.calls, 1 + MODEL_RETRY_DELAYS.len());
+    }
+
+    #[test]
+    fn retries_do_not_outlast_the_deadline_or_a_cancellation() {
+        let hour = std::time::Duration::from_secs(3600);
+        let started = std::time::Instant::now();
+        let mut config = AgentConfig::default();
+        assert!(pause(std::time::Duration::from_millis(1), &config));
+        config.deadline = Some(started + std::time::Duration::from_secs(5));
+        assert!(!pause(hour, &config));
+        config.deadline = None;
+        config.cancel = Some(std::sync::Arc::new(true.into()));
+        assert!(!pause(hour, &config));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

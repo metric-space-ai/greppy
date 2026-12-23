@@ -1536,7 +1536,7 @@ fn plan_transaction_id(plan: &Plan) -> String {
 }
 
 fn git_head(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = greppy_git::command()
         .args(["rev-parse", "--verify", "HEAD"])
         .current_dir(root)
         .output()
@@ -1799,7 +1799,7 @@ mod tests {
             &["add", "a.py", "b.py"][..],
             &["commit", "-qm", "initial"][..],
         ] {
-            assert!(std::process::Command::new("git")
+            assert!(greppy_git::command()
                 .args(args)
                 .current_dir(dir.path())
                 .status()

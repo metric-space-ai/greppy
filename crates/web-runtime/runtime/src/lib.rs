@@ -38,9 +38,13 @@ pub mod protocol;
 pub mod record_usage;
 pub mod retained_records;
 mod rendering_backend;
+#[cfg(feature = "content-runtime")]
+mod software_rendering;
 pub mod session;
 pub mod object_usage;
 pub mod supervisor;
+pub mod text_mode;
+pub mod tab_swap;
 #[cfg(feature = "content-runtime")]
 pub mod web_api_shims;
 pub mod worker;

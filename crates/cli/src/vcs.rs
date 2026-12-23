@@ -19,7 +19,7 @@ impl GitTrackedFiles {
 /// from the discovery denominator. NUL records preserve arbitrary path bytes.
 /// `None` means Git evidence is unavailable; do not guess coverage in that case.
 pub(crate) fn git_tracked_file_counts(root: &std::path::Path) -> Option<GitTrackedFiles> {
-    let out = std::process::Command::new("git")
+    let out = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-t", "-z"])
@@ -47,7 +47,7 @@ pub(crate) fn git_tracked_file_counts(root: &std::path::Path) -> Option<GitTrack
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf, process::Command};
+    use std::{fs, path::PathBuf};
 
     struct Fixture(PathBuf);
     impl Drop for Fixture {
@@ -58,6 +58,9 @@ mod tests {
 
     #[test]
     fn real_git_sparse_checkout_excludes_only_skip_worktree_entries() {
+        if std::env::var_os("GREPPY_GIT").is_some_and(|git| git != "system") {
+            return; // The built-in Git refuses sparse checkouts, and says so.
+        }
         let root = std::env::temp_dir().join(format!(
             "greppy-sparse-coverage-{}-{}",
             std::process::id(),
@@ -69,7 +72,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let fixture = Fixture(root);
         let git = |args: &[&str]| {
-            let output = Command::new("git")
+            let output = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&fixture.0)
                 .args(args)

@@ -34,6 +34,7 @@ fn status_budget_reports_unknown_and_reaps_only_its_git_child() {
         .args(["index", "status", "--json"])
         .current_dir(&root)
         .env("PATH", &bin)
+        .env("GREPPY_GIT", "system")
         .env("STATUS_TEST_PID", &pid_path)
         .env("GREPPY_STORE_DIR", root.join("store"))
         .env_remove("GREPPY_INTERNAL_STATUS_WORKER")

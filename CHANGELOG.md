@@ -4,6 +4,129 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.9] — 2026-12-22
+
+### What a run hands in
+
+- Every `greppy -p` run ends with a commit, also one that only answered, ran
+  out of time or had no repository. `greppy delivery list|show|accept|reject`
+  handle it, `greppy delivery export` writes it for another machine, and
+  `greppy -p "…" --on ID` continues from it.
+- `--deliver` names the files that are expected, their JSON Schemas and a check
+  command. greppy checks them and returns failures to the agent, at most three
+  times unless `attempts` says otherwise. An unfinished delivery exits with 5.
+- The `result` event of `--json` has a `delivery` with status, reason, commit,
+  files and checks, whatever ended the run. See `docs/delivery.md`.
+- A run with a deadline no longer retries a failing provider past it.
+
+### MCP servers
+
+- `greppy mcp add` registers a Streamable HTTP or stdio server once; every
+  agent run can then use its tools with `mcp list`, `mcp describe` and
+  `mcp call`. ACP clients can pass servers in `mcpServers`.
+- A call is sent once. An unclear outcome is reported as such and is not
+  repeated without `--again`. Tokens come from environment variables or files.
+  See `docs/mcp.md`.
+
+### Nothing to install
+
+- greppy brings its own Git. Where none is installed it uses that one, for
+  itself and for the programs an agent starts; an installed Git is still
+  preferred. `GREPPY_GIT=builtin|system|PATH` chooses. Sparse checkouts need an
+  installed Git and say so.
+- Linux: the browser draws with a renderer that is compiled in and reads the
+  font directories itself. libwayland, EGL, Mesa and fontconfig are no longer
+  needed, and four fonts are included for a machine that has none. WebGL is not
+  available this way; `GREPPY_WEB_RENDERER=system` uses the system's OpenGL.
+- Linux: greppy and the browser can be built fully static, with the browser
+  inside the greppy file. The release carries it as
+  `greppy-linux-static-x86_64.tar.gz`: one file for any x86-64 distribution,
+  whatever its C library. `greppy update` replaces it without curl or a shell.
+
+### Agent
+
+- Linux 5.19 to 6.1, such as Debian 12: the commands of an agent are now
+  confined to its folder. They used to run without a sandbox there, because
+  this kernel cannot forbid truncation; a system call filter does that now.
+- Dependencies: `serde_json` 1.0.157, `url` 2.5.9, `cookie` 0.18.4,
+  `curve25519-dalek` 5.1.0 and `p521` 0.14.1 close seven RustSec advisories
+  (RUSTSEC-2026-0592, -0594, -0620, -0649, -0650, -0659, -0662).
+- Linux: the workspace service gives up after five failed starts in a minute.
+  When its program had been removed it was started every two seconds forever.
+- Markdown files are no longer checked for syntax errors. `greppy write` used
+  to refuse a file that ends with a heading.
+
+### Small machines without a graphics card
+
+- `greppy -p` no longer waits until the whole repository is embedded. On a
+  processor it starts with the graph, and the embeddings follow in the
+  background while the model answers. In a repository of 200 small files on a
+  virtual machine with one core the first request to the model went out after
+  about one second instead of after more than a minute.
+- Embedding on processors with AVX2 but without AVX-VNNI, which is most
+  servers, uses the fast kernels too. It is several times faster there and
+  needs well under half the memory.
+- Runs share the unpacked model and the embeddings. Each run used to unpack
+  260 MB of its own and to embed unchanged code again.
+- `greppy search` works in an agent run although no embedding daemon is up yet.
+  The sandbox kept the command from starting one, so it failed.
+- A run that changes nothing no longer marks a repository without embeddings as
+  completely embedded.
+- One-line descriptions by the summary model are off by default on a
+  processor, where the model takes seconds for each and 1.7 GB of memory.
+  `GREPPY_SUMMARIES_PER_COMMAND=12` turns them on. Known ones are still shown.
+- Without a summary daemon a command gives up after the first attempt. It used
+  to wait three seconds for each of up to twelve descriptions.
+
+### Effort
+
+- `--effort low|medium|high|xhigh|max` (or `GREPPY_EFFORT`, or `effort` in
+  `agent-settings.json`) sets how much the model thinks, for `greppy -p`,
+  `greppy agent` and ACP. Without it nothing is sent, as before.
+
+### `greppy -p` starts without settings
+
+- The model, its context length and its output limit are found by asking the
+  provider; an unknown limit is learned from the provider's answer instead of
+  ending the run. An empty folder is a valid starting point.
+- Several runs may start at once on one machine: the scratch repository is
+  published in one step, and a run uses a Base another run has published
+  instead of waiting until that run ends. A finished run leaves nothing in the
+  temporary directory.
+- macOS: the default data root is `~/Library/Application Support/greppy`
+  unless the workspace extension is mounted, so a start no longer asks for
+  access to other apps' data.
+
+- `greppy -p` goes on when the provider is slow to list its models. It used to
+  end the run and to say that there was no gateway.
+
+### Web commands
+
+- A page whose script never returns no longer blocks the session: the engine
+  process is replaced and the page is opened again.
+- `goto` to an address with the path of the current page counts only when the
+  new document has arrived. A busy old page used to be reported as the new one.
+- `goto` returns once the page is readable and at most 8 s later; `still_loading`
+  says that parts are missing. A host that did not answer is given 8 s, not
+  30 s, when it is asked again within ten minutes. A request that went out on
+  a connection the server had already closed is sent once more.
+- `observe` lists only what can be reached. A click on something outside the
+  page or under something else says so, and names the cover, instead of
+  waiting 30 s.
+- `web wait 5s` pauses. `web pw CODE` works from every directory. A chain may be
+  one argument. Plain words are looked up as text.
+- `web js` on a page whose security policy forbids outside scripts names the
+  commands that work there.
+- Pages are painted only during a command and 3 s after it.
+- A runtime that is busy is waited for instead of being reported missing.
+- `web search` and `web research` say when the search engine is turning queries
+  away, and when to search again: after 40 s, later up to five minutes. That
+  used to read `no results; use fewer or other words`, so an agent kept searching.
+- `web read` says when a page has no text. `web network ""` lists everything.
+  A browser that does not start names the reason.
+- A page listing names each address once: unnamed and repeated links to an
+  address that is listed anyway are left out and counted.
+
 ### Web runtime on small machines
 
 - The runtime image is hashed once per file identity: a private per-user

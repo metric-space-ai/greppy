@@ -36,7 +36,9 @@ fn main() {
             decls.push_str(&format!(
                 "#[path = \"{manifest}/src/langs/{stem}.rs\"]\npub mod {stem};\n"
             ));
-            println!("cargo:rerun-if-changed=src/langs/{stem}.rs");
+            // Absolute, because the generated paths are: with a shared target
+            // directory the script must run again once that checkout is gone.
+            println!("cargo:rerun-if-changed={manifest}/src/langs/{stem}.rs");
         }
     }
     let out = Path::new(&env::var("OUT_DIR").unwrap()).join("langs_generated.rs");

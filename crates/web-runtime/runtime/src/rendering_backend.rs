@@ -1,6 +1,11 @@
-//! Chooses a GL connection for the Servo content worker.
+//! Chooses what draws the pages of the Servo content worker.
 //!
-//! `servo::SoftwareRenderingContext::new` always starts at surfman's default
+//! On Linux that is the renderer compiled into greppy, which needs nothing from
+//! the system ([`crate::software_rendering`]). `GREPPY_WEB_RENDERER=system`
+//! asks for the system's OpenGL instead, which also gives pages WebGL. macOS
+//! always has OpenGL and uses it unless `GREPPY_WEB_RENDERER=builtin`.
+//!
+//! The rest of this module is about the system's OpenGL. `servo::SoftwareRenderingContext::new` always starts at surfman's default
 //! `Connection::new`. On Linux that connection is Wayland unless this crate
 //! enables surfman's `sm-x11` feature (see `Cargo.toml`). Wayland's
 //! `Connection::new` calls `wayland_sys::client::wayland_client_handle()`,
@@ -14,6 +19,22 @@
 //! the surfman constructor when the probe is false.
 
 use std::fmt;
+
+/// Whether the compiled-in software renderer draws the pages.
+pub fn uses_builtin() -> bool {
+    builtin_chosen(
+        std::env::var("GREPPY_WEB_RENDERER").ok().as_deref(),
+        cfg!(target_os = "linux"),
+    )
+}
+
+fn builtin_chosen(choice: Option<&str>, by_default: bool) -> bool {
+    match choice {
+        Some("builtin") => true,
+        Some("system") => false,
+        _ => by_default,
+    }
+}
 
 /// Install hint surfaced instead of the libwayland dlopen panic.
 pub const LIBWAYLAND_INSTALL_HINT: &str =
@@ -144,6 +165,13 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_builtin_renderer_is_the_default_where_a_server_has_no_opengl() {
+        assert!(builtin_chosen(None, true) && !builtin_chosen(None, false));
+        assert!(builtin_chosen(Some("builtin"), false) && !builtin_chosen(Some("system"), true));
+        assert!(builtin_chosen(Some("nonsense"), true));
+    }
 
     #[test]
     fn missing_library_selects_install_error_for_either_display_state() {

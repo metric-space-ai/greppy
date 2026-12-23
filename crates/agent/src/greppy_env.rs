@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::env::{ExecutionEnv, ToolOutcome};
+use crate::mcp::{McpHub, MCP_INLINE_BYTES};
 use crate::protocol::ToolDefinition;
 use crate::sandbox::{self, SandboxMode};
 
@@ -46,6 +47,11 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 65_536;
 type AttachHold = Box<dyn Send>;
 type PrepareAttachFd = fn(&mut Command, &[String]) -> io::Result<AttachHold>;
 pub static PREPARE_ATTACH_FD: OnceLock<PrepareAttachFd> = OnceLock::new();
+
+/// Told the arguments of every greppy call before it starts. A confined call
+/// can use the shared daemons of this machine but not start them; the parent
+/// starts what the call is going to need.
+pub static BEFORE_GREPPY_CALL: OnceLock<fn(&[String])> = OnceLock::new();
 
 /// Raw namespace input for this agent's browser owner. Retain this path for
 /// later CLI lifecycle operations: its text is part of the endpoint identity.
@@ -102,6 +108,10 @@ pub struct GreppyEnv {
     /// Web and desktop manuals enabled for this run. Shared so `&self` tool
     /// calls (including a batch) can record `capabilities enable`.
     capabilities: Arc<std::sync::atomic::AtomicU8>,
+    /// The part of them whose manual is in the system prompt.
+    prompted: u8,
+    /// MCP servers of this run. The parent talks to them itself.
+    mcp: Option<Arc<McpHub>>,
 }
 
 impl GreppyEnv {
@@ -134,6 +144,8 @@ impl GreppyEnv {
             sandbox: SandboxMode::Off,
             context_status: None,
             capabilities: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            prompted: 0,
+            mcp: None,
         })
     }
 
@@ -141,6 +153,11 @@ impl GreppyEnv {
     pub fn with_bash_timeout(mut self, timeout: Duration) -> Self {
         self.bash_timeout = timeout;
         self
+    }
+
+    /// Change the limit for one command of the caller; returns the old one.
+    pub fn set_bash_timeout(&mut self, timeout: Duration) -> Duration {
+        std::mem::replace(&mut self.bash_timeout, timeout)
     }
 
     /// Override the wall-clock timeout used for non-`bash-smart` greppy invocations.
@@ -191,8 +208,15 @@ impl GreppyEnv {
     }
 
     /// Manuals included from the first turn (`--enable`), before any tool call.
-    pub fn with_capabilities(self, caps: crate::prompt::CapabilitySet) -> Self {
+    pub fn with_capabilities(mut self, caps: crate::prompt::CapabilitySet) -> Self {
+        self.prompted |= caps.bits();
         self.capabilities.fetch_or(caps.bits(), Ordering::Relaxed);
+        self
+    }
+
+    /// Connect the run to MCP servers (`greppy mcp list|describe|call`).
+    pub fn with_mcp(mut self, hub: Arc<McpHub>) -> Self {
+        self.mcp = Some(hub);
         self
     }
 
@@ -221,6 +245,11 @@ impl GreppyEnv {
         run_startup_self_check(self)
     }
 
+    /// Remove the per-run scratch directory of an env used for one command.
+    pub fn discard_scratch(self) {
+        let _ = std::fs::remove_dir_all(&self.run_scratch);
+    }
+
     /// Repository root this env operates on.
     pub fn root(&self) -> &Path {
         &self.root
@@ -239,7 +268,7 @@ impl GreppyEnv {
     fn greppy_tool_def() -> ToolDefinition {
         ToolDefinition {
             name: "greppy".to_string(),
-            description: "Large outputs are retained: use [\"expand\", \"agent-output-ID\", \"--offset\", \"0\"] to retrieve a page (next offsets are printed). Answers every question about this repository (search, navigate, read, edit) and runs commands via bash-smart. Pass argv as an array, e.g. [\"who-calls\", \"my_func\"] or [\"bash-smart\", \"--\", \"cargo\", \"test\"]. bash-smart returns compacted output: verdict line, then errors and warnings.".to_string(),
+            description: "Large outputs are retained: use [\"expand\", \"agent-output-ID\", \"--offset\", \"0\"] to retrieve a page (next offsets are printed). Answers every question about this repository (search, navigate, read, edit), reads the public web, and runs commands via bash-smart. Pass argv as an array. Web is available without asking: [\"web\", \"read\", \"https://example.com\"], [\"web\", \"search\", \"QUERY\"], [\"web\", \"research\", \"QUERY\"]. Repository example: [\"who-calls\", \"my_func\"]. Commands: [\"bash-smart\", \"--\", \"cargo\", \"test\"]. bash-smart returns compacted output: verdict line, then errors and warnings.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -259,7 +288,17 @@ impl GreppyEnv {
     }
 
     fn fold_output(&self, body: String, stdout: &[u8], stderr: &[u8]) -> String {
-        if self.max_output_bytes == 0 || body.len() <= self.max_output_bytes {
+        self.fold_output_at(self.max_output_bytes, body, stdout, stderr)
+    }
+
+    fn fold_output_at(
+        &self,
+        inline_bytes: usize,
+        body: String,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> String {
+        if inline_bytes == 0 || body.len() <= inline_bytes {
             return body;
         }
         let bytes = body
@@ -327,7 +366,7 @@ impl GreppyEnv {
                 .collect::<String>(),
             blake3::hash(&manifest_bytes).to_hex()
         );
-        let mut end = self.max_output_bytes;
+        let mut end = inline_bytes;
         while !body.is_char_boundary(end) {
             end -= 1;
         }
@@ -367,6 +406,17 @@ impl GreppyEnv {
         if let Some(msg) = greppy_guard(&args) {
             return ToolOutcome::err(msg);
         }
+        if let Some(outcome) = self.call_mcp(&args) {
+            return outcome;
+        }
+        // A manual that is already part of the instructions is not sent twice.
+        if let Some(name) = capability_enable_name(&args) {
+            if self.prompted & capability_bit(name) != 0 {
+                return ToolOutcome::ok(format!(
+                    "{name} is already enabled; its manual is in your instructions."
+                ));
+            }
+        }
         let desktop_screenshot = args.first().map(String::as_str) == Some("desktop")
             && args.get(1).map(String::as_str) == Some("screenshot");
         // The desktop CLI defaults to human text; images require its stable envelope.
@@ -395,6 +445,9 @@ impl GreppyEnv {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         prepare_tool_env(&mut cmd);
+        for name in self.mcp.iter().flat_map(|hub| hub.credential_variables()) {
+            cmd.env_remove(name);
+        }
         // Only a write-confined child needs its caches inside the sandbox roots. Unconfined, the
         // tools keep the user's HOME and package caches (Go modules, Cargo, npm, pip, …) like any
         // shell: redirecting them to an empty scratch forced re-downloads and broke offline builds.
@@ -417,6 +470,9 @@ impl GreppyEnv {
             // quiet so that text cannot land on stderr and then in the log.
             cmd.env("GREPPY_LOG", "error");
             cmd.env("RUST_LOG", "error");
+        }
+        if let Some(before) = BEFORE_GREPPY_CALL.get() {
+            before(&args);
         }
         // Register attach pre_exec AFTER sandbox::apply so callbacks run
         // sandbox first, then child-local dup2 onto FD 4.
@@ -510,12 +566,8 @@ impl GreppyEnv {
                 }
                 if actual_success {
                     if let Some(name) = capability_enable_name(&args) {
-                        let bit = match name {
-                            "web" => crate::prompt::CapabilitySet::WEB,
-                            "desktop" => crate::prompt::CapabilitySet::DESKTOP,
-                            _ => 0,
-                        };
-                        self.capabilities.fetch_or(bit, Ordering::Relaxed);
+                        self.capabilities
+                            .fetch_or(capability_bit(name), Ordering::Relaxed);
                     }
                 }
                 if actual_success {
@@ -534,6 +586,25 @@ impl GreppyEnv {
             }
             Err(msg) => ToolOutcome::err(msg),
         }
+    }
+}
+
+impl GreppyEnv {
+    /// `mcp …` runs here: a tool child is confined and has no credentials.
+    /// Help goes to the child, which prints it like any other command's.
+    fn call_mcp(&self, args: &[String]) -> Option<ToolOutcome> {
+        let hub = self.mcp.as_ref()?;
+        let (first, rest) = args.split_first()?;
+        if first != "mcp" || rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+            return None;
+        }
+        let deadline = self.deadline.map(|deadline| deadline + self.deadline_grace);
+        let mut outcome = hub.run(rest, deadline);
+        let full = std::mem::take(&mut outcome.content);
+        let inline = MCP_INLINE_BYTES.min(self.max_output_bytes);
+        let raw = full.clone();
+        outcome.content = self.fold_output_at(inline, full, raw.as_bytes(), b"");
+        Some(outcome)
     }
 }
 
@@ -803,6 +874,13 @@ fn prepare_tool_cache_env(cmd: &mut Command, scratch: &Path) {
 /// need another grant.
 pub fn agent_desktop_state_dir(scratch: &Path) -> PathBuf {
     scratch.join("agent-desktop")
+}
+
+/// Credential variables no child process of greppy inherits.
+pub(crate) fn credential_variables() -> impl Iterator<Item = String> {
+    CREDENTIAL_ENV_BLOCKLIST
+        .iter()
+        .map(|name| (*name).to_owned())
 }
 
 /// Strip credential / secret env vars from a tool `Command`.
@@ -1097,7 +1175,7 @@ fn executable_busy(error: &io::Error) -> bool {
 
 /// Kill the spawned tool process and, on Unix, its process group so shell
 /// grandchildren cannot keep stdio pipes open after a timeout.
-fn kill_child_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_child_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         // process_group(0) made the child the leader of a new group with pgid == pid.
@@ -1120,6 +1198,14 @@ unsafe fn libc_kill_pg(pgid: i32, sig: i32) -> i32 {
         fn killpg(pgrp: i32, sig: i32) -> i32;
     }
     unsafe { killpg(pgid, sig) }
+}
+
+fn capability_bit(name: &str) -> u8 {
+    match name {
+        "web" => crate::prompt::CapabilitySet::WEB,
+        "desktop" => crate::prompt::CapabilitySet::DESKTOP,
+        _ => 0,
+    }
 }
 
 fn capability_enable_name(args: &[String]) -> Option<&'static str> {
@@ -1631,6 +1717,18 @@ mod tests {
             "description must teach bash-smart: {}",
             defs[0].description
         );
+        assert!(
+            defs[0].description.contains("web"),
+            "description must teach web read: {}",
+            defs[0].description
+        );
+        assert!(
+            defs[0]
+                .description
+                .contains("[\"web\", \"read\", \"https://example.com\"]"),
+            "description={}",
+            defs[0].description
+        );
     }
 
     #[test]
@@ -1775,6 +1873,22 @@ printf '%s\n' '{"schema":"greppy.desktop.v1","ok":true,"command":"screenshot","d
             .unwrap();
             assert_eq!(result.stop, crate::LoopStop::EndTurn);
         }
+    }
+
+    #[test]
+    fn a_manual_in_the_instructions_is_not_sent_again() {
+        let (env, _, _) = env_with_stub("echo MANUAL\n");
+        let enable = json!({"args": ["capabilities", "enable", "web"]});
+        let mut plain = env;
+        assert!(plain
+            .call_tool("greppy", &enable)
+            .content
+            .contains("MANUAL"));
+        let mut prompted = plain.with_capabilities(crate::prompt::CapabilitySet::from_bits(1));
+        let reply = prompted.call_tool("greppy", &enable);
+        assert!(!reply.is_error);
+        assert!(!reply.content.contains("MANUAL"), "{}", reply.content);
+        assert!(reply.content.contains("already enabled"));
     }
 
     #[test]
@@ -2987,21 +3101,21 @@ exit 0
             }
             let root = temp_root();
             // Fixture worktree with an initial commit ready for a second one.
-            let init = Command::new("git")
+            let init = greppy_git::command()
                 .args(["init"])
                 .current_dir(&root)
                 .output()
                 .expect("git init");
             assert!(init.status.success(), "git init");
             fs::write(root.join("file.txt"), b"hello\n").unwrap();
-            let add = Command::new("git")
+            let add = greppy_git::command()
                 .args(["add", "file.txt"])
                 .current_dir(&root)
                 .output()
                 .expect("git add");
             assert!(add.status.success(), "git add");
             // First commit outside the sandbox (setup).
-            let c1 = Command::new("git")
+            let c1 = greppy_git::command()
                 .args([
                     "-c",
                     "user.email=t@t.com",

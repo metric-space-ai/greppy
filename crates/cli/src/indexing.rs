@@ -1425,7 +1425,13 @@ fn dispatch_index_health_with_detail(
             .ok()
             .flatten()
     };
+    // An empty folder has nothing to embed. Its index is complete, not broken;
+    // files the index should have seen are reported by the coverage check.
+    let nothing_to_embed = project_diag.is_some_and(|p| p.stats.file_count == 0);
     let embedding_complete = graph_generation.is_some_and(|generation| {
+        if nothing_to_embed {
+            return true;
+        }
         let Some(model) = configured_embedding_model.as_ref() else {
             return false;
         };
@@ -1453,7 +1459,8 @@ fn dispatch_index_health_with_detail(
         graph_generation,
         git_tracked,
     );
-    let vectors_missing_with_model = configured_embedding_model.is_some()
+    let vectors_missing_with_model = !nothing_to_embed
+        && configured_embedding_model.is_some()
         && store
             .vector_model_ids(&project)
             .map(|v| v.is_empty())
@@ -1687,6 +1694,7 @@ pub(crate) fn dispatch_index_agent_worktree(
         &workspace,
         &shared_data_root,
         embedding_args,
+        false,
         None,
         None,
     ) {
@@ -1731,7 +1739,15 @@ pub(crate) fn dispatch_index_agent_worktree(
     // store the measured run never opens — same workspace key, different data
     // root, so the index is formally warm and practically cold. Point at the
     // agent's root here, exactly as agent.rs does before it runs.
-    let restore = std::env::var_os("GREPPY_STORE_DIR");
+    let restore = [
+        "GREPPY_STORE_DIR",
+        greppy_core::cache::ENV_SHARED_INFERENCE_ROOT,
+    ]
+    .map(|name| (name, std::env::var_os(name)));
+    std::env::set_var(
+        greppy_core::cache::ENV_SHARED_INFERENCE_ROOT,
+        greppy_core::cache::shared_inference_root(),
+    );
     std::env::set_var("GREPPY_STORE_DIR", &agent_data);
     if let Some(prepared) = &prepared_base {
         crate::store_cow::configure_overlay_environment(prepared, workspace.base_commit());
@@ -1739,9 +1755,11 @@ pub(crate) fn dispatch_index_agent_worktree(
     // Walk AND key the store by the worktree, so the identity matches the one
     // the agent resolves; keying by the checkout would warm a third workspace.
     let outcome = dispatch_index(Some(&worktree), Some(&worktree), embedding_args);
-    match restore {
-        Some(previous) => std::env::set_var("GREPPY_STORE_DIR", previous),
-        None => std::env::remove_var("GREPPY_STORE_DIR"),
+    for (name, value) in restore {
+        match value {
+            Some(previous) => std::env::set_var(name, previous),
+            None => std::env::remove_var(name),
+        }
     }
     match restore_project {
         Some(previous) => std::env::set_var(greppy_core::PROJECT_IDENTITY_ENV, previous),
@@ -2970,7 +2988,7 @@ pub(crate) fn index_embeddings_into_temp_store(
     )
 }
 
-fn index_embeddings_into_temp_store_scoped(
+pub(crate) fn index_embeddings_into_temp_store_scoped(
     store: &mut greppy_store::Store,
     target: &std::path::Path,
     project: &str,
@@ -3035,8 +3053,9 @@ fn index_embeddings_into_temp_store_scoped(
     // document walk to wait on, so the completeness stamp can advance now.
     // A positive or unknown count must publish that fact before the walk,
     // which otherwise leaves status at `counting_embeddings` 0/0.
+    // It leaves out the Base, so it says nothing while that one is incomplete.
     let candidate_nodes = greppy_indexer::count_embedding_candidate_nodes(store, project).ok();
-    let mut embedding_report = if candidate_nodes == Some(0) {
+    let mut embedding_report = if candidate_nodes == Some(0) && !include_incomplete_base {
         greppy_indexer::EmbeddingIndexReport::default()
     } else {
         let mut provider = embed_daemon::DaemonCodeEmbeddingProvider::new(cfg);

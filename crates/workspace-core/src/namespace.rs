@@ -3397,7 +3397,7 @@ mod tests {
     }
 
     fn git(path: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .args(args)
             .current_dir(path)
             .output()

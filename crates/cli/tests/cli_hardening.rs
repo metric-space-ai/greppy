@@ -1942,7 +1942,10 @@ fn doctor_json_without_git_preserves_inference_diagnostics() {
         &["doctor", "--json", "--diagnostics"],
         &repo,
         &store,
-        &[("PATH", empty_path.to_str().unwrap())],
+        &[
+            ("PATH", empty_path.to_str().unwrap()),
+            ("GREPPY_GIT", "system"),
+        ],
     );
     assert_eq!(code, 1, "stderr={err}\nstdout={out}");
     assert!(err.is_empty(), "stderr={err}");
@@ -1976,10 +1979,32 @@ fn doctor_git_spawn_permission_error_remains_fatal() {
         &["doctor", "--json", "--diagnostics"],
         &repo,
         &root.join("store"),
-        &[("PATH", path.to_str().unwrap())],
+        &[("PATH", path.to_str().unwrap()), ("GREPPY_GIT", "system")],
     );
     assert_eq!(code, 73, "stderr={err}\nstdout={out}");
     assert!(err.contains("spawn git status for dirty overlay"), "{err}");
+}
+
+/// A machine without git: greppy uses its own.
+#[test]
+fn doctor_needs_no_installed_git() {
+    let (repo, store, scratch) = make_repo("doctor-builtin-git", "builtin_git_marker");
+    let made = Command::new(bin())
+        .args(["__git", "init", "--quiet"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let empty_path = scratch.0.join("empty-path");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let (_, out, err) = run_with_env(
+        &["doctor", "--json", "--diagnostics"],
+        &repo,
+        &store,
+        &[("PATH", empty_path.to_str().unwrap())],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{err}"));
+    assert_eq!(v["dirty_overlay"]["git_available"], true, "{out}");
 }
 
 #[test]

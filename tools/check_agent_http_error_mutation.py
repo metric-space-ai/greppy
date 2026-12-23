@@ -48,8 +48,8 @@ mutate(
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(600)).build();
-        let body = serde_json::to_string(&self.request_body(req)?)
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let body = to_messages_request_body_with_limit(req, self.output_limit(req))
+            .map_err(ClientError::Transport)?.to_string();
         let mut request = agent.post(&self.messages_url())
             .set("Content-Type", "application/json")
             .set("Accept", "text/event-stream");

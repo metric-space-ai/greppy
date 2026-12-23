@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LayerEntry {
@@ -200,12 +200,25 @@ pub(crate) fn ensure_layers(
         Ok(())
     })();
     if let Err(error) = inserted {
-        if !captured_snapshot_owns_chunks {
+        // Two tasks can snapshot the same baseline together. The loser of the
+        // insert finds the winner's row and shares that dirty layer.
+        let duplicate = is_duplicate_dirty_layer(&error);
+        if duplicate || !captured_snapshot_owns_chunks {
             let _ = release_snapshot_chunks(store, baseline);
+        }
+        if duplicate {
+            return Ok((base_id, dirty_id));
         }
         return Err(error);
     }
     Ok((base_id, dirty_id))
+}
+
+fn is_duplicate_dirty_layer(error: &Error) -> bool {
+    let Error::Sql(rusqlite::Error::SqliteFailure(_, Some(message))) = error else {
+        return false;
+    };
+    message.contains("cow_dirty_layers")
 }
 
 fn ensure_empty_base(connection: &mut Connection, baseline: &BaselineSnapshot) -> Result<String> {
@@ -731,7 +744,7 @@ fn lookup_table(
 }
 
 fn list_tree(repository: &Path, commit: &str) -> Result<Vec<TreeEntry>> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["ls-tree", "-r", "-t", "-z", "-l", commit])
         .current_dir(repository)
         .output()?;
@@ -815,7 +828,7 @@ fn hydrate_blobs(
             by_oid.entry(oid.clone()).or_default().push(index);
         }
     }
-    let mut child = Command::new("git")
+    let mut child = greppy_git::command()
         .args(["cat-file", "--batch"])
         .current_dir(repository)
         .stdin(Stdio::piped())
@@ -967,7 +980,7 @@ mod tests {
     use std::fs;
 
     fn git(repository: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .args(args)
             .current_dir(repository)
             .output()
@@ -993,7 +1006,7 @@ mod tests {
         git(repository.path(), &["add", "."]);
         git(repository.path(), &["commit", "-qm", "base"]);
 
-        let commit = Command::new("git")
+        let commit = greppy_git::command()
             .args(["rev-parse", "HEAD"])
             .current_dir(repository.path())
             .output()
@@ -1033,7 +1046,7 @@ mod tests {
         .unwrap();
         git(repository.path(), &["add", "."]);
         git(repository.path(), &["commit", "-qm", "base"]);
-        let commit = Command::new("git")
+        let commit = greppy_git::command()
             .args(["rev-parse", "HEAD"])
             .current_dir(repository.path())
             .output()

@@ -60,7 +60,11 @@ if subprocess.run(["git", "cat-file", "-e", LEGACY_BASE + "^{commit}"], cwd=ROOT
                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
     checked(["git", "fetch", "--no-tags", "--depth=1", "origin", LEGACY_BASE])
 changed = checked(["git", "diff", "--no-renames", "--name-only", LEGACY_BASE, "--", "crates"]).splitlines()
-production = [ROOT / name for name in changed if "/src/" in name and name.endswith(".rs")]
+# Cargo.toml and build.rs stay current, so what they need stays current too: the
+# policy that build.rs includes and the crate that the manifests name.
+BUILD_ONLY = ("crates/cli/src/build_policy.rs", "crates/git/")
+production = [ROOT / name for name in changed
+              if "/src/" in name and name.endswith(".rs") and not name.startswith(BUILD_ONLY)]
 assert EXTRACT in production and POLICY in production
 original = read_sources(production)
 old = legacy_sources(production)
@@ -72,7 +76,8 @@ try:
     try:
         write_sources(old)
         assert read_sources(production) == old, "legacy production source snapshot mismatch"
-        checked(["cargo", "build", "--locked", "--jobs", "2", "-p", "greppy", "--features", "ci-test-assets", "--bin", "greppy"])
+        # The old source refuses a build without a GPU backend unless it is named.
+        checked(["cargo", "build", "--locked", "--jobs", "2", "-p", "greppy", "--features", "ci-test-assets,cpu-only", "--bin", "greppy"])
         shutil.copy2(target / "debug" / "greppy", legacy)
         print(f"mutation: actual legacy CLI built from exact {LEGACY_BASE} production sources; binary SHA256={hashlib.sha256(legacy.read_bytes()).hexdigest()}; extractor SHA256={hashlib.sha256(old[EXTRACT]).hexdigest()}", flush=True)
     finally:

@@ -7,8 +7,10 @@
 //! - [`client`] — blocking HTTP client aimed at a localhost gateway
 //!   (CLIProxyAPI-style, default `http://127.0.0.1:8317`).
 //! - [`model`] — [`ModelStream`] trait so the loop is testable without network.
+//! - [`model_profile`] — response limit and context window greppy finds out itself.
 //! - [`env`] — [`ExecutionEnv`] tool boundary (agent proposes, host executes).
 //! - [`greppy_env`] — production [`GreppyEnv`]: single `greppy` tool over self-invocation.
+//! - [`mcp`] — client for MCP servers over Streamable HTTP and stdio.
 //! - [`sandbox`] — write-confinement for tool subprocesses (Seatbelt / Landlock).
 //! - [`workspace`] — per-repository agent worktree isolation and review-patch proposals.
 //! - [`agent_loop`] — ported multi-turn agent loop (pi v0.80.2 semantics, MIT).
@@ -27,9 +29,12 @@ pub const AGENT_RUN_ENV: &str = "GREPPY_AGENT_RUN";
 pub mod agent_loop;
 pub mod client;
 pub mod context;
+pub mod download;
 pub mod env;
 pub mod greppy_env;
+pub mod mcp;
 pub mod model;
+pub mod model_profile;
 pub mod prompt;
 pub mod protocol;
 pub mod sandbox;
@@ -41,7 +46,8 @@ pub use agent_loop::{
     run_agent_loop, run_agent_loop_with_history, AgentConfig, LoopError, LoopEvent, LoopResult,
     LoopStop,
 };
-pub use client::{Client, ClientError, ProbeError, TurnResult};
+pub use client::{Client, ClientError, Effort, ProbeError, TurnResult};
+pub use download::{download, download_text};
 pub use env::{ExecutionEnv, ToolOutcome};
 pub use greppy_env::{
     parse_where_am_i_file_count, run_startup_self_check, GreppyEnv, SelfCheckError, SelfCheckOk,
@@ -63,5 +69,6 @@ pub use protocol::{
 pub use sandbox::{SandboxError, SandboxMode, SandboxSpec};
 pub use wire::{to_messages_request_body, SseItem, SseParser};
 pub use workspace::{
-    apply_proposal, ensure_ordinary_workspace_available, AgentWorkspace, RunOutcome, WorkspaceError,
+    apply_proposal, changed_files, discard_proposal, ensure_agent_repository,
+    ensure_ordinary_workspace_available, AgentWorkspace, RunOutcome, WorkspaceError,
 };

@@ -377,6 +377,7 @@ fn coding_task_does_not_start_a_browser() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", root.join("store"))
+        .env("GREPPY_CONFIG_DIR", root.join("store"))
         .env("GREPPY_WORKSPACE_DIR", root.join("no-provider"))
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_WEB_RUNTIME", &runtime)
@@ -627,6 +628,7 @@ fn confined_web_uses_parent_runtime_and_reads_real_page() {
     agent_command
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", root.join("store"))
+        .env("GREPPY_CONFIG_DIR", root.join("store"))
         .env("GREPPY_WORKSPACE_DIR", root.join("no-provider"))
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_WEB_RUNTIME", &runtime)
@@ -744,6 +746,7 @@ fn confined_web_uses_parent_runtime_and_reads_real_page() {
                 stop_command
                     .current_dir(&repo)
                     .env("GREPPY_STORE_DIR", root.join("store"))
+                    .env("GREPPY_CONFIG_DIR", root.join("store"))
                     .env("GREPPY_WEB_RUNTIME", &runtime)
                     .env("GREPPY_RUN_ID", &run_id)
                     .env(
@@ -899,6 +902,7 @@ fn assert_provider_optional_proposal(installed_inactive: bool) {
     command
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", root.join("store"))
+        .env("GREPPY_CONFIG_DIR", root.join("store"))
         .env("GREPPY_WORKSPACE_DIR", &no_provider)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env_remove("GREPPY_MODEL")
@@ -949,7 +953,11 @@ fn assert_provider_optional_proposal(installed_inactive: bool) {
         .args(["diff-tree", "--no-commit-id", "--name-only", "-r", proposal])
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&paths.stdout).trim(), "hello.txt");
+    assert_eq!(
+        String::from_utf8_lossy(&paths.stdout).trim(),
+        "hello.txt",
+        "{stdout}\n{stderr}"
+    );
     let session = stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -1008,6 +1016,7 @@ fn greppy_p_http_error_saves_partial_proposal_without_applying() {
         command
             .current_dir(&repo)
             .env("GREPPY_STORE_DIR", root.join("store"))
+            .env("GREPPY_CONFIG_DIR", root.join("store"))
             .env("GREPPY_WORKSPACE_DIR", root.join("ordinary-workspace"))
             .env("GREPPY_TEST_SKIP_INFERENCE", "1")
             .env_remove("GREPPY_MODEL")
@@ -1112,6 +1121,7 @@ fn greppy_p_text_only_end_turn_proposes_nothing() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         // Avoid pulling a real model path from the parent environment.
@@ -1189,35 +1199,28 @@ fn caller_output_limit_reaches_wire_and_continues() {
         r#"{"data":[{"id":"glm-5.3"}]}"#,
         Some(("glm-5.3", 65536)),
     );
-    let invoke = |bound: Option<&str>| {
-        let mut command = Command::new(binary_path());
-        command
-            .current_dir(&repo)
-            .env("GREPPY_STORE_DIR", &store)
-            .env("GREPPY_WORKSPACE_DIR", &provider.data)
-            .env("GREPPY_TEST_SKIP_INFERENCE", "1")
-            .env_remove("GREPPY_MODEL")
-            .env_remove("GREPPY_ENDPOINT")
-            .args([
-                "-p",
-                "say hi",
-                "--model",
-                "glm-5.3",
-                "--endpoint",
-                &endpoint,
-                "--private-store",
-                "--skip-selfcheck",
-            ]);
-        if let Some(bound) = bound {
-            command.args(["--max-output-tokens", bound]);
-        }
-        command.output().expect("spawn caller-bound CLI")
-    };
-    let unknown = invoke(None);
-    assert_eq!(unknown.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&unknown.stderr)
-        .contains("no advertised or registered output limit"));
-    let bounded = invoke(Some("65536"));
+    let bounded = Command::new(binary_path())
+        .current_dir(&repo)
+        .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
+        .env("GREPPY_WORKSPACE_DIR", &provider.data)
+        .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+        .env_remove("GREPPY_MODEL")
+        .env_remove("GREPPY_ENDPOINT")
+        .args([
+            "-p",
+            "say hi",
+            "--model",
+            "glm-5.3",
+            "--endpoint",
+            &endpoint,
+            "--private-store",
+            "--skip-selfcheck",
+            "--max-output-tokens",
+            "65536",
+        ])
+        .output()
+        .expect("spawn caller-bound CLI");
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("actual request body contract");
     assert_eq!(
@@ -1253,6 +1256,7 @@ fn greppy_p_aborts_before_model_turn_when_base_preparation_fails() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_TEST_BASE_SUMMARY_FAIL", "1")
@@ -1314,6 +1318,7 @@ fn greppy_e_dash_p_is_not_intercepted_as_agent() {
     let output = Command::new(binary_path())
         .current_dir(&dir)
         .env("GREPPY_STORE_DIR", unique_temp("e-dash-p-store"))
+        .env("GREPPY_CONFIG_DIR", unique_temp("e-dash-p-store"))
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env_remove("GREPPY_MODEL")
         .env_remove("GREPPY_ENDPOINT")
@@ -1370,6 +1375,7 @@ fn greppy_p_limits_report_incomplete_and_deliver_outcome() {
         let output = Command::new(binary_path())
             .current_dir(&repo)
             .env("GREPPY_STORE_DIR", &store)
+            .env("GREPPY_CONFIG_DIR", &store)
             .env("GREPPY_WORKSPACE_DIR", &provider.data)
             .env("GREPPY_TEST_SKIP_INFERENCE", "1")
             .env_remove("GREPPY_MODEL")
@@ -1443,6 +1449,7 @@ fn greppy_p_incomplete_proposal_is_not_applied_and_cleans_worktree() {
     let output = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env_remove("GREPPY_MODEL")
@@ -1546,6 +1553,7 @@ fn greppy_p_persists_session_and_continue_reuses_id() {
     let first = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env_remove("GREPPY_MODEL")
@@ -1585,6 +1593,7 @@ fn greppy_p_persists_session_and_continue_reuses_id() {
     let second = Command::new(binary_path())
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env_remove("GREPPY_MODEL")
@@ -1768,6 +1777,7 @@ fn index_agent_worktree_warms_the_tree_the_agent_will_use() {
         .args(["index", "--agent-worktree"])
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .output()
@@ -1848,6 +1858,7 @@ fn index_agent_worktree_fails_closed_when_base_summary_cache_publication_fails()
         .args(["index", "--agent-worktree"])
         .current_dir(&repo)
         .env("GREPPY_STORE_DIR", &store)
+        .env("GREPPY_CONFIG_DIR", &store)
         .env("GREPPY_WORKSPACE_DIR", &provider.data)
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .env("GREPPY_TEST_BASE_SUMMARY_FAIL", "1")

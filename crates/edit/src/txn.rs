@@ -1197,8 +1197,13 @@ pub fn structural_context_preserved(
 
 /// Parse `content` and count ERROR and MISSING nodes. `None` when the
 /// language is not tree-sitter-supported (postcondition then reports
-/// not-applicable rather than silently passing).
+/// not-applicable rather than silently passing). The same for Markdown: every
+/// text is valid Markdown, and what its grammar calls an error, such as a
+/// heading at the very end of a file, is none.
 pub fn syntax_counts(language: Language, content: &[u8]) -> Option<SyntaxCounts> {
+    if language.name() == "markdown" {
+        return None;
+    }
     let validation_content = syntax_validation_content(language, content);
     let tree = greppy_parser::parse_for_syntax_validation(language, &validation_content).ok()?;
     let mut errors = if language == Language::Python {
@@ -1895,6 +1900,15 @@ mod tests {
             after,
             &[op("1", (0, 3), b"XXX")]
         ));
+    }
+
+    #[test]
+    fn markdown_has_no_syntax_errors() {
+        let markdown = syntax_language_for_path(Path::new("a/report.md"), b"");
+        assert!(markdown.is_supported());
+        for text in ["# Report", "| a |\n| - ", "```\nopen", "<div>\n# x"] {
+            assert_eq!(syntax_counts(markdown, text.as_bytes()), None);
+        }
     }
 
     #[test]

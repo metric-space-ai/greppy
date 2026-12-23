@@ -622,7 +622,6 @@ fn read_valid_stamp(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
 
     #[test]
     fn capture_non_git_root_has_no_git_fields() {
@@ -1471,7 +1470,7 @@ mod tests {
     }
 
     fn run_git(cwd: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = greppy_git::command()
             .current_dir(cwd)
             .args(args)
             .status()

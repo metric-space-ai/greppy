@@ -22,7 +22,10 @@ def main():
     indexing = (ROOT / "crates/cli/src/indexing.rs").read_text()
     start = indexing.index("fn published_coverage_warning(")
     end = indexing.index("fn background_health_state(", start)
-    original = vcs + "\n" + indexing[start:end]
+    # The harness is std-only: the system Git stands in for the greppy-git crate.
+    git = ("mod greppy_git {\n    pub fn command() -> std::process::Command {\n"
+           "        std::process::Command::new(\"git\")\n    }\n}\n")
+    original = vcs + "\n" + indexing[start:end] + "\n" + git
     variants = [
         ("positive", original, None),
         (

@@ -417,7 +417,11 @@ impl AgentWorkspace {
         recover_ordinary_cleanup_journals(&data_root, &core)?;
         recover_proposal_publish_journals(&core)?;
         recover_apply_journals(&core)?;
-        reap_expired_agent_workspaces(&data_root)?;
+        // An old workspace that cannot be removed is no reason to refuse a new
+        // one; it stays listed and is tried again on the next start.
+        if let Err(error) = reap_expired_agent_workspaces(&data_root) {
+            eprintln!("greppy: an expired agent workspace was not removed: {error}");
+        }
         trace_workspace_phase(run_id, "recovery-complete", started);
         let git_run_id = git_workspace_id(run_id);
         let initial_git_link = prepare_provider_git_link(provider.as_ref(), &git_run_id)?;
@@ -560,6 +564,17 @@ impl AgentWorkspace {
             }
         };
         trace_workspace_phase(run_id, "git-initialized", started);
+        if let Err(error) = publish_task_branch(&private_git_dir, run_id, &baseline_view_commit) {
+            let _ = core.abort_workspace_pair(run_id, &git_run_id);
+            cleanup_failed_ordinary_paths(
+                &data_root,
+                run_id,
+                ordinary_content_owned,
+                &git_run_id,
+                ordinary_git_owned,
+            );
+            return Err(error);
+        }
         let ordinary_identity = if provider.is_none() {
             let root = ordinary_workspace_root(&data_root);
             let identity = ordinary_workspace_identity(run_id, &baseline_hash);
@@ -628,6 +643,11 @@ impl AgentWorkspace {
         &self.worktree
     }
 
+    /// Branch that belongs only to this task, inside its private Git directory.
+    pub fn task_branch(&self) -> String {
+        task_branch_name(&self.run_id)
+    }
+
     /// Original repository captured into this immutable workspace view.
     pub fn repository_path(&self) -> &Path {
         &self.repo_root
@@ -680,6 +700,11 @@ impl AgentWorkspace {
         self.verify_identity()?;
         let proposal = self.core.proposal(ref_name)?;
         validate_proposal_git_binding(&self.repo_root, &proposal)?;
+        // A run that changed nothing leaves nothing to restore, whatever has
+        // happened to the source since.
+        if proposal.repository == self.repo_root && proposal.final_tree == proposal.baseline_tree {
+            return Ok(());
+        }
         if proposal.repository != self.repo_root
             || proposal.baseline_hash != self.baseline_hash
             || proposal.baseline_tree != self.baseline_tree
@@ -700,7 +725,7 @@ impl AgentWorkspace {
                 &proposal.final_tree,
             ],
         )?;
-        let mut child = Command::new("git")
+        let mut child = greppy_git::command()
             .arg("-C")
             .arg(&self.worktree)
             .args(["apply", "--binary", "--whitespace=nowarn", "-"])
@@ -781,7 +806,31 @@ impl AgentWorkspace {
     }
 
     pub fn finish(&self, message: &str) -> Result<RunOutcome, WorkspaceError> {
-        self.finish_with_ref(message, self.ref_name())
+        self.finish_with_ref(message, self.ref_name(), false)
+    }
+
+    /// Like [`Self::finish`], but a run that changed no file leaves a commit
+    /// too: its message is the answer.
+    pub fn deliver(&self, message: &str) -> Result<RunOutcome, WorkspaceError> {
+        self.finish_with_ref(message, self.ref_name(), true)
+    }
+
+    /// The commit a delivery is based on: the start commit, plus the changes
+    /// that were not committed when the run began.
+    pub fn baseline_view_commit(&self) -> &str {
+        &self.baseline_view_commit
+    }
+
+    /// Paths that differ from the baseline now, as `(status letter, path)`.
+    /// The index the Agent's own `git status` reads is left as it was.
+    pub fn pending_changes(&self) -> Result<Vec<(char, String)>, WorkspaceError> {
+        self.verify_identity()?;
+        let index = fs::read(&self.private_index)?;
+        let changes = self
+            .staged_tree()
+            .and_then(|(tree, _)| changed_files(&self.worktree, &self.baseline_tree, &tree));
+        fs::write(&self.private_index, index)?;
+        changes
     }
 
     /// Publish an immutable per-prompt checkpoint while a hosted session remains open.
@@ -790,7 +839,11 @@ impl AgentWorkspace {
         message: &str,
         sequence: u64,
     ) -> Result<RunOutcome, WorkspaceError> {
-        self.finish_with_ref(message, format!("{}-turn-{sequence}", self.ref_name()))
+        self.finish_with_ref(
+            message,
+            format!("{}-turn-{sequence}", self.ref_name()),
+            false,
+        )
     }
 
     /// Stage raw backend paths through one shared ignore/index/hardlink policy.
@@ -865,12 +918,8 @@ impl AgentWorkspace {
         Ok(hardlink_groups)
     }
 
-    fn finish_with_ref(
-        &self,
-        message: &str,
-        ref_name: String,
-    ) -> Result<RunOutcome, WorkspaceError> {
-        self.verify_identity()?;
+    /// The tree of everything the run changed, and its hard links.
+    fn staged_tree(&self) -> Result<(String, Vec<Vec<String>>), WorkspaceError> {
         let backend_changed_paths = match &self.backend {
             WorkspaceBackend::Provider { .. } => self.core.changed_paths(&self.handle)?,
             WorkspaceBackend::Ordinary { .. } => {
@@ -878,8 +927,19 @@ impl AgentWorkspace {
             }
         };
         let hardlink_groups = self.stage_proposal_paths(backend_changed_paths)?;
-        let final_tree = git_with_index(&self.worktree, &self.private_index, &["write-tree"])?;
-        if final_tree == self.baseline_tree {
+        let tree = git_with_index(&self.worktree, &self.private_index, &["write-tree"])?;
+        Ok((tree, hardlink_groups))
+    }
+
+    fn finish_with_ref(
+        &self,
+        message: &str,
+        ref_name: String,
+        always: bool,
+    ) -> Result<RunOutcome, WorkspaceError> {
+        self.verify_identity()?;
+        let (final_tree, hardlink_groups) = self.staged_tree()?;
+        if final_tree == self.baseline_tree && !always {
             return Ok(RunOutcome::Clean);
         }
         let commit_message = proposal_commit_message(message, &hardlink_groups);
@@ -1466,6 +1526,52 @@ fn wait_for_tracker_path(
     }
 }
 
+/// Files that differ between two trees or commits, as `(status letter, path)`.
+pub fn changed_files(
+    repository: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<(char, String)>, WorkspaceError> {
+    let listing = git_bytes(
+        repository,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            from,
+            to,
+        ],
+    )?;
+    let mut fields = listing
+        .split(|byte| *byte == 0)
+        .map(|field| String::from_utf8_lossy(field).into_owned());
+    let mut files = Vec::new();
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        files.push((status.chars().next().unwrap_or('M'), path));
+    }
+    Ok(files)
+}
+
+/// Remove a delivery: its record and its refs. The commit stays in the object
+/// store until Git collects it.
+pub fn discard_proposal(repository: &Path, ref_name: &str) -> Result<(), WorkspaceError> {
+    let data_root = workspace_data_root()?;
+    let core = WorkspaceCore::open(data_root.join("core"))?;
+    recover_proposal_publish_journals(&core)?;
+    let _operation_lease = acquire_repository_operation_lease(&core, repository, ref_name)?;
+    core.remove_proposal(ref_name)?;
+    git_ok(repository, &["update-ref", "-d", ref_name])?;
+    if let Some(run) = ref_name.strip_prefix("refs/greppy/agent/") {
+        git_ok(
+            repository,
+            &["update-ref", "-d", &format!("refs/greppy/baselines/{run}")],
+        )?;
+    }
+    Ok(())
+}
+
 /// Apply a persisted proposal after its agent workspace has been cleaned up.
 pub fn apply_proposal(target_checkout: &Path, ref_name: &str) -> Result<(), WorkspaceError> {
     let data_root = workspace_data_root()?;
@@ -1823,7 +1929,7 @@ fn read_optional_commit_ref(
 ) -> Result<Option<String>, WorkspaceError> {
     let expression = format!("{ref_name}^{{commit}}");
     let git_repository = git_compatible_path(repository)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["rev-parse", "--verify", "--quiet", &expression])
         .current_dir(git_repository)
         .output()?;
@@ -2009,7 +2115,7 @@ fn apply_from_core(
     let final_index = journal_path.with_extension("final-index");
     let git_target = git_compatible_path(&canonical_target)?;
     let git_final_index = git_compatible_path(&final_index)?;
-    let read_final = Command::new("git")
+    let read_final = greppy_git::command()
         .args([
             "-C",
             path_text(&git_target)?,
@@ -2025,13 +2131,13 @@ fn apply_from_core(
             &read_final,
         ));
     }
-    let _ = Command::new("git")
+    let _ = greppy_git::command()
         .args(["-C", path_text(&git_target)?, "update-index", "--refresh"])
         .env("GIT_INDEX_FILE", &git_final_index)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
-    let final_check = Command::new("git")
+    let final_check = greppy_git::command()
         .args([
             "-C",
             path_text(&git_target)?,
@@ -2062,7 +2168,7 @@ fn validate_proposal_git_binding(
 ) -> Result<(), WorkspaceError> {
     let git_repository = git_compatible_path(repository)?;
     let read_git = |args: &[&str], subject: &str| -> Result<String, WorkspaceError> {
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .args(args)
             .current_dir(&git_repository)
             .output()?;
@@ -2185,7 +2291,7 @@ fn validate_commit_hardlink_binding(
     hardlink_groups: &[Vec<String>],
 ) -> Result<(), WorkspaceError> {
     let git_repository = git_compatible_path(repository)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["show", "-s", "--format=%B", proposal_commit])
         .current_dir(git_repository)
         .output()?;
@@ -3450,6 +3556,142 @@ fn sync_directory(path: &Path) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
+/// Where the FSKit extension mounts agent workspaces, below the home directory.
+#[cfg(target_os = "macos")]
+pub const MACOS_WORKSPACE_MOUNT: &str = "Library/Application Support/greppy/workspace-mount";
+
+/// Data root shared with the sandboxed FSKit extension.
+#[cfg(target_os = "macos")]
+pub fn macos_provider_data_root(home: &Path) -> PathBuf {
+    home.join("Library/Group Containers/group.ai.metricspace.greppy/workspace")
+}
+
+#[cfg(target_os = "macos")]
+fn is_mount_point(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+    let own = device(path);
+    own.is_some() && own != path.parent().and_then(device)
+}
+
+/// Directory used when `greppy -p` is started outside a Git repository.
+///
+/// A real repository is returned unchanged. Otherwise a scratch repository is
+/// created once under the workspace store (`scratch-repo`) and reused.
+pub fn ensure_agent_repository(cwd: &Path) -> Result<(PathBuf, bool), WorkspaceError> {
+    if git_is_work_tree(cwd) {
+        return Ok((
+            fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+            false,
+        ));
+    }
+    let root = workspace_data_root()?;
+    fs::create_dir_all(&root)?;
+    let scratch = root.join("scratch-repo");
+    if !is_scratch_repository(&scratch) {
+        // Several runs may start at once on a new machine: each builds its own
+        // copy, the first rename wins, and nobody sees a half-made repository.
+        let staging = tempfile::Builder::new()
+            .prefix("scratch-repo.")
+            .tempdir_in(&root)?;
+        let ready = staging.path().join("repo");
+        fs::create_dir(&ready)?;
+        make_scratch_repository(&ready)?;
+        if fs::rename(&ready, &scratch).is_err() && !is_scratch_repository(&scratch) {
+            // Left unfinished by an interrupted run.
+            make_scratch_repository(&scratch)?;
+        }
+    }
+    Ok((fs::canonicalize(&scratch)?, true))
+}
+
+fn is_scratch_repository(path: &Path) -> bool {
+    path.join(".git").exists() && git_succeeds(path, &["rev-parse", "--verify", "HEAD"])
+}
+
+fn make_scratch_repository(path: &Path) -> Result<(), WorkspaceError> {
+    if !git_is_work_tree(path) {
+        git_run(path, &["init"])?;
+    }
+    ensure_scratch_commit(path)
+}
+
+fn git_is_work_tree(path: &Path) -> bool {
+    greppy_git::command()
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(path)
+        .output()
+        .map(|output| output.status.success() && output.stdout.starts_with(b"true"))
+        .unwrap_or(false)
+}
+
+fn git_run(path: &Path, args: &[&str]) -> Result<(), WorkspaceError> {
+    let output = greppy_git::command()
+        .args(args)
+        .current_dir(path)
+        .output()
+        .map_err(WorkspaceError::from)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(WorkspaceError::GitFailed {
+        command: format!("git {}", args.join(" ")),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        status: output.status.code(),
+    })
+}
+
+fn git_succeeds(path: &Path, args: &[&str]) -> bool {
+    greppy_git::command()
+        .args(args)
+        .current_dir(path)
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn ensure_scratch_commit(root: &Path) -> Result<(), WorkspaceError> {
+    if git_succeeds(root, &["rev-parse", "--verify", "HEAD"]) {
+        return Ok(());
+    }
+    let marker = root.join(".greppy-scratch");
+    if !marker.exists() {
+        fs::write(
+            &marker,
+            "scratch workspace for greppy -p outside a Git repository\n",
+        )?;
+    }
+    git_run(root, &["add", "--", ".greppy-scratch"])?;
+    if git_succeeds(root, &["rev-parse", "--verify", "HEAD"]) {
+        return Ok(());
+    }
+    let output = greppy_git::command()
+        .args([
+            "-c",
+            "user.email=greppy@localhost",
+            "-c",
+            "user.name=greppy",
+            "commit",
+            "-m",
+            "scratch workspace",
+        ])
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "greppy")
+        .env("GIT_AUTHOR_EMAIL", "greppy@localhost")
+        .env("GIT_COMMITTER_NAME", "greppy")
+        .env("GIT_COMMITTER_EMAIL", "greppy@localhost")
+        .output()
+        .map_err(WorkspaceError::from)?;
+    if output.status.success() || git_succeeds(root, &["rev-parse", "--verify", "HEAD"]) {
+        return Ok(());
+    }
+    Err(WorkspaceError::GitFailed {
+        command: "git commit".into(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        status: output.status.code(),
+    })
+}
+
 pub fn workspace_data_root() -> Result<PathBuf, WorkspaceError> {
     if let Some(path) = std::env::var_os("GREPPY_WORKSPACE_DIR") {
         let path = PathBuf::from(path);
@@ -3462,7 +3704,15 @@ pub fn workspace_data_root() -> Result<PathBuf, WorkspaceError> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(home_dir()?.join("Library/Group Containers/group.ai.metricspace.greppy/workspace"))
+        let home = home_dir()?;
+        // The application-group container belongs to the FSKit extension. macOS
+        // asks the user before any other program may read it, and asks again on
+        // every start. Enter it only while the extension serves the mount.
+        Ok(if is_mount_point(&home.join(MACOS_WORKSPACE_MOUNT)) {
+            macos_provider_data_root(&home)
+        } else {
+            home.join("Library/Application Support/greppy/workspace")
+        })
     }
     #[cfg(target_os = "windows")]
     {
@@ -3527,7 +3777,24 @@ fn ensure_owned_ordinary_root(data_root: &Path, root: &Path) -> Result<(), Works
                 detail: "ordinary workspace root is not an owned physical directory".into(),
             });
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(root)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Two tasks can create the shared store root together. The loser
+            // sees the directory the winner just created.
+            match fs::create_dir(root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(root)?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        return Err(WorkspaceError::Tampered {
+                            path: root.into(),
+                            detail: "ordinary workspace root is not an owned physical directory"
+                                .into(),
+                        });
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         Err(error) => return Err(error.into()),
     }
     let canonical_data = fs::canonicalize(data_root)?;
@@ -4138,11 +4405,12 @@ fn ensure_git_control_template(
         )?;
         write_git_alternates(&alternates, &[&layer.objects, source_objects])?;
         fs::copy(&layer.index, payload.join("index"))?;
-        let shared_name = layer
-            .shared_index
-            .file_name()
-            .ok_or_else(|| io::Error::other("shared Git index has no file name"))?;
-        fs::copy(&layer.shared_index, payload.join(shared_name))?;
+        if let Some(shared_index) = &layer.shared_index {
+            let shared_name = shared_index
+                .file_name()
+                .ok_or_else(|| io::Error::other("shared Git index has no file name"))?;
+            fs::copy(shared_index, payload.join(shared_name))?;
+        }
         configure_git_control_template(&payload)?;
         let baseline_view_commit = commit_tree_in_git_dir(
             &payload,
@@ -4294,6 +4562,51 @@ fn prepare_provider_git_link(
     ))
 }
 
+/// `greppy/task-<run_id>` — one branch per task, never shared with another run.
+pub fn task_branch_name(run_id: &str) -> String {
+    let safe: String = run_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("greppy/task-{safe}")
+}
+
+fn publish_task_branch(
+    private_git_dir: &Path,
+    run_id: &str,
+    commit: &str,
+) -> Result<(), WorkspaceError> {
+    let path = private_git_dir
+        .join("refs/heads")
+        .join(task_branch_name(run_id));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, format!("{commit}\n")).map_err(|error| {
+        WorkspaceError::Io(io::Error::new(
+            error.kind(),
+            format!("cannot publish task branch {}: {error}", path.display()),
+        ))
+    })?;
+    let head = private_git_dir.join("HEAD");
+    fs::write(
+        &head,
+        format!("ref: refs/heads/{}\n", task_branch_name(run_id)),
+    )
+    .map_err(|error| {
+        WorkspaceError::Io(io::Error::new(
+            error.kind(),
+            format!("cannot check out task branch {}: {error}", head.display()),
+        ))
+    })
+}
+
 fn initialize_private_git(
     worktree: &Path,
     private_git_dir: &Path,
@@ -4398,12 +4711,19 @@ struct SharedGitLayerManifest {
     base_commit: String,
     baseline_tree: String,
     object_format: String,
+    /// The built-in Git keeps the whole index in one file.
+    #[serde(default = "split_index_by_default")]
+    split_index: bool,
+}
+
+fn split_index_by_default() -> bool {
+    true
 }
 
 struct SharedGitLayer {
     objects: PathBuf,
     index: PathBuf,
-    shared_index: PathBuf,
+    shared_index: Option<PathBuf>,
     baseline_tree: String,
 }
 
@@ -4473,15 +4793,17 @@ fn ensure_shared_git_layer(
             Some(&seed_index),
             &["update-index", "--split-index"],
         )?;
+        let mut split_index = false;
         for entry in fs::read_dir(&repository)? {
             let entry = entry?;
             let name = entry.file_name();
             if name.to_string_lossy().starts_with("sharedindex.") {
                 fs::rename(entry.path(), indexes.join(name))?;
+                split_index = true;
             }
         }
         let seed_bytes = fs::metadata(&seed_index)?.len();
-        if seed_bytes > 512 * 1024 {
+        if split_index && seed_bytes > 512 * 1024 {
             return Err(WorkspaceError::Unsupported(format!(
                 "private split-index seed is {seed_bytes} bytes; 0.3.4 requires at most 512 KiB"
             )));
@@ -4492,6 +4814,7 @@ fn ensure_shared_git_layer(
             base_commit: baseline.base_commit.clone(),
             baseline_tree,
             object_format: object_format.into(),
+            split_index,
         })
     })();
     let manifest = match build {
@@ -4567,16 +4890,19 @@ fn open_shared_git_layer(
         })
         .collect::<Vec<_>>();
     shared_indexes.sort();
-    if shared_indexes.len() != 1 || !shared_indexes[0].is_file() {
+    if shared_indexes.len() != usize::from(manifest.split_index)
+        || !shared_indexes.iter().all(|path| path.is_file())
+    {
         return Err(WorkspaceError::Tampered {
             path: root.into(),
-            detail: "shared Git layer must contain exactly one complete shared index".into(),
+            detail: "shared Git layer must contain exactly the shared index it was built with"
+                .into(),
         });
     }
     Ok(SharedGitLayer {
         objects,
         index,
-        shared_index: shared_indexes.remove(0),
+        shared_index: shared_indexes.pop(),
         baseline_tree: manifest.baseline_tree,
     })
 }
@@ -4757,13 +5083,13 @@ fn git_private(
 fn private_git_command() -> Command {
     #[cfg(windows)]
     {
-        let mut command = Command::new("git");
+        let mut command = greppy_git::command();
         command.args(["-c", "core.longpaths=true"]);
         command
     }
     #[cfg(not(windows))]
     {
-        Command::new("git")
+        greppy_git::command()
     }
 }
 
@@ -4799,7 +5125,7 @@ fn commit_tree(
     message: &str,
 ) -> Result<String, WorkspaceError> {
     let worktree = git_compatible_path(worktree)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args([
             "-C",
             path_text(&worktree)?,
@@ -4820,7 +5146,7 @@ fn commit_tree(
 
 fn git_ok(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let git_cwd = git_compatible_path(cwd)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["-C", path_text(&git_cwd)?])
         .args(args)
         .output()?;
@@ -4833,7 +5159,7 @@ fn git_ok(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
 fn git_with_index(cwd: &Path, index: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let git_cwd = git_compatible_path(cwd)?;
     let git_index = git_compatible_path(index)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["-C", path_text(&git_cwd)?])
         .args(args)
         .env("GIT_INDEX_FILE", git_index)
@@ -4947,7 +5273,7 @@ fn run_git_nul_stream(
 ) -> Result<(), WorkspaceError> {
     let worktree = git_compatible_path(worktree)?;
     let index = git_compatible_path(index)?;
-    let mut child = Command::new("git")
+    let mut child = greppy_git::command()
         .args(["-C", path_text(&worktree)?])
         .args(args)
         .env("GIT_INDEX_FILE", index)
@@ -5036,7 +5362,7 @@ fn filter_ignored_paths(
     }
     let git_worktree = git_compatible_path(worktree)?;
     let git_index = git_compatible_path(index)?;
-    let mut child = Command::new("git")
+    let mut child = greppy_git::command()
         .args([
             "-C",
             path_text(&git_worktree)?,
@@ -5134,7 +5460,7 @@ fn filter_agent_owned_ephemeral_paths(
 
 fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, WorkspaceError> {
     let git_cwd = git_compatible_path(cwd)?;
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .args(["-C", path_text(&git_cwd)?])
         .args(args)
         .output()?;
@@ -5282,6 +5608,149 @@ mod tests {
     const PROPOSAL_CRASH_CHILD_TEST: &str = "workspace::tests::crash_child_publishes_proposal";
 
     #[test]
+    fn outside_a_git_repo_uses_a_scratch_repository_in_the_store() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "greppy-scratch-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("not-a-repo")).unwrap();
+        let store = tmp.join("store");
+        let previous = std::env::var_os("GREPPY_WORKSPACE_DIR");
+        std::env::set_var("GREPPY_WORKSPACE_DIR", &store);
+        let cwd = tmp.join("not-a-repo");
+        let (first, scratch) = ensure_agent_repository(&cwd).unwrap();
+        assert!(scratch);
+        assert!(
+            first.starts_with(fs::canonicalize(&store).unwrap()),
+            "{first:?}"
+        );
+        assert!(git_succeeds(&first, &["rev-parse", "--verify", "HEAD"]));
+        let (second, again) = ensure_agent_repository(&cwd).unwrap();
+        assert!(again);
+        assert_eq!(first, second);
+        // Several runs starting at once on a new machine all get it.
+        fs::remove_dir_all(&store).unwrap();
+        std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ensure_agent_repository(&cwd)))
+                .collect();
+            for run in runs {
+                assert_eq!(run.join().unwrap().unwrap().0, first);
+            }
+        });
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+        let repo = tmp.join("real");
+        fs::create_dir_all(&repo).unwrap();
+        git_run(&repo, &["init"]).unwrap();
+        let (kept, scratch) = ensure_agent_repository(&repo).unwrap();
+        assert!(!scratch);
+        assert_eq!(
+            fs::canonicalize(&repo).unwrap(),
+            fs::canonicalize(&kept).unwrap()
+        );
+        match previous {
+            Some(value) => std::env::set_var("GREPPY_WORKSPACE_DIR", value),
+            None => std::env::remove_var("GREPPY_WORKSPACE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_tasks_edit_the_same_file_without_colliding() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let previous = std::env::var_os("GREPPY_WORKSPACE_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "greppy-parallel-tasks-{}-{}",
+            std::process::id(),
+            now_unix_ns()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        std::env::set_var("GREPPY_WORKSPACE_DIR", &root);
+
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init"]);
+        fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&repo, &["add", "shared.txt"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=greppy@localhost",
+                "-c",
+                "user.name=greppy",
+                "commit",
+                "-m",
+                "base",
+            ],
+        );
+
+        fn edit(repo: &Path, run_id: &str, body: &str) -> (String, String, PathBuf) {
+            let workspace = AgentWorkspace::create(repo, run_id).expect(run_id);
+            let file = workspace.worktree_path().join("shared.txt");
+            fs::write(&file, body).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let seen = fs::read_to_string(&file).unwrap();
+            let branch = workspace.task_branch();
+            let branch_file = workspace.private_git_dir.join("refs/heads").join(&branch);
+            assert_eq!(fs::read_to_string(&branch_file).unwrap().trim().len(), 40);
+            let head = fs::read_to_string(workspace.private_git_dir.join("HEAD")).unwrap();
+            assert!(head.contains(&branch), "{head}");
+            let path = workspace.worktree_path().to_path_buf();
+            workspace.cleanup().unwrap();
+            (seen, branch, path)
+        }
+
+        let left_repo = repo.clone();
+        let right_repo = repo.clone();
+        let left = std::thread::spawn(move || edit(&left_repo, "task-left", "left\n"));
+        let right = std::thread::spawn(move || edit(&right_repo, "task-right", "right\n"));
+        let left = left.join().expect("left task");
+        let right = right.join().expect("right task");
+        assert_eq!(left.0, "left\n");
+        assert_eq!(right.0, "right\n");
+        assert_ne!(left.1, right.1);
+        assert!(left.1.contains("task-left"));
+        assert!(right.1.contains("task-right"));
+        assert_ne!(left.2, right.2);
+        assert!(!left.2.exists());
+        assert!(!right.2.exists());
+        assert_eq!(
+            fs::read_to_string(repo.join("shared.txt")).unwrap(),
+            "base\n"
+        );
+
+        let outside = root.join("not-a-repo");
+        fs::create_dir_all(&outside).unwrap();
+        let (scratch, created) = ensure_agent_repository(&outside).unwrap();
+        assert!(created);
+        let scratch_left = scratch.clone();
+        let scratch_right = scratch.clone();
+        let left = std::thread::spawn(move || edit(&scratch_left, "scratch-left", "s-left\n"));
+        let right = std::thread::spawn(move || edit(&scratch_right, "scratch-right", "s-right\n"));
+        let left = left.join().expect("scratch left");
+        let right = right.join().expect("scratch right");
+        assert_eq!(left.0, "s-left\n");
+        assert_eq!(right.0, "s-right\n");
+        assert_ne!(left.2, right.2);
+        assert!(!left.2.exists());
+        assert!(!right.2.exists());
+
+        match previous {
+            Some(value) => std::env::set_var("GREPPY_WORKSPACE_DIR", value),
+            None => std::env::remove_var("GREPPY_WORKSPACE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn portable_workspace_tracker_liveness_window_extends_only_while_the_owner_is_alive_and_the_heartbeat_advances(
     ) {
         use TrackerLivenessDecision::{Expired, KeepWaiting};
@@ -5423,7 +5892,7 @@ mod tests {
         ));
         let venv = root.join(".venv");
         fs::create_dir_all(&venv).unwrap();
-        let status = Command::new("git")
+        let status = greppy_git::command()
             .args(["init", "-q"])
             .current_dir(&root)
             .status()
@@ -5839,7 +6308,7 @@ mod tests {
 
     fn git(path: &Path, args: &[&str]) -> String {
         let path = git_compatible_path(path).unwrap();
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -6127,6 +6596,7 @@ mod tests {
             base_commit: "1".repeat(40),
             baseline_tree: "2".repeat(40),
             object_format: "sha1".into(),
+            split_index: true,
         };
         let colliding = SharedGitLayerManifest {
             baseline_hash: second,
@@ -6316,13 +6786,19 @@ mod tests {
         );
         assert!(workspace.linked_git_dir().join("index").is_file());
         assert!(fs::metadata(workspace.git_index_path()).unwrap().len() <= 512 * 1024);
-        assert!(fs::read_dir(workspace.linked_git_dir())
+        let shared_index = fs::read_dir(workspace.linked_git_dir())
             .unwrap()
             .filter_map(|entry| entry.ok())
-            .any(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("sharedindex.")));
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sharedindex.")
+            });
+        // The built-in Git keeps the index in one file.
+        let version = greppy_git::command().arg("--version").output().unwrap();
+        let builtin = String::from_utf8_lossy(&version.stdout).contains("greppy");
+        assert_eq!(shared_index, !builtin);
         assert!(git(workspace.worktree_path(), &["status", "--porcelain"]).is_empty());
         assert_eq!(
             filter_ignored_paths(

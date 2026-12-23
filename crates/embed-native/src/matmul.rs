@@ -128,6 +128,11 @@ enum QuantStorage {
     },
     Q8_0(Vec<BlockQ8_0>),
     Q5_0(Vec<BlockQ5_0>),
+    /// Q6_K rows read from the model file when they are needed.
+    MappedQ6K {
+        file: std::sync::Arc<memmap2::Mmap>,
+        bytes: std::ops::Range<usize>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +252,23 @@ struct BlockQ5_0 {
     qs: [u8; QK5_0 / 2],
 }
 
+#[cfg(target_arch = "x86_64")]
+impl BlockQ5_0 {
+    fn to_q8_0(&self) -> BlockQ8_0 {
+        BlockQ8_0 {
+            d: self.d,
+            qs: std::array::from_fn(|index| {
+                let low = if index < QK5_0 / 2 {
+                    self.qs[index] & 0x0f
+                } else {
+                    self.qs[index - QK5_0 / 2] >> 4
+                };
+                (low | (((self.qh >> index) & 1) as u8) << 4) as i8 - 16
+            }),
+        }
+    }
+}
+
 impl QuantMatrix {
     pub fn from_model(model: &GgufModel, name: &str) -> Result<Self> {
         let tensor = model.tensor(name)?;
@@ -258,6 +280,51 @@ impl QuantMatrix {
     pub fn from_model_q4_x8(model: &GgufModel, name: &str) -> Result<Self> {
         let tensor = model.tensor(name)?;
         Self::from_tensor_impl(name, tensor, true)
+    }
+
+    /// For the embedding model, which multiplies many rows at once: on x86 the
+    /// tiles, and for Q4_K nothing but the tiles. Such a matrix cannot be read
+    /// row by row, see [`Self::embedding_rows`].
+    pub fn from_model_for_batches(model: &GgufModel, name: &str) -> Result<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut matrix = Self::from_model_q4_x8(model, name)?;
+            if let QuantStorage::Q4K {
+                blocks,
+                x8_vnni: Some(_),
+            } = &mut matrix.storage
+            {
+                *blocks = Vec::new();
+            }
+            Ok(matrix)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Self::from_model(model, name)
+    }
+
+    /// For [`Self::embedding_rows`] only: a large Q6_K table stays in the
+    /// mapped model file. A text needs a few of its rows, a copy of all of them
+    /// was two thirds of the memory of the embedding model.
+    pub fn from_model_for_rows(model: &GgufModel, name: &str) -> Result<Self> {
+        let tensor = model.tensor(name)?;
+        if tensor.dtype != GgmlDType::Q6K || tensor.shape.len() != 2 {
+            return Self::from_model(model, name);
+        }
+        let (rows, cols) = (tensor.shape[0], tensor.shape[1]);
+        let (file, bytes) = model.mapped_tensor(name)?;
+        if cols % QK_K != 0 || bytes.len() != rows * (cols / QK_K) * Q6_K_SIZE {
+            return Err(Error::InvalidGguf(format!(
+                "matrix '{name}' shape {:?} incompatible with its {} bytes",
+                tensor.shape,
+                bytes.len()
+            )));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            rows,
+            cols,
+            storage: QuantStorage::MappedQ6K { file, bytes },
+        })
     }
 
     pub fn from_tensor(name: &str, tensor: TensorView<'_>) -> Result<Self> {
@@ -303,9 +370,7 @@ impl QuantMatrix {
                 }
                 #[cfg(target_arch = "x86_64")]
                 {
-                    let x8_vnni = (force_q4_x8
-                        && x86_kernel_kind() == X86KernelKind::AvxVnni
-                        && rows % 8 == 0)
+                    let x8_vnni = (force_q4_x8 && x86_kernel_kind().has_avx2() && rows % 8 == 0)
                         .then(|| pack_to_q4kx8_vnni(&blocks, rows));
                     QuantStorage::Q4K { blocks, x8_vnni }
                 }
@@ -317,9 +382,8 @@ impl QuantMatrix {
             GgmlDType::Q5K => {
                 let blocks = parse_q5k(tensor.raw_bytes)?;
                 #[cfg(target_arch = "x86_64")]
-                let x8 =
-                    (force_q4_x8 && x86_kernel_kind() == X86KernelKind::AvxVnni && rows % 8 == 0)
-                        .then(|| pack_to_q5kx8(&blocks, rows));
+                let x8 = (force_q4_x8 && x86_kernel_kind().has_avx2() && rows % 8 == 0)
+                    .then(|| pack_to_q5kx8(&blocks, rows));
                 #[cfg(target_arch = "aarch64")]
                 let x8 = (force_q4_x8
                     && std::arch::is_aarch64_feature_detected!("i8mm")
@@ -334,9 +398,8 @@ impl QuantMatrix {
             GgmlDType::Q6K => {
                 let blocks = parse_q6k(tensor.raw_bytes)?;
                 #[cfg(target_arch = "x86_64")]
-                let x8 =
-                    (force_q4_x8 && x86_kernel_kind() == X86KernelKind::AvxVnni && rows % 8 == 0)
-                        .then(|| pack_to_q6kx8(&blocks, rows));
+                let x8 = (force_q4_x8 && x86_kernel_kind().has_avx2() && rows % 8 == 0)
+                    .then(|| pack_to_q6kx8(&blocks, rows));
                 #[cfg(target_arch = "aarch64")]
                 let x8 = (force_q4_x8
                     && std::arch::is_aarch64_feature_detected!("i8mm")
@@ -349,6 +412,15 @@ impl QuantMatrix {
                 }
             }
             GgmlDType::Q8_0 => QuantStorage::Q8_0(parse_q8_0(tensor.raw_bytes)?),
+            // The same numbers with one byte each: unpacking them again for
+            // every input row took longer than multiplying.
+            #[cfg(target_arch = "x86_64")]
+            GgmlDType::Q5_0 if x86_kernel_kind().has_avx2() => QuantStorage::Q8_0(
+                parse_q5_0(tensor.raw_bytes)?
+                    .iter()
+                    .map(BlockQ5_0::to_q8_0)
+                    .collect(),
+            ),
             GgmlDType::Q5_0 => QuantStorage::Q5_0(parse_q5_0(tensor.raw_bytes)?),
             other => return Err(Error::UnsupportedDType(other)),
         };
@@ -456,7 +528,7 @@ impl QuantMatrix {
                         x8_vnni,
                         &input.repeated_x4,
                         self.cols,
-                        dot8x1_q4k_q8k_avxvnni,
+                        dot8x1_q4k_q8k_x86,
                         out,
                     );
                     return Ok(());
@@ -524,7 +596,7 @@ impl QuantMatrix {
                             x8,
                             &input.repeated_x4,
                             self.cols,
-                            dot8x1_q6k_q8k_avxvnni,
+                            dot8x1_q6k_q8k_x86,
                             out,
                         );
                         return Ok(());
@@ -648,7 +720,7 @@ impl QuantMatrix {
                 }
                 #[cfg(target_arch = "x86_64")]
                 if let Some(x8_vnni) = x8_vnni {
-                    matmul_q4kx8_batched_avxvnni_prepared(x8_vnni, input, self.rows)
+                    matmul_q4kx8_batched_x86_prepared(x8_vnni, input, self.rows)
                 } else {
                     matmul_q4k_batched_prepared(
                         blocks,
@@ -686,7 +758,7 @@ impl QuantMatrix {
                 }
                 #[cfg(target_arch = "x86_64")]
                 if let Some(x8) = x8 {
-                    matmul_q5kx8_batched_avxvnni_prepared(x8, input, self.rows)
+                    matmul_q5kx8_batched_x86_prepared(x8, input, self.rows)
                 } else {
                     matmul_q5k_batched_prepared(
                         blocks,
@@ -724,7 +796,7 @@ impl QuantMatrix {
                 }
                 #[cfg(target_arch = "x86_64")]
                 if let Some(x8) = x8 {
-                    matmul_q6kx8_batched_avxvnni_prepared(x8, input, self.rows)
+                    matmul_q6kx8_batched_x86_prepared(x8, input, self.rows)
                 } else {
                     matmul_q6k_batched_prepared(
                         blocks,
@@ -810,7 +882,11 @@ impl QuantMatrix {
                 x8_vnni,
             } => {
                 let row_blocks = self.cols / QK_K;
-                if lhs_rows >= 4 {
+                #[cfg(target_arch = "x86_64")]
+                let batched = lhs_rows > 1 && x8_vnni.is_some();
+                #[cfg(not(target_arch = "x86_64"))]
+                let batched = false;
+                if lhs_rows >= 4 || batched {
                     #[cfg(target_arch = "aarch64")]
                     if let Some(x8) = x8 {
                         out = matmul_q4kx8_batched(x8, lhs, lhs_rows, self.rows, self.cols);
@@ -819,9 +895,8 @@ impl QuantMatrix {
                     }
                     #[cfg(target_arch = "x86_64")]
                     if let Some(x8_vnni) = x8_vnni {
-                        out = matmul_q4kx8_batched_avxvnni(
-                            x8_vnni, lhs, lhs_rows, self.rows, self.cols,
-                        );
+                        out =
+                            matmul_q4kx8_batched_x86(x8_vnni, lhs, lhs_rows, self.rows, self.cols);
                     } else {
                         out = matmul_q4k_batched(rhs, lhs, lhs_rows, self.rows, self.cols);
                     }
@@ -856,7 +931,7 @@ impl QuantMatrix {
                     };
                     #[cfg(target_arch = "x86_64")]
                     let used_x8 = if let Some(x8_vnni) = x8_vnni {
-                        out = matvec_x8(x8_vnni, lhs, self.rows, self.cols, dot8x1_q4k_q8k_avxvnni);
+                        out = matvec_x8(x8_vnni, lhs, self.rows, self.cols, dot8x1_q4k_q8k_x86);
                         true
                     } else {
                         false
@@ -943,7 +1018,7 @@ impl QuantMatrix {
                 if lhs_rows >= 4 {
                     #[cfg(target_arch = "x86_64")]
                     if let Some(x8) = x8 {
-                        out = matmul_q5kx8_batched_avxvnni(x8, lhs, lhs_rows, self.rows, self.cols);
+                        out = matmul_q5kx8_batched_x86(x8, lhs, lhs_rows, self.rows, self.cols);
                     } else {
                         out = matmul_q5k_batched(rhs, lhs, lhs_rows, self.rows, self.cols);
                     }
@@ -999,7 +1074,7 @@ impl QuantMatrix {
                 if lhs_rows >= 4 {
                     #[cfg(target_arch = "x86_64")]
                     if let Some(x8) = x8 {
-                        out = matmul_q6kx8_batched_avxvnni(x8, lhs, lhs_rows, self.rows, self.cols);
+                        out = matmul_q6kx8_batched_x86(x8, lhs, lhs_rows, self.rows, self.cols);
                     } else {
                         out = matmul_q6k_batched(rhs, lhs, lhs_rows, self.rows, self.cols);
                     }
@@ -1017,7 +1092,7 @@ impl QuantMatrix {
                     #[cfg(target_arch = "x86_64")]
                     let used_x8 = if self.rows <= Q6K_X8_MATVEC_MAX_ROWS {
                         if let Some(x8) = x8 {
-                            out = matvec_x8(x8, lhs, self.rows, self.cols, dot8x1_q6k_q8k_avxvnni);
+                            out = matvec_x8(x8, lhs, self.rows, self.cols, dot8x1_q6k_q8k_x86);
                             true
                         } else {
                             false
@@ -1159,6 +1234,12 @@ impl QuantMatrix {
                         });
                 }
             }
+            QuantStorage::MappedQ6K { .. } => {
+                return Err(Error::InvalidGguf(format!(
+                    "{} was loaded for its rows only",
+                    self.name
+                )));
+            }
             QuantStorage::Q5_0(rhs) => {
                 let row_blocks = self.cols / QK5_0;
                 if lhs_rows == 1 {
@@ -1238,6 +1319,12 @@ impl QuantMatrix {
             QuantStorage::F32(values) => {
                 dst.copy_from_slice(&values[row * self.cols..(row + 1) * self.cols]);
             }
+            QuantStorage::Q4K { blocks, .. } if blocks.is_empty() => {
+                return Err(Error::InvalidGguf(format!(
+                    "{} was loaded for batches only",
+                    self.name
+                )));
+            }
             QuantStorage::Q4K { blocks, .. } => {
                 let row_blocks = self.cols / QK_K;
                 dequantize_q4k_row(&blocks[row * row_blocks..(row + 1) * row_blocks], dst);
@@ -1249,6 +1336,11 @@ impl QuantMatrix {
             QuantStorage::Q6K { blocks, .. } => {
                 let row_blocks = self.cols / QK_K;
                 dequantize_q6k_row(&blocks[row * row_blocks..(row + 1) * row_blocks], dst);
+            }
+            QuantStorage::MappedQ6K { file, bytes } => {
+                let row_bytes = self.cols / QK_K * Q6_K_SIZE;
+                let start = bytes.start + row * row_bytes;
+                dequantize_q6k_row(&parse_q6k(&file[start..start + row_bytes])?, dst);
             }
             QuantStorage::Q8_0(blocks) => {
                 let row_blocks = self.cols / QK8_0;
@@ -1584,7 +1676,7 @@ fn matmul_q4kx8_batched_prepared(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_q4kx8_batched_avxvnni(
+fn matmul_q4kx8_batched_x86(
     rhs: &[BlockQ4Kx8Vnni],
     lhs: &[f32],
     lhs_rows: usize,
@@ -1619,7 +1711,7 @@ fn matmul_q4kx8_batched_avxvnni(
                 let tiled_groups = activation_tiles.len() & !1;
                 for input_tile in (0..tiled_groups).step_by(2) {
                     let values = unsafe {
-                        dot8x8_q4k_q8k_avxvnni(
+                        dot8x8_q4k_q8k_x86(
                             weights,
                             [
                                 &activation_tiles[input_tile],
@@ -1638,7 +1730,7 @@ fn matmul_q4kx8_batched_avxvnni(
                     }
                 }
                 for (tail_tile, xq) in activation_tiles[tiled_groups..].iter().enumerate() {
-                    let values = unsafe { dot8x4_q4k_q8k_avxvnni(weights, xq) };
+                    let values = unsafe { dot8x4_q4k_q8k_x86(weights, xq) };
                     for input_lane in 0..4 {
                         let input_row = (tiled_groups + tail_tile) * 4 + input_lane;
                         for output_lane in 0..8 {
@@ -1649,7 +1741,7 @@ fn matmul_q4kx8_batched_avxvnni(
                 }
                 for (tail_lane, xq) in tail_tiles.iter().enumerate() {
                     let input_row = tiled_rows + tail_lane;
-                    let values = unsafe { dot8x4_q4k_q8k_avxvnni(weights, xq) }[0];
+                    let values = unsafe { dot8x4_q4k_q8k_x86(weights, xq) }[0];
                     for output_lane in 0..8 {
                         group_dst[output_lane * lhs_rows + input_row] = values[output_lane];
                     }
@@ -1660,7 +1752,7 @@ fn matmul_q4kx8_batched_avxvnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_x8_batched_avxvnni_prepared<T: Sync>(
+fn matmul_x8_batched_x86_prepared<T: Sync>(
     rhs: &[T],
     input: &PreparedQ8KRows,
     matrix_rows: usize,
@@ -1748,7 +1840,7 @@ fn matmul_x8_batched_avxvnni_prepared<T: Sync>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_q4kx8_batched_avxvnni_prepared(
+fn matmul_q4kx8_batched_x86_prepared(
     rhs: &[BlockQ4Kx8Vnni],
     input: &PreparedQ8KRows,
     matrix_rows: usize,
@@ -1769,7 +1861,7 @@ fn matmul_q4kx8_batched_avxvnni_prepared(
 
                 if input_rows >= 16 {
                     let values = unsafe {
-                        dot8x16_q4k_q8k_avxvnni(
+                        dot8x16_q4k_q8k_x86(
                             weights,
                             [
                                 &input.tiles_x4[input_tile],
@@ -1790,7 +1882,7 @@ fn matmul_q4kx8_batched_avxvnni_prepared(
 
                 if input_rows - local_row >= 8 {
                     let values = unsafe {
-                        dot8x8_q4k_q8k_avxvnni(
+                        dot8x8_q4k_q8k_x86(
                             weights,
                             [&input.tiles_x4[input_tile], &input.tiles_x4[input_tile + 1]],
                         )
@@ -1807,7 +1899,7 @@ fn matmul_q4kx8_batched_avxvnni_prepared(
 
                 if input_rows - local_row >= 4 {
                     let values =
-                        unsafe { dot8x4_q4k_q8k_avxvnni(weights, &input.tiles_x4[input_tile]) };
+                        unsafe { dot8x4_q4k_q8k_x86(weights, &input.tiles_x4[input_tile]) };
                     for input_lane in 0..4 {
                         let dst = (local_row + input_lane) * matrix_rows + group * 8;
                         chunk[dst..dst + 8].copy_from_slice(&values[input_lane]);
@@ -1821,7 +1913,7 @@ fn matmul_q4kx8_batched_avxvnni_prepared(
                         .as_ref()
                         .expect("ragged prepared Q8_K rows must have a tail tile");
                     debug_assert_eq!(*tail_rows, input_rows - local_row);
-                    let values = unsafe { dot8x4_q4k_q8k_avxvnni(weights, tail) };
+                    let values = unsafe { dot8x4_q4k_q8k_x86(weights, tail) };
                     for input_lane in 0..*tail_rows {
                         let dst = (local_row + input_lane) * matrix_rows + group * 8;
                         chunk[dst..dst + 8].copy_from_slice(&values[input_lane]);
@@ -1832,36 +1924,95 @@ fn matmul_q4kx8_batched_avxvnni_prepared(
     out
 }
 
+/// The tile kernels in both x86 versions, and one that picks the version this
+/// processor has. They compute the same integers, so the results are equal.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x4_q4k_q8k_avxvnni(
-    weights: &[BlockQ4Kx8Vnni],
-    inputs: &[BlockQ8Kx4],
-) -> [[f32; 8]; 4] {
-    dot8x4n_q4k_q8k_avxvnni(weights, [inputs])[0]
+macro_rules! x86_tile_kernels {
+    ($($any:ident $vnni:ident $avx2:ident ($input:ty) -> $output:ty,
+        $weight:ty, ($weights:ident, $inputs:ident, $version:ident) $kernel:expr;)*) => {$(
+        #[target_feature(enable = "avx2,avxvnni")]
+        unsafe fn $vnni($weights: &[$weight], $inputs: $input) -> $output {
+            const $version: bool = true;
+            $kernel
+        }
+
+        #[target_feature(enable = "avx2")]
+        unsafe fn $avx2($weights: &[$weight], $inputs: $input) -> $output {
+            const $version: bool = false;
+            $kernel
+        }
+
+        /// Needs a processor with AVX2.
+        unsafe fn $any($weights: &[$weight], $inputs: $input) -> $output {
+            if x86_kernel_kind() == X86KernelKind::AvxVnni {
+                $vnni($weights, $inputs)
+            } else {
+                $avx2($weights, $inputs)
+            }
+        }
+    )*};
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x8_q4k_q8k_avxvnni(
-    weights: &[BlockQ4Kx8Vnni],
-    inputs: [&[BlockQ8Kx4]; 2],
-) -> [[[f32; 8]; 4]; 2] {
-    dot8x4n_q4k_q8k_avxvnni(weights, inputs)
+x86_tile_kernels! {
+    dot8x4_q4k_q8k_x86 dot8x4_q4k_q8k_avxvnni dot8x4_q4k_q8k_avx2 (&[BlockQ8Kx4]) -> [[f32; 8]; 4],
+        BlockQ4Kx8Vnni, (weights, inputs, VNNI) dot8x4n_q4k_q8k::<VNNI, 1>(weights, [inputs])[0];
+    dot8x8_q4k_q8k_x86 dot8x8_q4k_q8k_avxvnni dot8x8_q4k_q8k_avx2 ([&[BlockQ8Kx4]; 2]) -> [[[f32; 8]; 4]; 2],
+        BlockQ4Kx8Vnni, (weights, inputs, VNNI) dot8x4n_q4k_q8k::<VNNI, 2>(weights, inputs);
+    dot8x16_q4k_q8k_x86 dot8x16_q4k_q8k_avxvnni dot8x16_q4k_q8k_avx2 ([&[BlockQ8Kx4]; 4]) -> [[[f32; 8]; 4]; 4],
+        BlockQ4Kx8Vnni, (weights, inputs, VNNI) dot8x4n_q4k_q8k::<VNNI, 4>(weights, inputs);
+    dot8x1_q4k_q8k_x86 dot8x1_q4k_q8k_avxvnni dot8x1_q4k_q8k_avx2 (&[BlockQ8Kx4]) -> [f32; 8],
+        BlockQ4Kx8Vnni, (weights, inputs, VNNI) dot8x1_q4k_q8k::<VNNI>(weights, inputs);
+    dot8x4_q5k_q8k_x86 dot8x4_q5k_q8k_avxvnni dot8x4_q5k_q8k_avx2 (&[BlockQ8Kx4]) -> [[f32; 8]; 4],
+        BlockQ5Kx8, (weights, inputs, VNNI) dot8x4n_q5k_q8k::<VNNI, 1>(weights, [inputs])[0];
+    dot8x8_q5k_q8k_x86 dot8x8_q5k_q8k_avxvnni dot8x8_q5k_q8k_avx2 ([&[BlockQ8Kx4]; 2]) -> [[[f32; 8]; 4]; 2],
+        BlockQ5Kx8, (weights, inputs, VNNI) dot8x4n_q5k_q8k::<VNNI, 2>(weights, inputs);
+    dot8x16_q5k_q8k_x86 dot8x16_q5k_q8k_avxvnni dot8x16_q5k_q8k_avx2 ([&[BlockQ8Kx4]; 4]) -> [[[f32; 8]; 4]; 4],
+        BlockQ5Kx8, (weights, inputs, VNNI) dot8x4n_q5k_q8k::<VNNI, 4>(weights, inputs);
+    dot8x1_q5k_q8k_x86 dot8x1_q5k_q8k_avxvnni dot8x1_q5k_q8k_avx2 (&[BlockQ8Kx4]) -> [f32; 8],
+        BlockQ5Kx8, (weights, inputs, VNNI) dot8x1_q5k_q8k::<VNNI>(weights, inputs);
+    dot8x4_q6k_q8k_x86 dot8x4_q6k_q8k_avxvnni dot8x4_q6k_q8k_avx2 (&[BlockQ8Kx4]) -> [[f32; 8]; 4],
+        BlockQ6Kx8, (weights, inputs, VNNI) dot8x4n_q6k_q8k::<VNNI, 1>(weights, [inputs])[0];
+    dot8x8_q6k_q8k_x86 dot8x8_q6k_q8k_avxvnni dot8x8_q6k_q8k_avx2 ([&[BlockQ8Kx4]; 2]) -> [[[f32; 8]; 4]; 2],
+        BlockQ6Kx8, (weights, inputs, VNNI) dot8x4n_q6k_q8k::<VNNI, 2>(weights, inputs);
+    dot8x16_q6k_q8k_x86 dot8x16_q6k_q8k_avxvnni dot8x16_q6k_q8k_avx2 ([&[BlockQ8Kx4]; 4]) -> [[[f32; 8]; 4]; 4],
+        BlockQ6Kx8, (weights, inputs, VNNI) dot8x4n_q6k_q8k::<VNNI, 4>(weights, inputs);
+    dot8x1_q6k_q8k_x86 dot8x1_q6k_q8k_avxvnni dot8x1_q6k_q8k_avx2 (&[BlockQ8Kx4]) -> [f32; 8],
+        BlockQ6Kx8, (weights, inputs, VNNI) dot8x1_q6k_q8k::<VNNI>(weights, inputs);
+}
+
+/// Add the products of unsigned weights and signed inputs to `sums`. AVX-VNNI
+/// has one instruction for it and sums in 32 bits; without it the sums stay in
+/// 16 bits until [`sum_products`]. A kernel adds four times with weights up to
+/// 31 or twice with weights up to 63, at most 2 * 2 * 63 * 128 = 32256.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn add_products<const VNNI: bool>(
+    sums: __m256i,
+    weights: __m256i,
+    inputs: __m256i,
+) -> __m256i {
+    if VNNI {
+        _mm256_dpbusd_avx_epi32(sums, weights, inputs)
+    } else {
+        _mm256_add_epi16(sums, _mm256_maddubs_epi16(weights, inputs))
+    }
+}
+
+/// The eight 32-bit sums of [`add_products`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn sum_products<const VNNI: bool>(sums: __m256i) -> __m256i {
+    if VNNI {
+        sums
+    } else {
+        _mm256_madd_epi16(sums, _mm256_set1_epi16(1))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x16_q4k_q8k_avxvnni(
-    weights: &[BlockQ4Kx8Vnni],
-    inputs: [&[BlockQ8Kx4]; 4],
-) -> [[[f32; 8]; 4]; 4] {
-    dot8x4n_q4k_q8k_avxvnni(weights, inputs)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x4n_q4k_q8k_avxvnni<const INPUT_TILES: usize>(
+#[inline(always)]
+unsafe fn dot8x4n_q4k_q8k<const VNNI: bool, const INPUT_TILES: usize>(
     weights: &[BlockQ4Kx8Vnni],
     inputs: [&[BlockQ8Kx4]; INPUT_TILES],
 ) -> [[[f32; 8]; 4]; INPUT_TILES] {
@@ -1906,7 +2057,7 @@ unsafe fn dot8x4n_q4k_q8k_avxvnni<const INPUT_TILES: usize>(
                                     _mm256_broadcastsi128_si256(raw_inputs),
                                     input_order,
                                 );
-                                pair_acc[input_tile][input_pair] = _mm256_dpbusd_avx_epi32(
+                                pair_acc[input_tile][input_pair] = add_products::<VNNI>(
                                     pair_acc[input_tile][input_pair],
                                     quantized_weights,
                                     quantized_inputs,
@@ -1919,7 +2070,7 @@ unsafe fn dot8x4n_q4k_q8k_avxvnni<const INPUT_TILES: usize>(
                             let mut partial = [0i32; 8];
                             _mm256_storeu_si256(
                                 partial.as_mut_ptr() as *mut __m256i,
-                                pair_acc[input_tile][input_pair],
+                                sum_products::<VNNI>(pair_acc[input_tile][input_pair]),
                             );
                             let output0 = output_pair * 2;
                             let output1 = output0 + 1;
@@ -1969,8 +2120,11 @@ unsafe fn dot8x4n_q4k_q8k_avxvnni<const INPUT_TILES: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x1_q4k_q8k_avxvnni(weights: &[BlockQ4Kx8Vnni], inputs: &[BlockQ8Kx4]) -> [f32; 8] {
+#[inline(always)]
+unsafe fn dot8x1_q4k_q8k<const VNNI: bool>(
+    weights: &[BlockQ4Kx8Vnni],
+    inputs: &[BlockQ8Kx4],
+) -> [f32; 8] {
     let low_nibble = _mm256_set1_epi8(0x0f);
     let weight_order = _mm256_setr_epi32(0, 2, 0, 2, 1, 3, 1, 3);
     let input_order = _mm256_setr_epi32(0, 0, 2, 2, 1, 1, 3, 3);
@@ -2010,14 +2164,14 @@ unsafe fn dot8x1_q4k_q8k_avxvnni(weights: &[BlockQ4Kx8Vnni], inputs: &[BlockQ8Kx
                             _mm256_broadcastsi128_si256(raw_inputs),
                             input_order,
                         );
-                        accumulator = _mm256_dpbusd_avx_epi32(
-                            accumulator,
-                            quantized_weights,
-                            quantized_inputs,
-                        );
+                        accumulator =
+                            add_products::<VNNI>(accumulator, quantized_weights, quantized_inputs);
                     }
                     let mut partial = [0i32; 8];
-                    _mm256_storeu_si256(partial.as_mut_ptr() as *mut __m256i, accumulator);
+                    _mm256_storeu_si256(
+                        partial.as_mut_ptr() as *mut __m256i,
+                        sum_products::<VNNI>(accumulator),
+                    );
                     let output0 = output_pair * 2;
                     let output1 = output0 + 1;
                     integer_sums[output0] +=
@@ -2043,7 +2197,7 @@ unsafe fn dot8x1_q4k_q8k_avxvnni(weights: &[BlockQ4Kx8Vnni], inputs: &[BlockQ8Kx
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_q5kx8_batched_avxvnni(
+fn matmul_q5kx8_batched_x86(
     rhs: &[BlockQ5Kx8],
     lhs: &[f32],
     lhs_rows: usize,
@@ -2074,7 +2228,7 @@ fn matmul_q5kx8_batched_avxvnni(
                 let tiled_groups = activation_tiles.len() & !1;
                 for input_tile in (0..tiled_groups).step_by(2) {
                     let values = unsafe {
-                        dot8x8_q5k_q8k_avxvnni(
+                        dot8x8_q5k_q8k_x86(
                             weights,
                             [
                                 &activation_tiles[input_tile],
@@ -2093,7 +2247,7 @@ fn matmul_q5kx8_batched_avxvnni(
                     }
                 }
                 for (tail_tile, xq) in activation_tiles[tiled_groups..].iter().enumerate() {
-                    let values = unsafe { dot8x4_q5k_q8k_avxvnni(weights, xq) };
+                    let values = unsafe { dot8x4_q5k_q8k_x86(weights, xq) };
                     for input_lane in 0..4 {
                         let input_row = (tiled_groups + tail_tile) * 4 + input_lane;
                         for output_lane in 0..8 {
@@ -2104,7 +2258,7 @@ fn matmul_q5kx8_batched_avxvnni(
                 }
                 for (tail_lane, xq) in tail_tiles.iter().enumerate() {
                     let input_row = tiled_rows + tail_lane;
-                    let values = unsafe { dot8x4_q5k_q8k_avxvnni(weights, xq) }[0];
+                    let values = unsafe { dot8x4_q5k_q8k_x86(weights, xq) }[0];
                     for output_lane in 0..8 {
                         group_dst[output_lane * lhs_rows + input_row] = values[output_lane];
                     }
@@ -2115,48 +2269,24 @@ fn matmul_q5kx8_batched_avxvnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_q5kx8_batched_avxvnni_prepared(
+fn matmul_q5kx8_batched_x86_prepared(
     rhs: &[BlockQ5Kx8],
     input: &PreparedQ8KRows,
     matrix_rows: usize,
 ) -> Vec<f32> {
-    matmul_x8_batched_avxvnni_prepared(
+    matmul_x8_batched_x86_prepared(
         rhs,
         input,
         matrix_rows,
-        dot8x4_q5k_q8k_avxvnni,
-        dot8x8_q5k_q8k_avxvnni,
-        dot8x16_q5k_q8k_avxvnni,
+        dot8x4_q5k_q8k_x86,
+        dot8x8_q5k_q8k_x86,
+        dot8x16_q5k_q8k_x86,
     )
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x4_q5k_q8k_avxvnni(weights: &[BlockQ5Kx8], inputs: &[BlockQ8Kx4]) -> [[f32; 8]; 4] {
-    dot8x4n_q5k_q8k_avxvnni(weights, [inputs])[0]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x8_q5k_q8k_avxvnni(
-    weights: &[BlockQ5Kx8],
-    inputs: [&[BlockQ8Kx4]; 2],
-) -> [[[f32; 8]; 4]; 2] {
-    dot8x4n_q5k_q8k_avxvnni(weights, inputs)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x16_q5k_q8k_avxvnni(
-    weights: &[BlockQ5Kx8],
-    inputs: [&[BlockQ8Kx4]; 4],
-) -> [[[f32; 8]; 4]; 4] {
-    dot8x4n_q5k_q8k_avxvnni(weights, inputs)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x4n_q5k_q8k_avxvnni<const INPUT_TILES: usize>(
+#[inline(always)]
+unsafe fn dot8x4n_q5k_q8k<const VNNI: bool, const INPUT_TILES: usize>(
     weights: &[BlockQ5Kx8],
     inputs: [&[BlockQ8Kx4]; INPUT_TILES],
 ) -> [[[f32; 8]; 4]; INPUT_TILES] {
@@ -2194,7 +2324,7 @@ unsafe fn dot8x4n_q5k_q8k_avxvnni<const INPUT_TILES: usize>(
                                 _mm256_broadcastsi128_si256(raw_inputs),
                                 input_order,
                             );
-                            pair_acc[input_tile][input_pair] = _mm256_dpbusd_avx_epi32(
+                            pair_acc[input_tile][input_pair] = add_products::<VNNI>(
                                 pair_acc[input_tile][input_pair],
                                 quantized_weights,
                                 quantized_inputs,
@@ -2207,7 +2337,7 @@ unsafe fn dot8x4n_q5k_q8k_avxvnni<const INPUT_TILES: usize>(
                         let mut partial = [0i32; 8];
                         _mm256_storeu_si256(
                             partial.as_mut_ptr() as *mut __m256i,
-                            pair_acc[input_tile][input_pair],
+                            sum_products::<VNNI>(pair_acc[input_tile][input_pair]),
                         );
                         let output0 = output_pair * 2;
                         let output1 = output0 + 1;
@@ -2256,8 +2386,11 @@ unsafe fn dot8x4n_q5k_q8k_avxvnni<const INPUT_TILES: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x1_q5k_q8k_avxvnni(weights: &[BlockQ5Kx8], inputs: &[BlockQ8Kx4]) -> [f32; 8] {
+#[inline(always)]
+unsafe fn dot8x1_q5k_q8k<const VNNI: bool>(
+    weights: &[BlockQ5Kx8],
+    inputs: &[BlockQ8Kx4],
+) -> [f32; 8] {
     let weight_order = _mm256_setr_epi32(0, 2, 0, 2, 1, 3, 1, 3);
     let input_order = _mm256_setr_epi32(0, 0, 2, 2, 1, 1, 3, 3);
     let mut output = [0.0f32; 8];
@@ -2286,10 +2419,13 @@ unsafe fn dot8x1_q5k_q8k_avxvnni(weights: &[BlockQ5Kx8], inputs: &[BlockQ8Kx4]) 
                         input_order,
                     );
                     accumulator =
-                        _mm256_dpbusd_avx_epi32(accumulator, quantized_weights, quantized_inputs);
+                        add_products::<VNNI>(accumulator, quantized_weights, quantized_inputs);
                 }
                 let mut partial = [0i32; 8];
-                _mm256_storeu_si256(partial.as_mut_ptr() as *mut __m256i, accumulator);
+                _mm256_storeu_si256(
+                    partial.as_mut_ptr() as *mut __m256i,
+                    sum_products::<VNNI>(accumulator),
+                );
                 let output0 = output_pair * 2;
                 let output1 = output0 + 1;
                 integer_sums[output0] +=
@@ -2314,7 +2450,7 @@ unsafe fn dot8x1_q5k_q8k_avxvnni(weights: &[BlockQ5Kx8], inputs: &[BlockQ8Kx4]) 
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_q6kx8_batched_avxvnni(
+fn matmul_q6kx8_batched_x86(
     rhs: &[BlockQ6Kx8],
     lhs: &[f32],
     lhs_rows: usize,
@@ -2345,7 +2481,7 @@ fn matmul_q6kx8_batched_avxvnni(
                 let tiled_groups = activation_tiles.len() & !1;
                 for input_tile in (0..tiled_groups).step_by(2) {
                     let values = unsafe {
-                        dot8x8_q6k_q8k_avxvnni(
+                        dot8x8_q6k_q8k_x86(
                             weights,
                             [
                                 &activation_tiles[input_tile],
@@ -2364,7 +2500,7 @@ fn matmul_q6kx8_batched_avxvnni(
                     }
                 }
                 for (tail_tile, xq) in activation_tiles[tiled_groups..].iter().enumerate() {
-                    let values = unsafe { dot8x4_q6k_q8k_avxvnni(weights, xq) };
+                    let values = unsafe { dot8x4_q6k_q8k_x86(weights, xq) };
                     for input_lane in 0..4 {
                         let input_row = (tiled_groups + tail_tile) * 4 + input_lane;
                         for output_lane in 0..8 {
@@ -2375,7 +2511,7 @@ fn matmul_q6kx8_batched_avxvnni(
                 }
                 for (tail_lane, xq) in tail_tiles.iter().enumerate() {
                     let input_row = tiled_rows + tail_lane;
-                    let values = unsafe { dot8x4_q6k_q8k_avxvnni(weights, xq) }[0];
+                    let values = unsafe { dot8x4_q6k_q8k_x86(weights, xq) }[0];
                     for output_lane in 0..8 {
                         group_dst[output_lane * lhs_rows + input_row] = values[output_lane];
                     }
@@ -2386,48 +2522,24 @@ fn matmul_q6kx8_batched_avxvnni(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn matmul_q6kx8_batched_avxvnni_prepared(
+fn matmul_q6kx8_batched_x86_prepared(
     rhs: &[BlockQ6Kx8],
     input: &PreparedQ8KRows,
     matrix_rows: usize,
 ) -> Vec<f32> {
-    matmul_x8_batched_avxvnni_prepared(
+    matmul_x8_batched_x86_prepared(
         rhs,
         input,
         matrix_rows,
-        dot8x4_q6k_q8k_avxvnni,
-        dot8x8_q6k_q8k_avxvnni,
-        dot8x16_q6k_q8k_avxvnni,
+        dot8x4_q6k_q8k_x86,
+        dot8x8_q6k_q8k_x86,
+        dot8x16_q6k_q8k_x86,
     )
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x4_q6k_q8k_avxvnni(weights: &[BlockQ6Kx8], inputs: &[BlockQ8Kx4]) -> [[f32; 8]; 4] {
-    dot8x4n_q6k_q8k_avxvnni(weights, [inputs])[0]
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x8_q6k_q8k_avxvnni(
-    weights: &[BlockQ6Kx8],
-    inputs: [&[BlockQ8Kx4]; 2],
-) -> [[[f32; 8]; 4]; 2] {
-    dot8x4n_q6k_q8k_avxvnni(weights, inputs)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x16_q6k_q8k_avxvnni(
-    weights: &[BlockQ6Kx8],
-    inputs: [&[BlockQ8Kx4]; 4],
-) -> [[[f32; 8]; 4]; 4] {
-    dot8x4n_q6k_q8k_avxvnni(weights, inputs)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x4n_q6k_q8k_avxvnni<const INPUT_TILES: usize>(
+#[inline(always)]
+unsafe fn dot8x4n_q6k_q8k<const VNNI: bool, const INPUT_TILES: usize>(
     weights: &[BlockQ6Kx8],
     inputs: [&[BlockQ8Kx4]; INPUT_TILES],
 ) -> [[[f32; 8]; 4]; INPUT_TILES] {
@@ -2465,7 +2577,7 @@ unsafe fn dot8x4n_q6k_q8k_avxvnni<const INPUT_TILES: usize>(
                                 _mm256_broadcastsi128_si256(raw_inputs),
                                 input_order,
                             );
-                            pair_acc[input_tile][input_pair] = _mm256_dpbusd_avx_epi32(
+                            pair_acc[input_tile][input_pair] = add_products::<VNNI>(
                                 pair_acc[input_tile][input_pair],
                                 quantized_weights,
                                 quantized_inputs,
@@ -2478,7 +2590,7 @@ unsafe fn dot8x4n_q6k_q8k_avxvnni<const INPUT_TILES: usize>(
                         let mut partial = [0i32; 8];
                         _mm256_storeu_si256(
                             partial.as_mut_ptr() as *mut __m256i,
-                            pair_acc[input_tile][input_pair],
+                            sum_products::<VNNI>(pair_acc[input_tile][input_pair]),
                         );
                         let output0 = output_pair * 2;
                         let output1 = output0 + 1;
@@ -2524,8 +2636,11 @@ unsafe fn dot8x4n_q6k_q8k_avxvnni<const INPUT_TILES: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,avxvnni")]
-unsafe fn dot8x1_q6k_q8k_avxvnni(weights: &[BlockQ6Kx8], inputs: &[BlockQ8Kx4]) -> [f32; 8] {
+#[inline(always)]
+unsafe fn dot8x1_q6k_q8k<const VNNI: bool>(
+    weights: &[BlockQ6Kx8],
+    inputs: &[BlockQ8Kx4],
+) -> [f32; 8] {
     let weight_order = _mm256_setr_epi32(0, 2, 0, 2, 1, 3, 1, 3);
     let input_order = _mm256_setr_epi32(0, 0, 2, 2, 1, 1, 3, 3);
     let mut output = [0.0f32; 8];
@@ -2554,10 +2669,13 @@ unsafe fn dot8x1_q6k_q8k_avxvnni(weights: &[BlockQ6Kx8], inputs: &[BlockQ8Kx4]) 
                         input_order,
                     );
                     accumulator =
-                        _mm256_dpbusd_avx_epi32(accumulator, quantized_weights, quantized_inputs);
+                        add_products::<VNNI>(accumulator, quantized_weights, quantized_inputs);
                 }
                 let mut partial = [0i32; 8];
-                _mm256_storeu_si256(partial.as_mut_ptr() as *mut __m256i, accumulator);
+                _mm256_storeu_si256(
+                    partial.as_mut_ptr() as *mut __m256i,
+                    sum_products::<VNNI>(accumulator),
+                );
                 let output0 = output_pair * 2;
                 let output1 = output0 + 1;
                 integer_sums[output0] +=
@@ -3367,6 +3485,7 @@ impl QuantStorage {
             Self::Q6K { blocks, .. } => blocks.len(),
             Self::Q8_0(v) => v.len(),
             Self::Q5_0(v) => v.len(),
+            Self::MappedQ6K { bytes, .. } => bytes.len() / Q6_K_SIZE,
         }
     }
 }
@@ -4924,12 +5043,7 @@ fn dot4_q8_0_q8_0(
     #[cfg(target_arch = "x86_64")]
     if x86_kernel_kind().has_avx2() {
         unsafe {
-            return (
-                dot_q8_0_q8_0_avx2(xs0, ys),
-                dot_q8_0_q8_0_avx2(xs1, ys),
-                dot_q8_0_q8_0_avx2(xs2, ys),
-                dot_q8_0_q8_0_avx2(xs3, ys),
-            );
+            return dot4_q8_0_q8_0_avx2([xs0, xs1, xs2, xs3], ys);
         }
     }
 
@@ -6145,6 +6259,50 @@ unsafe fn dot_q8_0_q8_0_avx2(xs: &[BlockQ8_0], ys: &[BlockQ8_0]) -> f32 {
     sum as f32
 }
 
+/// [`dot_q8_0_q8_0_avx2`] for four rows at once, with the same result. The
+/// inputs come from [`quantize_q8_0`] and are never -128, so their sign can be
+/// moved and two products fit 16 bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot4_q8_0_q8_0_avx2(xs: [&[BlockQ8_0]; 4], ys: &[BlockQ8_0]) -> (f32, f32, f32, f32) {
+    let ones = _mm256_set1_epi16(1);
+    let mut sums = _mm256_setzero_pd();
+    for (block, y) in ys.iter().enumerate() {
+        let x = [&xs[0][block], &xs[1][block], &xs[2][block], &xs[3][block]];
+        let input = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
+        let mut dots = [_mm256_setzero_si256(); 4];
+        for (dot, x) in dots.iter_mut().zip(x) {
+            let weights = _mm256_loadu_si256(x.qs.as_ptr() as *const __m256i);
+            *dot = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_abs_epi8(weights), _mm256_sign_epi8(input, weights)),
+                ones,
+            );
+        }
+        let dots = _mm256_hadd_epi32(
+            _mm256_hadd_epi32(dots[0], dots[1]),
+            _mm256_hadd_epi32(dots[2], dots[3]),
+        );
+        let dots = _mm_add_epi32(
+            _mm256_castsi256_si128(dots),
+            _mm256_extracti128_si256::<1>(dots),
+        );
+        let scales = _mm256_setr_pd(
+            x[0].d.to_f32() as f64,
+            x[1].d.to_f32() as f64,
+            x[2].d.to_f32() as f64,
+            x[3].d.to_f32() as f64,
+        );
+        let scaled = _mm256_mul_pd(
+            _mm256_mul_pd(_mm256_cvtepi32_pd(dots), scales),
+            _mm256_set1_pd(y.d.to_f32() as f64),
+        );
+        sums = _mm256_add_pd(sums, scaled);
+    }
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), _mm256_cvtpd_ps(sums));
+    (out[0], out[1], out[2], out[3])
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_u8_i8_32_avx2(a_unsigned: __m256i, b_signed: __m256i) -> i32 {
@@ -6172,9 +6330,12 @@ unsafe fn dot_i8_i8_32_avx2(a: *const i8, b: *const i8) -> i32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn hsum_i32x8_avx2(v: __m256i) -> i32 {
-    let mut tmp = [0i32; 8];
-    _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, v);
-    tmp.iter().sum()
+    let half = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    let quarter = _mm_add_epi32(half, _mm_shuffle_epi32::<0b01_00_11_10>(half));
+    _mm_cvtsi128_si32(_mm_add_epi32(
+        quarter,
+        _mm_shuffle_epi32::<0b10_11_00_01>(quarter),
+    ))
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -6825,9 +6986,8 @@ mod x86_tests {
             let weights = deterministic_q4k_weights(matrix_rows, row_blocks);
             let packed_weights = pack_to_q4kx8_vnni(&weights, matrix_rows);
             let input = deterministic_prepared_q8k_rows(input_rows, row_blocks);
-            let actual =
-                matmul_q4kx8_batched_avxvnni_prepared(&packed_weights, &input, matrix_rows);
-            let transposed_schedule = matmul_x8_batched_avxvnni_prepared(
+            let actual = matmul_q4kx8_batched_x86_prepared(&packed_weights, &input, matrix_rows);
+            let transposed_schedule = matmul_x8_batched_x86_prepared(
                 &packed_weights,
                 &input,
                 matrix_rows,
@@ -6857,6 +7017,96 @@ mod x86_tests {
                 }
             }
         }
+    }
+
+    /// Every weight and every input as large as it can be: the 16-bit sums of
+    /// the AVX2 tiles hold them, and one more addition would not.
+    #[test]
+    fn avx2_tiles_do_not_overflow() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let ones = f16::from_f32(1.0);
+        let input = quantize_q8kx4(&[1.0; 4 * QK_K], QK_K);
+        let row = quantize_q8k(&[1.0; QK_K]);
+        let q4 = vec![
+            BlockQ4K {
+                d: ones,
+                dmin: ones,
+                scales: [0xff; 12],
+                qs: [0xff; QK_K / 2],
+            };
+            8
+        ];
+        let q5 = vec![
+            BlockQ5K {
+                d: ones,
+                dmin: ones,
+                scales: [0xff; 12],
+                qh: [0xff; QK_K / 8],
+                qs: [0xff; QK_K / 2],
+            };
+            8
+        ];
+        let mut q6 = q6k_tile_weights(1);
+        for block in q6.iter_mut().flatten() {
+            block.ql.fill(0xff);
+            block.qh.fill(0xff);
+        }
+        let close = |actual: f32, expected: f32| {
+            assert!(
+                (actual - expected).abs() <= 1.0e-4 * expected.abs(),
+                "{actual} {expected}"
+            );
+        };
+        unsafe {
+            let tile = dot8x4_q4k_q8k_avx2(&pack_to_q4kx8_vnni(&q4, 8), &input);
+            close(tile[3][7], dot_q4k_q8k_scalar(&q4[7..8], &row));
+            let tile = dot8x4_q5k_q8k_avx2(&pack_to_q5kx8(&q5, 8), &input);
+            close(tile[3][7], dot_q5k_q8k_scalar(&q5[7..8], &row));
+            let tile = dot8x4_q6k_q8k_avx2(&pack_to_q6kx8(&q6.concat(), 8), &input);
+            close(tile[3][7], dot_q6k_q8k_avx2(&q6[7], &row));
+        }
+    }
+
+    #[test]
+    fn four_q8_0_rows_equal_one_at_a_time() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let q5 = (0..4 * 3)
+            .map(|block: u32| BlockQ5_0 {
+                d: f16::from_f32(0.01 + block as f32 * 0.003),
+                qh: block.wrapping_mul(0x9e37_79b9),
+                qs: std::array::from_fn(|index| (index as u32 * 37 + block * 91) as u8),
+            })
+            .collect::<Vec<_>>();
+        let mut rows = q5.iter().map(BlockQ5_0::to_q8_0).collect::<Vec<_>>();
+        let input = (0..3 * QK8_0)
+            .map(|idx| ((idx * 31 % 251) as f32 - 125.0) / 47.0)
+            .collect::<Vec<_>>();
+        let input = quantize_q8_0(&input);
+        for row in 0..4 {
+            let range = row * 3..(row + 1) * 3;
+            let (mut packed, mut unpacked) = ([0.0; 3 * QK5_0], [0.0; 3 * QK8_0]);
+            dequantize_q5_0_row(&q5[range.clone()], &mut packed);
+            dequantize_q8_0_row(&rows[range.clone()], &mut unpacked);
+            assert_eq!(packed, unpacked);
+            assert_eq!(dot_q5_0_q8_0(&q5[range.clone()], &input), unsafe {
+                dot_q8_0_q8_0_avx2(&rows[range], &input)
+            });
+        }
+        rows[0].qs = [-128; QK8_0];
+        rows[1].qs = [127; QK8_0];
+        let four = unsafe {
+            dot4_q8_0_q8_0_avx2(
+                [&rows[0..3], &rows[3..6], &rows[6..9], &rows[9..12]],
+                &input,
+            )
+        };
+        let single =
+            |row: usize| unsafe { dot_q8_0_q8_0_avx2(&rows[row * 3..(row + 1) * 3], &input) };
+        assert_eq!(four, (single(0), single(1), single(2), single(3)));
     }
 
     #[test]
@@ -6900,6 +7150,14 @@ mod x86_tests {
             .collect::<Vec<_>>();
         let packed_input = quantize_q8kx4(&input, row_blocks * QK_K);
         let actual = unsafe { dot8x4_q5k_q8k_avxvnni(&packed_weights, &packed_input) };
+        assert_eq!(
+            unsafe { dot8x4_q5k_q8k_avx2(&packed_weights, &packed_input) },
+            actual,
+        );
+        assert_eq!(
+            unsafe { dot8x1_q5k_q8k_avx2(&packed_weights, &packed_input) },
+            actual[0],
+        );
         let wide = unsafe {
             dot8x16_q5k_q8k_avxvnni(
                 &packed_weights,
@@ -7014,6 +7272,14 @@ mod x86_tests {
             );
         }
         let actual = unsafe { dot8x4_q6k_q8k_avxvnni(&packed_weights, &packed_input) };
+        assert_eq!(
+            unsafe { dot8x4_q6k_q8k_avx2(&packed_weights, &packed_input) },
+            actual,
+        );
+        assert_eq!(
+            unsafe { dot8x1_q6k_q8k_avx2(&packed_weights, &packed_input) },
+            actual[0],
+        );
         let wide = unsafe {
             dot8x16_q6k_q8k_avxvnni(
                 &packed_weights,
@@ -7109,6 +7375,14 @@ mod x86_tests {
             .collect::<Vec<_>>();
         let packed_input = quantize_q8kx4(&input, row_blocks * QK_K);
         let actual = unsafe { dot8x4_q4k_q8k_avxvnni(&packed_weights, &packed_input) };
+        assert_eq!(
+            unsafe { dot8x4_q4k_q8k_avx2(&packed_weights, &packed_input) },
+            actual,
+        );
+        assert_eq!(
+            unsafe { dot8x1_q4k_q8k_avx2(&packed_weights, &packed_input) },
+            actual[0],
+        );
         let wide = unsafe {
             dot8x16_q4k_q8k_avxvnni(
                 &packed_weights,

@@ -666,7 +666,7 @@ fn persisted_sparse_delta_blobs(
     if rel_paths.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let mut command = Command::new("git");
+    let mut command = greppy_git::command();
     command
         .arg("-C")
         .arg(root)
@@ -704,7 +704,7 @@ fn persisted_sparse_delta_blobs(
         return Ok(std::collections::HashMap::new());
     }
 
-    let child = Command::new("git")
+    let child = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["cat-file", "--batch"])
@@ -1615,13 +1615,17 @@ fn report_base_phase(path: Option<&Path>, phase: &str) {
     let _ = crate::write_background_job(path, &job);
 }
 
+/// The lease to build this Base, or `None` once another run has published it.
+/// That run keeps reading the Base for as long as it lives, so waiting for the
+/// exclusive lease alone would run simultaneous starts one after the other.
 fn acquire_base_builder(
     layout: &BaseStoreLayout,
     identity_hash: &str,
+    published: &dyn Fn() -> bool,
     progress_path: Option<&Path>,
     deadline: Option<std::time::Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<BaseBuilderLease> {
+) -> Result<Option<BaseBuilderLease>> {
     loop {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
             return Err(Error::Lock(format!(
@@ -1641,8 +1645,16 @@ fn acquire_base_builder(
             .acquire_builder(true)
             .map_err(|error| Error::io("acquire Base Store builder lease", error))?
         {
-            return Ok(lease);
+            return Ok(Some(lease));
         }
+        // Readers only: the builder is done.
+        let readable = layout
+            .acquire_reader(true)
+            .map_err(|error| Error::io("acquire Base Store reader lease", error))?;
+        if readable.is_some() && published() {
+            return Ok(None);
+        }
+        drop(readable);
         report_base_phase(progress_path, "waiting_for_base_builder");
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -1755,6 +1767,7 @@ pub(crate) fn prepare_auto_linked_worktree_overlay(
                         },
                         shared_data_root,
                         embedding_args,
+                        false,
                         progress_path,
                         None,
                         None,
@@ -1837,7 +1850,7 @@ impl TemporaryBaseWorktree {
         let lease = greppy_core::cache::create_base_build_staging_lease(parent.path())
             .map_err(|error| Error::io("lease clean Base checkout", error))?;
         let path = parent.path().join("worktree");
-        let output = Command::new("git")
+        let output = greppy_git::command()
             .arg("-C")
             .arg(primary)
             .args(["worktree", "add", "--detach", "--force"])
@@ -2121,7 +2134,7 @@ fn verified_previous_indexer_base_layout(
 
 impl Drop for TemporaryBaseWorktree {
     fn drop(&mut self) {
-        let _ = Command::new("git")
+        let _ = greppy_git::command()
             .arg("-C")
             .arg(&self.primary)
             .args(["worktree", "remove", "--force"])
@@ -2134,7 +2147,7 @@ fn primary_worktree_root(root: &Path) -> Result<PathBuf> {
     let expected_repository = canonical_repository_identity(root)?;
     let paths = compatible_worktree_paths(
         || {
-            let mut command = Command::new("git");
+            let mut command = greppy_git::command();
             command
                 .arg("-C")
                 .arg(root)
@@ -2210,6 +2223,7 @@ pub(crate) fn prepare_base_store(
     workspace: &greppy_agent::workspace::AgentWorkspace,
     shared_data_root: &Path,
     embedding_args: crate::EmbeddingCliArgs<'_>,
+    defer_embeddings: bool,
     deadline: Option<std::time::Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<PreparedBase> {
@@ -2230,6 +2244,7 @@ pub(crate) fn prepare_base_store(
         },
         shared_data_root,
         embedding_args,
+        defer_embeddings,
         None,
         deadline,
         cancel,
@@ -2247,6 +2262,7 @@ fn prepare_base_store_paths(
     source: BaseSourcePaths<'_>,
     shared_data_root: &Path,
     embedding_args: crate::EmbeddingCliArgs<'_>,
+    defer_embeddings: bool,
     progress_path: Option<&Path>,
     deadline: Option<std::time::Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -2257,46 +2273,43 @@ fn prepare_base_store_paths(
         worktree_path,
         base_commit,
     } = source;
-    let structural_first_use = std::env::var_os(crate::ENV_STRUCTURAL_FIRST_USE).is_some();
     let identity = base_identity_parts(repo_root, base_commit)?;
     let identity_hash = identity
         .hash()
         .map_err(|error| Error::io("hash Base Store identity", error))?;
     let layout = BaseStoreLayout::new(shared_data_root, &identity)
         .map_err(|error| Error::io("construct Base Store layout", error))?;
-    if let Ok(manifest) = layout.read_verified_manifest() {
-        if validate_base_contents(worktree_path, &layout.graph, &identity).is_ok()
-            && validate_base_summary_cache(
-                worktree_path,
-                &layout.graph,
-                &layout.summary_cache,
-                &identity,
-            )
-            .is_ok()
-        {
-            return prepared_base_with_reader(&layout, manifest, true);
-        }
+    let published = || {
+        let manifest = layout.read_verified_manifest().ok()?;
+        validate_base_contents(worktree_path, &layout.graph, &identity).ok()?;
+        validate_base_summary_cache(
+            worktree_path,
+            &layout.graph,
+            &layout.summary_cache,
+            &identity,
+        )
+        .ok()?;
+        Some(manifest)
+    };
+    if let Some(manifest) = published() {
+        return prepared_base_with_reader(&layout, manifest, true);
     }
 
     // Poll rather than blocking in flock so progress remains observable. A
     // matching live builder owns publication; wait for its OS lock to release,
     // then validate and reuse its completed Base below. If it dies or fails,
     // the same lock release elects this caller as the replacement builder.
-    let builder_lease =
-        acquire_base_builder(&layout, &identity_hash, progress_path, deadline, cancel)?;
-    if let Ok(manifest) = layout.read_verified_manifest() {
-        if validate_base_contents(worktree_path, &layout.graph, &identity).is_ok()
-            && validate_base_summary_cache(
-                worktree_path,
-                &layout.graph,
-                &layout.summary_cache,
-                &identity,
-            )
-            .is_ok()
-        {
-            drop(builder_lease);
-            return prepared_base_with_reader(&layout, manifest, true);
-        }
+    let builder_lease = acquire_base_builder(
+        &layout,
+        &identity_hash,
+        &|| published().is_some(),
+        progress_path,
+        deadline,
+        cancel,
+    )?;
+    if let Some(manifest) = published() {
+        drop(builder_lease);
+        return prepared_base_with_reader(&layout, manifest, true);
     }
     layout
         .quarantine_current()
@@ -2323,7 +2336,7 @@ fn prepare_base_store_paths(
         .join("graph.db");
     let seeded_summary_cache =
         seed_previous_indexer_base(shared_data_root, &identity, worktree_path, &staged_graph)?;
-    let defer_base_embeddings = structural_first_use || crate::index_builds_graph_only();
+    let defer_base_embeddings = defer_embeddings || crate::index_builds_graph_only();
     if seeded_summary_cache.is_some() {
         report_base_phase(progress_path, "migrating_base_graph");
     }
@@ -3018,7 +3031,7 @@ fn canonical_repository_common_dir(repo: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn visibility_against(root: &Path, base_commit: &str) -> Result<VisibilityIndex> {
-    let diff = Command::new("git")
+    let diff = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args([
@@ -3066,7 +3079,7 @@ pub(crate) fn visibility_against(root: &Path, base_commit: &str) -> Result<Visib
         }
     }
 
-    let untracked = Command::new("git")
+    let untracked = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -3171,7 +3184,7 @@ fn add_size_mismatched_base_paths(
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(args)
@@ -3197,7 +3210,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_path_output(root: &Path, args: &[&str]) -> Result<PathBuf> {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(root)
         .args(args)
@@ -3263,6 +3276,9 @@ mod tests {
                 "GREPPY_STORE_DIR",
                 greppy_core::cache::ENV_BASE_BUILD_STAGING_LEASES,
             ]);
+            // Other tests run at the same time; their directories must not land
+            // in, and vanish with, this one.
+            let _ = tempfile::env::override_temp_dir(&std::env::temp_dir());
             std::env::set_var("TMPDIR", path);
             // Mac defaults intentionally ignore TMPDIR. These fixtures exercise
             // caller-supplied TMPDIR placement with an explicit isolated store.
@@ -5368,6 +5384,7 @@ mod tests {
                 device: None,
                 no_gpu: false,
             },
+            false,
             None,
             None,
         )
@@ -6184,6 +6201,7 @@ export function caller() { target(); }
         let error = match acquire_base_builder(
             &layout,
             &identity_hash,
+            &|| false,
             Some(&progress_path),
             Some(deadline),
             None,
@@ -6209,11 +6227,17 @@ export function caller() { target(); }
         assert_eq!(progress["completed_spans"], 0);
         assert_eq!(progress["total_spans"], 0);
         drop(held);
-        let free_error =
-            match acquire_base_builder(&layout, &identity_hash, None, Some(deadline), None) {
-                Ok(_) => panic!("expired caller acquired a free Base builder lease"),
-                Err(error) => error,
-            };
+        let free_error = match acquire_base_builder(
+            &layout,
+            &identity_hash,
+            &|| false,
+            None,
+            Some(deadline),
+            None,
+        ) {
+            Ok(_) => panic!("expired caller acquired a free Base builder lease"),
+            Err(error) => error,
+        };
         assert!(free_error
             .to_string()
             .contains("deadline reached while waiting for immutable Base"));
@@ -6230,7 +6254,14 @@ export function caller() { target(); }
         let held = layout.acquire_builder(true).unwrap().unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
 
-        let error = match acquire_base_builder(&layout, &identity_hash, None, None, Some(&cancel)) {
+        let error = match acquire_base_builder(
+            &layout,
+            &identity_hash,
+            &|| false,
+            None,
+            None,
+            Some(&cancel),
+        ) {
             Ok(_) => panic!("cancelled consumer acquired the held Base builder lease"),
             Err(error) => error,
         };
@@ -6238,14 +6269,44 @@ export function caller() { target(); }
         assert!(message.contains("cancelled while waiting for immutable Base"));
         assert!(message.contains(&identity_hash));
         drop(held);
-        let free_error =
-            match acquire_base_builder(&layout, &identity_hash, None, None, Some(&cancel)) {
-                Ok(_) => panic!("cancelled consumer acquired a free Base builder lease"),
-                Err(error) => error,
-            };
+        let free_error = match acquire_base_builder(
+            &layout,
+            &identity_hash,
+            &|| false,
+            None,
+            None,
+            Some(&cancel),
+        ) {
+            Ok(_) => panic!("cancelled consumer acquired a free Base builder lease"),
+            Err(error) => error,
+        };
         assert!(free_error
             .to_string()
             .contains("cancelled while waiting for immutable Base"));
+    }
+
+    #[test]
+    fn a_base_published_by_a_running_agent_is_used_without_waiting_for_its_end() {
+        let repo = fixture();
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        let identity = base_identity_parts(repo.path(), &commit).unwrap();
+        let identity_hash = identity.hash().unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let layout = BaseStoreLayout::new(data_root.path(), &identity).unwrap();
+        let _running_agent = layout.acquire_reader(false).unwrap().unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let wait = |published: bool| {
+            acquire_base_builder(
+                &layout,
+                &identity_hash,
+                &|| published,
+                None,
+                Some(limit),
+                None,
+            )
+        };
+        assert!(wait(true).unwrap().is_none());
+        assert!(wait(false).is_err(), "an unpublished Base needs the lease");
     }
 
     #[test]
@@ -6263,8 +6324,15 @@ export function caller() { target(); }
         let waiting_identity = identity_hash.clone();
         let waiting_publication = publication.clone();
         let waiter = std::thread::spawn(move || {
-            let lease = acquire_base_builder(&waiting_layout, &waiting_identity, None, None, None)
-                .expect("consumer must acquire the lifecycle lease after its owner publishes");
+            let lease = acquire_base_builder(
+                &waiting_layout,
+                &waiting_identity,
+                &|| false,
+                None,
+                None,
+                None,
+            )
+            .expect("consumer must acquire the lifecycle lease after its owner publishes");
             sent.send((lease, waiting_publication.is_file())).unwrap();
         });
 
@@ -6595,6 +6663,9 @@ export function caller() { target(); }
 
     #[test]
     fn sparse_checkout_delta_freshness_uses_the_staged_blob() {
+        if std::env::var_os("GREPPY_GIT").is_some_and(|git| git != "system") {
+            return; // The built-in Git refuses sparse checkouts, and says so.
+        }
         let repo = fixture();
         let base = git(repo.path(), &["rev-parse", "HEAD"]);
         std::fs::create_dir_all(repo.path().join("docs")).unwrap();

@@ -134,11 +134,8 @@ fn disposable_initializers_use_ensured_path_after_late_durable_store() {
         return;
     }
     let _restore = EnvRestore::capture(&["HOME", "GREPPY_STORE_DIR"]);
-    let base = tempfile::tempdir().unwrap();
-    assert!(
-        base.path().starts_with(volume),
-        "fixture TMPDIR must use disposable volume"
-    );
+    // On the disposable volume wherever TMPDIR points.
+    let base = tempfile::tempdir_in(volume).unwrap();
     // SAFETY: env-mutating tests hold TEST_ENV_LOCK and restore their variables.
     unsafe {
         std::env::set_var("HOME", base.path().join("home"));
@@ -217,7 +214,7 @@ fn base_build_owner_watchdog_retries_interrupted_reads() {
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
-#[cfg(not(feature = "cpu-only"))]
+#[cfg(all(any(feature = "cuda", feature = "metal"), not(feature = "cpu")))]
 #[test]
 fn product_build_contains_embedding_and_summary_gpu_backends() {
     const {
@@ -2030,49 +2027,24 @@ fn embedding_device_preference_obeys_cli_and_env() {
     );
     let explicit_cpu = embedding_device_preference(Some("cpu"), false);
     let no_gpu_cpu = embedding_device_preference(None, true);
-    if cfg!(all(
-        any(target_os = "macos", target_os = "linux"),
-        not(feature = "cpu-only")
-    )) {
-        assert!(matches!(
-            explicit_cpu,
-            Err(Error::Invalid(message)) if message.contains("CPU inference is disabled")
-        ));
-        assert!(matches!(
-            no_gpu_cpu,
-            Err(Error::Invalid(message)) if message.contains("platform GPU")
-        ));
-    } else {
-        assert_eq!(
-            explicit_cpu.unwrap(),
-            greppy_embed_native::DevicePreference::Cpu
-        );
-        assert_eq!(
-            no_gpu_cpu.unwrap(),
-            greppy_embed_native::DevicePreference::Cpu
-        );
-    }
+    assert_eq!(
+        explicit_cpu.unwrap(),
+        greppy_embed_native::DevicePreference::Cpu
+    );
+    assert_eq!(
+        no_gpu_cpu.unwrap(),
+        greppy_embed_native::DevicePreference::Cpu
+    );
 
-    // Summary inference shares the product GPU contract and must reject
-    // an explicit CPU selector independently of the no-GPU switch.
+    // Explicit CPU is a product-binary selector. `auto` stays on the GPU.
     unsafe {
         std::env::set_var(ENV_DEVICE, "cpu");
     }
     let summary_explicit_cpu = qwen_summary_device_preference();
-    if cfg!(all(
-        any(target_os = "macos", target_os = "linux"),
-        not(feature = "cpu-only")
-    )) {
-        assert!(matches!(
-            summary_explicit_cpu,
-            Err(Error::Invalid(message)) if message.contains("GREPPY_DEVICE=cpu")
-        ));
-    } else {
-        assert_eq!(
-            summary_explicit_cpu.unwrap(),
-            greppy_qwen35_native::DevicePreference::Cpu
-        );
-    }
+    assert_eq!(
+        summary_explicit_cpu.unwrap(),
+        greppy_qwen35_native::DevicePreference::Cpu
+    );
 
     // SAFETY: serialized by TEST_ENV_LOCK and restored by EnvRestore.
     unsafe {
@@ -2080,25 +2052,11 @@ fn embedding_device_preference_obeys_cli_and_env() {
     }
     let env_cpu = embedding_device_preference(Some("cuda"), false);
     let summary_env_cpu = qwen_summary_device_preference();
-    if cfg!(all(
-        any(target_os = "macos", target_os = "linux"),
-        not(feature = "cpu-only")
-    )) {
-        assert!(matches!(
-            env_cpu,
-            Err(Error::Invalid(message)) if message.contains("CPU inference is disabled")
-        ));
-        assert!(matches!(
-            summary_env_cpu,
-            Err(Error::Invalid(message)) if message.contains("CPU inference is disabled")
-        ));
-    } else {
-        assert_eq!(env_cpu.unwrap(), greppy_embed_native::DevicePreference::Cpu);
-        assert_eq!(
-            summary_env_cpu.unwrap(),
-            greppy_qwen35_native::DevicePreference::Cpu
-        );
-    }
+    assert_eq!(env_cpu.unwrap(), greppy_embed_native::DevicePreference::Cpu);
+    assert_eq!(
+        summary_env_cpu.unwrap(),
+        greppy_qwen35_native::DevicePreference::Cpu
+    );
 
     // SAFETY: serialized by TEST_ENV_LOCK and restored by EnvRestore.
     unsafe {
@@ -2918,6 +2876,79 @@ fn degraded_overlay_retains_exact_background_failure() {
         "2 of 2 embedding documents failed inference"
     );
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_a_search_by_meaning_starts_the_embedding_daemon() {
+    let asks = |args: &[&str]| {
+        searches_by_meaning(&args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>())
+    };
+    assert!(asks(&["search", "reads the settings"]));
+    assert!(asks(&["plus", "settings"]));
+    assert!(asks(&["bash-smart", "--", "greppy search 'a b' | head -3"]));
+    assert!(!asks(&["search-symbol", "settings"]));
+    assert!(!asks(&["bash-smart", "--", "cargo", "test", "search"]));
+    assert!(!asks(&["read", "search"]));
+    assert!(!asks(&[]));
+}
+
+/// A run that changed nothing has no definitions of its own. That must not
+/// count as "everything is embedded" while its Base has no meanings yet:
+/// the whole repository would stay without semantic search.
+#[test]
+fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
+    let root = test_tempdir("overlay-base-without-meanings");
+    let source = root.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("lib.rs"), "pub fn run() {}\n").unwrap();
+    let base_path = root.join("base.db");
+    {
+        let mut base = greppy_store::Store::open(&base_path).unwrap();
+        greppy_indexer::index_with_options(
+            &mut base,
+            &source,
+            "fixture",
+            &greppy_indexer::IndexOptions::default(),
+        )
+        .unwrap();
+    }
+    let mut run = greppy_store::Store::open_overlay(
+        &base_path,
+        &root.join("run.db"),
+        &greppy_store::VisibilityIndex::default(),
+    )
+    .unwrap();
+    // This model does not exist, so nothing can be embedded here.
+    let cfg = EmbeddingModelConfig {
+        model_id: "test".into(),
+        source: EmbeddingModelSource::Gguf {
+            gguf: root.join("missing.gguf"),
+            tokenizer: root.join("missing.json"),
+        },
+        max_length: None,
+        device: greppy_embed_native::DevicePreference::Cpu,
+    };
+    let outcome = crate::indexing::index_embeddings_into_temp_store_scoped(
+        &mut run,
+        &source,
+        "fixture",
+        &cfg,
+        2,
+        None,
+        &[],
+    );
+    assert!(!matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))));
+    let stamps: i64 = run
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM main.schema_meta WHERE key = ?1",
+            [embedding_complete_key("fixture")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamps, 0);
+    drop(run);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

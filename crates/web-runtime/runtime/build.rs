@@ -13,6 +13,15 @@ fn main() {
     // and made the Linux Landlock CI fail before running a single test.
     let controller = std::env::var_os("CARGO_FEATURE_CONTROLLER_RUNTIME").is_some();
     let content = std::env::var_os("CARGO_FEATURE_CONTENT_RUNTIME").is_some();
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && features.split(',').any(|feature| feature == "crt-static")
+        && std::env::var("CARGO_CFG_GETRANDOM_BACKEND").as_deref() != Ok("linux_getrandom")
+    {
+        // Without it every thread that wants a random number dies in the
+        // sandbox, and pages never open. See platform/linux/build-static.sh.
+        panic!("a static web-runtime needs --cfg getrandom_backend=\"linux_getrandom\"");
+    }
     if controller && content {
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
             install_linux_linker_adapter();

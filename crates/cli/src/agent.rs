@@ -15,7 +15,7 @@ use clap::Parser;
 use greppy_agent::BuiltinPromptMode;
 use greppy_agent::{
     run_agent_loop_with_history, sandbox as agent_sandbox, AgentConfig, AgentWorkspace, Client,
-    GreppyEnv, LoopEvent, LoopStop, OutputTokenLimit, ProbeError, RunOutcome, SandboxError,
+    Effort, GreppyEnv, LoopEvent, LoopStop, OutputTokenLimit, ProbeError, RunOutcome, SandboxError,
     SandboxMode, StopReason, StreamEvent, Usage, WorkspaceError,
 };
 
@@ -24,7 +24,7 @@ use crate::agent_tui::{
     bounded_pair, messages_from_protocol, new_session_id, protocol_from_persisted, redact_json,
     SessionCommand, SessionEvent, SessionRecord, SessionStore, TuiConfig,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Exit: success (clean, proposal, or applied).
@@ -60,7 +60,11 @@ const LONG_HELP: &str = "\
 Coding agent with interactive and one-shot modes. Uses an isolated workspace;
 a healthy portable Chunk-CoW provider accelerates it when available. Without
 an activated provider, ordinary private directories provide the same agent
-workflow. FSKit activation is optional. The immutable baseline includes the pinned
+workflow. Each task gets its own worktree and branch under the store
+(`--isolated`, the default), including when the current directory is not a
+Git repository: a scratch repository is created first, then one worktree per
+task. The worktree is removed when the task finishes unless `--keep-worktree`.
+FSKit activation is optional. The immutable baseline includes the pinned
 commit plus visible staged, unstaged and untracked state;
 ignored files are excluded. It delivers a baseline-bound proposal ref
 (refs/greppy/agent/<run_id>); inspect it with `git show` or apply it with
@@ -73,9 +77,8 @@ scratch dir (TMPDIR), the worktree's greppy store + lock namespace, and
 supported yet (the agent worktree cannot reset them safely).
 
 Localhost contract: greppy -p talks to an Anthropic-Messages-compatible
-gateway at GREPPY_ENDPOINT (default http://127.0.0.1:8317). The client has
-no TLS stack — only plain-HTTP endpoints (localhost gateways) are reachable;
-https is impossible. The standard is CLIProxyAPI, which translates all major
+gateway at GREPPY_ENDPOINT (default http://127.0.0.1:8317). Plain HTTP and
+https addresses work. The standard is CLIProxyAPI, which translates all major
 chat formats/providers to that wire. GREPPY_MODEL / --model is the model id
 passed through unchanged. If the gateway requires an API key (CLIProxyAPI
 usually does), set GREPPY_API_KEY; it is sent as x-api-key and
@@ -90,6 +93,8 @@ Linux ~/.config/greppy, or GREPPY_CONFIG_DIR), keyed by the exact model id:
 The checkpoint then starts when the prompt size the gateway reports reaches
 compact_at_tokens (default 80 % of context_window).
 
+MCP servers added with `greppy mcp add` are available to every run.
+
 Leading `-p` is reserved for the agent; to grep for the literal pattern `-p`,
 use `greppy -e -p …` (or place `-p` later in the invocation).
 
@@ -98,22 +103,26 @@ Usage:
   greppy agent stdio [--model M] [--endpoint URL]
   greppy -p \"TASK\" [--model M] [--endpoint URL] [--max-turns N]
                    [--deadline-secs N] [--apply] [--diff] [--keep-worktree]
-                   [--no-sandbox] [--skip-selfcheck]
+                   [--isolated] [--no-sandbox] [--skip-selfcheck]
                    [--continue | --resume ID] [--json]
-                   [--enable web|desktop]
+                   [--enable web|desktop] [--deliver JSON|FILE] [--on RUN_ID]
   greppy -p --help
+  greppy delivery list | show ID | accept ID | reject ID | export ID
 
 Flags:
-  --model M           One-shot model override (`greppy agent` can configure
-                      and persist this through /setup)
+  --model M           Model for this run. Omit it to use the configured model,
+                      the last one that worked, or the only one offered
   --endpoint URL      Gateway base URL (env GREPPY_ENDPOINT, else
                       http://127.0.0.1:8317)
   --max-output-tokens N
                       Verified finite positive per-response limit for --model
                       at this endpoint; also accepted by agent serve/stdio.
-                      Omit to resolve provider metadata. Unknown limits fail
-                      clearly. Model/endpoint changes discard this value;
+                      Omit it: greppy asks the provider and learns the limit
+                      from its answer. Model/endpoint changes discard this value;
                       it is not persisted, a context size, or a turn budget.
+  --effort LEVEL      How much the model thinks: low, medium, high, xhigh or max
+                      (env GREPPY_EFFORT, or \"effort\" in agent-settings.json).
+                      Omit it: the provider decides
   --max-turns N       Optional cap on action turns, followed by one tool-free
                       report turn (unlimited by default)
   --deadline-secs N   Wall-clock budget in seconds (env GREPPY_DEADLINE_SECS);
@@ -123,9 +132,16 @@ Flags:
                       the existing Git index remains byte-identical
   --diff              Print the full proposal patch after the stat
   --keep-worktree     Preserve the isolated workspace and private delta
+  --isolated          One worktree and branch per task (default; required)
   --no-sandbox        Disable write-confinement (env GREPPY_NO_SANDBOX=1)
   --skip-selfcheck    Skip the startup capability self-check (env GREPPY_SKIP_SELFCHECK=1)
   --json              Stream newline-delimited JSON events on stdout (`greppy -p` only)
+  --deliver JSON|FILE What the run has to hand in; greppy checks it:
+                      {\"files\": [{\"path\": \"result.json\", \"schema\": \"result.schema.json\"}],
+                       \"check\": \"python3 check.py\", \"attempts\": 3}
+                      A failed check goes back to the agent, up to `attempts`
+                      times in all; then the run ends as partial or blocked (exit 5)
+  --on RUN_ID         Go on from what an earlier run handed in
   --enable CAP        Include web and/or desktop manuals from the first turn
                       (`--enable web`, `--enable desktop`, or `--enable web,desktop`)
 
@@ -181,6 +197,11 @@ pub struct AgentArgs {
     #[arg(long, value_name = "N", requires = "model")]
     pub max_output_tokens: Option<OutputTokenLimit>,
 
+    /// How much the model thinks: low, medium, high, xhigh or max. Also a
+    /// setting (`effort`). Without either, the provider decides.
+    #[arg(long, env = "GREPPY_EFFORT", value_name = "LEVEL")]
+    pub effort: Option<Effort>,
+
     /// Maximum assistant turns.
     #[arg(long, default_value_t = DEFAULT_MAX_TURNS, value_name = "N")]
     pub max_turns: usize,
@@ -202,6 +223,17 @@ pub struct AgentArgs {
     /// Preserve the portable namespace and private delta after a successful run.
     #[arg(long)]
     pub keep_worktree: bool,
+
+    /// Give this task its own worktree and branch. This is the default.
+    /// `--isolated=false` is rejected: parallel tasks must not share a checkout.
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+    )]
+    pub isolated: bool,
 
     /// Disable shared immutable Base Store reuse for this run and build a
     /// complete private index. Intended for diagnostics and safe fallback.
@@ -250,6 +282,15 @@ pub struct AgentArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// What the run has to hand in: files, their JSON Schemas and a command that
+    /// must succeed. JSON, or the path of a file that holds it.
+    #[arg(long, value_name = "JSON|FILE")]
+    pub deliver: Option<String>,
+
+    /// Go on from what an earlier run handed in.
+    #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["continue_session", "resume"])]
+    pub on: Option<String>,
+
     /// Include a capability manual from the first turn.
     ///
     /// Repeat the flag, or pass a comma-separated list: `--enable web,desktop`.
@@ -272,6 +313,10 @@ struct ServeArgs {
     /// Caller-verified response limit; discarded on model/endpoint changes.
     #[arg(long, value_name = "N", requires = "model")]
     max_output_tokens: Option<OutputTokenLimit>,
+    /// How much the model thinks: low, medium, high, xhigh or max. Also a
+    /// setting (`effort`). Without either, the provider decides.
+    #[arg(long, env = "GREPPY_EFFORT", value_name = "LEVEL")]
+    effort: Option<Effort>,
     #[arg(long = "continue")]
     continue_session: bool,
     #[arg(long, value_name = "SESSION_ID", conflicts_with = "continue_session")]
@@ -395,17 +440,21 @@ fn run_agent_serve_invocation(rest: &[std::ffi::OsString]) -> u8 {
             model: serve.model,
             endpoint: serve.endpoint,
             max_output_tokens: serve.max_output_tokens,
+            effort: serve.effort,
             max_turns: serve.max_turns,
             deadline_secs: None,
             apply: false,
             diff: false,
             keep_worktree: false,
+            isolated: true,
             private_store: serve.private_store,
             no_sandbox: serve.no_sandbox,
             skip_selfcheck: serve.skip_selfcheck,
             continue_session: serve.continue_session,
             resume: serve.resume,
             json: true,
+            deliver: None,
+            on: None,
             enable: serve.enable,
         };
         run_agent(
@@ -470,6 +519,24 @@ fn run_agent_invocation(argv: &[std::ffi::OsString], interactive: bool) -> u8 {
     if interactive {
         settings = crate::agent_tui::AgentSettings::load();
         apply_interactive_settings(&mut args, &after_p, &settings);
+    } else if args.model.is_none() {
+        let named = has_long_option(&after_p, "--endpoint")
+            || std::env::var_os("GREPPY_ENDPOINT").is_some();
+        match choose_model(
+            &crate::agent_tui::AgentSettings::load(),
+            named.then_some(args.endpoint.as_str()),
+            |endpoint| gateway_client(endpoint, "").list_models().ok(),
+        ) {
+            Ok((route, reason)) => {
+                eprintln!("model: {} at {} ({reason})", route.model, route.endpoint);
+                args.model = Some(route.model);
+                args.endpoint = route.endpoint;
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                return EXIT_USAGE;
+            }
+        }
     }
 
     if let Err(code) = validate_args(&args, interactive) {
@@ -491,7 +558,81 @@ fn run_agent_invocation(argv: &[std::ffi::OsString], interactive: bool) -> u8 {
         None
     };
 
-    run_agent(args, interactive, false, None, bootstrap, settings)
+    let used = args
+        .model
+        .clone()
+        .map(|model| crate::agent_tui::ModelRoute {
+            endpoint: args.endpoint.trim().to_owned(),
+            model: model.trim().to_owned(),
+        });
+    let code = run_agent(args, interactive, false, None, bootstrap, settings);
+    if code == EXIT_OK && !interactive {
+        let mut settings = crate::agent_tui::AgentSettings::load();
+        if used.is_some() && settings.last_used != used {
+            settings.last_used = used;
+            if let Err(error) = settings.save() {
+                eprintln!("greppy: model choice not saved: {error}");
+            }
+        }
+    }
+    code
+}
+
+/// Model and gateway for a `greppy -p` without `--model`: the configured one,
+/// else the last one that worked, else the only one the gateway offers.
+/// `endpoint` is the gateway the caller named, if any.
+fn choose_model(
+    settings: &crate::agent_tui::AgentSettings,
+    endpoint: Option<&str>,
+    offered: impl Fn(&str) -> Option<Vec<String>>,
+) -> Result<(crate::agent_tui::ModelRoute, &'static str), String> {
+    use crate::agent_tui::ModelRoute;
+    let at_named = |route: &ModelRoute| endpoint.is_none_or(|named| named == route.endpoint);
+    let saved_endpoint = settings
+        .endpoint
+        .as_deref()
+        .filter(|e| !e.trim().is_empty());
+    if let Some(model) = settings.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        let route = ModelRoute {
+            endpoint: saved_endpoint
+                .or(endpoint)
+                .unwrap_or(DEFAULT_ENDPOINT)
+                .into(),
+            model: model.into(),
+        };
+        if at_named(&route) {
+            return Ok((route, "configured"));
+        }
+    }
+    if let Some(route) = settings.last_used.clone().filter(at_named) {
+        return Ok((route, "used last"));
+    }
+    let endpoint = endpoint.or(saved_endpoint).unwrap_or(DEFAULT_ENDPOINT);
+    let next = "Choose one with --model NAME; greppy remembers it.";
+    match offered(endpoint) {
+        Some(mut models) if models.len() == 1 => Ok((
+            ModelRoute {
+                endpoint: endpoint.into(),
+                model: models.remove(0),
+            },
+            "the only one offered",
+        )),
+        Some(models) if !models.is_empty() => Err(format!(
+            "greppy -p: no model chosen yet. {endpoint} offers:\n  {}\n{next}",
+            models.join("\n  ")
+        )),
+        _ => Err(format!(
+            "greppy -p: no model chosen yet, and {endpoint} does not list its models.\n\
+             {next} Another gateway: --endpoint URL; a key: GREPPY_API_KEY."
+        )),
+    }
+}
+
+/// Client for one route, with the key from the environment and the model
+/// limits greppy has learned so far.
+fn gateway_client(endpoint: &str, model: &str) -> Client {
+    let key = std::env::var("GREPPY_API_KEY").ok();
+    client_for_endpoint(endpoint, model, key.as_deref())
 }
 
 fn has_long_option(argv: &[std::ffi::OsString], name: &str) -> bool {
@@ -550,6 +691,10 @@ fn validate_args(args: &AgentArgs, interactive: bool) -> Result<(), u8> {
     }
     if args.json && interactive {
         eprintln!("error: --json is only valid with `greppy -p`");
+        return Err(EXIT_USAGE);
+    }
+    if interactive && (args.deliver.is_some() || args.on.is_some()) {
+        eprintln!("error: --deliver and --on are only valid with `greppy -p`");
         return Err(EXIT_USAGE);
     }
     let task = args.task.as_deref().map(str::trim).unwrap_or("");
@@ -615,6 +760,13 @@ fn run_agent(
     mut bootstrap: Option<crate::agent_tui::BootstrapScreen>,
     settings: crate::agent_tui::AgentSettings,
 ) -> u8 {
+    if !args.isolated {
+        eprintln!(
+            "greppy -p: each task uses its own worktree (--isolated is the default and cannot be turned off)"
+        );
+        return EXIT_USAGE;
+    }
+    choose_effort(args.effort);
     let task = args.task.as_deref().unwrap_or("").trim().to_string();
     let mut model = args.model.as_deref().unwrap_or("").trim().to_string();
     let endpoint = args.endpoint.trim().to_string();
@@ -626,7 +778,50 @@ fn run_agent(
             return EXIT_AGENT;
         }
     };
+    let one_shot = !interactive && !serve;
+    let start_folder = cwd.clone();
+    let mut ending = crate::delivery::Ending::default();
+    let cwd = match greppy_agent::ensure_agent_repository(&cwd) {
+        Ok((path, scratch)) => {
+            ending.folder = scratch.then(|| start_folder.clone());
+            if scratch {
+                let label = if interactive {
+                    "greppy agent"
+                } else {
+                    "greppy -p"
+                };
+                eprintln!(
+                    "{label}: current directory is not a Git repository; using scratch workspace {}",
+                    path.display()
+                );
+            }
+            path
+        }
+        Err(error) => {
+            eprintln!("greppy -p: cannot prepare a workspace outside a Git repository: {error}");
+            return EXIT_AGENT;
+        }
+    };
+    // Read before the run: what the agent does cannot change what is expected.
+    if let Some(source) = args.deliver.as_deref() {
+        let root = crate::delivery::repository_root(&cwd);
+        match crate::delivery::Contract::read(source, &[&start_folder, &root]) {
+            Ok(contract) => ending.contract = Some(contract),
+            Err(error) => {
+                eprintln!("greppy -p: --deliver: {error}");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    let earlier = match args.on.as_deref().map(crate::delivery::load).transpose() {
+        Ok(earlier) => earlier,
+        Err(error) => {
+            eprintln!("greppy -p: --on: {error}");
+            return EXIT_USAGE;
+        }
+    };
     let shared_data_root = greppy_core::cache::data_root();
+    ending.data_root = shared_data_root.clone();
     // Capture operator TMPDIR before replacing it with per-workspace scratch.
     // Expand IDs must survive the mandatory deletion of that workspace.
     let output_storage = std::env::temp_dir().join("greppy-agent-output");
@@ -655,6 +850,7 @@ fn run_agent(
         endpoint: endpoint.clone(),
         sandbox: "disabled".to_string(),
         resumed: false,
+        delivery: None,
     };
     let session_store = SessionStore::new(&shared_data_root, &logical_project);
     let mut headless_session = if interactive {
@@ -786,6 +982,7 @@ fn run_agent(
         if !record.proposal_ref.is_empty() {
             if let Err(error) = workspace.restore_proposal(&record.proposal_ref) {
                 let message = format!("greppy agent: cannot restore prior proposal: {error}");
+                eprintln!("{message}");
                 let _ = workspace.cleanup();
                 return crate::agent_json::emit_error_result_opt(
                     json.as_mut(),
@@ -797,7 +994,25 @@ fn run_agent(
         }
     }
     json_session.worktree = workspace.worktree_path().display().to_string();
-    json_session.branch = git_branch(&cwd);
+    json_session.branch = workspace.task_branch();
+    if let Some(earlier) = &earlier {
+        let ref_name = earlier["ref"].as_str().unwrap_or_default();
+        if let Err(error) = workspace.restore_proposal(ref_name) {
+            let message = format!(
+                "greppy -p: cannot go on from {}: the repository is not as it was when \
+                 that run started ({error})",
+                args.on.as_deref().unwrap_or_default()
+            );
+            eprintln!("{message}");
+            let _ = workspace.cleanup();
+            return crate::agent_json::emit_error_result_opt(
+                json.as_mut(),
+                &json_session,
+                EXIT_USAGE,
+                &message,
+            );
+        }
+    }
     if bootstrap
         .as_ref()
         .is_some_and(crate::agent_tui::BootstrapScreen::cancelled)
@@ -812,13 +1027,16 @@ fn run_agent(
         screen.advance(1, "Preparing persistent data store");
     }
 
-    let mut client = Client::new(&endpoint, &model);
-    if let Ok(key) = std::env::var("GREPPY_API_KEY") {
-        client = client.with_api_key(key);
-    }
+    let mut client = gateway_client(&endpoint, &model);
     if !interactive && !serve {
         match client.probe() {
             Ok(()) => {}
+            // The model is named, so its list is not needed. If the gateway is
+            // gone after all, the first request says so after its retries.
+            Err(ProbeError::TimedOut(detail)) => eprintln!(
+                "greppy -p: {endpoint} has not listed its models in time; \
+                 continuing with {model}. Cause: {detail}"
+            ),
             Err(ProbeError::Unreachable(detail)) => {
                 let message = format!(
                     "greppy -p needs a local model gateway and found none at {endpoint}.\n\
@@ -828,9 +1046,12 @@ fn run_agent(
                 );
                 eprintln!("{message}");
                 keep_worktree_on_error(&workspace);
-                return crate::agent_json::emit_error_result_opt(
+                return fail_run(
+                    &workspace,
                     json.as_mut(),
-                    &json_session,
+                    &mut json_session,
+                    &mut ending,
+                    one_shot,
                     EXIT_USAGE,
                     &message,
                 );
@@ -843,9 +1064,12 @@ fn run_agent(
                 );
                 eprintln!("{message}");
                 keep_worktree_on_error(&workspace);
-                return crate::agent_json::emit_error_result_opt(
+                return fail_run(
+                    &workspace,
                     json.as_mut(),
-                    &json_session,
+                    &mut json_session,
+                    &mut ending,
+                    one_shot,
                     EXIT_USAGE,
                     &message,
                 );
@@ -854,10 +1078,7 @@ fn run_agent(
     } else if model.is_empty() {
         model = "auto".into();
         json_session.model = model.clone();
-        client = Client::new(&endpoint, &model);
-        if let Ok(key) = std::env::var("GREPPY_API_KEY") {
-            client = client.with_api_key(key);
-        }
+        client = gateway_client(&endpoint, &model);
     }
 
     // Isolate greppy's on-disk store for this agent run into a dedicated data
@@ -869,14 +1090,21 @@ fn run_agent(
         let message = format!("greppy -p: cannot create agent data root: {e}");
         eprintln!("{message}");
         keep_worktree_on_error(&workspace);
-        return crate::agent_json::emit_error_result_opt(
+        return fail_run(
+            &workspace,
             json.as_mut(),
-            &json_session,
+            &mut json_session,
+            &mut ending,
+            one_shot,
             EXIT_AGENT,
             &message,
         );
     }
 
+    // A graphics card embeds a repository in moments and the run waits for it.
+    // A processor takes minutes to hours: there the run starts with the graph,
+    // and the meanings follow while the model is answering.
+    let embeds_later = (!interactive).then(crate::embeds_on_processor).flatten();
     let prepared_base = if args.private_store {
         crate::store_cow::configure_private_environment("explicit --private-store");
         if !interactive {
@@ -905,6 +1133,7 @@ fn run_agent(
                 device: None,
                 no_gpu: false,
             },
+            embeds_later.is_some(),
             deadline,
             None,
         ) {
@@ -940,6 +1169,15 @@ fn run_agent(
                     )
                 };
                 eprintln!("{message}");
+                let exit = fail_run(
+                    &workspace,
+                    json.as_mut(),
+                    &mut json_session,
+                    &mut ending,
+                    one_shot,
+                    exit,
+                    &message,
+                );
                 if args.keep_worktree {
                     keep_worktree_on_error(&workspace);
                 } else if let Err(cleanup_error) = workspace.cleanup() {
@@ -947,12 +1185,7 @@ fn run_agent(
                         "greppy -p: failed to clean the aborted portable workspace: {cleanup_error}"
                     );
                 }
-                return crate::agent_json::emit_error_result_opt(
-                    json.as_mut(),
-                    &json_session,
-                    exit,
-                    &message,
-                );
+                return exit;
             }
         }
     };
@@ -969,6 +1202,12 @@ fn run_agent(
     if let Some(screen) = bootstrap.as_mut() {
         screen.advance(2, "Starting background services");
     }
+    // The graph belongs to the run, the models and embeddings to everybody:
+    // a run used to unpack 260 MB of its own and embed the repository again.
+    std::env::set_var(
+        greppy_core::cache::ENV_SHARED_INFERENCE_ROOT,
+        greppy_core::cache::shared_inference_root(),
+    );
     std::env::set_var("GREPPY_STORE_DIR", &agent_data);
     if let Some(prepared) = &prepared_base {
         crate::store_cow::configure_overlay_environment(prepared, workspace.base_commit());
@@ -977,7 +1216,7 @@ fn run_agent(
     // Headless runs still prewarm synchronously. Interactive runs launch and
     // monitor the same index job only after the full TUI is visible.
     if !interactive {
-        ensure_semantic_index(workspace.worktree_path(), args.json);
+        ensure_semantic_index(workspace.worktree_path(), args.json, embeds_later.is_none());
     }
     if bootstrap
         .as_ref()
@@ -1000,9 +1239,12 @@ fn run_agent(
         let message = format!("greppy -p: cannot create agent scratch dir: {e}");
         eprintln!("{message}");
         keep_worktree_on_error(&workspace);
-        return crate::agent_json::emit_error_result_opt(
+        return fail_run(
+            &workspace,
             json.as_mut(),
-            &json_session,
+            &mut json_session,
+            &mut ending,
+            one_shot,
             EXIT_AGENT,
             &message,
         );
@@ -1019,9 +1261,12 @@ fn run_agent(
         Ok(mode) => mode,
         Err(code) => {
             keep_worktree_on_error(&workspace);
-            return crate::agent_json::emit_error_result_opt(
+            return fail_run(
+                &workspace,
                 json.as_mut(),
-                &json_session,
+                &mut json_session,
+                &mut ending,
+                one_shot,
                 code,
                 "greppy -p: sandbox setup failed",
             );
@@ -1040,6 +1285,10 @@ fn run_agent(
     // Some platforms also honour TMP/TEMP.
     std::env::set_var("TMP", &scratch_dir);
     std::env::set_var("TEMP", &scratch_dir);
+    // The model and the project's own scripts call `git` too.
+    if let Err(error) = greppy_git::offer_to_children(&scratch_dir.join("bin")) {
+        eprintln!("greppy -p: commands of this run find no git: {error}");
+    }
 
     let capabilities = match greppy_agent::CapabilitySet::parse_list(&args.enable) {
         Ok(capabilities) => capabilities,
@@ -1056,6 +1305,11 @@ fn run_agent(
             .with_output_storage(output_storage)
             .with_sandbox(sandbox_mode.clone())
             .with_capabilities(capabilities)
+            .with_mcp(std::sync::Arc::new(greppy_agent::mcp::McpHub::from_file(
+                &crate::mcp::config_path(),
+                Default::default(),
+                workspace.worktree_path(),
+            )))
             .with_context_status(
                 workspace.run_id().to_owned(),
                 crate::context_status::agent_notice,
@@ -1064,9 +1318,12 @@ fn run_agent(
             let message = format!("greppy -p: cannot build greppy env: {e}");
             eprintln!("{message}");
             keep_worktree_on_error(&workspace);
-            return crate::agent_json::emit_error_result_opt(
+            return fail_run(
+                &workspace,
                 json.as_mut(),
-                &json_session,
+                &mut json_session,
+                &mut ending,
+                one_shot,
                 EXIT_AGENT,
                 &message,
             );
@@ -1095,15 +1352,25 @@ fn run_agent(
                 let message = err.diagnostic();
                 eprintln!("{message}");
                 keep_worktree_on_error(&workspace);
-                return crate::agent_json::emit_error_result_opt(
+                return fail_run(
+                    &workspace,
                     json.as_mut(),
-                    &json_session,
+                    &mut json_session,
+                    &mut ending,
+                    one_shot,
                     EXIT_AGENT,
                     &message,
                 );
             }
         }
     }
+
+    // Not before the self-check, which wants an index at rest.
+    let embedding_job = embeds_later
+        .and_then(|cfg| crate::spawn_agent_background_embed(workspace.worktree_path(), &cfg))
+        .map(JobOfThisRun);
+
+    let _ = greppy_agent::greppy_env::BEFORE_GREPPY_CALL.set(crate::start_embed_daemon_for);
 
     let prompt_mode = if serve {
         BuiltinPromptMode::Serve
@@ -1174,7 +1441,7 @@ fn run_agent(
             InteractiveLaunch {
                 model,
                 repository,
-                branch: git_branch(&cwd),
+                branch: workspace.task_branch(),
                 worktree: workspace.worktree_path().display().to_string(),
                 sandbox: sandbox_label(&sandbox_mode),
                 run_id: workspace.run_id().to_string(),
@@ -1232,16 +1499,19 @@ fn run_agent(
                 let message = "greppy -p: internal error: headless session was not resolved";
                 eprintln!("{message}");
                 keep_worktree_on_error(&workspace);
-                return crate::agent_json::emit_error_result_opt(
+                return fail_run(
+                    &workspace,
                     json.as_mut(),
-                    &json_session,
+                    &mut json_session,
+                    &mut ending,
+                    one_shot,
                     EXIT_AGENT,
                     message,
                 );
             }
         };
         record.worktree = workspace.worktree_path().display().to_string();
-        record.branch = git_branch(&cwd);
+        record.branch = workspace.task_branch();
         json_session.worktree = record.worktree.clone();
         json_session.branch = record.branch.clone();
         json_session.model = model.clone();
@@ -1276,19 +1546,46 @@ fn run_agent(
                 Err("greppy agent serve is not available on Windows in 0.4.0".to_string())
             }
         } else {
-            run_headless_session(
-                &mut client,
-                &mut env,
-                &config,
-                &task,
-                &session_store,
-                &mut record,
-                resumed,
-                &model,
-                json.as_mut(),
-                &json_session,
-            )
-            .map(|session| (session, false))
+            let mut prompt = task.clone();
+            loop {
+                ending.attempts += 1;
+                let session = run_headless_session(
+                    &mut client,
+                    &mut env,
+                    &config,
+                    &prompt,
+                    &session_store,
+                    &mut record,
+                    resumed || ending.attempts > 1,
+                    &model,
+                    json.as_mut(),
+                    &json_session,
+                );
+                let (Ok(done), Some(contract)) = (&session, &ending.contract) else {
+                    break session.map(|session| (session, false));
+                };
+                ending.checks = verify_delivery(contract, &workspace, &mut env);
+                let may_go_on = done.error.is_none()
+                    && done.last_stop == Some(LoopStop::EndTurn)
+                    && !run_was_cancelled(done.last_stop.as_ref(), config.cancel.as_ref())
+                    && deadline.is_none_or(|limit| Instant::now() < limit);
+                if crate::delivery::all_ok(&ending.checks)
+                    || ending.attempts >= contract.attempts
+                    || !may_go_on
+                {
+                    break session.map(|session| (session, false));
+                }
+                // The checks go to the agent as the next message of its session.
+                match session_store.load(&record.id) {
+                    Ok(saved) => record = saved,
+                    Err(error) => {
+                        eprintln!("greppy -p: cannot go on after a failed check: {error}");
+                        break session.map(|session| (session, false));
+                    }
+                }
+                prompt = crate::delivery::feedback(&ending.checks);
+                eprintln!("{prompt}");
+            }
         }
     };
     let (mut session, interactive_cancelled) = match session {
@@ -1300,9 +1597,12 @@ fn run_agent(
             );
             eprintln!("{message}");
             keep_worktree_on_error(&workspace);
-            return crate::agent_json::emit_error_result_opt(
+            return fail_run(
+                &workspace,
                 json.as_mut(),
-                &json_session,
+                &mut json_session,
+                &mut ending,
+                one_shot,
                 EXIT_AGENT,
                 &message,
             );
@@ -1332,9 +1632,22 @@ fn run_agent(
 
     let commit_message = proposal_answer_message(&session.final_answer);
     let json_mode = json.is_some();
+    // Before the folders of the run go: the job would create its own again.
+    drop(embedding_job);
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let outcome = match workspace.finish(&commit_message) {
+    if one_shot && ending.reason.is_none() {
+        ending.reason = unfinished(&session, &config);
+    }
+    let finished = if one_shot {
+        crate::delivery::hand_in(&workspace, &commit_message, &ending).map(|(outcome, delivery)| {
+            json_session.delivery = Some(delivery);
+            outcome
+        })
+    } else {
+        workspace.finish(&commit_message)
+    };
+    let outcome = match finished {
         Ok(o) => o,
         Err(e @ WorkspaceError::Tampered { .. }) => {
             report_tampered_to(&e, Some(workspace.worktree_path()), &mut stderr);
@@ -1385,6 +1698,16 @@ fn run_agent(
     if session.error.is_some() {
         exit = EXIT_AGENT;
     }
+    let handed_in = |name: &str| {
+        json_session
+            .delivery
+            .as_ref()
+            .and_then(|delivery| delivery[name].as_str())
+            .map(str::to_owned)
+    };
+    if exit == EXIT_OK && handed_in("status").is_some_and(|status| status != "done") {
+        exit = EXIT_INCOMPLETE;
+    }
     let mut result_status = "clean";
     let mut proposal_ref = None;
     let mut commit_id = None;
@@ -1394,6 +1717,19 @@ fn run_agent(
     let mut apply_error = None;
     match outcome {
         RunOutcome::Clean => {
+            if !json_mode {
+                let _ = writeln!(stdout, "no changes proposed.");
+            }
+        }
+        // Only the answer: the commit carries it, and there is nothing to apply.
+        RunOutcome::Proposal {
+            commit,
+            ref_name,
+            stat,
+            ..
+        } if stat.is_empty() => {
+            proposal_ref = Some(ref_name);
+            commit_id = Some(commit);
             if !json_mode {
                 let _ = writeln!(stdout, "no changes proposed.");
             }
@@ -1491,6 +1827,12 @@ fn run_agent(
         }
     }
 
+    if let (false, Some(id), Some(status)) = (json_mode, handed_in("id"), handed_in("status")) {
+        let reason = handed_in("reason").map_or_else(String::new, |reason| format!(" — {reason}"));
+        let _ = writeln!(stdout, "delivery {id}: {status}{reason}");
+        let _ = writeln!(stdout, "details: greppy delivery show {id}");
+    }
+
     cancelled = run_was_cancelled(session.last_stop.as_ref(), config.cancel.as_ref());
     (exit, _) = result_exit_and_status(cancelled, session.last_stop.as_ref(), exit, result_status);
     if !args.keep_worktree {
@@ -1575,6 +1917,10 @@ fn run_agent(
             applied,
             apply_error,
             final_answer: session.final_answer,
+            delivery: json_session
+                .delivery
+                .clone()
+                .unwrap_or(serde_json::Value::Null),
         });
     }
 
@@ -2586,7 +2932,7 @@ fn run_interactive_session(
 }
 
 fn git_branch(path: &Path) -> String {
-    let output = Command::new("git")
+    let output = greppy_git::command()
         .arg("-C")
         .arg(path)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -2812,6 +3158,74 @@ fn format_tool_start(name: &str, arguments: &serde_json::Value) -> String {
     truncate_chars(&body, TOOL_LINE_MAX)
 }
 
+/// End a run that failed after its workspace was made: what is there is handed
+/// in with the reason, so the caller never has to look for it.
+fn fail_run(
+    workspace: &AgentWorkspace,
+    json: Option<&mut crate::agent_json::JsonEmitter>,
+    json_session: &mut crate::agent_json::JsonSession,
+    ending: &mut crate::delivery::Ending,
+    one_shot: bool,
+    code: u8,
+    message: &str,
+) -> u8 {
+    if one_shot {
+        ending.reason = Some(message.to_owned());
+        let answer = format!("Run stopped\n\n{message}");
+        match crate::delivery::hand_in(workspace, &answer, ending) {
+            Ok((_, delivery)) => json_session.delivery = Some(delivery),
+            Err(error) => eprintln!("greppy -p: nothing could be handed in: {error}"),
+        }
+    }
+    crate::agent_json::emit_error_result_opt(json, json_session, code, message)
+}
+
+/// Why the agent did not get to the end of its answer, if it did not.
+fn unfinished(session: &SessionSummary, config: &AgentConfig) -> Option<String> {
+    if let Some(error) = &session.error {
+        return Some(format!("agent error: {error}"));
+    }
+    if run_was_cancelled(session.last_stop.as_ref(), config.cancel.as_ref()) {
+        return Some("cancelled".into());
+    }
+    match session.last_stop.as_ref()? {
+        LoopStop::EndTurn => None,
+        LoopStop::Deadline => Some("the time limit was reached".into()),
+        LoopStop::MaxTurns => Some("the turn limit was reached".into()),
+        other => Some(stop_label(other).to_owned()),
+    }
+}
+
+/// Check the work against the caller's contract. The check command runs like a
+/// command of the agent: in the worktree, in the same sandbox.
+fn verify_delivery(
+    contract: &crate::delivery::Contract,
+    workspace: &AgentWorkspace,
+    env: &mut GreppyEnv,
+) -> Vec<crate::delivery::Check> {
+    let worktree = workspace.worktree_path();
+    let changes = match workspace.pending_changes() {
+        Ok(changes) => changes,
+        Err(error) => return vec![crate::delivery::Check::unreadable(&error.to_string())],
+    };
+    let in_baseline = |path: &str| {
+        greppy_git::command()
+            .args(["cat-file", "-e"])
+            .arg(format!("{}:{path}", workspace.baseline_view_commit()))
+            .current_dir(worktree)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    contract.verify(worktree, &changes, &in_baseline, &mut |command| {
+        let usual = env.set_bash_timeout(contract.check_timeout);
+        let call = serde_json::json!({"args": ["bash-smart", "--", command]});
+        let result = greppy_agent::ExecutionEnv::call_tool(env, "greppy", &call);
+        env.set_bash_timeout(usual);
+        crate::delivery::CommandResult::from_tool(&result.content, result.is_error)
+    })
+}
+
 fn keep_worktree_on_error(workspace: &AgentWorkspace) {
     if let Err(error) = workspace.keep() {
         eprintln!("greppy -p: could not mark failed workspace as kept: {error}");
@@ -2889,12 +3303,13 @@ fn map_cleanup_error(err: &WorkspaceError, worktree: Option<&Path>, stderr: &mut
 }
 
 fn make_run_id() -> String {
-    let secs = SystemTime::now()
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let pid = std::process::id();
-    format!("agent-{secs}-{pid}")
+    format!("agent-{}-{nanos}-{seq}", std::process::id())
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -2915,7 +3330,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// `Enforce` spec carries those fixed canonical roots for the whole agent run;
 /// per-tool `apply` never re-resolves them.
 ///
-/// `Unsupported` (Linux without Landlock ABI ≥ V3) warns once and falls back
+/// `Unsupported` (Linux without Landlock ABI ≥ V2) warns once and falls back
 /// to `Off`; any other error aborts with [`EXIT_AGENT`].
 fn resolve_sandbox_mode(
     args: &AgentArgs,
@@ -2963,7 +3378,7 @@ pub(crate) fn agent_runtime_dir(run_id: &str) -> std::path::PathBuf {
     greppy_agent::greppy_env::agent_runtime_dir(run_id)
 }
 
-/// Removes only this invocation's empty browser-runtime directory.
+/// Removes this invocation's browser-runtime directory with its page views.
 ///
 /// The web shutdown guard is scoped inside the one-shot session and therefore
 /// runs before this outer guard.  `remove_dir` deliberately refuses a
@@ -2984,6 +3399,8 @@ impl AgentRuntimeDirCleanup {
 
 impl Drop for AgentRuntimeDirCleanup {
     fn drop(&mut self) {
+        // This run's own page views; nobody reads them after it has ended.
+        let _ = std::fs::remove_dir_all(self.path.join("view-snapshots"));
         match std::fs::remove_dir(&self.path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -3066,8 +3483,9 @@ fn writable_roots_for(
 /// `<current_exe> index` (incremental) with credential scrub and no sandbox,
 /// then re-checks doctor. Failure warns with the consequence and continues —
 /// the agent can still work via name/text search while embeddings catch up.
-fn ensure_semantic_index(worktree_path: &Path, json_mode: bool) {
-    if doctor_reports_embedding_complete(worktree_path) {
+/// Without `with_embeddings` they are the task of a later job.
+fn ensure_semantic_index(worktree_path: &Path, json_mode: bool, with_embeddings: bool) {
+    if with_embeddings && doctor_reports_embedding_complete(worktree_path) {
         return;
     }
 
@@ -3107,7 +3525,7 @@ fn ensure_semantic_index(worktree_path: &Path, json_mode: bool) {
 
     match status {
         Ok(status) if status.success() => {
-            if !doctor_reports_embedding_complete(worktree_path) {
+            if with_embeddings && !doctor_reports_embedding_complete(worktree_path) {
                 eprintln!(
                     "greppy -p: index finished but doctor reports not complete — continuing; \
                      semantic search may report building until the index finishes"
@@ -3140,8 +3558,32 @@ fn start_semantic_index(worktree_path: &Path) -> Option<crate::BackgroundJobLaun
     crate::spawn_agent_background_index(Some(&root), "agent-startup")
 }
 
-fn client_for_endpoint(endpoint: &str, model: &str, api_key: Option<&str>) -> Client {
-    let client = Client::new(endpoint, model);
+static EFFORT: std::sync::OnceLock<Effort> = std::sync::OnceLock::new();
+
+/// Remember `--effort` for every client of this process.
+pub(crate) fn choose_effort(effort: Option<Effort>) {
+    if let Some(effort) = effort {
+        let _ = EFFORT.set(effort);
+    }
+}
+
+/// `--effort` or `GREPPY_EFFORT`, else the setting, else nothing is sent.
+fn configured_effort() -> Option<Effort> {
+    static SETTING: std::sync::OnceLock<Option<Effort>> = std::sync::OnceLock::new();
+    EFFORT.get().copied().or_else(|| {
+        *SETTING.get_or_init(|| {
+            let text = crate::agent_tui::AgentSettings::load().effort?;
+            text.parse()
+                .map_err(|error| eprintln!("greppy: effort in agent-settings.json: {error}"))
+                .ok()
+        })
+    })
+}
+
+pub(crate) fn client_for_endpoint(endpoint: &str, model: &str, api_key: Option<&str>) -> Client {
+    let client = Client::new(endpoint, model)
+        .with_profiles(crate::agent_tui::model_profiles_path())
+        .with_effort(configured_effort());
     match api_key {
         Some(key) => client.with_api_key(key),
         None => client,
@@ -3272,6 +3714,24 @@ fn monitor_index_startup_with_health(
             return Ok(ready);
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A background job that ends with the run. What it has embedded so far is in
+/// the shared cache, the store it was writing belongs to the run.
+struct JobOfThisRun(crate::BackgroundJobLaunch);
+
+impl Drop for JobOfThisRun {
+    fn drop(&mut self) {
+        if let crate::BackgroundJobLaunch::Owned { child, .. } = &mut self.0 {
+            // The job leads its own process group, admission wrapper included.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -3462,7 +3922,17 @@ mod tests {
         assert!(!a.apply);
         assert!(!a.diff);
         assert!(!a.keep_worktree);
+        assert!(a.isolated);
         assert!(!a.no_sandbox);
+        let shared = parse(&["do it", "--model", "m", "--isolated=false"]).expect("parse");
+        assert!(!shared.isolated);
+        let flag = parse(&["do it", "--model", "m", "--isolated"]).expect("parse");
+        assert!(flag.isolated);
+        let first = make_run_id();
+        let second = make_run_id();
+        assert_ne!(first, second);
+        assert!(first.starts_with("agent-"));
+        assert!(first.len() <= 128);
         match prev {
             Some(v) => std::env::set_var("GREPPY_DEADLINE_SECS", v),
             None => std::env::remove_var("GREPPY_DEADLINE_SECS"),
@@ -3531,15 +4001,19 @@ mod tests {
     fn validate_missing_model_errors() {
         // Build args without relying on env: construct struct directly.
         let a = AgentArgs {
+            deliver: None,
+            on: None,
             task: Some("hi".into()),
             model: None,
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
             diff: false,
             keep_worktree: false,
+            isolated: true,
             private_store: false,
             no_sandbox: false,
             skip_selfcheck: false,
@@ -3554,15 +4028,19 @@ mod tests {
     #[test]
     fn validate_empty_task_errors() {
         let a = AgentArgs {
+            deliver: None,
+            on: None,
             task: Some("   ".into()),
             model: Some("m".into()),
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
             diff: false,
             keep_worktree: false,
+            isolated: true,
             private_store: false,
             no_sandbox: false,
             skip_selfcheck: false,
@@ -3647,10 +4125,9 @@ mod tests {
             help.contains("bash-smart"),
             "help must mention bash-smart: {help}"
         );
-        // Plain-HTTP / no-TLS localhost contract (client has no TLS stack).
         assert!(
-            help.contains("no TLS") || help.contains("plain-HTTP") || help.contains("plain HTTP"),
-            "help must state plain-HTTP/no-TLS: {help}"
+            help.contains("Plain HTTP and\nhttps addresses work"),
+            "help must state which addresses work: {help}"
         );
         // Wall-clock deadline: flag + between-turns semantics.
         assert!(
@@ -3888,6 +4365,11 @@ mod tests {
         drop(AgentRuntimeDirCleanup::new(&run_id));
         assert!(!runtime_dir.exists());
 
+        fs::create_dir_all(runtime_dir.join("view-snapshots")).unwrap();
+        fs::write(runtime_dir.join("view-snapshots/page"), b"view").unwrap();
+        drop(AgentRuntimeDirCleanup::new(&run_id));
+        assert!(!runtime_dir.exists(), "page views stay behind");
+
         fs::create_dir_all(&runtime_dir).unwrap();
         fs::write(runtime_dir.join("unexpected-owner"), b"preserve").unwrap();
         drop(AgentRuntimeDirCleanup::new(&run_id));
@@ -3898,15 +4380,19 @@ mod tests {
     #[test]
     fn resolve_sandbox_mode_no_sandbox_is_off() {
         let a = AgentArgs {
+            deliver: None,
+            on: None,
             task: Some("t".into()),
             model: Some("m".into()),
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
             diff: false,
             keep_worktree: false,
+            isolated: true,
             private_store: false,
             no_sandbox: true,
             skip_selfcheck: false,
@@ -3936,15 +4422,19 @@ mod tests {
     #[test]
     fn resolve_sandbox_mode_default_is_enforce() {
         let a = AgentArgs {
+            deliver: None,
+            on: None,
             task: Some("t".into()),
             model: Some("m".into()),
             endpoint: DEFAULT_ENDPOINT.into(),
             max_output_tokens: None,
+            effort: None,
             max_turns: 40,
             deadline_secs: None,
             apply: false,
             diff: false,
             keep_worktree: false,
+            isolated: true,
             private_store: false,
             no_sandbox: false,
             skip_selfcheck: false,

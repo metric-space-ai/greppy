@@ -58,7 +58,8 @@ A host may pass a verified per-response limit for the initial route with
 `greppy agent stdio --model MODEL_ID --max-output-tokens N`. The finite positive
 value is not a context-window size or a turn/deadline budget. Greppy does not
 infer global vendor limits from a harness profile. Without caller metadata,
-unknown limits continue to fail explicitly.
+an unknown route starts with 32,000 tokens; if the provider refuses that and names
+its limit, Greppy uses the named limit and remembers it for this route.
 
 For fresh metadata after model selection or resume, `initialize` advertises:
 
@@ -135,8 +136,10 @@ missing id and Workjet/Effect's empty-string id. Outbound notifications include
 an empty id and headers array for that client. Typed failures include the
 Effect `Cause`/`Fail` representation as well as the JSON-RPC error code/message.
 
-Images, audio, embedded resource context, externally supplied MCP servers,
-forking, and pagination cursors are unsupported and fail explicitly. A session
+MCP servers in `mcpServers` are used over Streamable HTTP and stdio; see
+[mcp.md](mcp.md). An entry greppy cannot use does not end the session, the
+agent is told why. Images, audio, embedded resource context, forking, and
+pagination cursors are unsupported and fail explicitly. A session
 cannot receive overlapping prompts. Stream size/event caps remain those of the
 existing Messages client.
 

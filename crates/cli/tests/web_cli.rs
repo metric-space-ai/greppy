@@ -544,9 +544,9 @@ fn web_fill_requires_session() {
 
 #[test]
 fn web_click_rejects_unknown_target_syntax() {
-    let (code, stdout, _stderr) = run(&["web", "click", "button", "--session", "wrs_1", "--json"]);
+    let (code, stdout, _stderr) = run(&["web", "click", "@button", "--session", "wrs_1", "--json"]);
     assert_eq!(code, 30, "stdout={stdout}");
-    assert!(stdout.contains("QUERY_SYNTAX") || stdout.contains("css="));
+    assert!(stdout.contains("QUERY_SYNTAX"), "{stdout}");
 }
 
 #[test]
@@ -831,6 +831,11 @@ fn web_status_resolves_packaged_dist_env() {
     #[cfg(unix)]
     {
         assert!(stdout.contains("startup stderr retained at"), "{stdout}");
+        // The reason itself, not only where to look for it.
+        assert!(
+            stdout.contains("did not create its socket: fixture worker initialization failed"),
+            "{stdout}"
+        );
         assert!(stdout.contains("exit status: 1"), "{stdout}");
         let logs: Vec<_> = std::fs::read_dir(runtime_root.path())
             .unwrap()

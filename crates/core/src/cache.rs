@@ -2731,11 +2731,8 @@ mod tests {
                 .map(|name| (name, std::env::var_os(name)))
                 .collect(),
         );
-        let base = tempdir("disposable-public");
-        assert!(
-            base.starts_with("/Volumes/tmp"),
-            "fixture TMPDIR must use disposable volume"
-        );
+        // On the disposable volume wherever TMPDIR points.
+        let base = tempdir_in(Path::new("/Volumes/tmp"), "disposable-public");
         std::env::set_var("HOME", base.join("home"));
         std::env::remove_var("GREPPY_STORE_DIR");
         let repo = base.join("repo");
@@ -2766,7 +2763,11 @@ mod tests {
     }
 
     fn tempdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        tempdir_in(&std::env::temp_dir(), tag)
+    }
+
+    fn tempdir_in(parent: &Path, tag: &str) -> PathBuf {
+        let dir = parent.join(format!(
             "greppy-cache-{tag}-{}-{}",
             std::process::id(),
             unix_now_secs()
