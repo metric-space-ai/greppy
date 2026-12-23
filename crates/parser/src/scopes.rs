@@ -325,6 +325,18 @@ fn join_clauses(language: &str, source: &[u8], nodes: &mut Vec<ExtractedNode>) {
 /// Some passes enter a method a second time, as a free function.
 fn drop_twins(result: &mut ExtractionResult) {
     let place = |node: &ExtractedNode| (node.start_line, node.end_line);
+    // Or a field a second time, as a variable.
+    let fields: HashSet<(String, u32)> = result
+        .nodes
+        .iter()
+        .filter(|node| node.label == "Field")
+        .map(|node| (node.name.clone(), node.start_line))
+        .collect();
+    if !fields.is_empty() {
+        result.nodes.retain(|node| {
+            node.label != "Variable" || !fields.contains(&(node.name.clone(), node.start_line))
+        });
+    }
     let mut methods: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     for (at, node) in result.nodes.iter().enumerate() {
         if node.label == "Method" {

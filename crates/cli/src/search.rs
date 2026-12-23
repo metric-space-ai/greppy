@@ -284,8 +284,41 @@ fn search_symbol_name_contains(node: &greppy_store::Node, query: &str) -> bool {
     // not only the bare method name stored in `name`. Case-insensitive, like
     // symbol resolution: `price` finds `Parse_Price` and `parsePrice`.
     let query = query.to_ascii_lowercase();
-    node.name.to_ascii_lowercase().contains(&query)
-        || (query.contains("::") && nav_short_name(node).to_ascii_lowercase().contains(&query))
+    if node.name.to_ascii_lowercase().contains(&query) {
+        return true;
+    }
+    if !search_names_owner(&query) {
+        return false;
+    }
+    let shown = nav_short_name(node).to_ascii_lowercase();
+    if shown.contains(&query) {
+        return true;
+    }
+    // `src/shop.py::Cart.total`
+    let (file, name) = query
+        .split_once("::")
+        .filter(|(file, _)| file.contains(['/', '.']))
+        .map_or((None, &*query), |(file, name)| (Some(file), name));
+    if let Some(file) = file {
+        let path = node.file_path.to_ascii_lowercase();
+        let inside = path.strip_suffix(file.trim_start_matches("./"));
+        if inside.is_some_and(|before| before.is_empty() || before.ends_with('/')) {
+            return !name.is_empty() && shown.contains(&search_owner_path(name));
+        }
+    }
+    shown.contains(&search_owner_path(&query))
+}
+
+/// Whether the query has something before the name, as in `Cart.total`,
+/// `Cart::total`, `Cart#total` and Lua's `Cart:total`.
+fn search_names_owner(query: &str) -> bool {
+    query.contains(['.', ':', '#'])
+}
+
+/// The query in the way that names are printed: `cart::total`.
+fn search_owner_path(query: &str) -> String {
+    let parts = query.split(['.', ':', '#']).filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join("::")
 }
 
 fn search_symbol_no_match_status(
@@ -597,7 +630,7 @@ pub(crate) fn dispatch_search_symbols(
         return Ok(1);
     }
 
-    let scoped_prefixes = if kind.is_none() && !q.contains("::") {
+    let scoped_prefixes = if kind.is_none() && !search_names_owner(q) {
         search_scoped_prefixes(&path_filters)
     } else {
         None

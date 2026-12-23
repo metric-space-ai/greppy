@@ -1,0 +1,417 @@
+//! Constants of a type and members of an enum, and who names them: `LIMIT` in
+//! `Conf.LIMIT`, `One` in `Kind::One`, `MAX` in `conf.MAX`.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::json;
+use tree_sitter::Node;
+
+use crate::extract::{node_text, ExtractedEdge, ExtractedNode, ExtractionResult};
+use crate::scopes::WITHIN;
+
+/// Set where nothing but the member of the type before the name can be meant.
+/// `false` where another pass took the name for one that stands alone.
+pub const STATIC: &str = "static";
+/// The module that the name before the member stands for.
+pub const MODULE: &str = "module";
+
+fn is_type(label: &str) -> bool {
+    matches!(
+        label,
+        "Class" | "Struct" | "Interface" | "Enum" | "Trait" | "Type" | "Object" | "Record"
+    )
+}
+
+/// The types of a file, by their lines.
+struct Types {
+    file: String,
+    /// Start, end, path within the file, and whether it is a type.
+    spans: Vec<(u32, u32, String, bool)>,
+}
+
+impl Types {
+    fn of(file_path: &str, result: &ExtractionResult) -> Self {
+        let file = format!("{file_path}::");
+        let mut spans: Vec<_> = result
+            .nodes
+            .iter()
+            .filter(|node| crate::values::holds_code(&node.label))
+            .map(|node| {
+                let rest = node.qualified_name.strip_prefix(&file).unwrap_or("");
+                let path = rest
+                    .strip_prefix(&*node.label)
+                    .and_then(|rest| rest.strip_prefix("::"))
+                    .unwrap_or(rest)
+                    .to_string();
+                (node.start_line, node.end_line, path, is_type(&node.label))
+            })
+            .collect();
+        spans.sort_by_key(|(start, end, ..)| (*start, std::cmp::Reverse(*end)));
+        Self { file, spans }
+    }
+
+    fn around(&self, line: u32, any: bool) -> Option<&str> {
+        let after = self.spans.partition_point(|(start, ..)| *start <= line);
+        let mut around = self.spans[..after]
+            .iter()
+            .rev()
+            .filter(|(_, end, ..)| *end >= line)
+            .filter(|(.., is_type)| any || *is_type);
+        around
+            .next()
+            .filter(|(.., is_type)| *is_type)
+            .map(|(_, _, path, _)| &**path)
+    }
+
+    /// The innermost definition, if it is a type.
+    fn directly(&self, line: u32) -> Option<&str> {
+        self.around(line, true)
+    }
+
+    fn outer(&self, line: u32) -> Option<&str> {
+        self.around(line, false)
+    }
+}
+
+/// The names that `node` gives to members of the type around it.
+fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static str, Node<'t>)> {
+    let field =
+        |label, name: Option<Node<'t>>| name.map(|name| (label, name)).into_iter().collect();
+    let has = |word: &str| {
+        node.children(&mut node.walk())
+            .any(|part| node_text(source, part) == word)
+    };
+    match (language, node.kind()) {
+        ("typescript" | "tsx" | "javascript", "public_field_definition" | "field_definition")
+            if has("static") =>
+        {
+            let name = node.child_by_field_name("name");
+            field("Field", name.or(node.child_by_field_name("property")))
+        }
+        ("python", "assignment") => {
+            let name = node
+                .child_by_field_name("left")
+                .filter(|name| name.kind() == "identifier");
+            let class = node
+                .parent()
+                .and_then(|statement| statement.parent())
+                .and_then(|block| block.parent())
+                .filter(|class| class.kind() == "class_definition");
+            let is_enum = class
+                .and_then(|class| class.child_by_field_name("superclasses"))
+                .is_some_and(|bases| node_text(source, bases).contains("Enum"));
+            let name = name.filter(|name| {
+                class.is_some() && (is_enum || is_constant(node_text(source, *name)))
+            });
+            field(if is_enum { "Variable" } else { "Field" }, name)
+        }
+        ("kotlin", "enum_entry") => field("Variable", node.named_child(0)),
+        ("swift", "enum_entry") => node
+            .children_by_field_name("name", &mut node.walk())
+            .filter(|name| name.kind() == "simple_identifier")
+            .map(|name| ("Variable", name))
+            .collect(),
+        ("php", "const_element") => field("Field", node.named_child(0)),
+        ("php", "enum_case") => field("Variable", node.child_by_field_name("name")),
+        ("scala", "simple_enum_case" | "full_enum_case") => {
+            field("Variable", node.child_by_field_name("name"))
+        }
+        ("dart", "static_final_declaration") => field("Field", node.child_by_field_name("name")),
+        _ => Vec::new(),
+    }
+}
+
+fn is_constant(name: &str) -> bool {
+    name.chars().any(char::is_uppercase) && !name.chars().any(char::is_lowercase)
+}
+
+/// Add the members, and name what other passes entered without its type after
+/// it.
+pub(crate) fn define(
+    language: &str,
+    source: &[u8],
+    root: Node<'_>,
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    let renames = matches!(language, "kotlin" | "ruby" | "scala" | "swift");
+    let adds = renames
+        || matches!(
+            language,
+            "dart" | "javascript" | "php" | "python" | "tsx" | "typescript"
+        );
+    if !adds {
+        return;
+    }
+    let types = Types::of(file_path, result);
+    if !types.spans.iter().any(|(.., is_type)| *is_type) {
+        return;
+    }
+    if renames {
+        let mut new: HashMap<String, Vec<(u32, u32, String)>> = HashMap::new();
+        for node in &mut result.nodes {
+            let plain = format!("{file_path}::Variable::{}", node.name);
+            if node.label != "Variable" || node.qualified_name != plain {
+                continue;
+            }
+            if let Some(path) = types.directly(node.start_line) {
+                node.qualified_name = format!("{}{path}::{}", types.file, node.name);
+                let place = (node.start_line, node.end_line, node.qualified_name.clone());
+                new.entry(plain).or_default().push(place);
+            }
+        }
+        for edge in &mut result.edges {
+            let places = new.get(&edge.source_qualified_name);
+            let place = places.and_then(|places| {
+                let mut places = places.iter();
+                places.find(|(start, end, _)| (*start..=*end).contains(&edge.line))
+            });
+            if let Some((_, _, name)) = place {
+                edge.source_qualified_name.clone_from(name);
+            }
+        }
+    }
+    let known: HashSet<(&str, u32)> = result
+        .nodes
+        .iter()
+        .map(|node| (&*node.name, node.start_line))
+        .collect();
+    let mut added = Vec::new();
+    each(root, &mut |node| {
+        for (label, name) in defined(language, source, node) {
+            let name = node_text(source, name);
+            let line = node.start_position().row as u32 + 1;
+            if name.is_empty() || known.contains(&(name, line)) {
+                continue;
+            }
+            if let Some(path) = types.outer(line) {
+                added.push(ExtractedNode {
+                    label: label.into(),
+                    name: name.to_string(),
+                    qualified_name: format!("{}{path}::{name}", types.file),
+                    file_path: file_path.to_string(),
+                    start_line: line,
+                    end_line: crate::last_line(node),
+                    properties: json!({}),
+                });
+            }
+        }
+    });
+    result.nodes.extend(added);
+}
+
+fn each<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
+    let mut cursor = root.walk();
+    loop {
+        if cursor.node().is_named() {
+            visit(cursor.node());
+        }
+        if cursor.goto_first_child() || cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+/// The name before the last and the last one in `a.Conf.LIMIT`.
+fn access<'t>(node: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+    if !is_access(node.kind()) || node.named_child_count() < 2 {
+        return None;
+    }
+    let last = |node: Node<'t>| {
+        let mut node = node;
+        while node.named_child_count() > 0 {
+            node = node.named_child(node.named_child_count() - 1)?;
+        }
+        Some(node)
+    };
+    let (owner, member) = (node.named_child(0)?, node.named_child(1)?);
+    if is_access(member.kind()) {
+        // C++'s `a::(b::C)`
+        return None;
+    }
+    let plain = owner.named_child_count() == 0 || is_access(owner.kind());
+    let single = member.named_child_count() < 2;
+    let owner = last(owner).filter(|_| plain && single)?;
+    Some((owner, last(member)?))
+}
+
+fn is_access(kind: &str) -> bool {
+    matches!(
+        kind,
+        "attribute"
+            | "class_constant_access_expression"
+            | "field_access"
+            | "field_expression"
+            | "member_access_expression"
+            | "member_expression"
+            | "navigation_expression"
+            | "qualified_identifier"
+            | "scope_resolution"
+            | "scoped_property_access_expression"
+            | "selector_expression"
+    )
+}
+
+fn accesses_members(language: &str) -> bool {
+    matches!(
+        language,
+        "cpp"
+            | "csharp"
+            | "dart"
+            | "go"
+            | "java"
+            | "javascript"
+            | "kotlin"
+            | "php"
+            | "python"
+            | "ruby"
+            | "scala"
+            | "swift"
+            | "tsx"
+            | "typescript"
+    )
+}
+
+/// Add who names a member by its type or module.
+pub(crate) fn add_uses(
+    language: &str,
+    source: &[u8],
+    root: Node<'_>,
+    file_path: &str,
+    result: &mut ExtractionResult,
+) {
+    if !accesses_members(language) {
+        return;
+    }
+    let types = Types::of(file_path, result);
+    let mut modules: HashMap<String, String> = result
+        .imports
+        .imports
+        .iter()
+        .map(|row| (row[0].clone(), row[0].clone()))
+        .collect();
+    let mut found: Vec<(u32, String, &str, String)> = Vec::new();
+    each(root, &mut |node| {
+        if node.kind() == "import_spec" && language == "go" {
+            let path = node.child_by_field_name("path");
+            let path = path.map_or("", |path| node_text(source, path).trim_matches('"'));
+            let last = path.rsplit('/').next().unwrap_or(path);
+            let name = node.child_by_field_name("name");
+            let name = name.map_or(last, |name| node_text(source, name));
+            modules.insert(name.to_string(), last.to_string());
+            return;
+        }
+        let Some((owner, member)) = access(node) else {
+            return;
+        };
+        let called = node.parent().is_some_and(|call| {
+            (call.kind().contains("call") || call.kind().contains("invocation"))
+                && call.named_child(0) == Some(node)
+        });
+        if called {
+            return;
+        }
+        let (owner, member) = (node_text(source, owner), node_text(source, member));
+        let line = node.start_position().row as u32 + 1;
+        let is_self = matches!(owner, "self" | "cls" | "this" | "static" | "Self" | "@");
+        let is_name = |name: &str| {
+            name.chars().any(char::is_alphabetic)
+                && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        };
+        if !is_name(member) {
+            return;
+        }
+        if is_self {
+            if let Some(path) = types.outer(line).filter(|_| is_constant(member)) {
+                found.push((line, member.to_string(), WITHIN, path.replace("::", ".")));
+            }
+        } else if let Some(module) = modules
+            .get(owner)
+            .filter(|_| language != "go" || member.starts_with(char::is_uppercase))
+            .filter(|_| !owner.starts_with(char::is_uppercase))
+        {
+            found.push((line, member.to_string(), MODULE, module.clone()));
+        } else if owner.starts_with(char::is_uppercase) && is_name(owner) {
+            found.push((line, member.to_string(), WITHIN, owner.to_string()));
+        } else if language == "cpp" && node.kind() == "qualified_identifier" && owner != "std" {
+            found.push((line, member.to_string(), "", String::new()));
+        }
+    });
+    if found.is_empty() {
+        return;
+    }
+    // Python and JavaScript name modules in upper case, too: `import Conf`.
+    let mut by_place: HashMap<(u32, String), (&str, String)> = HashMap::new();
+    for (line, member, how, owner) in found {
+        by_place.entry((line, member)).or_insert((how, owner));
+    }
+    let mark = |properties: &mut serde_json::Value, how: &str, owner: &str, only: bool| match how {
+        "" => {}
+        how => {
+            properties[how] = json!(owner);
+            properties[STATIC] = json!(only);
+        }
+    };
+    for edge in &mut result.edges {
+        let key = match &*edge.edge_type {
+            "USAGE" | "USES" => "ref_name",
+            "CALLS" => "callee_name",
+            _ => continue,
+        };
+        let Some(name) = edge.properties.get(key).and_then(|name| name.as_str()) else {
+            continue;
+        };
+        let place = (edge.line, name.to_string());
+        if let Some((how, owner)) = by_place.remove(&place) {
+            if edge.edge_type != "CALLS" {
+                mark(&mut edge.properties, how, &owner, false);
+            }
+        }
+    }
+    let definitions = {
+        let mut all: Vec<_> = result
+            .nodes
+            .iter()
+            .filter(|node| crate::values::holds_code(&node.label))
+            .map(|node| (node.start_line, node.end_line, &*node.qualified_name))
+            .collect();
+        all.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+        all
+    };
+    let mut places: Vec<_> = by_place.into_iter().collect();
+    places.sort();
+    let mut edges = Vec::new();
+    for ((line, name), (how, owner)) in places {
+        let after = definitions.partition_point(|(start, ..)| *start <= line);
+        let around = definitions[..after]
+            .iter()
+            .rev()
+            .find(|(_, end, _)| *end >= line);
+        let mut properties = json!({ "ref_name": name });
+        mark(&mut properties, how, &owner, true);
+        let apart = matches!(language, "kotlin" | "ruby");
+        if apart {
+            properties["preserve_reference_kind"] = json!(true);
+        }
+        edges.push(ExtractedEdge {
+            edge_type: if apart { "USES" } else { "USAGE" }.into(),
+            source_qualified_name: around.map_or_else(
+                || format!("{file_path}::__file__"),
+                |(_, _, name)| (*name).to_string(),
+            ),
+            target_qualified_name: format!("{file_path}::__ref__::{name}"),
+            file_path: file_path.to_string(),
+            line,
+            properties,
+        });
+    }
+    result.edges.extend(edges);
+}

@@ -1656,7 +1656,7 @@ const DEF_LABELS: [&str; 11] = [
 /// of the resolvable def labels and the member labels so an identifier
 /// reference can land on a value (`Variable`/`Field`) as well as a type
 /// or callable, and what build files, SQL and Terraform define.
-const USAGE_LABELS: [&str; 16] = [
+const USAGE_LABELS: [&str; 21] = [
     "Function",
     "Method",
     "Class",
@@ -1672,6 +1672,11 @@ const USAGE_LABELS: [&str; 16] = [
     "Table",
     "View",
     "Block",
+    "Const",
+    "Entity",
+    "Message",
+    "Model",
+    "Record",
     "Macro",
 ];
 
@@ -2031,6 +2036,7 @@ fn resolve_edges_in(
             "CALLS" => index.resolve_call_target_as(edge, &member),
             "TYPE_REF" if index.own_target(edge).is_some() => index.own_target(edge),
             "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
+            "USES" if index.named_member(edge).is_some() => index.named_member(edge).flatten(),
             "USES" if index.own_target(edge).is_some() => index.own_target(edge),
             "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
                 // No real direct-target node exists for the `__ref__`
@@ -4212,6 +4218,7 @@ fn resolve_edges_incremental(
             "CALLS" => index.resolve_call_target_as(edge, &member),
             "TYPE_REF" if index.own_target(edge).is_some() => index.own_target(edge),
             "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
+            "USES" if index.named_member(edge).is_some() => index.named_member(edge).flatten(),
             "USES" if index.own_target(edge).is_some() => index.own_target(edge),
             "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
                 Some(name) if !name.is_empty() => {
@@ -4472,6 +4479,8 @@ fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge)
         // Only the raw edge needs it, which every later run resolves again.
         map.remove("member");
         map.remove("bare");
+        map.remove(greppy_parser::members::STATIC);
+        map.remove(greppy_parser::members::MODULE);
         map.remove("own");
         map.remove("within");
     }
@@ -7720,6 +7729,60 @@ impl GraphIndex {
 
     /// The definition that `greppy_parser::scopes` found for a name that means
     /// different ones in different places of the file.
+    /// What `Conf.LIMIT` or `conf.MAX` names. Nothing, if the edge says no such
+    /// thing, or if the type or module is not of this project and the name
+    /// alone may still tell.
+    fn named_member(&self, edge: &ExtractedEdge) -> Option<Option<i64>> {
+        use greppy_parser::members::{MODULE, STATIC};
+        let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let only = edge.properties.get(STATIC)?.as_bool()?;
+        let name = text("ref_name")?;
+        let file = edge.file_path.as_str();
+        if let Some(module) = text(MODULE) {
+            let found = self.member_of_module(file, module, name).or_else(|| {
+                let mut there = self
+                    .defs_named(&USAGE_LABELS, name)
+                    .into_iter()
+                    .filter(NodeLite::seen_from(file))
+                    .filter(|node| names_module(&node.file_path, module));
+                there
+                    .next()
+                    .filter(|_| there.next().is_none())
+                    .map(|node| node.id)
+            });
+            return Some(found);
+        }
+        let owner = text(greppy_parser::scopes::WITHIN)?;
+        if let Some(found) = self.nested_type(owner, name, file).map(|node| node.id) {
+            return Some(Some(found));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::from([(owner.to_string(), file.to_string())]);
+        while let Some((owner, file)) = queue.pop_front() {
+            for ty in self.types_named(&owner, &file) {
+                if seen.len() > 32 || !seen.insert(ty.id) {
+                    continue;
+                }
+                let Some(whole) = self.qname_for_id(ty.id) else {
+                    continue;
+                };
+                let path =
+                    member_path(ty, whole).map(|path| format!("{}::{path}::{name}", ty.file_path));
+                let member = path
+                    .and_then(|path| self.by_qname(&path))
+                    .or_else(|| self.by_qname(&format!("{whole}::{name}")));
+                if let Some(member) = member {
+                    return Some(Some(member.id));
+                }
+                if let Some(facts) = self.type_facts.get(&ty.id) {
+                    let bases = facts.bases.iter();
+                    queue.extend(bases.map(|base| (base.clone(), ty.file_path.clone())));
+                }
+            }
+        }
+        (only || !seen.is_empty()).then_some(None)
+    }
+
     fn own_target(&self, edge: &ExtractedEdge) -> Option<i64> {
         use greppy_parser::scopes::{OWN, WITHIN};
         if edge.properties.get(OWN).is_some() {
@@ -9098,6 +9161,31 @@ impl GraphIndex {
     }
 
     fn resolve_usage_target(&self, edge: &ExtractedEdge, src_id: i64) -> Option<i64> {
+        let id = self.resolve_used_name(edge, src_id)?;
+        Some(self.value_beside_type(edge, id).unwrap_or(id))
+    }
+
+    /// `const Kind = {…}` where TypeScript has `type Kind` beside it and the
+    /// edge reads a value.
+    fn value_beside_type(&self, edge: &ExtractedEdge, id: i64) -> Option<i64> {
+        edge.properties.get("bare")?;
+        let ty = self.by_id.get(&id)?;
+        if !matches!(&*ty.label, "Type" | "Interface") || !modules::is_js(&ty.file_path) {
+            return None;
+        }
+        let name = edge.properties.get("ref_name")?.as_str()?;
+        let mut values = self
+            .defs_named(&["Variable", "Function"], name)
+            .into_iter()
+            .filter(|node| node.file_path == ty.file_path);
+        let value = values.next()?;
+        values.next().is_none().then_some(value.id)
+    }
+
+    fn resolve_used_name(&self, edge: &ExtractedEdge, src_id: i64) -> Option<i64> {
+        if let Some(target) = self.named_member(edge) {
+            return target;
+        }
         if let Some(own) = self.own_target(edge) {
             return Some(own);
         }
@@ -9171,7 +9259,8 @@ impl GraphIndex {
             {
                 return (labels.contains(&"Variable"))
                     .then(|| {
-                        self.resolve_associated_member(src_id, ref_path, name, &["EnumVariant"])
+                        let labels = &["EnumVariant", "AssocConst"];
+                        self.resolve_associated_member(src_id, ref_path, name, labels)
                     })
                     .flatten();
             }

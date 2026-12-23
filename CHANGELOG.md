@@ -139,8 +139,18 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   and annotations in Java, local functions in C# and Dart, getters, setters,
   named constructors, mixins and extensions in Dart, macros in Rust, members in
   F#, classes and enums in PowerShell, types in Gleam.
-- `who-calls` lists the uses of macros in C, C++ and Rust, and of types and
-  enums in Dart, F#, Solidity and D.
+- `who-calls` lists the uses of macros in C, C++ and Rust, and of types, enums
+  and constants in 38 languages: in signatures, generics, casts and patterns.
+  44 of 99 such uses had no result.
+- Constants and enum members are found by their type or module: `Conf.LIMIT`,
+  `Kind::One`, `conf.MAX`. Two types with a `LIMIT` each keep them apart. Class
+  constants in TypeScript, Python, PHP and Dart, enum members in Kotlin, Swift,
+  PHP and Scala, and constants, variables and type aliases of a file in C, C++,
+  Go, D, F#, Julia, Crystal and Gleam are definitions.
+- Where TypeScript has a type and a constant of one name, a use counts for the
+  one it means.
+- `search-symbol` takes the owner or the file before the name, as `read` does:
+  `Cart.total`, `Cart#total`, `src/shop.py::Cart.total`.
 - Lua modules: `util.run()` leads to the file that `require("util")` names, and
   `self:step()` to the table around it. Neither had a target. A method is found
   as `walk`, `M.walk` and `M:walk`.

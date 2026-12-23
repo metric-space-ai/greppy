@@ -80,7 +80,11 @@ pub fn extract(
     if !language.holds_script() {
         let tree = crate::parse_again(language, source)?;
         let root = tree.root_node();
+        crate::types::define(language.name(), source, root, file_path, &mut result);
+        crate::members::define(language.name(), source, root, file_path, &mut result);
         crate::values::add(language.name(), source, root, file_path, &mut result);
+        crate::types::add_uses(language.name(), source, root, file_path, &mut result);
+        crate::members::add_uses(language.name(), source, root, file_path, &mut result);
     }
     if crate::references::covers(language.name()) {
         let tree = crate::parse(language, source)?;
@@ -3684,6 +3688,13 @@ fn extract_component(
     let tree = crate::parse_again(script.language, &script.code)?;
     let root = tree.root_node();
     crate::values::add(
+        script.language.name(),
+        &script.code,
+        root,
+        file_path,
+        &mut code,
+    );
+    crate::types::add_uses(
         script.language.name(),
         &script.code,
         root,
@@ -24018,13 +24029,11 @@ typedef int MyInt;
         // struct / union body fields become `Field` nodes.
         assert!(by("x", "Field"), "missing Field Point.x: {:?}", r.nodes);
         assert!(by("i", "Field"), "missing Field U.i: {:?}", r.nodes);
-        // A typedef emits NO `Type` node — the UNIQUE(qname) store collapses
-        // it, so zero standalone Type nodes are emitted.
-        assert!(
-            !r.nodes.iter().any(|x| x.label == "Type"),
-            "typedef must not emit a Type node: {:?}",
-            r.nodes
-        );
+        // A typedef of a struct, union or enum is that one, and no second type.
+        for name in ["Point", "U", "E"] {
+            let count = r.nodes.iter().filter(|x| x.name == name).count();
+            assert_eq!(count, 1, "{name}: {:?}", r.nodes);
+        }
     }
 
     #[test]
@@ -24067,10 +24076,11 @@ typedef int MyInt;
                 1,
                 "tagged typedef must keep its single existing definition"
             );
-            assert!(!result
-                .nodes
-                .iter()
-                .any(|n| n.label == "Type" || n.name == "Scalar" || n.name == "WorkspacePtr"));
+            for alias in ["Scalar", "WorkspacePtr"] {
+                let nodes: Vec<_> = result.nodes.iter().filter(|n| n.name == alias).collect();
+                assert_eq!(nodes.len(), 1, "{path}::{alias}");
+                assert_eq!(nodes[0].label, "Type");
+            }
             for (name, declaration_line) in [
                 ("Workspace", 4),
                 ("WorkspaceAlias", 4),
@@ -24640,10 +24650,8 @@ using IO = System.IO;
     #[test]
     fn csharp_fields_variables_and_enum_members() {
         // The member model:
-        //   * a `field_declaration` → one Field (owned by the type) + one
-        //     module-scoped Variable;
-        //   * a `property_declaration` → one Field only (properties are not in
-        //     `cs_var_types`, so no Variable);
+        //   * a `field_declaration` or `property_declaration` → one Field,
+        //     owned by the type, and no variable of the same name beside it;
         //   * an `enum_member_declaration` → one Variable (owned by the enum).
         const SRC: &str = r#"
 class C {
@@ -24662,11 +24670,9 @@ enum E { A, B }
             node("Variable", "Score").is_none(),
             "no Variable for a property"
         );
-        // Field → Field + Variable.
         let label_field = node("Field", "_label").expect("field Field");
         assert_eq!(label_field.qualified_name, "c.cs::C::_label");
-        let label_var = node("Variable", "_label").expect("field Variable");
-        assert_eq!(label_var.qualified_name, "c.cs::Variable::_label");
+        assert!(node("Variable", "_label").is_none(), "one entry per field");
         // Enum members → Variable owned by the enum.
         let a = node("Variable", "A").expect("enum member A");
         assert_eq!(a.qualified_name, "c.cs::Enum::E::A");
@@ -25199,9 +25205,7 @@ contract C is IThing {
             .nodes
             .iter()
             .any(|n| n.label == "Variable" && n.name == "amount"));
-        // contract state variable → Field + Variable twin.
-        assert!(has("Field", "total"));
-        assert!(has("Variable", "total"));
+        assert!(has("Field", "total") && !has("Variable", "total"));
         // owned function/modifier → one Method + DEFINES_METHOD.
         assert!(has("Method", "go") && !has("Function", "go"));
         assert!(has("Method", "guard") && !has("Function", "guard"));
@@ -25984,10 +25988,10 @@ object Helper { def run(): Unit = {} }
             by("Class", "Helper").expect("object").qualified_name,
             "app/Widget.scala::Class::Helper"
         );
-        // A class-body `val` is a "Variable" (qname carries no owner segment).
+        // A class-body `val` is a "Variable" of the class.
         assert_eq!(
             by("Variable", "threshold").expect("val").qualified_name,
-            "app/Widget.scala::Variable::threshold"
+            "app/Widget.scala::Widget::threshold"
         );
         // A method is one definition and no free function besides.
         assert!(by("Function", "compute").is_none());
@@ -27134,7 +27138,7 @@ enum Color { RED, GREEN }
 "#;
         let r = extract(Language::Java, SRC.as_bytes(), "N.java").unwrap();
 
-        // Each of the two class-body fields → one Field + one Variable.
+        // Each of the two class-body fields → one Field and nothing else.
         for f in ["score", "checksum"] {
             assert!(
                 r.nodes.iter().any(|n| n.label == "Field"
@@ -27147,10 +27151,8 @@ enum Color { RED, GREEN }
                     .collect::<Vec<_>>()
             );
             assert!(
-                r.nodes.iter().any(|n| n.label == "Variable"
-                    && n.name == f
-                    && n.qualified_name == format!("N.java::Variable::{f}")),
-                "expected Variable {f}"
+                !r.nodes.iter().any(|n| n.label == "Variable" && n.name == f),
+                "unexpected Variable {f}"
             );
         }
         assert_eq!(

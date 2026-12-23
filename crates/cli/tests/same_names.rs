@@ -105,6 +105,18 @@ fn every_definition_of_a_name_can_be_read() {
             if shown != *lines {
                 wrong.push(format!("{file} {symbol}, lines {lines:?}: {text}"));
             }
+            for name in [symbol.to_string(), format!("{file}::{symbol}")] {
+                let (_, text) = project.run(&["search-symbol", &name]);
+                let found = lines.iter().all(|lines| {
+                    // A decorator stands before the line that is named.
+                    let (first, last) = lines.split_once('-').unwrap();
+                    let mut within = first.parse::<u32>().unwrap()..=last.parse().unwrap();
+                    within.any(|line| text.contains(&format!("{file}:{line}  ")))
+                });
+                if !found {
+                    wrong.push(format!("search-symbol {name}, lines {lines:?}: {text}"));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

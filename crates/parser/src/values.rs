@@ -175,7 +175,7 @@ fn class(language: &str, kind: &str) -> Class {
     if has("member") || has("navigation_expression") || has("selector") || has("field_access") {
         return Class::Member;
     }
-    let calls = has("call") || has("invocation");
+    let calls = (has("call") || has("invocation")) && !has("argument");
     let function = [
         "function",
         "method",
@@ -1029,7 +1029,7 @@ fn binds_names(head: &str) -> bool {
     )
 }
 
-fn holds_code(label: &str) -> bool {
+pub(crate) fn holds_code(label: &str) -> bool {
     !matches!(
         label,
         "File"

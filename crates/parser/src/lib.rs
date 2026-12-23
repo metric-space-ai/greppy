@@ -23,6 +23,7 @@ pub mod imports;
 pub mod langs;
 pub mod language;
 mod lua;
+pub mod members;
 pub mod provider;
 pub mod query;
 pub mod receivers;
@@ -31,6 +32,7 @@ pub mod registry;
 pub mod scopes;
 pub mod script;
 pub mod spec;
+mod types;
 mod values;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
@@ -56,7 +58,9 @@ pub fn extraction_revision(language: Language) -> &'static str {
         // Calls name the function they stand in, more file names belong to
         // these, and several definitions of a name have names of their own.
         // Keys have none of that.
-        Language::Bash | Language::R => "greppy-extractor-registry-v2",
+        Language::Bash | Language::Lua | Language::R | Language::Zig => {
+            "greppy-extractor-registry-v2"
+        }
         Language::Registered(d) if !["json", "yaml"].contains(&d.name) => {
             "greppy-extractor-registry-v2"
         }

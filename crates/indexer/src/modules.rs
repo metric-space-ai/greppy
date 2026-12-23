@@ -46,6 +46,11 @@ enum Family {
     Js,
 }
 
+/// Whether the file is JavaScript or TypeScript.
+pub(super) fn is_js(file: &str) -> bool {
+    family(file) == Some(Family::Js)
+}
+
 fn family(file: &str) -> Option<Family> {
     match greppy_parser::language_for_path(std::path::Path::new(file)) {
         Language::Python => Some(Family::Python),
