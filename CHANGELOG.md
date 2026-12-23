@@ -4,29 +4,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
-### Navigation
-
-- Rust: the type of a receiver is followed through fields, function results,
-  locks, lists, maps, iterators, closures, tuples, patterns, constants and type
-  aliases, also from another file. `home.shared.lock().unwrap().ping()` is a
-  caller of the one `ping` it means and no longer a possible one of all. In
-  greppy's own source 9,133 calls and uses have a certain target now, and 2,083
-  possible ones that were wrong are gone.
-- A value of another file has the methods of its type: `reg.run()` is a caller
-  of `Box.run` where `reg` is an imported constant, a package variable or a
-  static field, in all languages with classes. In Python such calls were
-  missing. Calls of the standard library, such as `os.path.join`, are no
-  longer possible callers of a `join` in the project.
-- Go: the second and third result of a function have their types, constants
-  that follow `iota` have theirs, and so has `One | Two`.
-
-### Browser
-
-- `web network api/search` lists the requests with these words in the address.
-- `web wait --timeout 3000` pauses, and `web wait` alone lasts until the page is
-  quiet. Both were refused.
-- A list box shows the chosen option as its text, not all options in a row.
-
 ## [0.4.10] — 2026-12-23
 
 ### Browser
@@ -95,6 +72,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   run, no longer end with `session_not_found` or `session_not_owned`.
 - `web read --json` of a long page names the command that writes the full text to
   a file. (#342)
+- `web network api/search` lists the requests with these words in the address.
+- `web wait --timeout 3000` pauses, and `web wait` alone lasts until the page is
+  quiet. Both were refused.
+- A list box shows the chosen option as its text, not all options in a row.
+- A page that watches an element inside one without a box of its own
+  (`display: contents`, common in Angular) no longer hangs. The engine looked
+  for the surrounding box for ever: the page never answered, and one processor
+  core stayed busy until the session ended.
 
 ### Help
 
@@ -314,6 +299,19 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   of 1,299.
 - The folders of the index and of the caches are readable by their owner only,
   whatever the umask says.
+- Rust: the type of a receiver is followed through fields, function results,
+  locks, lists, maps, iterators, closures, tuples, patterns, constants and type
+  aliases, also from another file. `home.shared.lock().unwrap().ping()` is a
+  caller of the one `ping` it means and no longer a possible one of all. In
+  greppy's own source 9,133 calls and uses have a certain target now, and 2,083
+  possible ones that were wrong are gone.
+- A value of another file has the methods of its type: `reg.run()` is a caller
+  of `Box.run` where `reg` is an imported constant, a package variable or a
+  static field, in all languages with classes. In Python such calls were
+  missing. Calls of the standard library, such as `os.path.join`, are no
+  longer possible callers of a `join` in the project.
+- Go: the second and third result of a function have their types, constants
+  that follow `iota` have theirs, and so has `One | Two`.
 
 ### Running commands
 

@@ -4138,6 +4138,53 @@ fn a_page_that_reloads_itself_never_answers_for_the_next_address() {
     }
 }
 
+/// The engine looked for the box around a watched element for ever where the
+/// parent has none. Such a page never answered and kept one core busy.
+#[test]
+fn a_watched_element_in_a_parent_without_a_box_does_not_stop_the_page() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let page = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = "<!DOCTYPE html><title>none</title><main><div style='display:contents'>\
+                        <p id=p>Text</p></div></main><script>new IntersectionObserver(seen => \
+                        { document.title = 'seen ' + seen[0].isIntersecting; }).observe(p);</script>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-box-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_box", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_box", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(40)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let title = || {
+        let source = "document.title";
+        call("web.evaluate", json!({ "session_id": id, "source": source })).to_string()
+    };
+    let since = Instant::now();
+    while !title().contains("seen true") {
+        assert!(since.elapsed() < Duration::from_secs(10), "{}", title());
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The list that a choice reloads and the file that a script sends for. An
 /// agent used to get the page from before, asked again and again, and the page
 /// stood still in between.

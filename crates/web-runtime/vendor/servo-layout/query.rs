@@ -803,22 +803,22 @@ fn is_containing_block_for_position(
 fn containing_block_for_node<'a>(node: ServoLayoutNode<'a>) -> Option<ServoLayoutNode<'a>> {
     let (style, _flags) = style_and_flags_for_node(&node)?;
 
-    let mut current_position_value = style.clone_position();
+    let position_value = style.clone_position();
     let mut current_ancestor = node;
 
     #[expect(unsafe_code)]
     while let Some(ancestor) = unsafe { current_ancestor.dangerous_flat_tree_parent() } {
+        // Before anything else: an ancestor without a box, as with
+        // `display: contents`, is passed over, and used to be asked for ever.
+        current_ancestor = ancestor;
+
         let Some((ancestor_style, ancestor_flags)) = style_and_flags_for_node(&ancestor) else {
             continue;
         };
 
-        if is_containing_block_for_position(current_position_value, &ancestor_style, ancestor_flags)
-        {
+        if is_containing_block_for_position(position_value, &ancestor_style, ancestor_flags) {
             return Some(ancestor);
         }
-
-        current_position_value = ancestor_style.clone_position();
-        current_ancestor = ancestor;
     }
     None
 }
