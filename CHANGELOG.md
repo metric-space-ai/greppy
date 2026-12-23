@@ -4,6 +4,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.11] — 2026-12-24
+
 ### Navigation
 
 - Every name of an import is in the graph: `from a import X, Y`, several imports
