@@ -89,6 +89,7 @@ use vcs::*;
 mod edit;
 use edit::*;
 mod member_rename;
+mod overloads;
 mod search;
 use search::*;
 mod read;
@@ -8866,11 +8867,12 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
             files.push(node.file_path.clone());
         }
         let start = node.start_line.max(1);
+        let name = overloads::family(&node);
         if !sites
             .iter()
-            .any(|(file, line, _)| file == &node.file_path && *line == start)
+            .any(|(file, line, other)| file == &node.file_path && (*line == start || other == name))
         {
-            sites.push((node.file_path.clone(), start, node.qualified_name.clone()));
+            sites.push((node.file_path.clone(), start, name.to_string()));
         }
     }
     if path_qualified {

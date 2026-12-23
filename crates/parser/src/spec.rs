@@ -77,6 +77,9 @@ pub enum Owner {
     /// Owned by the enclosing C++ class/struct, OR by an out-of-line
     /// `Class::method` qualifier on the declarator (resolved structurally).
     CppClass,
+    /// Owned by the class or constructor function that the left side of a
+    /// JavaScript assignment names.
+    JsTarget,
 }
 
 /// One definition rule: a grammar node-kind, its label, and ownership.
@@ -245,15 +248,27 @@ pub const PYTHON: LangSpec = LangSpec {
     docs: DocStyle::PythonBodyString,
 };
 
+/// `Box.prototype.run = function () {}`, `exports.run = () => {}`.
+const JS_ASSIGNMENT: DefRule = DefRule {
+    node_kind: "assignment_expression",
+    label: "Function",
+    method_label: "Method",
+    owner: Owner::JsTarget,
+    callable: true,
+};
+
 /// JavaScript: functions, classes, methods, arrow/function bindings; methods
 /// owned by their class; JSDoc docstrings; `require` callee skipped.
 pub const JAVASCRIPT: LangSpec = LangSpec {
     name: NameStrategy::Capture,
     defs: &[
         DefRule::func("function_declaration"),
+        DefRule::func("generator_function_declaration"),
         DefRule::ty("class_declaration", "Class"),
         DefRule::method("method_definition"),
         DefRule::method("variable_declarator"),
+        DefRule::method("field_definition"),
+        JS_ASSIGNMENT,
         // `{ agentNow: () => heard }`: an object-literal function member.
         DefRule::method("pair"),
     ],
@@ -270,8 +285,11 @@ pub const TYPESCRIPT: LangSpec = LangSpec {
     name: NameStrategy::Capture,
     defs: &[
         DefRule::func("function_declaration"),
+        DefRule::func("generator_function_declaration"),
         DefRule::ty("class_declaration", "Class"),
         DefRule::ty("abstract_class_declaration", "Class"),
+        DefRule::method("public_field_definition"),
+        JS_ASSIGNMENT,
         DefRule::method("abstract_method_signature"),
         DefRule::method("method_definition"),
         DefRule::method("variable_declarator"),
@@ -343,6 +361,8 @@ pub const JAVA: LangSpec = LangSpec {
         DefRule::ty("class_declaration", "Class"),
         DefRule::ty("interface_declaration", "Interface"),
         DefRule::ty("enum_declaration", "Enum"),
+        DefRule::ty("record_declaration", "Class"),
+        DefRule::ty("annotation_type_declaration", "Interface"),
         DefRule::method("method_declaration"),
         DefRule::method("constructor_declaration"),
     ],
@@ -350,6 +370,7 @@ pub const JAVA: LangSpec = LangSpec {
         "class_declaration",
         "interface_declaration",
         "enum_declaration",
+        "record_declaration",
     ],
     calls: CallSpec { skip_callees: &[] },
     imports: ImportStrategy::Java,
@@ -415,6 +436,7 @@ pub const CSHARP: LangSpec = LangSpec {
         DefRule::ty("enum_declaration", "Enum"),
         DefRule::method("method_declaration"),
         DefRule::method("constructor_declaration"),
+        DefRule::func("local_function_statement"),
     ],
     owner_kinds: &[
         "class_declaration",
@@ -635,6 +657,10 @@ fn def_label_and_qname(
             Some(owner) => owned(owner),
             None => free(),
         },
+        Owner::JsTarget => match crate::extract::js_assignment_owner(def_node, source) {
+            Some(owner) => owned(owner),
+            None => free(),
+        },
         Owner::GoReceiver => match go_receiver_type(source, def_node) {
             Some(t) => owned(t),
             None => free(),
@@ -738,13 +764,18 @@ fn spec_definitions(
                     properties.insert("doc_full".into(), serde_json::Value::String(doc));
                 }
 
+                // `template <typename T>` belongs to what it stands before.
+                let head = def_node
+                    .parent()
+                    .filter(|parent| parent.kind() == "template_declaration")
+                    .unwrap_or(def_node);
                 result.nodes.push(ExtractedNode {
                     label,
                     name,
                     qualified_name: qname,
                     file_path: file_path.to_string(),
-                    start_line: def_node.start_position().row as u32 + 1,
-                    end_line: def_node.end_position().row as u32 + 1,
+                    start_line: head.start_position().row as u32 + 1,
+                    end_line: crate::last_line(def_node),
                     properties: serde_json::Value::Object(properties),
                 });
             }
@@ -1018,9 +1049,25 @@ fn enclosing_owner_name<'a>(source: &'a [u8], node: Node<'_>, kinds: &[&str]) ->
     let mut p = node.parent();
     while let Some(cur) = p {
         if kinds.contains(&cur.kind()) {
+            // PowerShell gives the name of a class no field.
             return cur
                 .child_by_field_name("name")
+                .or_else(|| cur.named_child(0).filter(|n| n.kind() == "simple_name"))
                 .map(|n| node_text(source, n));
+        }
+        // A function that stands in a method is no member of the class.
+        if matches!(
+            cur.kind(),
+            "function_definition"
+                | "function_declaration"
+                | "method_definition"
+                | "arrow_function"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "local_function_declaration"
+        ) {
+            return None;
         }
         p = cur.parent();
     }
@@ -1157,6 +1204,12 @@ fn go_base_type_name<'a>(source: &'a [u8], node: Node<'_>) -> &'a str {
 fn c_def_name(source: &[u8], def_node: Node<'_>) -> Option<String> {
     match def_node.kind() {
         "function_definition" => c_function_name(source, def_node).map(|(n, _)| n.to_string()),
+        // `struct node *next` and `struct node;` only name the type.
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier"
+            if def_node.child_by_field_name("body").is_none() =>
+        {
+            None
+        }
         "struct_specifier"
         | "union_specifier"
         | "enum_specifier"

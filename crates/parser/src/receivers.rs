@@ -15,7 +15,8 @@
 //!   `this` of a function that stands in no class.
 //!
 //! - `{"module": "shapes"}`: a name that this file does not bind to a value,
-//!   so most likely an imported module; `"as"` is what the file calls it.
+//!   so most likely an imported module; `"as"` is what the file calls it, and
+//!   `"in"` the type around it, whose field it may be.
 //!
 //! A call without the property has no receiver. Type nodes get `bases` and `members`
 //! (field types), functions and methods `returns`, so that the index can
@@ -134,6 +135,32 @@ struct TypeFacts {
     scopes: Vec<usize>,
     bases: Vec<String>,
     methods: HashSet<String>,
+    /// The lines and bases of each declaration, as in `scopes`.
+    declared: Vec<(u32, u32, Vec<String>)>,
+}
+
+impl TypeFacts {
+    /// The scopes and bases of the declaration that is `node`, one of several
+    /// of this name: what stands within it, and what stands in none of them,
+    /// such as an extension.
+    fn of(&self, node: &crate::ExtractedNode, all: &[(u32, u32)]) -> (Vec<usize>, Vec<String>) {
+        let inside = |(start, end): (u32, u32), (from, to): (u32, u32)| from <= start && end <= to;
+        let this = (node.start_line, node.end_line);
+        let mut scopes = Vec::new();
+        let mut bases: Vec<String> = Vec::new();
+        for (scope, (start, end, own)) in self.scopes.iter().zip(&self.declared) {
+            let lines = (*start, *end);
+            let around = all.iter().filter(|other| inside(lines, **other));
+            let nearest = around.min_by_key(|(start, end)| end - start);
+            if nearest.is_none_or(|nearest| *nearest == this) {
+                scopes.push(*scope);
+                bases.extend(own.iter().cloned());
+            }
+        }
+        let mut seen = HashSet::new();
+        bases.retain(|base| seen.insert(base.clone()));
+        (scopes, bases)
+    }
 }
 
 struct Returns<'t> {
@@ -543,6 +570,11 @@ impl<'t> Pass<'t, '_> {
             let bases = self.bases(node, outer);
             let facts = self.types.entry(name).or_default();
             facts.scopes.push(inner);
+            facts.declared.push((
+                node.start_position().row as u32 + 1,
+                node.end_position().row as u32 + 1,
+                bases.clone(),
+            ));
             for base in bases {
                 if !facts.bases.contains(&base) {
                     facts.bases.push(base);
@@ -2134,9 +2166,9 @@ impl<'t> Pass<'t, '_> {
                     .into_iter()
                     .rfind(|child| child.end_byte() <= name.start_byte())
                     .map(|outer| self.text(outer).rsplit('.').next().unwrap_or(""));
-                if let Some(outer) = before.filter(|outer| {
-                    outer.starts_with(char::is_uppercase) && !self.types.contains_key(&ty.name)
-                }) {
+                if let Some(outer) = before
+                    .filter(|outer| outer.starts_with(char::is_uppercase) && !self.is_one(&ty.name))
+                {
                     ty.name = format!("{outer}.{}", ty.name);
                 }
                 Some(ty)
@@ -2203,7 +2235,7 @@ impl<'t> Pass<'t, '_> {
                     outer.starts_with(char::is_uppercase)
                         && outer.chars().all(|c| c.is_alphanumeric() || c == '_')
                         && ty.name.starts_with(char::is_uppercase)
-                        && !self.types.contains_key(&ty.name)
+                        && !self.is_one(&ty.name)
                 }) {
                     ty.name = format!("{}.{}", self.real_name(outer), ty.name);
                 }
@@ -2270,6 +2302,12 @@ impl<'t> Pass<'t, '_> {
             })
             .or_else(|| node.child_by_field_name("subscript"))?;
         self.written_type(argument, depth + 1).map(|ty| ty.name)
+    }
+
+    /// Whether this file has one type `name`, so that `Outer.name` adds nothing.
+    fn is_one(&self, name: &str) -> bool {
+        let facts = self.types.get(name);
+        facts.is_some_and(|facts| facts.scopes.len() < 2)
     }
 
     fn type_name(&self, name: &str) -> Option<Ty> {
@@ -2348,11 +2386,19 @@ impl<'t> Pass<'t, '_> {
                         let dotted = node.kind() == "attribute" && self.aliases.contains_key(name);
                         return Some(if module || dotted {
                             let real = self.real_name(name);
-                            if real == name {
-                                json!({ "module": real })
-                            } else {
-                                json!({ "module": real, "as": name })
+                            let mut member = json!({ "module": real });
+                            if real != name {
+                                member["as"] = json!(name);
                             }
+                            // Or a field that another file declares.
+                            let this = self
+                                .lang
+                                .implicit_this()
+                                .then(|| self.this_type(call.scope));
+                            if let Some(this) = this.flatten().as_ref().and_then(Of::known) {
+                                member["in"] = json!(this.name);
+                            }
+                            member
                         } else {
                             json!({})
                         });
@@ -2436,6 +2482,13 @@ impl<'t> Pass<'t, '_> {
                 extends.entry(name).or_default().push((row + 1, ty.name));
             }
         }
+        let mut places: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        for node in &result.nodes {
+            if self.types.contains_key(&node.name) && is_type_label(&node.label) {
+                let places = places.entry(node.name.clone()).or_default();
+                places.push((node.start_line, node.end_line));
+            }
+        }
         for node in &mut result.nodes {
             match node.label.as_str() {
                 "Function" | "Method" => {
@@ -2450,19 +2503,20 @@ impl<'t> Pass<'t, '_> {
                         }
                     }
                 }
-                "Class" | "Interface" | "Struct" | "Trait" | "Enum" | "Type" => {
+                label if is_type_label(label) => {
                     let Some(facts) = self.types.get(&node.name) else {
                         continue;
                     };
                     if !node.properties.is_object() {
                         continue;
                     }
-                    if !facts.bases.is_empty() {
-                        node.properties["bases"] = json!(facts.bases);
+                    let (scopes, bases) = facts.of(node, &places[&node.name]);
+                    if !bases.is_empty() {
+                        node.properties["bases"] = json!(bases);
                     }
                     let mut members = serde_json::Map::new();
-                    for scope in &facts.scopes {
-                        for (name, binding) in &self.scopes[*scope].names {
+                    for scope in scopes {
+                        for (name, binding) in &self.scopes[scope].names {
                             let of = self.binding_type(binding, 0);
                             if let Some(ty) = of.as_ref().and_then(Of::known) {
                                 if is_project_name(&ty.name) {
@@ -2482,6 +2536,13 @@ impl<'t> Pass<'t, '_> {
             }
         }
     }
+}
+
+fn is_type_label(label: &str) -> bool {
+    matches!(
+        label,
+        "Class" | "Interface" | "Struct" | "Trait" | "Enum" | "Type"
+    )
 }
 
 /// A type that a project may define: no array, no primitive.

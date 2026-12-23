@@ -22,11 +22,13 @@ pub mod grounded_hint;
 pub mod imports;
 pub mod langs;
 pub mod language;
+mod lua;
 pub mod provider;
 pub mod query;
 pub mod receivers;
 pub(crate) mod references;
 pub mod registry;
+pub mod scopes;
 pub mod script;
 pub mod spec;
 mod values;
@@ -51,15 +53,11 @@ pub fn extraction_revision(language: Language) -> &'static str {
         Language::Cpp => "greppy-extractor-cpp-v5",
         Language::Rust => "greppy-extractor-rust-v4",
         _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
-        // Calls name the function they stand in, and more file names belong to
-        // these. Data formats have neither.
+        // Calls name the function they stand in, more file names belong to
+        // these, and several definitions of a name have names of their own.
+        // Keys have none of that.
         Language::Bash | Language::R => "greppy-extractor-registry-v2",
-        Language::Registered(d)
-            if ![
-                "css", "graphql", "json", "latex", "markdown", "prisma", "protobuf", "toml", "yaml",
-            ]
-            .contains(&d.name) =>
-        {
+        Language::Registered(d) if !["json", "yaml"].contains(&d.name) => {
             "greppy-extractor-registry-v2"
         }
         _ => LEGACY_EXTRACTION_REVISION,
@@ -90,6 +88,14 @@ pub fn extraction_revision_policy_key() -> String {
 use greppy_core::Result;
 pub use tree_sitter::Node as SyntaxNode;
 use tree_sitter::{Parser, Tree};
+
+/// The last line with text of `node`. Fortran, Make and Scala nodes end with
+/// the line break, which is at the start of the next definition.
+pub(crate) fn last_line(node: SyntaxNode<'_>) -> u32 {
+    let (start, end) = (node.start_position(), node.end_position());
+    let within = end.column > 0 || end.row == start.row;
+    end.row as u32 + u32::from(within)
+}
 
 /// Parse `source` as `language`. Returns the parse tree.
 ///

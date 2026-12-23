@@ -21,9 +21,7 @@ use crate::spec::{CallSpec, DefRule, DocStyle, ImportStrategy, LangSpec, NameStr
 ///  * `function` — top-level `fn` / `pub fn` declarations → `Function`. The
 ///    name is the `name:` `identifier`, whose parent is the `function` node, so
 ///    `DefRule::func("function")` keys on that parent kind.
-///  * `type_name` — the name-bearing child of a `type_definition`. With the
-///    `Capture` strategy the captured `type_identifier`'s parent is `type_name`,
-///    so the type DefRule keys on `"type_name"` (labelled `Type`).
+///  * `type_definition` / `type_alias` — the name sits in a `type_name` child.
 ///
 /// Gleam has no methods (functions are never owned by a type), so `owner_kinds`
 /// is empty and every function is free.
@@ -31,7 +29,8 @@ static GLEAM_SPEC: LangSpec = LangSpec {
     name: NameStrategy::Capture,
     defs: &[
         DefRule::func("function"),
-        DefRule::ty("type_name", "Type"),
+        DefRule::ty("type_definition", "Type"),
+        DefRule::ty("type_alias", "Type"),
     ],
     owner_kinds: &[],
     calls: CallSpec { skip_callees: &[] },
@@ -44,12 +43,14 @@ static GLEAM_SPEC: LangSpec = LangSpec {
 /// `pub fn add(...) { ... }` parses as `(function name: (identifier) @name)`;
 /// the type declaration `pub type Cat { ... }` parses as
 /// `(type_definition (type_name name: (type_identifier) @name))`. In both cases
-/// the captured name node's parent is the def node (`function` / `type_name`).
+/// the def node covers the whole declaration.
 const DEFINITIONS: &str = r#"
     (function
       name: (identifier) @name) @def
-    (type_name
-      name: (type_identifier) @name) @def
+    (type_definition
+      (type_name name: (type_identifier) @name)) @def
+    (type_alias
+      (type_name name: (type_identifier) @name)) @def
 "#;
 
 /// Calls parse as `function_call` with the callee in the `function:` field:

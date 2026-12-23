@@ -11,7 +11,7 @@ use greppy_core::Result;
 use greppy_edit::verbs::{rename_definition_sites, rename_identifier_sites};
 use greppy_store::{Node, Store};
 
-use crate::{line_range_to_bytes, EditRefusal, EditResult};
+use crate::{line_range_to_bytes, overloads, EditRefusal, EditResult};
 
 const LIMIT: usize = 100_000;
 const TYPES: [&str; 7] = [
@@ -48,11 +48,11 @@ pub(crate) fn plan(
         let language = greppy_parser::language_for_path(Path::new(path));
         greppy_parser::receivers::supports(language)
     };
-    let Some(owner) = selected.first().and_then(owner_of) else {
+    let Some(owner) = selected.first().and_then(full_owner_of) else {
         return Ok(None);
     };
     if !selected.iter().all(|def| {
-        def.label == "Method" && supported(&def.file_path) && owner_of(def) == Some(owner)
+        def.label == "Method" && supported(&def.file_path) && full_owner_of(def) == Some(owner)
     }) {
         return Ok(None);
     }
@@ -80,6 +80,41 @@ pub(crate) fn plan(
         plan.note(name, "receiver type not proven", &possible);
         plan
     })))
+}
+
+/// The addresses of `selected`, if they are definitions that have nothing but
+/// their name in common.
+pub(crate) fn unrelated(store: &Store, selected: &[Node]) -> Result<Option<Vec<String>>> {
+    // A type and its `impl`, constructor or namespace stand at one place, and
+    // so do the overloads of a function.
+    let place = |def: &Node| {
+        let mut path = overloads::owners(&def.qualified_name, &def.file_path, &def.label)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if path.last() == Some(&def.name) {
+            path.pop();
+        }
+        (def.file_path.clone(), path)
+    };
+    let mut places = BTreeMap::new();
+    for def in selected.iter().filter(|def| def.label != "Impl") {
+        places.entry(place(def)).or_insert(def);
+    }
+    if places.len() < 2 {
+        return Ok(None);
+    }
+    let first = &selected[0];
+    if let Some(owner) = full_owner_of(first) {
+        if selected.iter().all(|def| def.label == "Method") {
+            let related = family(store, &first.project, &selected[..1], owner, selected)?;
+            if related.is_ok_and(|ids| selected.iter().all(|def| ids.contains(&def.id))) {
+                return Ok(None);
+            }
+        }
+    }
+    let names = places.values().map(|def| def.qualified_name.clone());
+    Ok(Some(names.collect()))
 }
 
 /// The plan for the function or type `selected`, or `None` if it is a method or
@@ -352,6 +387,12 @@ fn owner_of(node: &Node) -> Option<&str> {
     Some(simple(segments.next()?))
 }
 
+/// The type of `node` as [`owner_of`] has it, but in full where the project has
+/// several of that name: `Author.Meta`.
+fn full_owner_of(node: &Node) -> Option<&str> {
+    node.qualified_name.rsplit("::").nth(1)
+}
+
 fn simple(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
@@ -375,26 +416,45 @@ fn family(
         .collect::<HashSet<_>>();
     let family = |path: &str| language_family(path);
     let language = family(&selected[0].file_path);
+    let mut types = Vec::new();
     for label in TYPES {
-        for ty in store.list_nodes_by_label(project, label, LIMIT)? {
-            if family(&ty.file_path) != language {
-                continue;
-            }
-            *declared.entry(ty.name.clone()).or_default() += 1;
-            // Of several types with the selected name only the one that is
-            // meant counts.
-            if ty.name == owner && !files.contains(ty.file_path.as_str()) {
-                continue;
-            }
-            let own = ty.properties.get("bases").and_then(|b| b.as_array());
-            for base in own.into_iter().flatten().filter_map(|base| base.as_str()) {
-                let base = simple(base).to_string();
-                bases.entry(ty.name.clone()).or_default().push(base.clone());
-                subtypes.entry(base).or_default().push(ty.name.clone());
-            }
+        let of_label = store.list_nodes_by_label(project, label, LIMIT)?;
+        types.extend(of_label.into_iter().filter_map(|ty| {
+            let rest = ty.qualified_name.strip_prefix(&*ty.file_path)?;
+            let label = rest.strip_prefix("::")?.strip_prefix(&*ty.label);
+            let name = label.and_then(|name| name.strip_prefix("::"));
+            let path = name.unwrap_or(&rest[2..]).replace("::", ".");
+            (family(&ty.file_path) == language).then_some((path, ty))
+        }));
+    }
+    for (name, _) in &types {
+        *declared.entry(name.clone()).or_default() += 1;
+    }
+    let owner_of = |node: &Node| {
+        let owner = full_owner_of(node)?;
+        let known = declared.contains_key(owner);
+        Some(if known { owner } else { simple(owner) }.to_string())
+    };
+    let owner = &*owner_of(&selected[0]).unwrap_or_else(|| owner.to_string());
+    for (name, ty) in &types {
+        // Of several types with the selected name only the one that is
+        // meant counts.
+        if name == owner && !files.contains(ty.file_path.as_str()) {
+            continue;
+        }
+        let own = ty.properties.get("bases").and_then(|b| b.as_array());
+        for base in own.into_iter().flatten().filter_map(|base| base.as_str()) {
+            let known = declared.contains_key(base);
+            let base = if known { base } else { simple(base) }.to_string();
+            bases.entry(name.clone()).or_default().push(base.clone());
+            subtypes.entry(base).or_default().push(name.clone());
         }
     }
-    let declares = |ty: &str| methods.iter().any(|method| owner_of(method) == Some(ty));
+    let declares = |ty: &str| {
+        methods
+            .iter()
+            .any(|method| owner_of(method).as_deref() == Some(ty))
+    };
     let reach = |from: Vec<String>, next: &HashMap<String, Vec<String>>| {
         let mut seen = from.iter().cloned().collect::<HashSet<_>>();
         let mut stack = from;
@@ -413,7 +473,7 @@ fn family(
     let mut ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
     let unique_owner = declared.get(owner).copied().unwrap_or(0) < 2;
     for method in methods {
-        let Some(ty) = owner_of(method).filter(|ty| types.contains(*ty)) else {
+        let Some(ty) = owner_of(method).filter(|ty| types.contains(ty)) else {
             continue;
         };
         if family(&method.file_path) != language {
@@ -423,8 +483,8 @@ fn family(
             if unique_owner || files.contains(method.file_path.as_str()) {
                 ids.insert(method.id);
             }
-        } else if declared.get(ty).copied().unwrap_or(0) > 1 {
-            return Ok(Err(ty.to_string()));
+        } else if declared.get(&ty).copied().unwrap_or(0) > 1 {
+            return Ok(Err(ty));
         } else {
             ids.insert(method.id);
         }

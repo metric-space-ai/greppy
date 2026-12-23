@@ -2530,7 +2530,11 @@ impl<'a> BriefRender<'a> {
     fn callers_line(&mut self, node: &greppy_store::Node) -> Result<Option<String>> {
         let mut seen = std::collections::BTreeSet::new();
         let mut callers = Vec::new();
-        for edge in self.store.incoming_edges(node.id, Some("CALLS"), 1024)? {
+        let mut edges = Vec::new();
+        for id in overloads::with_overloads(self.store, vec![node.id])? {
+            edges.extend(self.store.incoming_edges(id, Some("CALLS"), 1024)?);
+        }
+        for edge in edges {
             if !seen.insert(edge.source_id) {
                 continue;
             }
@@ -3214,12 +3218,14 @@ pub(crate) fn nav_refuse_ambiguous(
         // Same definition identity `read` counts: one row per file and start
         // line. Deduping by file alone under-counted several definitions that
         // share a file, so who-calls and read disagreed on the number.
+        // Overloads are one name, and calls do not tell them apart.
         let start = node.start_line.max(1);
+        let name = overloads::family(&node);
         if !sites
             .iter()
-            .any(|(file, line, _)| file == &node.file_path && *line == start)
+            .any(|(file, line, other)| file == &node.file_path && (*line == start || other == name))
         {
-            sites.push((node.file_path.clone(), start, node.qualified_name.clone()));
+            sites.push((node.file_path.clone(), start, name.to_string()));
         }
     }
     if sites.len() < 2 {
@@ -3258,7 +3264,6 @@ pub(crate) fn definition_addresses(sites: &[(String, i64, String)]) -> Vec<Strin
         .iter()
         .map(|(file, _, qualified)| {
             let name = qualified.rsplit("::").next().unwrap_or(qualified);
-            let name = name.split('@').next().unwrap_or(name);
             let shared_file = sites.iter().filter(|(other, _, _)| other == file).count() > 1;
             match crate::qname_owner_segment(qualified) {
                 Some(owner) if shared_file => format!("{file}::{owner}::{name}"),

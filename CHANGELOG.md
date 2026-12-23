@@ -97,6 +97,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Functions in the `<script>` of Vue and Svelte components can be read,
   replaced, renamed and deleted by name.
 - `a.py::work` means the file `a.py` where `lib/a.py` has a `work` as well.
+- `replace` and `delete` change the definition that `read` shows. With several of
+  one name in a file, `read` could print one and `replace` overwrite another.
+- `rename` refuses a name that several unrelated definitions have, and says how
+  to name the one that is meant. It used to rename all of them.
 
 ### Navigation
 
@@ -109,8 +113,39 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   outside ASCII.
 - A definition that only moved keeps its embedding. One inserted line made every
   definition below it be computed again.
-- JavaScript and TypeScript functions of the same name in different scopes are
-  separate definitions with their own callers. They used to overwrite each other.
+- Every definition of a file is in the index, also when several have one name:
+  overloads, `Meta` of two models, `wrapper` of two decorators, methods of
+  classes within classes, functions of two modules or namespaces. Only the last
+  one was, and the others could not be found, read or changed. They are named by
+  what they stand in, `Author.Meta`, `Author.Meta.label`, `outer.wrapper`,
+  `a::run`, and overloads are counted: `over`, `over#2`.
+- `read over` prints all overloads, and `who-calls over` the callers of each.
+- Uses keep the type before the name: `Author.Meta` and `Book.Meta`, `Out.In`
+  and `Two.In` have their own callers, also across files.
+- Rust paths start in the module they stand in. `super::name()` within
+  `mod tests` had no target, and neither had calls within an inline module that
+  shares a name with another one.
+- `struct node *next` and `enum kind k` in C and C++ are uses. They replaced the
+  definition of the type, which `read` then did not show.
+- The clauses of a function in Elixir, Erlang and Haskell are one definition, and
+  a method is no longer listed a second time as a function.
+- `impact`, `path` and `callees` go on behind every overload and behind each
+  `#[cfg]` version of a function. The chain ended at all but the first.
+- `read` shows definitions to their end and no further: Dart printed the first
+  line alone, Fortran, Scala and Makefiles the start of the next one, C++
+  templates began below `template <…>`.
+- More definitions are found: fields that hold a function, `exports.low = …`,
+  `Box.prototype.run = …` and generators in JavaScript and TypeScript, records
+  and annotations in Java, local functions in C# and Dart, getters, setters,
+  named constructors, mixins and extensions in Dart, macros in Rust, members in
+  F#, classes and enums in PowerShell, types in Gleam.
+- `who-calls` lists the uses of macros in C, C++ and Rust, and of types and
+  enums in Dart, F#, Solidity and D.
+- Lua modules: `util.run()` leads to the file that `require("util")` names, and
+  `self:step()` to the table around it. Neither had a target. A method is found
+  as `walk`, `M.walk` and `M:walk`.
+- `schema.sql::users` and `api.proto::User` name a table and a message in a file;
+  only functions, types and variables could be named that way.
 - Rust calls on a field of `self` that is an `Option` find their target. (#204)
 - `who-calls`, `callees` and `impact` know whose method a call means, in Python,
   JavaScript, TypeScript, Go, Java, C#, C++, Kotlin, Swift, Scala, PHP, Ruby and

@@ -132,7 +132,16 @@ fn rust_cfg_siblings_survive_parser_store_and_public_read() {
         "cfg sibling outgoing ownership merged"
     );
     let guessed: i64 = conn.query_row("SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id WHERE e.edge_type='CALLS' AND s.name='caller' AND t.name='platform_token'", [], |r| r.get(0)).unwrap();
-    assert_eq!(guessed, 0, "incoming ambiguous call guessed a platform");
+    assert_eq!(guessed, 2, "a call is of both, not of a guessed platform");
+    for (args, expected) in [
+        (["impact", "other_leaf"], "lib.rs:7  caller"),
+        (["impact", "unix_leaf"], "lib.rs:7  caller"),
+        (["callees", "caller"], "lib.rs:2  platform_token"),
+        (["callees", "caller"], "lib.rs:4  platform_token#2"),
+    ] {
+        let (_, out, err) = run(&repo, &store, &args);
+        assert!(out.contains(expected), "{args:?}: {out}\n{err}");
+    }
     let same_line =
         "#[cfg(unix)] fn sibling() { first(); } #[cfg(not(unix))] fn sibling() { second(); }";
     let parsed = greppy_parser::extract(
@@ -264,17 +273,15 @@ fn assert_warm_repaired(repo: &Path, store: &Path, overlay: Option<(&Path, &str)
     assert_eq!(code, 1, "{out}\n{err}");
     let candidates = value["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 2, "{out}");
-    for target in ["lib.rs::platform_token", "lib.rs::Function::platform_token"] {
-        let (code, out, err) =
-            run_binary(binary, repo, store, &["read", target, "--json"], overlay);
-        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(code, 1, "{out}\n{err}");
-        assert_eq!(
-            value["status"], "ambiguous",
-            "legacy file-qualified selector lost candidates: {out}\n{err}"
-        );
-        assert_eq!(value["candidates"].as_array().unwrap().len(), 2, "{out}");
-    }
+    let target = "lib.rs::platform_token";
+    let (code, out, err) = run_binary(binary, repo, store, &["read", target, "--json"], overlay);
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert_eq!(
+        value["status"], "ambiguous",
+        "file-qualified selector lost candidates: {out}\n{err}"
+    );
+    assert_eq!(value["candidates"].as_array().unwrap().len(), 2, "{out}");
     let mut bodies = Vec::new();
     for candidate in candidates {
         let selector = candidate["selector"].as_str().unwrap();

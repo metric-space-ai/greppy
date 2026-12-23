@@ -205,12 +205,54 @@ fn read_line_slice(content: &str, start_line: usize, end_line: usize) -> &str {
     &content[start..end]
 }
 
+/// `#[test]`, `@Override`, `@app.route("/")` and nothing after them:
+/// `@Test void a() {}` is a definition, and `@implementation Box` holds some.
+fn only_attributes(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    // Elixir writes documentation and types as attributes.
+    let documents = ["@doc ", "@spec ", "@impl ", "@deprecated ", "@since "];
+    if documents.iter().any(|start| rest.starts_with(start)) {
+        return true;
+    }
+    while !rest.is_empty() {
+        if let Some(name) = rest.strip_prefix('@') {
+            let end = name
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ':' | '$'))
+                .unwrap_or(name.len());
+            // Objective-C.
+            if end == 0 || matches!(&name[..end], "end" | "optional" | "required") {
+                return false;
+            }
+            rest = &name[end..];
+        } else if rest.starts_with("#[") {
+            rest = &rest[1..];
+        } else if rest.starts_with("//") {
+            rest = rest.split_once('\n').map_or("", |(_, after)| after);
+        } else {
+            return false;
+        }
+        if rest.starts_with(['(', '[']) {
+            let mut depth = 0;
+            let end = rest.char_indices().find(|(_, c)| {
+                depth += i32::from(matches!(c, '(' | '[')) - i32::from(matches!(c, ')' | ']'));
+                depth == 0
+            });
+            let Some((end, _)) = end else {
+                return false;
+            };
+            rest = &rest[end + 1..];
+        }
+        rest = rest.trim_start();
+    }
+    true
+}
+
 fn read_attribute_group_start(lines: &[&str], end: usize) -> Option<usize> {
     if end == 0 {
         return None;
     }
     let immediate = lines[end - 1].trim();
-    if immediate.starts_with("#[") || immediate.starts_with("@") {
+    if (immediate.starts_with("#[") || immediate.starts_with('@')) && only_attributes(immediate) {
         return Some(end - 1);
     }
     if !(immediate.ends_with(']') || immediate.ends_with(')')) {
@@ -226,7 +268,7 @@ fn read_attribute_group_start(lines: &[&str], end: usize) -> Option<usize> {
         square += trimmed.matches(']').count() as i32 - trimmed.matches('[').count() as i32;
         paren += trimmed.matches(')').count() as i32 - trimmed.matches('(').count() as i32;
         if (trimmed.starts_with("#[") || trimmed.starts_with('@')) && square <= 0 && paren <= 0 {
-            return Some(index);
+            return only_attributes(&lines[index..end].join("\n")).then_some(index);
         }
     }
     None
@@ -337,7 +379,43 @@ fn read_real_nodes(store: &greppy_store::Store, ids: &[i64]) -> Result<Vec<grepp
         // new content or resolver interpretation.
         nodes.push(node);
     }
+    // `over` is the function and not the file `over.cpp` besides.
+    let is_file = |node: &greppy_store::Node| {
+        is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+    };
+    if !nodes.iter().all(is_file) {
+        nodes.retain(|node| !is_file(node));
+    }
     Ok(nodes)
+}
+
+/// `symbols` with the overloads of each one by one, as long as they are short
+/// enough to be read at once.
+fn read_all_overloads(
+    store: &greppy_store::Store,
+    symbols: &[String],
+    filters: &QueryPathFilters,
+) -> Result<Vec<String>> {
+    const LINES: i64 = 200;
+    let mut all = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        let mut nodes = Vec::new();
+        if overloads::split_number(symbol).is_none() {
+            nodes = read_real_nodes(store, &resolve_symbol_nodes(store, Some(symbol))?)?;
+            nodes.retain(|node| filters.matches(&node.file_path));
+            nodes.sort_by_key(|node| node.start_line);
+        }
+        let lines: i64 = nodes
+            .iter()
+            .map(|node| node.end_line - node.start_line + 1)
+            .sum();
+        if overloads::are_overloads(&nodes) && lines <= LINES {
+            all.extend(nodes.into_iter().map(|node| node.qualified_name));
+        } else {
+            all.push(symbol.clone());
+        }
+    }
+    Ok(all)
 }
 
 fn read_is_ambiguous(nodes: &[greppy_store::Node]) -> bool {
@@ -1092,9 +1170,10 @@ pub(crate) fn dispatch_read_symbols(
     }
 
     if json && symbols.len() > 1 {
+        let symbols = read_all_overloads(&store, symbols, &path_filters)?;
         let mut hits = Vec::with_capacity(symbols.len());
-        for query in symbols {
-            let ids = resolve_symbol_nodes(&store, Some(query))?;
+        for query in &symbols {
+            let ids = resolve_exact_symbol_nodes(&store, Some(query))?;
             let mut nodes = read_real_nodes(&store, &ids)?;
             nodes.retain(|node| path_filters.matches(&node.file_path));
             let Some(node) = nodes.first().cloned() else {
@@ -1155,7 +1234,7 @@ pub(crate) fn dispatch_read_symbols(
 
     if json {
         let query = symbols.first().map(String::as_str).unwrap_or("");
-        let ids = resolve_symbol_nodes(&store, Some(query))?;
+        let ids = resolve_exact_symbol_nodes(&store, Some(query))?;
         let mut nodes = read_real_nodes(&store, &ids)?;
         nodes.retain(|node| path_filters.matches(&node.file_path));
         if nodes.is_empty() {
@@ -1257,9 +1336,9 @@ pub(crate) fn dispatch_read_symbols(
     let mut printed = false;
     let mut previous_ended_with_newline = true;
     let mut shown: Vec<(i64, String)> = Vec::new();
-    for query in symbols {
+    for query in &read_all_overloads(&store, symbols, &path_filters)? {
         read_begin_group(&mut printed, &mut previous_ended_with_newline);
-        let resolved_ids = resolve_symbol_nodes(&store, Some(query))?;
+        let resolved_ids = resolve_exact_symbol_nodes(&store, Some(query))?;
         let mut ids = Vec::with_capacity(resolved_ids.len());
         for id in resolved_ids {
             let Some(node) = store.get_node(id)? else {
@@ -1686,9 +1765,9 @@ pub(crate) fn dispatch_read_smart(
     let mut failed = false;
     let mut printed = false;
     let mut previous_ended_with_newline = true;
-    for query in symbols {
+    for query in &read_all_overloads(&store, symbols, &path_filters)? {
         read_begin_group(&mut printed, &mut previous_ended_with_newline);
-        let ids = resolve_symbol_nodes(&store, Some(query))?;
+        let ids = resolve_exact_symbol_nodes(&store, Some(query))?;
         let mut nodes = read_real_nodes(&store, &ids)?;
         nodes.retain(|node| path_filters.matches(&node.file_path));
         if read_is_ambiguous(&nodes) {

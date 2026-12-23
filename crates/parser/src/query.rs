@@ -121,6 +121,9 @@ pub mod rust_queries {
         (type_item
             name: (type_identifier) @name) @def
 
+        (macro_definition
+            name: (identifier) @name) @def
+
         (field_declaration
             name: (field_identifier) @field
             type: (_)) @field_decl
@@ -358,6 +361,9 @@ pub mod js_queries {
         (function_declaration
             name: (identifier) @name) @def
 
+        (generator_function_declaration
+            name: (identifier) @name) @def
+
         (class_declaration
             name: (identifier) @name) @def
 
@@ -366,11 +372,21 @@ pub mod js_queries {
 
         (variable_declarator
             name: (identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
 
         (pair
             key: (property_identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
+
+        (field_definition
+            property: [(property_identifier) (private_property_identifier)] @name
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
+
+        (assignment_expression
+            left: (member_expression
+                property: (property_identifier) @name)
+            right: [(arrow_function) (function_expression) (generator_function)]
+            (#not-eq? @name "exports")) @def
     "#;
 
     /// Captures:
@@ -423,6 +439,9 @@ pub mod ts_queries {
         (function_declaration
             name: (identifier) @name) @def
 
+        (generator_function_declaration
+            name: (identifier) @name) @def
+
         (class_declaration
             name: (type_identifier) @name) @def
 
@@ -437,11 +456,11 @@ pub mod ts_queries {
 
         (variable_declarator
             name: (identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
 
         (pair
             key: (property_identifier) @name
-            value: [(arrow_function) (function_expression)]) @def
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
 
         (method_signature
             name: (property_identifier) @name) @def
@@ -454,6 +473,16 @@ pub mod ts_queries {
 
         (enum_declaration
             name: (identifier) @name) @def
+
+        (public_field_definition
+            name: [(property_identifier) (private_property_identifier)] @name
+            value: [(arrow_function) (function_expression) (generator_function)]) @def
+
+        (assignment_expression
+            left: (member_expression
+                property: (property_identifier) @name)
+            right: [(arrow_function) (function_expression) (generator_function)]
+            (#not-eq? @name "exports")) @def
     "#;
 
     /// Same call shape as JavaScript: final callee identifier of a bare or
@@ -636,6 +665,12 @@ pub mod java_queries {
             name: (identifier) @name) @def
 
         (constructor_declaration
+            name: (identifier) @name) @def
+
+        (record_declaration
+            name: (identifier) @name) @def
+
+        (annotation_type_declaration
             name: (identifier) @name) @def
     "#;
 
@@ -850,6 +885,9 @@ pub mod csharp_queries {
             name: (identifier) @name) @def
 
         (constructor_declaration
+            name: (identifier) @name) @def
+
+        (local_function_statement
             name: (identifier) @name) @def
     "#;
 

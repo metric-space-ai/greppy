@@ -1616,6 +1616,9 @@ const CALLABLE_LABELS: [&str; 2] = ["Function", "Method"];
 /// fallback.
 const CONSTRUCTABLE_LABELS: [&str; 4] = ["Class", "Struct", "Type", "Enum"];
 
+/// What `MAX(a, b)` calls when no function has the name.
+const MACRO_LABELS: [&str; 1] = ["Macro"];
+
 /// Labels a `TYPE_REF` edge may resolve to (the resolver's `TYPE_LABELS`).
 /// Rust type defs use the canonical graph labels (struct/union → `Class`,
 /// trait → `Interface`, enum → `Enum`, type alias → `Type`); the alternate
@@ -1653,7 +1656,7 @@ const DEF_LABELS: [&str; 11] = [
 /// of the resolvable def labels and the member labels so an identifier
 /// reference can land on a value (`Variable`/`Field`) as well as a type
 /// or callable, and what build files, SQL and Terraform define.
-const USAGE_LABELS: [&str; 15] = [
+const USAGE_LABELS: [&str; 16] = [
     "Function",
     "Method",
     "Class",
@@ -1669,6 +1672,7 @@ const USAGE_LABELS: [&str; 15] = [
     "Table",
     "View",
     "Block",
+    "Macro",
 ];
 
 /// Every name-based resolve obeys the resolver's uniqueness rule: a hit
@@ -2025,7 +2029,9 @@ fn resolve_edges_in(
         let member = index.member_call(src_id, edge);
         let target_id = match edge.edge_type.as_str() {
             "CALLS" => index.resolve_call_target_as(edge, &member),
+            "TYPE_REF" if index.own_target(edge).is_some() => index.own_target(edge),
             "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
+            "USES" if index.own_target(edge).is_some() => index.own_target(edge),
             "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
                 // No real direct-target node exists for the `__ref__`
                 // guess qname; go straight to the name-based resolver.
@@ -2058,7 +2064,7 @@ fn resolve_edges_in(
             clear_option_field_unresolved();
             return Ok(());
         }
-        resolved.push(new_edge(project, src_id, target_id, edge));
+        push_reference(&index, project, src_id, target_id, edge, &mut resolved);
         push_rust_enum_owner_usage(&index, project, src_id, target_id, edge, &mut resolved);
         if edge.properties.get("member").is_some() {
             push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
@@ -4204,7 +4210,9 @@ fn resolve_edges_incremental(
         let member = index.member_call(src_id, edge);
         let target_id = match edge.edge_type.as_str() {
             "CALLS" => index.resolve_call_target_as(edge, &member),
+            "TYPE_REF" if index.own_target(edge).is_some() => index.own_target(edge),
             "TYPE_REF" => index.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS),
+            "USES" if index.own_target(edge).is_some() => index.own_target(edge),
             "USES" => match edge.properties.get("ref_name").and_then(|v| v.as_str()) {
                 Some(name) if !name.is_empty() => {
                     index.resolve_unique_with_imports(&DEF_LABELS, name, src_id)
@@ -4227,7 +4235,7 @@ fn resolve_edges_incremental(
             clear_option_field_unresolved();
             return Ok(());
         }
-        resolved.push(new_edge(project, src_id, target_id, edge));
+        push_reference(&index, project, src_id, target_id, edge, &mut resolved);
         push_rust_enum_owner_usage(&index, project, src_id, target_id, edge, &mut resolved);
         if edge.properties.get("member").is_some() {
             push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
@@ -4408,10 +4416,16 @@ fn push_unproven_receiver_edges(
         ),
         _ => return,
     };
+    let others = |target: &i64| index.overloads.get(target).into_iter().flatten().copied();
+    let targets = targets
+        .into_iter()
+        .flat_map(|target| std::iter::once(target).chain(others(&target)));
     for target_id in targets {
         let mut properties = edge.properties.clone();
         if let Some(map) = properties.as_object_mut() {
             map.remove("member");
+            map.remove("own");
+            map.remove("within");
             map.insert("unresolved_reasons".into(), serde_json::json!([reason]));
             if edge.line > 0 {
                 map.insert("line".into(), serde_json::json!(edge.line));
@@ -4427,6 +4441,26 @@ fn push_unproven_receiver_edges(
     }
 }
 
+/// The edge to `target_id`, and one to each other definition of its name.
+fn push_reference(
+    index: &GraphIndex,
+    project: &str,
+    source_id: i64,
+    target_id: i64,
+    edge: &ExtractedEdge,
+    resolved: &mut Vec<NewEdge>,
+) {
+    resolved.push(new_edge(project, source_id, target_id, edge));
+    if !matches!(edge.edge_type.as_str(), "CALLS" | "USAGE" | "USES") {
+        return;
+    }
+    for other in index.overloads.get(&target_id).into_iter().flatten() {
+        if *other != source_id || edge.edge_type == "CALLS" {
+            resolved.push(new_edge(project, source_id, *other, edge));
+        }
+    }
+}
+
 /// Build a [`NewEdge`] from a resolved source/target pair, cloning the
 /// parser's edge properties. A typed Option field whose `as_ref`/`Some`
 /// identity was not proven is stored as `UNRESOLVED_CALLS` instead of a
@@ -4438,6 +4472,8 @@ fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge)
         // Only the raw edge needs it, which every later run resolves again.
         map.remove("member");
         map.remove("bare");
+        map.remove("own");
+        map.remove("within");
     }
     if edge_type == "CALLS" {
         if let Some(reasons) = take_option_field_unresolved_for(edge) {
@@ -5147,7 +5183,25 @@ impl MemberCall {
 
 /// `Builder` of `Request.Builder`.
 fn simple_type_name(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.split_once('#').map_or(name, |(name, _)| name)
+}
+
+/// `lib.rs::Function::run` of `lib.rs::Function::run#2`.
+fn first_overload(qualified_name: &str) -> Option<&str> {
+    let (first, number) = qualified_name.rsplit_once('#')?;
+    let counts = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    counts.then_some(first)
+}
+
+/// What the members of the type `qualified_name` stand under in its file:
+/// `Book.Meta` for `models.py::Book::Meta`, `Book` for `models.py::Class::Book`.
+fn member_path(ty: &NodeLite, qualified_name: &str) -> Option<String> {
+    let rest = qualified_name.strip_prefix(ty.file_path.as_str())?;
+    let rest = rest.strip_prefix("::")?;
+    let label = rest.strip_prefix(ty.label.as_str());
+    let path = label.and_then(|rest| rest.strip_prefix("::"));
+    Some(path.unwrap_or(rest).replace("::", "."))
 }
 
 /// Whether the only method of this name in a project is most likely the one
@@ -5324,6 +5378,10 @@ struct GraphIndex {
     /// `node id → qualified_name`, used to persist cross-database Delta
     /// edges by logical identity rather than connection-local ids.
     id_to_qname: std::collections::HashMap<i64, String>,
+    /// The other definitions of a function by the first of that name. Names are
+    /// looked up among the first only: a call does not tell them apart, and so
+    /// is one of each.
+    overloads: std::collections::HashMap<i64, Vec<i64>>,
     /// `file basename stem → File node ids`. Backs the `require`/`import`→File
     /// IMPORTS pass (Ruby `require 'record'`, Clojure `(:require ..)`, Elm/
     /// Erlang/Zig/Dart module imports). Populated at load; only usable AFTER
@@ -6551,6 +6609,8 @@ impl GraphIndex {
         let mut by_id: std::collections::HashMap<i64, NodeLite> = std::collections::HashMap::new();
         let mut id_to_file: std::collections::HashMap<i64, String> =
             std::collections::HashMap::new();
+        let mut overloads: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
         let mut id_to_qname: std::collections::HashMap<i64, String> =
             std::collections::HashMap::new();
         let mut files_by_stem: std::collections::HashMap<String, Vec<i64>> =
@@ -6657,6 +6717,28 @@ impl GraphIndex {
                     result_or_bases,
                     extended_or_members,
                 ) = row.map_err(sqlite_err)?;
+                let is_function = matches!(label.as_str(), "Method" | "Function");
+                // By their names the first comes first.
+                let first = first_overload(&qname)
+                    .filter(|_| is_function && extended_or_members.is_none())
+                    .and_then(|first| by_qname.get(first))
+                    .filter(|first: &&NodeLite| first.file_path == file_path)
+                    .map(|first| first.id);
+                if let Some(first) = first {
+                    overloads.entry(first).or_default().push(id);
+                    let node = NodeLite {
+                        id,
+                        label,
+                        family: resolution_language_family(&file_path),
+                        file_path: file_path.clone(),
+                        declared_type,
+                    };
+                    id_to_file.insert(id, file_path);
+                    id_to_qname.insert(id, qname.clone());
+                    by_id.insert(id, node.clone());
+                    by_qname.insert(qname, node);
+                    continue;
+                }
                 if label == "Module" {
                     let rows = |json: Option<String>| {
                         json.and_then(|json| serde_json::from_str(&json).ok())
@@ -6701,7 +6783,7 @@ impl GraphIndex {
                 }
                 if label == "Method" && !file_path.ends_with(".rs") {
                     let owner = qname.rsplit("::").nth(1);
-                    if let Some(owner) = owner.and_then(|owner| owner.rsplit('.').next()) {
+                    if let Some(owner) = owner.map(simple_type_name) {
                         methods_by_owner
                             .entry(owner.to_string())
                             .or_default()
@@ -6929,6 +7011,7 @@ impl GraphIndex {
             rust_libraries,
             id_to_file,
             id_to_qname,
+            overloads,
             files_by_stem,
             modules: modules::Modules::new(imports, &known_files),
             import_stars_by_file: std::collections::HashMap::new(),
@@ -7618,6 +7701,9 @@ impl GraphIndex {
             MemberCall::Possible(_) | MemberCall::Outside => return None,
             MemberCall::ByName => {}
         }
+        if let Some(own) = self.own_target(edge) {
+            return Some(own);
+        }
         let resolved = self.resolve_call_by_name(src_id, edge, name)?;
         // In these languages a method is never called without its object.
         let file = edge.file_path.as_str();
@@ -7630,6 +7716,25 @@ impl GraphIndex {
             && explicit.iter().any(|ending| file.ends_with(ending));
         let method = || matches!(self.by_id.get(&resolved), Some(node) if node.label == "Method");
         (!(bare && method())).then_some(resolved)
+    }
+
+    /// The definition that `greppy_parser::scopes` found for a name that means
+    /// different ones in different places of the file.
+    fn own_target(&self, edge: &ExtractedEdge) -> Option<i64> {
+        use greppy_parser::scopes::{OWN, WITHIN};
+        if edge.properties.get(OWN).is_some() {
+            return self
+                .by_qname(&edge.target_qualified_name)
+                .map(|node| node.id);
+        }
+        // `Author.Meta` of another file.
+        let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let outer = text(WITHIN)?;
+        let name = text("ref_name")
+            .or(text("callee_name"))
+            .or(text("type_name"))?;
+        self.nested_type(outer, name, &edge.file_path)
+            .map(|node| node.id)
     }
 
     fn resolve_call_by_name(&self, src_id: i64, edge: &ExtractedEdge, name: &str) -> Option<i64> {
@@ -7828,9 +7933,9 @@ impl GraphIndex {
         }
         match self.resolve_unique_status_with_imports(&CALLABLE_LABELS, name, src_id) {
             UniqueResolution::Unique(id) => Some(id),
-            UniqueResolution::Unresolved => {
-                self.resolve_unique_with_imports(&CONSTRUCTABLE_LABELS, name, src_id)
-            }
+            UniqueResolution::Unresolved => self
+                .resolve_unique_with_imports(&CONSTRUCTABLE_LABELS, name, src_id)
+                .or_else(|| self.resolve_unique_with_imports(&MACRO_LABELS, name, src_id)),
             UniqueResolution::Ambiguous => None,
         }
     }
@@ -7902,10 +8007,36 @@ impl GraphIndex {
         // whether it is certainly nothing of this project.
         let mut start = None;
         let mut foreign = false;
-        if let Some(module) = text("module") {
+        let field = text("in").and_then(|owner| {
+            let name = text("module").filter(|_| text("as").is_none())?;
+            self.member_type(owner, name, file)
+        });
+        if field.is_some() {
+            start = field;
+        } else if let Some(module) = text("module") {
             let local = text("as").unwrap_or(module);
             if let Some(target) = self.member_of_module(file, local, name) {
                 return MemberCall::method(target);
+            }
+            if file.ends_with(".lua") {
+                let path = module.replace('.', "/");
+                let ends = [format!("/{path}.lua"), format!("/{path}/init.lua")];
+                let found = self
+                    .defs_named(&CALLABLE_LABELS, name)
+                    .into_iter()
+                    .filter(|node| {
+                        let path = format!("/{}", node.file_path);
+                        ends.iter().any(|end| path.ends_with(end))
+                    })
+                    .map(|node| node.id)
+                    .collect::<Vec<_>>();
+                if let [target] = found.as_slice() {
+                    return MemberCall::method(*target);
+                }
+                if !found.is_empty() && found.len() <= MAX_POSSIBLE {
+                    return MemberCall::Possible(found);
+                }
+                return MemberCall::Outside;
             }
             let functions = self
                 .defs_named(&["Function", "Class", "Struct"], name)
@@ -7994,6 +8125,11 @@ impl GraphIndex {
             if !below.is_empty() && below.len() <= MAX_POSSIBLE {
                 return MemberCall::Possible(below);
             }
+            let mut unproven = self.methods_declared_by(simple_type_name(owner), name, file);
+            unproven.truncate(MAX_POSSIBLE + 1);
+            if declared && (1..=MAX_POSSIBLE).contains(&unproven.len()) {
+                return MemberCall::Possible(unproven.iter().map(|node| node.id).collect());
+            }
             if declared || is_container_type(owner) {
                 return MemberCall::Outside;
             }
@@ -8072,10 +8208,25 @@ impl GraphIndex {
 
     /// The type `inner` that is declared in the type `outer`.
     fn nested_type(&self, outer: &str, inner: &str, file: &str) -> Option<&NodeLite> {
+        // Of several types `inner` in a file each has the name of its own.
+        let own = format!("{}::{inner}", outer.replace("::", "."));
+        if let Some(own) = self.by_qname(&format!("{file}::{own}")) {
+            if TYPE_LABELS.contains(&own.label.as_str()) {
+                return Some(own);
+            }
+        }
         if !inner.starts_with(char::is_uppercase) || simple_type_name(outer) == inner {
             return None;
         }
         let outer = self.types_named(outer, file);
+        let own = outer.iter().find_map(|ty| {
+            let path = member_path(ty, self.qname_for_id(ty.id)?)?;
+            let own = self.by_qname(&format!("{}::{path}::{inner}", ty.file_path))?;
+            TYPE_LABELS.contains(&own.label.as_str()).then_some(own)
+        });
+        if own.is_some() {
+            return own;
+        }
         self.defs_named(&TYPE_LABELS, inner)
             .into_iter()
             .find(|node| outer.iter().any(|ty| ty.file_path == node.file_path))
@@ -8102,7 +8253,8 @@ impl GraphIndex {
                 continue;
             }
             let owner = simple_type_name(&owner);
-            let methods = self.methods_declared_by(owner, name, &file);
+            let mut methods = self.methods_declared_by(owner, name, &file);
+            self.keep_members(&mut methods, &types);
             if let Some(found) = self.nearest(&methods, &types, &file) {
                 let interface = matches!(types.as_slice(), [ty] if ty.label == "Interface");
                 if !interface || seen.len() == 1 {
@@ -8133,6 +8285,27 @@ impl GraphIndex {
             }
         }
         declared
+    }
+
+    /// Of the methods of several types of one name those of `types`.
+    fn keep_members(&self, methods: &mut Vec<&NodeLite>, types: &[&NodeLite]) {
+        if methods.len() < 2 {
+            return;
+        }
+        let of_types: Vec<String> = types
+            .iter()
+            .filter_map(|ty| {
+                let path = member_path(ty, self.qname_for_id(ty.id)?)?;
+                Some(format!("{}::{path}::", ty.file_path))
+            })
+            .collect();
+        let is_member = |node: &NodeLite| {
+            self.qname_for_id(node.id)
+                .is_some_and(|name| of_types.iter().any(|start| name.starts_with(start)))
+        };
+        if methods.iter().any(|node| is_member(node)) {
+            methods.retain(|node| is_member(node));
+        }
     }
 
     fn methods_declared_by(&self, owner: &str, name: &str, file: &str) -> Vec<&NodeLite> {
@@ -8175,21 +8348,32 @@ impl GraphIndex {
                 4
             }
         };
-        let named_alike = types.first().map_or(0, |ty| {
+        let alike = types.first().map_or_else(Vec::new, |ty| {
             let qname = self.qname_for_id(ty.id).unwrap_or("");
             let name = qname.rsplit("::").next().unwrap_or("");
-            self.defs_named(&TYPE_LABELS, name).len()
+            let mut alike = self.defs_named(&TYPE_LABELS, name);
+            alike.retain(|other| types.iter().all(|ty| ty.id != other.id));
+            alike
         });
+        let is_proven = |node: &NodeLite, distance: i32| match distance {
+            0 | 1 => true,
+            2 => alike
+                .iter()
+                .all(|ty| folder(&ty.file_path) != folder(&node.file_path)),
+            _ => alike.is_empty(),
+        };
         methods
             .iter()
-            .map(|node| (distance(node), node.id))
-            .filter(|(distance, _)| *distance < 3 || named_alike <= types.len())
+            .map(|node| (distance(node), node.id, node))
+            .filter(|(distance, _, node)| is_proven(node, *distance))
+            .map(|(distance, id, _)| (distance, id))
             .min()
             .map(|(_, id)| id)
     }
 
     /// The methods `name` of the types below `owner`.
     fn overrides_of(&self, owner: &str, name: &str, file: &str) -> Vec<i64> {
+        let path = owner;
         let owner = simple_type_name(owner);
         let family = resolution_language_family(file);
         let mut seen = std::collections::HashSet::from([owner.to_string()]);
@@ -8203,7 +8387,17 @@ impl GraphIndex {
                 if ty.family != family {
                     continue;
                 }
-                let Some(sub) = self.qname_for_id(*id).and_then(|q| q.rsplit("::").next()) else {
+                // `class Sub(Author.Meta)` says nothing about `Book.Meta`.
+                let bases = self.type_facts.get(id).map(|facts| &facts.bases);
+                let mut bases = bases.into_iter().flatten();
+                let another = |other: &String| {
+                    simple_type_name(other) == owner && other.contains('.') && other != path
+                };
+                if path != owner && base == owner && bases.any(another) {
+                    continue;
+                }
+                let subtype = self.qname_for_id(*id).and_then(|q| q.rsplit("::").next());
+                let Some(sub) = subtype.map(simple_type_name) else {
                     continue;
                 };
                 if seen.len() > 256 || !seen.insert(sub.to_string()) {
@@ -8225,7 +8419,9 @@ impl GraphIndex {
     fn member_type(&self, owner: &str, step: &str, file: &str) -> Option<(String, String)> {
         let nested = step.strip_suffix("()").unwrap_or(step);
         if let Some(ty) = self.nested_type(owner, nested, file) {
-            return Some((nested.to_string(), ty.file_path.clone()));
+            let path = self.qname_for_id(ty.id).and_then(|q| member_path(ty, q));
+            let path = path.unwrap_or_else(|| nested.to_string());
+            return Some((path, ty.file_path.clone()));
         }
         if let Some(method) = step.strip_suffix("()") {
             let id = self.method_of(owner, method, file)?;
@@ -8239,16 +8435,24 @@ impl GraphIndex {
         let mut seen = std::collections::HashSet::new();
         let mut queue = std::collections::VecDeque::from([(owner.to_string(), file.to_string())]);
         while let Some((owner, file)) = queue.pop_front() {
-            for ty in self.types_named(&owner, &file) {
+            let types = self.types_named(&owner, &file);
+            // Several types of one name may give the member different types.
+            let mut found = types.iter().filter_map(|ty| {
+                let member = self.type_facts.get(&ty.id)?.members.get(step)?;
+                Some((member, &ty.file_path))
+            });
+            if let Some((member, file)) = found.next() {
+                return found
+                    .all(|(other, _)| other == member)
+                    .then(|| (member.clone(), file.clone()));
+            }
+            for ty in types {
                 if seen.len() > 32 || !seen.insert(ty.id) {
                     continue;
                 }
                 let Some(facts) = self.type_facts.get(&ty.id) else {
                     continue;
                 };
-                if let Some(member) = facts.members.get(step) {
-                    return Some((member.clone(), ty.file_path.clone()));
-                }
                 for base in &facts.bases {
                     queue.push_back((base.clone(), ty.file_path.clone()));
                 }
@@ -8894,6 +9098,9 @@ impl GraphIndex {
     }
 
     fn resolve_usage_target(&self, edge: &ExtractedEdge, src_id: i64) -> Option<i64> {
+        if let Some(own) = self.own_target(edge) {
+            return Some(own);
+        }
         if edge
             .properties
             .get("ref_local_binding")
@@ -8919,6 +9126,11 @@ impl GraphIndex {
             &TYPE_LABELS[..]
         } else if edge.properties.get("ref_function").is_some() {
             &["Function", "Method"][..]
+        } else if edge.properties.get("rust_macro").is_some() {
+            &MACRO_LABELS[..]
+        } else if edge.file_path.ends_with(".rs") {
+            // A macro is used with its `!` only.
+            &USAGE_LABELS[..USAGE_LABELS.len() - 1]
         } else {
             &USAGE_LABELS[..]
         };
@@ -8957,7 +9169,7 @@ impl GraphIndex {
                 .iter()
                 .any(|file| self.known_files.contains(file))
             {
-                return (labels == &USAGE_LABELS[..])
+                return (labels.contains(&"Variable"))
                     .then(|| {
                         self.resolve_associated_member(src_id, ref_path, name, &["EnumVariant"])
                     })
@@ -11064,7 +11276,7 @@ pub fn imported_alias_caller() { let selected = outer; selected(); }\n";
     }
 
     #[test]
-    fn scala_call_targets_same_twin_as_single_symbol_navigation() {
+    fn scala_call_targets_the_one_definition_of_a_method() {
         let repo = std::env::temp_dir().join(format!(
             "greppy-indexer-test-scala-path-twin-{}-{}",
             std::process::id(),
@@ -11100,7 +11312,7 @@ pub fn imported_alias_caller() { let selected = outer; selected(); }\n";
             .into_iter()
             .filter(|node| matches!(node.label.as_str(), "Function" | "Method"))
             .collect();
-        assert_eq!(twins.len(), 2, "Scala method must expose both facets");
+        assert_eq!(twins.len(), 1, "a Scala method is one definition");
         let navigated = twins
             .iter()
             .min_by_key(|node| (navigation_label_rank(&node.label), node.id))
@@ -11108,7 +11320,7 @@ pub fn imported_alias_caller() { let selected = outer; selected(); }\n";
         let calls = store.outgoing_edges(caller.id, Some("CALLS"), 10).unwrap();
         assert!(
             calls.iter().any(|edge| edge.target_id == navigated.id),
-            "CALLS must target the same twin selected by path navigation: twins={twins:?}, calls={calls:?}"
+            "CALLS must target the method: {twins:?}, calls={calls:?}"
         );
 
         fs::remove_dir_all(repo).unwrap();
@@ -11729,7 +11941,7 @@ import { Effect } from "effect";
 import { Boundary, helper } from "./boundary";
 export const make = Effect.gen(function* PreviewManagerMake() { return helper() + Boundary; });
 export const exposed = function Internal() { return helper() + Boundary; };
-function* UnsupportedDeclaration() { yield Boundary; }
+function* GeneratorDeclaration() { yield Boundary; }
 module.exports = function ExportedInternal() { return helper() + Boundary; };
 "#,
         )
@@ -11792,9 +12004,8 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             let incoming = store
                 .incoming_edges(boundary.id, Some("USAGE"), 100)
                 .unwrap();
-            // The generator declaration and CommonJS callback both use the
-            // file owner. Graph edges are unique by owner, target and kind.
-            assert_eq!(incoming.len(), 3, "{incoming:?}");
+            // The CommonJS callback uses the file owner.
+            assert_eq!(incoming.len(), 4, "{incoming:?}");
             let unrelated = store
                 .get_node_by_qname("test", "other.ts::Variable::Boundary")
                 .unwrap()
@@ -11803,7 +12014,12 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
                 .incoming_edges(unrelated.id, Some("USAGE"), 100)
                 .unwrap()
                 .is_empty());
-            for suffix in ["Variable::make", "Function::exposed", "__file__"] {
+            for suffix in [
+                "Variable::make",
+                "Function::exposed",
+                "Function::GeneratorDeclaration",
+                "__file__",
+            ] {
                 let owner = store
                     .get_node_by_qname("test", &format!("app.ts::{suffix}"))
                     .unwrap()
@@ -14159,8 +14375,13 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
         );
         let mut store = Store::open_memory().unwrap();
         index(&mut store, &repo, "test").unwrap();
-        let winner = store
+        let first = store
             .get_node_by_qname("test", "src/lib.rs::Interface::View")
+            .unwrap()
+            .unwrap();
+        assert!(first.properties.get("has_bounds").is_none());
+        let winner = store
+            .get_node_by_qname("test", "src/lib.rs::Interface::View#2")
             .unwrap()
             .unwrap();
         assert_eq!(winner.properties["has_bounds"], 1);

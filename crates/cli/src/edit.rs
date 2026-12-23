@@ -538,7 +538,7 @@ pub(crate) fn edit_resolve_symbol(
             10,
         )
     })?;
-    let ids = resolve_symbol_nodes(&store, Some(name)).map_err(|error| {
+    let ids = resolve_exact_symbol_nodes(&store, Some(name)).map_err(|error| {
         EditRefusal::new(
             "symbol_not_found",
             format!("no symbol `{name}`: {error}"),
@@ -4208,6 +4208,24 @@ pub(crate) fn run_trained_rename(
             format!("no symbol `{symbol}`"),
             10,
         )));
+    }
+    let is_file = |node: &greppy_store::Node| {
+        is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+    };
+    if !def_nodes.iter().all(is_file) {
+        def_nodes.retain(|node| !is_file(node));
+    }
+    if let Some(several) = crate::member_rename::unrelated(&store, &def_nodes)? {
+        return Ok(Err(EditRefusal::new(
+            "ambiguous_symbol",
+            format!(
+                "`{symbol}` is {} definitions, nothing written\n  {}",
+                several.len(),
+                several.join("\n  ")
+            ),
+            11,
+        )
+        .with("candidates", serde_json::json!(several))));
     }
     let short_name = def_nodes[0].name.clone();
     use std::collections::BTreeMap;
