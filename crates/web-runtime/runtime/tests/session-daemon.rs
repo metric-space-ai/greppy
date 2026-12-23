@@ -12304,21 +12304,52 @@ fn a_large_page_is_freed_when_the_next_one_opens() {
     let session = call("web.session.create", json!({ "profile": "project" }));
     let id = session.result.as_ref().unwrap()["session_id"].clone();
     // The last few pages are kept for "back"; what comes after replaces them.
-    let mut early = 0;
-    for visit in 0..12 {
-        call("web.goto", json!({ "session_id": id, "url": page }));
-        if visit == 5 {
-            early = tree_rss_bytes(guard.child.id());
-        }
-    }
-    let late = tree_rss_bytes(guard.child.id());
-    // Six more visits used to leave about 600 MB.
-    assert!(
-        late < early + 250 * 1024 * 1024,
-        "{} MB grew to {} MB",
-        early >> 20,
-        late >> 20
-    );
+    // Collection comes in waves, so compare the low points of three visits.
+    let after: Vec<u64> = (0..18)
+        .map(|_| {
+            call("web.goto", json!({ "session_id": id, "url": page }));
+            tree_rss_bytes(guard.child.id()) >> 20
+        })
+        .collect();
+    let early = after[4..7].iter().min().unwrap();
+    let late = after[15..].iter().min().unwrap();
+    // Eleven more visits used to leave about 1.1 GB, and with the scripts gone
+    // still 130 MB: the renderer kept what it had drawn of every page.
+    assert!(*late < early + 60, "MB after each visit: {after:?}");
+    eprintln!("MB after each visit: {after:?}");
+}
+
+/// Every session has an engine of its own, and that goes when the session does.
+#[test]
+fn closed_sessions_leave_no_threads_and_no_memory_behind() {
+    let socket =
+        std::env::temp_dir().join(format!("greppy-web-closed-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_closed", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |operation: &str, payload: serde_json::Value| {
+        let response = unix_request(
+            &socket,
+            &Request::new("run_closed", operation, payload),
+            Duration::from_secs(60),
+        )
+        .expect(operation);
+        assert!(response.error.is_none(), "{response:?}");
+        response
+    };
+    let (_origin_owner, page) = serve_fixture("<h1>one</h1>");
+    let after: Vec<u64> = (0..24)
+        .map(|_| {
+            let session = call("web.session.create", json!({ "profile": "project" }));
+            let id = session.result.as_ref().unwrap()["session_id"].clone();
+            call("web.goto", json!({ "session_id": id, "url": page }));
+            call("web.session.close", json!({ "session_id": id }));
+            tree_rss_bytes(guard.child.id()) >> 20
+        })
+        .collect();
+    eprintln!("MB after each session: {after:?}");
+    // Eighteen more sessions used to leave about 60 MB and 18 threads.
+    assert!(after[23] < after[5] + 25, "MB after each session: {after:?}");
 }
 
 #[test]

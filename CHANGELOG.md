@@ -32,7 +32,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - A page is freed as soon as the next one opens. Every page with an event
   listener, a timer or web fonts stayed in memory for good, a large one with
   about 100 MB, until its process was replaced at 1.3 GB.
+- The renderer kept the drawing of every page ever shown, 12 MB for a long one.
+  It goes with the page now, and freed memory is returned to the system: a page
+  process that reads long pages stays at 255 MB, where it had 355 MB and climbed.
 - A page process that has grown large is replaced before the session is refused.
+- Downloads that take longer than 30 seconds are no longer cut, and pages that
+  use many hosts load all of them; the 33rd connection used to get an error.
+- A closed session gives back its network thread and socket.
 - `web read --json` of a long page names the command that writes the full text to
   a file. (#342)
 

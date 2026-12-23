@@ -1060,6 +1060,22 @@ fn mesa_shader_cache_dir() -> PathBuf {
     root.join("mesa-shader-cache")
 }
 
+/// Both allocators of a worker (jemalloc for Rust, glibc for C and C++) keep a
+/// pool of freed memory for every few threads, four pools per core by default.
+/// Each page and session starts threads of its own, and what their pools hold
+/// stays when they end. One or two pools that give memory back soon keep a page
+/// process that reads large pages at 255 MB instead of 355 MB and climbing.
+fn allocator_env(cores: u32) -> [(&'static str, String); 2] {
+    let pools = cores.clamp(1, 2);
+    [
+        (
+            "_RJEM_MALLOC_CONF",
+            format!("narenas:{pools},dirty_decay_ms:200,muzzy_decay_ms:0"),
+        ),
+        ("MALLOC_ARENA_MAX", pools.to_string()),
+    ]
+}
+
 fn inherited_worker_env() -> Vec<(OsString, OsString)> {
     const ALLOW: &[&str] = &[
         "PATH",
@@ -1246,6 +1262,7 @@ fn spawn_unix_in_window(
             .env("TMPDIR", &worker_temp_root)
             .env("TMP", &worker_temp_root)
             .env("TEMP", &worker_temp_root)
+            .envs(allocator_env(crate::limits::effective_cpu_count()))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
