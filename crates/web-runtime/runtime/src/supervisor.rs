@@ -895,8 +895,12 @@ fn poll_writable(fd: i32, timeout: Duration) -> io::Result<()> {
         events: libc::POLLOUT,
         revents: 0,
     }];
-    let ms = i32::try_from(timeout.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
+    let deadline = Instant::now() + timeout;
     loop {
+        // A signal, such as the end of a child, interrupts poll. Each round
+        // waits for what is left, or steady signals would keep it from ending.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = i32::try_from(left.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, ms) };
         if n > 0 {
             if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
