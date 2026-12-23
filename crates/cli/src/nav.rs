@@ -2914,26 +2914,10 @@ pub(crate) fn nav_short_name(node: &greppy_store::Node) -> String {
         .split_once("::")
         .map(|(_, rest)| rest)
         .unwrap_or(qualified);
+    // `Field::clean` of a class named `Field` is no kind and a name.
     let name = tail
-        .split_once("::")
-        .and_then(|(head, rest)| {
-            matches!(
-                head,
-                "Function"
-                    | "Method"
-                    | "Class"
-                    | "Struct"
-                    | "Enum"
-                    | "Trait"
-                    | "Interface"
-                    | "EnumVariant"
-                    | "Field"
-                    | "Variable"
-                    | "Constant"
-                    | "Module"
-            )
-            .then_some(rest)
-        })
+        .strip_prefix(&*node.label)
+        .and_then(|rest| rest.strip_prefix("::"))
         .unwrap_or(tail);
     if name.is_empty() {
         node.name.clone()

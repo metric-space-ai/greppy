@@ -893,36 +893,34 @@ fn spec_calls(
                 // inflated the node count ~4x (slowing indexing) and flooded
                 // symbol/semantic search (forensics F2). The call's information
                 // lives entirely in the edge + its `callee_name` property.
-                if let Some(caller_qname) =
-                    enclosing_callable_qname(spec, source, node, file_path, spans)
-                {
-                    result.edges.push(ExtractedEdge {
-                        edge_type: "CALLS".into(),
-                        source_qualified_name: caller_qname,
-                        target_qualified_name: format!("{file_path}::Function::{text}"),
-                        file_path: file_path.to_string(),
-                        line: node.start_position().row as u32 + 1,
-                        properties: {
-                            let mut props = json!({ "callee_text": text, "callee_name": text });
-                            if with_position {
-                                // For `receivers::annotate`, which removes it.
-                                props["at"] = json!(node.start_byte());
-                            }
-                            if matches!(spec.imports, ImportStrategy::Cpp)
-                                && node.up().is_some_and(|p| p.kind() == "field_expression")
+                // A script's own line, or the value of a field: the file calls.
+                let caller_qname = enclosing_callable_qname(spec, source, node, file_path, spans)
+                    .unwrap_or_else(|| format!("{file_path}::__file__"));
+                result.edges.push(ExtractedEdge {
+                    edge_type: "CALLS".into(),
+                    source_qualified_name: caller_qname,
+                    target_qualified_name: format!("{file_path}::Function::{text}"),
+                    file_path: file_path.to_string(),
+                    line: node.start_position().row as u32 + 1,
+                    properties: {
+                        let mut props = json!({ "callee_text": text, "callee_name": text });
+                        if with_position {
+                            // For `receivers::annotate`, which removes it.
+                            props["at"] = json!(node.start_byte());
+                        }
+                        if matches!(spec.imports, ImportStrategy::Cpp)
+                            && node.up().is_some_and(|p| p.kind() == "field_expression")
+                        {
+                            // A receiver miss cannot name an unrelated method.
+                            props["callee_form"] = json!("receiver");
+                            if let Some(fact) = cpp_member_receiver(source, node, &mut cpp_bindings)
                             {
-                                // A receiver miss cannot name an unrelated method.
-                                props["callee_form"] = json!("receiver");
-                                if let Some(fact) =
-                                    cpp_member_receiver(source, node, &mut cpp_bindings)
-                                {
-                                    props["receiver_provenance"] = fact;
-                                }
+                                props["receiver_provenance"] = fact;
                             }
-                            props
-                        },
-                    });
-                }
+                        }
+                        props
+                    },
+                });
             }
         }
     }

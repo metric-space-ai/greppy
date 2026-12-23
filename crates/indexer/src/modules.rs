@@ -51,6 +51,11 @@ pub(super) fn is_js(file: &str) -> bool {
     family(file) == Some(Family::Js)
 }
 
+/// Whether this module knows the imports of the file.
+pub(super) fn covers(file: &str) -> bool {
+    family(file).is_some()
+}
+
 fn family(file: &str) -> Option<Family> {
     match greppy_parser::language_for_path(std::path::Path::new(file)) {
         Language::Python => Some(Family::Python),
@@ -59,7 +64,7 @@ fn family(file: &str) -> Option<Family> {
     }
 }
 
-fn folder(path: &str) -> &str {
+pub(super) fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
@@ -72,7 +77,7 @@ fn join(folder: &str, rest: &str) -> String {
 }
 
 /// `./a/../b` seen from `folder`; `None` above the project.
-fn relative(folder: &str, path: &str) -> Option<String> {
+pub(super) fn relative(folder: &str, path: &str) -> Option<String> {
     let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
     for part in path.split('/') {
         match part {

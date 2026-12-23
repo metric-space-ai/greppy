@@ -1,0 +1,362 @@
+//! `who-calls` lists every line a name is used in, with the definition around
+//! it: outside of every function, twice in one, in a class body. Of names that
+//! several folders or packages have, only the uses of the one asked for.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// File, source, name, and the lines that use it: `4 one` is line 4 in `one`,
+/// `4` line 4 wherever it is.
+type Uses = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+#[rustfmt::skip]
+const USES: &[Uses] = &[
+    ("a.py", "def run():\n    return 1\n\nrun()\nx = run()\n", "run", &["4", "5"]),
+    ("a.js", "function run() {\n  return 1;\n}\nrun();\nconst x = run();\n", "run", &["4", "5"]),
+    ("a.ts", "function run() {\n  return 1;\n}\nrun();\nconst x = run();\nclass A { y = run(); }\n", "run", &["4", "5", "6"]),
+    ("a.rb", "def run\n  1\nend\nrun()\nx = run()\nclass A\n  run()\nend\n", "run", &["4", "5", "7"]),
+    ("a.php", "<?php\nfunction run() {\n  return 1;\n}\nrun();\n$x = run();\n", "run", &["5", "6"]),
+    ("a.sh", "run() {\n  echo 1\n}\nrun\nx=$(run)\n", "run", &["4", "5"]),
+    ("a.lua", "local function run()\n  return 1\nend\nrun()\nlocal x = run()\n", "run", &["4", "5"]),
+    ("a.R", "run <- function() {\n  1\n}\nrun()\nx <- run()\n", "run", &["4", "5"]),
+    ("a.jl", "function run()\n  1\nend\nrun()\nx = run()\n", "run", &["4", "5"]),
+    ("a.dart", "int run() {\n  return 1;\n}\nfinal x = run();\nclass A {\n  final y = run();\n}\n", "run", &["4", "6"]),
+    ("a.kt", "fun run(): Int {\n  return 1\n}\nval x = run()\nclass A {\n  val y = run()\n  init { run() }\n}\n", "run", &["4", "6", "7"]),
+    ("a.swift", "func run() -> Int {\n  return 1\n}\nlet x = run()\nrun()\nclass A {\n  let y = run()\n}\n", "run", &["4", "5", "7"]),
+    ("a.scala", "object U {\n  def run(): Int = {\n    1\n  }\n  val x = run()\n}\n", "run", &["5"]),
+    ("a.c", "int run(void) {\n  return 1;\n}\nint (*p)(void) = run;\n", "run", &["4"]),
+    ("a.cpp", "int run() {\n  return 1;\n}\nint x = run();\nstruct A {\n  int y = run();\n};\n", "run", &["4", "6"]),
+    ("a.go", "package a\n\nfunc run() int {\n\treturn 1\n}\n\nvar x = run()\n", "run", &["7"]),
+    ("A.java", "class A {\n  static int run() {\n    return 1;\n  }\n  int y = run();\n  static { run(); }\n}\n", "run", &["5", "6"]),
+    ("A.cs", "class A {\n  static int Run() {\n    return 1;\n  }\n  int y = Run();\n  int P => Run();\n}\n", "Run", &["5", "6"]),
+    ("a.rs", "const fn run() -> u8 {\n    1\n}\nconst X: u8 = run();\nstatic Y: u8 = run();\n", "run", &["4", "5"]),
+    ("CMakeLists.txt", "function(run name)\n  message(${name})\nendfunction()\nrun(core)\nif(X)\n  run(web)\nendif()\n", "run", &["4", "6"]),
+    ("a.ex", "defmodule A do\n  def run do\n    1\n  end\nend\n\nA.run()\nx = A.run()\n", "run", &["7", "8"]),
+    ("a.exs", "defmodule A do\n  def run do\n    1\n  end\nend\n\nA.run()\n", "run", &["7"]),
+    ("a.groovy", "def run() {\n  return 1\n}\nrun()\ndef x = run()\n", "run", &["4", "5"]),
+    ("a.ps1", "function Run-It {\n  return 1\n}\nRun-It\n$x = Run-It\n", "Run-It", &["4", "5"]),
+    ("a.tcl", "proc run {} {\n  return 1\n}\nrun\nset x [run]\n", "run", &["4", "5"]),
+    ("a.hs", "module A where\nrun :: Int -> Int\nrun x = x\ny = run 2\n", "run", &["4"]),
+    ("a.ml", "let run x =\n  x\nlet y = run 2\nlet () = ignore (run 3)\n", "run", &["3", "4"]),
+    ("a.fs", "module A\nlet run x =\n  x\nlet y = run 2\nrun 3 |> ignore\n", "run", &["4", "5"]),
+    ("a.clj", "(ns a)\n(defn run [x]\n  x)\n(run 2)\n(def y (run 3))\n", "run", &["4", "5"]),
+    ("a.scm", "(define (run x)\n  x)\n(run 2)\n(define y (run 3))\n", "run", &["3", "4"]),
+    ("a.lisp", "(defun run (x)\n  x)\n(run 2)\n(defvar y (run 3))\n", "run", &["3", "4"]),
+    ("a.cr", "def run\n  1\nend\nrun()\nx = run()\n", "run", &["4", "5"]),
+    ("a.d", "module a;\nint run() {\n  return 1;\n}\nint x = run();\n", "run", &["5"]),
+    ("a.zig", "fn run() u8 {\n    return 1;\n}\nconst x = run();\n", "run", &["4"]),
+    ("a.gd", "func run():\n\treturn 1\nvar x = run()\n", "run", &["3"]),
+    ("a.m", "int run(void) {\n  return 1;\n}\nstatic int (*p)(void) = run;\n", "run", &["4"]),
+    ("a.nix", "let\n  run = x: x;\nin run 2\n", "run", &["3"]),
+    ("a.sol", "contract A {\n  function run() public pure returns (uint) {\n    return 1;\n  }\n  uint y = run();\n}\n", "run", &["5"]),
+    ("a.f90", "program a\n  call run()\ncontains\n  subroutine run()\n    print *, 1\n  end subroutine run\nend program a\n", "run", &["2"]),
+    ("a.erl", "-module(a).\nrun() -> 1.\nother() -> run().\n", "run", &["3"]),
+    ("a.vue", "<template><p/></template>\n<script>\nfunction run() {\n  return 1;\n}\nrun();\nconst x = run();\n</script>\n", "run", &["6", "7"]),
+    ("a.pas", "program a;\nfunction run: Integer;\nbegin\n  run := 1;\nend;\nbegin\n  run;\nend.\n", "run", &["7"]),
+    ("a.py", "def run():\n    return 1\ndef one():\n    run()\n    run()\ndef two():\n    run()\n", "run", &["4 one", "5 one", "7 two"]),
+    ("a.js", "function run() { return 1; }\nfunction one() {\n  run();\n  run();\n}\nconst two = () => {\n  run();\n};\n", "run", &["3 one", "4 one", "7 two"]),
+    ("a.rb", "def run\n  1\nend\ndef one\n  run()\n  run()\nend\ndef two\n  run()\nend\n", "run", &["5 one", "6 one", "9 two"]),
+    ("a.php", "<?php\nfunction run() { return 1; }\nfunction one() {\n  run();\n  run();\n}\nfunction two() {\n  run();\n}\n", "run", &["4 one", "5 one", "8 two"]),
+    ("a.sh", "run() { echo 1; }\none() {\n  run\n  run\n}\ntwo() {\n  run\n}\n", "run", &["3 one", "4 one", "7 two"]),
+    ("a.lua", "local function run() return 1 end\nlocal function one()\n  run()\n  run()\nend\nlocal two = function()\n  run()\nend\n", "run", &["3 one", "4 one", "7 two"]),
+    ("a.R", "run <- function() 1\none <- function() {\n  run()\n  run()\n}\ntwo <- function() {\n  run()\n}\n", "run", &["3 one", "4 one", "7 two"]),
+    ("a.jl", "function run()\n  1\nend\nfunction one()\n  run()\n  run()\nend\ntwo() = run()\n", "run", &["5 one", "6 one", "8 two"]),
+    ("a.dart", "int run() => 1;\nvoid one() {\n  run();\n  run();\n}\nint two() => run();\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.kt", "fun run() = 1\nfun one() {\n  run()\n  run()\n}\nfun two() = run()\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.swift", "func run() -> Int { return 1 }\nfunc one() {\n  run()\n  run()\n}\nfunc two() -> Int { run() }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.scala", "object U {\n  def run(): Int = 1\n  def one() = {\n    run()\n    run()\n  }\n  def two() = run()\n}\n", "run", &["4 one", "5 one", "7 two"]),
+    ("a.c", "int run(void) { return 1; }\nvoid one(void) {\n  run();\n  run();\n}\nint two(void) { return run(); }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.go", "package a\n\nfunc run() int { return 1 }\nfunc one() {\n\trun()\n\trun()\n}\nfunc two() int { return run() }\n", "run", &["5 one", "6 one", "8 two"]),
+    ("A.java", "class A {\n  int run() { return 1; }\n  void one() {\n    run();\n    run();\n  }\n  int two() { return run(); }\n}\n", "run", &["4 one", "5 one", "7 two"]),
+    ("A.cs", "class A {\n  int run() { return 1; }\n  void one() {\n    run();\n    run();\n  }\n  int two() => run();\n}\n", "run", &["4 one", "5 one", "7 two"]),
+    ("a.rs", "fn run() -> u8 { 1 }\nfn one() {\n    run();\n    run();\n}\nfn two() -> u8 { run() }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.zig", "fn run() u8 { return 1; }\nfn one() void {\n    _ = run();\n    _ = run();\n}\nfn two() u8 { return run(); }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.ex", "defmodule A do\n  def run do\n    1\n  end\n  def one do\n    run()\n    run()\n  end\n  def two, do: run()\nend\n", "run", &["6 one", "7 one", "9 two"]),
+    ("a.erl", "-module(a).\nrun() -> 1.\none() ->\n  run(),\n  run().\ntwo() -> run().\n", "run", &["4 one", "5 one", "6 two"]),
+    ("a.hs", "module A where\nrun :: Int -> Int\nrun x = x\none y = run 1 +\n  run 2\ntwo = run 3\n", "run", &["4 one", "5 one", "6 two"]),
+    ("a.ml", "let run x = x\nlet one () =\n  ignore (run 1);\n  ignore (run 2)\nlet two () = run 3\n", "run", &["3 one", "4 one", "5 two"]),
+    ("a.fs", "module A\nlet run x = x\nlet one () =\n  run 1 |> ignore\n  run 2\nlet two () = run 3\n", "run", &["4 one", "5 one", "6 two"]),
+    ("a.clj", "(ns a)\n(defn run [x] x)\n(defn one []\n  (run 1)\n  (run 2))\n(defn two [] (run 3))\n", "run", &["4 one", "5 one", "6 two"]),
+    ("a.scm", "(define (run x) x)\n(define (one)\n  (run 1)\n  (run 2))\n(define (two) (run 3))\n", "run", &["3 one", "4 one", "5 two"]),
+    ("a.lisp", "(defun run (x) x)\n(defun one ()\n  (run 1)\n  (run 2))\n(defun two () (run 3))\n", "run", &["3 one", "4 one", "5 two"]),
+    ("a.rkt", "#lang racket\n(define (run x) x)\n(define (one)\n  (run 1)\n  (run 2))\n(define (two) (run 3))\n", "run", &["4 one", "5 one", "6 two"]),
+    ("a.cr", "def run\n  1\nend\ndef one\n  run()\n  run()\nend\ndef two\n  run()\nend\n", "run", &["5 one", "6 one", "9 two"]),
+    ("a.d", "module a;\nint run() { return 1; }\nvoid one() {\n  run();\n  run();\n}\nint two() { return run(); }\n", "run", &["4 one", "5 one", "7 two"]),
+    ("a.gd", "func run():\n\treturn 1\nfunc one():\n\trun()\n\trun()\nfunc two():\n\treturn run()\n", "run", &["4 one", "5 one", "7 two"]),
+    ("a.m", "int run(void) { return 1; }\nvoid one(void) {\n  run();\n  run();\n}\nint two(void) { return run(); }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.sol", "contract A {\n  function run() public pure returns (uint) { return 1; }\n  function one() public pure {\n    run();\n    run();\n  }\n  function two() public pure returns (uint) { return run(); }\n}\n", "run", &["4 one", "5 one", "7 two"]),
+    ("a.groovy", "def run() { return 1 }\ndef one() {\n  run()\n  run()\n}\ndef two() { return run() }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.ps1", "function run { return 1 }\nfunction one {\n  run\n  run\n}\nfunction two { run }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.tcl", "proc run {} { return 1 }\nproc one {} {\n  run\n  run\n}\nproc two {} { run }\n", "run", &["3 one", "4 one", "6 two"]),
+    ("a.elm", "module A exposing (..)\nrun x = x\none =\n    run 1 +\n    run 2\ntwo = run 3\n", "run", &["4 one", "5 one", "6 two"]),
+    ("a.f90", "module a\ncontains\n  subroutine run()\n    print *, 1\n  end subroutine run\n  subroutine one()\n    call run()\n    call run()\n  end subroutine one\n  subroutine two()\n    call run()\n  end subroutine two\nend module a\n", "run", &["7 one", "8 one", "11 two"]),
+    ("CMakeLists.txt", "function(run x)\nendfunction()\nfunction(one)\n  run(a)\n  run(b)\nendfunction()\nmacro(two)\n  run(c)\nendmacro()\n", "run", &["4 one", "5 one", "8 two"]),
+    ("a.sql", "CREATE FUNCTION run() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\nCREATE VIEW one AS\n  SELECT run() a,\n  run() b;\nCREATE VIEW two AS SELECT run();\n", "run", &["3 one", "4 one", "5 two"]),
+    ("Makefile", "run:\n\techo 1\none: run\n\techo 2\ntwo: run\n\techo 3\n", "run", &["3 one", "5 two"]),
+    ("a.java", "class Box { static int LIMIT = 1; }\nclass Run {\n  Box b;\n  int c = Box.LIMIT;\n}\n", "Box", &["3 Run", "4 Run"]),
+    ("a.java", "class Box { static int LIMIT = 1; }\nclass Run {\n  Box b;\n  int c = Box.LIMIT;\n}\n", "LIMIT", &["4 Run"]),
+    ("a.kt", "class Box\nconst val LIMIT = 1\nclass Run {\n  val b: Box? = null\n  val c = LIMIT\n}\n", "Box", &["4 Run"]),
+    ("a.kt", "class Box\nconst val LIMIT = 1\nclass Run {\n  val b: Box? = null\n  val c = LIMIT\n}\n", "LIMIT", &["5 Run"]),
+    ("a.scala", "class Box\nclass Run {\n  val b: Box = null\n}\n", "Box", &["3 Run"]),
+    ("a.cs", "class Box { public const int LIMIT = 1; }\nclass Run {\n  Box b;\n  int c = Box.LIMIT;\n}\n", "Box", &["3 Run", "4 Run"]),
+    ("a.cs", "class Box { public const int LIMIT = 1; }\nclass Run {\n  Box b;\n  int c = Box.LIMIT;\n}\n", "LIMIT", &["4 Run"]),
+    ("a.php", "<?php\nclass Box { const LIMIT = 1; }\nclass Run {\n  private Box $b;\n  private $c = Box::LIMIT;\n}\n", "Box", &["4 Run", "5 Run"]),
+    ("a.php", "<?php\nclass Box { const LIMIT = 1; }\nclass Run {\n  private Box $b;\n  private $c = Box::LIMIT;\n}\n", "LIMIT", &["5 Run"]),
+    ("a.py", "LIMIT = 1\nclass Box:\n    pass\nclass Run:\n    b: Box\n    c = LIMIT\n", "Box", &["5 Run"]),
+    ("a.py", "LIMIT = 1\nclass Box:\n    pass\nclass Run:\n    b: Box\n    c = LIMIT\n", "LIMIT", &["6 Run"]),
+    ("a.ts", "class Box {}\nconst LIMIT = 1;\nclass Run {\n  b: Box;\n  c = LIMIT;\n}\n", "Box", &["4 Run"]),
+    ("a.ts", "class Box {}\nconst LIMIT = 1;\nclass Run {\n  b: Box;\n  c = LIMIT;\n}\n", "LIMIT", &["5 Run"]),
+    ("a.rb", "LIMIT = 1\nclass Box; end\nclass Run\n  B = Box\n  C = LIMIT\nend\n", "Box", &["4 Run"]),
+    ("a.rb", "LIMIT = 1\nclass Box; end\nclass Run\n  B = Box\n  C = LIMIT\nend\n", "LIMIT", &["5 Run"]),
+    ("a.swift", "class Box {}\nlet LIMIT = 1\nclass Run {\n  var b: Box?\n  var c = LIMIT\n}\n", "Box", &["4 Run"]),
+    ("a.swift", "class Box {}\nlet LIMIT = 1\nclass Run {\n  var b: Box?\n  var c = LIMIT\n}\n", "LIMIT", &["5 Run"]),
+    ("a.go", "package a\n\ntype Box struct{}\n\ntype Run struct {\n\tb Box\n}\n", "Box", &["6 Run"]),
+    ("a.rs", "struct Box1;\nstruct Run {\n    b: Box1,\n}\n", "Box1", &["3 Run"]),
+    ("a.cpp", "struct Box {};\nstruct Run {\n  Box b;\n};\n", "Box", &["3 Run"]),
+    ("a.c", "struct Box { int a; };\nstruct Run {\n  struct Box b;\n};\n", "Box", &["3 Run"]),
+    ("a.dart", "class Box {}\nconst LIMIT = 1;\nclass Run {\n  Box? b;\n  int c = LIMIT;\n}\n", "Box", &["4 Run"]),
+    ("a.dart", "class Box {}\nconst LIMIT = 1;\nclass Run {\n  Box? b;\n  int c = LIMIT;\n}\n", "LIMIT", &["5 Run"]),
+    ("a.groovy", "class Box { }\nclass Run {\n  Box b\n}\n", "Box", &["3 Run"]),
+    ("a.proto", "syntax = \"proto3\";\nmessage Box { int32 a = 1; }\nmessage Run {\n  Box b = 1;\n}\n", "Box", &["4 Run"]),
+    ("a.sol", "contract Box {}\ncontract Run {\n  Box b;\n}\n", "Box", &["3 Run"]),
+    ("a.graphql", "type Box { a: Int }\ntype Run {\n  b: Box\n}\n", "Box", &["3 Run"]),
+    ("a.cr", "class Box\nend\nclass Run\n  @b : Box?\nend\n", "Box", &["4 Run"]),
+    ("a.d", "module a;\nstruct Box { int a; }\nstruct Run {\n  Box b;\n}\n", "Box", &["4 Run"]),
+    ("a.jl", "struct Box\n  a::Int\nend\nstruct Run\n  b::Box\nend\n", "Box", &["5 Run"]),
+    ("a.hs", "module A where\ndata Box = Box1 Int\ndata Run = Run\n  { b :: Box }\n", "Box", &["4 Run"]),
+    ("a.fs", "module A\ntype Box = { A: int }\ntype Run =\n  { B: Box }\n", "Box", &["4 Run"]),
+    ("a.ml", "type box = { a: int }\ntype run = {\n  b: box;\n}\n", "box", &["3 run"]),
+];
+
+/// Extension, what `p` and `q` both define, what in each of them uses it, and
+/// the name. `{d}` is the package.
+type Twins = (&'static str, &'static str, &'static str, &'static str);
+
+#[rustfmt::skip]
+const TWINS: &[Twins] = &[
+    ("go", "package {d}\n\nfunc half(a int) int { return a }\n", "package {d}\n\nfunc run() int { return half(1) }\n", "half"),
+    ("go", "package {d}\n\nconst Limit = 1\n", "package {d}\n\nfunc run() int { return Limit }\n", "Limit"),
+    ("go", "package {d}\n\ntype Box struct { A int }\n", "package {d}\n\nfunc run(b Box) int { return b.A }\n", "Box"),
+    ("go", "package {d}\n\nvar limit = 1\n", "package {d}\n\nvar run = limit\n", "limit"),
+    ("java", "package {d};\nclass Box { int a; }\n", "package {d};\nclass Run { Box b; }\n", "Box"),
+    ("java", "package {d};\nclass Box { static int half(int a) { return a; } static int LIMIT = 1; }\n", "package {d};\nclass Run { int b() { return Box.half(1); } }\n", "half"),
+    ("java", "package {d};\nclass Box { static int half(int a) { return a; } static int LIMIT = 1; }\n", "package {d};\nclass Run { int b() { return Box.LIMIT; } }\n", "LIMIT"),
+    ("java", "package {d};\nclass Box { int a; }\n", "package {d};\nclass Run { Object b() { return new Box(); } }\n", "Box"),
+    ("kt", "package {d}\nfun half(a: Int) = a\n", "package {d}\nfun run() = half(1)\n", "half"),
+    ("kt", "package {d}\nval limit = 1\n", "package {d}\nfun run() = limit\n", "limit"),
+    ("kt", "package {d}\nclass Box\n", "package {d}\nfun run(b: Box) = b\n", "Box"),
+    ("scala", "package {d}\nclass Box\n", "package {d}\nclass Run { val b: Box = null }\n", "Box"),
+    ("cs", "namespace {d};\nclass Box { }\n", "namespace {d};\nclass Run { Box b; }\n", "Box"),
+    ("cs", "namespace {d};\nclass Box { public static int Half() { return 1; } }\n", "namespace {d};\nclass Run { int R() { return Box.Half(); } }\n", "Half"),
+    ("swift", "func half(_ a: Int) -> Int { return a }\n", "func run() -> Int { return half(1) }\n", "half"),
+    ("swift", "class Box { }\n", "class Run { var b: Box? }\n", "Box"),
+    ("php", "<?php\nnamespace {d};\nclass Box { }\n", "<?php\nnamespace {d};\nclass Run { function r(): Box { return new Box(); } }\n", "Box"),
+    ("php", "<?php\nnamespace {d};\nfunction half() { return 1; }\n", "<?php\nnamespace {d};\nfunction run() { return half(); }\n", "half"),
+    ("groovy", "package {d}\nclass Box { }\n", "package {d}\nclass Run { Box b }\n", "Box"),
+    ("proto", "syntax = \"proto3\";\npackage {d};\nmessage Box { int32 a = 1; }\n", "syntax = \"proto3\";\npackage {d};\nmessage Run { Box b = 1; }\n", "Box"),
+    ("R", "half <- function() 1\n", "run <- function() half()\n", "half"),
+    ("sol", "contract Box { }\n", "import \"./a.sol\";\ncontract Run { Box b; }\n", "Box"),
+    ("c", "int half(int a) { return a; }\n", "int half(int a);\nint run(void) { return half(1); }\n", "half"),
+    ("h", "struct Box { int a; };\n", "#include \"a.h\"\nint run(struct Box *b) { return b->a; }\n", "Box"),
+    ("hpp", "class Box { int a; };\n", "#include \"a.hpp\"\nint run(Box *b) { return 1; }\n", "Box"),
+    ("tf", "variable \"half\" {}\n", "output \"run\" { value = var.half }\n", "half"),
+];
+
+struct Project {
+    dir: tempfile::TempDir,
+}
+
+impl Project {
+    fn new(files: impl IntoIterator<Item = (String, String)>) -> Self {
+        let project = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        for (file, source) in files {
+            let path = project.root().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let git = Command::new("git")
+            .args(["init", "-q"])
+            .arg(project.root())
+            .status();
+        assert!(git.unwrap().success());
+        project
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    /// The lines of the answer to `who-calls`.
+    fn users(&self, name: &str) -> Vec<String> {
+        let store: &Path = &self.dir.path().join("store");
+        std::fs::create_dir_all(store).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_greppy"))
+            .args(["who-calls", name])
+            .current_dir(self.root())
+            .env("GREPPY_STORE_DIR", store)
+            .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+            .output()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&output.stdout).into_owned();
+        answer.lines().map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn every_line_that_uses_a_name_is_listed_with_its_place() {
+    // The names differ from file to file, so that no answer comes from another.
+    let name = |at: usize, name: &str| {
+        let letter = |at: usize| (b'a' + at as u8) as char;
+        format!("{name}x{}{}", letter(at / 26), letter(at % 26))
+    };
+    let project = Project::new(
+        USES.iter()
+            .enumerate()
+            .map(|(at, (file, source, used, _))| {
+                let source = source.replace(used, &name(at, used));
+                (format!("d{at}/{file}"), source)
+            }),
+    );
+    let mut wrong = Vec::new();
+    for (at, (file, _, used, expected)) in USES.iter().enumerate() {
+        let answer = project.users(&name(at, used));
+        let place = format!("d{at}/{file}:");
+        let mut found: Vec<(usize, &str)> = answer
+            .iter()
+            .filter_map(|line| {
+                line.strip_prefix("possible caller: ")
+                    .unwrap_or(line)
+                    .strip_prefix(&place)
+            })
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                Some((words.next()?.parse().ok()?, words.next().unwrap_or("")))
+            })
+            .collect();
+        found.sort_unstable();
+        found.dedup_by_key(|(line, _)| *line);
+        let fits = found.len() == expected.len()
+            && found.iter().zip(*expected).all(|((line, user), expected)| {
+                let (at, by) = expected.split_once(' ').unwrap_or((expected, ""));
+                let own = user.rsplit("::").next().unwrap_or(user);
+                line.to_string() == at && (by.is_empty() || own == by)
+            });
+        if !fits {
+            wrong.push(format!(
+                "{file} {used}: {expected:?}\n{}",
+                answer.join("\n")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn of_two_folders_with_the_same_names_each_uses_its_own() {
+    let file = |at: usize, folder: &str, file: &str| format!("d{at}/{folder}/{file}");
+    let user = |extension: &str| match extension {
+        "h" => "b.c".to_string(),
+        "hpp" => "b.cpp".to_string(),
+        _ => format!("b.{extension}"),
+    };
+    let mut files = Vec::new();
+    for (at, (extension, defines, uses, name)) in TWINS.iter().enumerate() {
+        for folder in ["p", "q"] {
+            let own = |source: &str| {
+                source
+                    .replace("{d}", &format!("{folder}{at}"))
+                    .replace(name, &format!("{name}{at}"))
+            };
+            files.push((file(at, folder, &format!("a.{extension}")), own(defines)));
+            files.push((file(at, folder, &user(extension)), own(uses)));
+        }
+    }
+    let project = Project::new(files);
+    let mut wrong = Vec::new();
+    for (at, (extension, _, _, name)) in TWINS.iter().enumerate() {
+        for folder in ["p", "q"] {
+            let defined = file(at, folder, &format!("a.{extension}"));
+            let answer = project.users(&format!("{defined}::{name}{at}"));
+            let here = format!("{}:", file(at, folder, &user(extension)));
+            let there = format!("d{at}/{}/b.", if folder == "p" { "q" } else { "p" });
+            if !answer.iter().any(|line| line.starts_with(&here))
+                || answer.iter().any(|line| line.contains(&there))
+            {
+                wrong.push(format!("{defined} {name}\n{}", answer.join("\n")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_import_says_which_of_two_is_meant() {
+    let files = [
+        ("go.mod", "module m\n"),
+        ("root.go", "package m\n\ntype Box struct{}\n\nfunc Half() int { return 1 }\n"),
+        ("a/util/a.go", "package util\n\ntype Box struct{}\n\nfunc Half() int { return 1 }\n\nfunc New() *Box { return nil }\n\nfunc (b *Box) Go() {}\n"),
+        ("b/util/a.go", "package util\n\ntype Box struct{}\n\nfunc Half() int { return 1 }\n\nfunc New() *Box { return nil }\n\nfunc (b *Box) Go() {}\n"),
+        ("z/z.go", "package z\n\nimport (\n\t\"m\"\n\tu \"m/b/util\"\n)\n\nfunc run(b u.Box, c m.Box) int {\n\tu.New().Go()\n\treturn u.Half() + m.Half()\n}\n"),
+        ("com/p/Box.java", "package com.p;\npublic class Box { public static int half() { return 1; } }\n"),
+        ("com/q/Box.java", "package com.q;\npublic class Box { public static int half() { return 1; } }\n"),
+        ("com/r/Run.java", "package com.r;\nimport com.q.Box;\nclass Run {\n  Box b;\n  int c() { return Box.half(); }\n}\n"),
+        ("inc/a.h", "struct Kiste { int a; };\n"),
+        ("inc/b.h", "struct Kiste { int b; };\n"),
+        ("src/c.c", "#include \"../inc/b.h\"\nint run(struct Kiste *k) { return k->b; }\n"),
+        ("net/main.tf", "resource \"aws_vpc\" \"main\" {}\nresource \"aws_subnet\" \"main\" {\n  vpc = aws_vpc.main.id\n}\nresource \"aws_route\" \"r\" {\n  net = aws_subnet.main.id\n}\n"),
+    ];
+    let project = Project::new(files.map(|(file, source)| (file.into(), source.into())));
+    let mut wrong = Vec::new();
+    for (name, expected) in [
+        ("root.go::Box", "z/z.go:8"),
+        ("root.go::Half", "z/z.go:10"),
+        ("a/util/a.go::Half", ""),
+        ("b/util/a.go::Half", "z/z.go:10"),
+        ("a/util/a.go::Box.Go", ""),
+        ("b/util/a.go::Box.Go", "z/z.go:9"),
+        ("com/p/Box.java::Box", ""),
+        ("com/q/Box.java::Box", "com/r/Run.java:4 com/r/Run.java:5"),
+        ("com/p/Box.java::half", ""),
+        ("com/q/Box.java::half", "com/r/Run.java:5"),
+        ("inc/a.h::Kiste", ""),
+        ("inc/b.h::Kiste", "src/c.c:2"),
+        ("aws_vpc.main", "net/main.tf:3"),
+        ("aws_subnet.main", "net/main.tf:6"),
+    ] {
+        let answer = project.users(name);
+        let places = answer
+            .iter()
+            .filter_map(|line| line.split_whitespace().next());
+        let places: Vec<_> = places.filter(|place| place.contains(':')).collect();
+        if places.join(" ") != expected {
+            wrong.push(format!("{name}: {expected}\n{}", answer.join("\n")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_go_interface_leads_to_the_types_that_have_its_methods() {
+    let files = [
+        ("a.go", "package a\n\ntype Shape interface {\n\tArea() int\n\tName() string\n}\n\ntype Square struct{}\n\nfunc (s Square) Area() int { return 1 }\nfunc (s Square) Name() string { return \"\" }\n\ntype Field struct{}\n\nfunc (f Field) Area() int { return 2 }\n"),
+        ("b.go", "package a\n\nfunc run(s Shape) int {\n\treturn s.Area()\n}\n"),
+    ];
+    let project = Project::new(files.map(|(file, source)| (file.into(), source.into())));
+    let listed = |name: &str| {
+        project
+            .users(name)
+            .iter()
+            .any(|line| line.contains("b.go:4"))
+    };
+    assert!(listed("Shape.Area"));
+    assert!(listed("Square.Area"));
+    // `Field` has no `Name`, so it is no `Shape`.
+    assert!(!listed("Field.Area"));
+}

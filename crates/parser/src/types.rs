@@ -7,9 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::up::Up;
 use serde_json::json;
 use tree_sitter::Node;
-use crate::up::Up;
 
 use crate::extract::{node_text, ExtractedEdge, ExtractedNode, ExtractionResult};
 
@@ -215,6 +215,9 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
                         | "typeof_expression"
                 )
                 || around == "as_expression" && is_later()
+                || around == "member_access_expression"
+                    && is_field("expression")
+                    && node_text(source, node).starts_with(char::is_uppercase)
         }
         ("d" | "gdscript", "identifier") => around == "type",
         ("julia", "identifier") => {

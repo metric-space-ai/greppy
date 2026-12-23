@@ -111,6 +111,7 @@
 pub mod embedding;
 mod modules;
 mod structural;
+mod visible;
 
 use std::path::Path;
 
@@ -1487,6 +1488,9 @@ fn apply_file_nodes(
         if !rows.is_empty() {
             properties[key] = serde_json::json!(rows);
         }
+    }
+    if !imports.package.is_empty() {
+        properties["package"] = serde_json::json!(imports.package);
     }
     let module_node = ExtractedNode {
         label: "Module".into(),
@@ -5372,6 +5376,7 @@ struct GraphIndex {
     module_stems: std::collections::HashSet<String>,
     /// What the files import, by the paths they write.
     modules: modules::Modules,
+    visible: visible::Visible,
     /// The files whose names a Python file imports by `*`.
     import_stars_by_file: Map<String, Vec<String>>,
     /// Rust defs that live in an inline `mod` (no `mod.rs` / `name.rs`).
@@ -6594,6 +6599,7 @@ impl GraphIndex {
         let mut rust_return_types = Map::default();
         let mut type_facts = Map::default();
         let mut imports = Map::default();
+        let mut seen = Map::default();
         let mut methods_by_owner: Map<String, Map<String, Vec<i64>>> = Map::default();
         let mut result_types = Map::default();
         let mut extensions: Map<(String, String), Vec<i64>> = Map::default();
@@ -6618,7 +6624,8 @@ impl GraphIndex {
                             CASE WHEN file_path LIKE '%.rs'
                                 THEN json_extract(properties, '$.rust_inline_module') END,
                             CASE WHEN file_path LIKE '%.rs'
-                                THEN json_extract(properties, '$.visibility') END,
+                                    THEN json_extract(properties, '$.visibility')
+                                WHEN label = 'Module' THEN json_extract(properties, '$.package') END,
                             CASE WHEN file_path LIKE '%.rs'
                                 THEN json_extract(properties, '$.rust_inline_module_vis') END,
                             CASE WHEN label = 'Method' AND file_path LIKE '%.rs'
@@ -6674,7 +6681,7 @@ impl GraphIndex {
                     trait_bounds,
                     trait_as_ref,
                     rust_inline_module,
-                    visibility,
+                    visibility_or_package,
                     rust_inline_module_vis,
                     rust_trait_impl,
                     rust_return_type,
@@ -6711,9 +6718,12 @@ impl GraphIndex {
                     let found = greppy_parser::imports::Imports {
                         imports: rows(result_or_bases),
                         exports: rows(extended_or_members),
+                        package: visibility_or_package.clone().unwrap_or_default(),
                     };
                     if !found.is_empty() {
-                        imports.insert(file_path.clone(), found);
+                        let known = modules::covers(&file_path);
+                        let files = if known { &mut imports } else { &mut seen };
+                        files.insert(file_path.clone(), found);
                     }
                 } else if matches!(label.as_str(), "Method" | "Function") {
                     if let Some(result) = result_or_bases {
@@ -6807,7 +6817,7 @@ impl GraphIndex {
                         id,
                         RustInlineScope {
                             module,
-                            visibility,
+                            visibility: visibility_or_package,
                             module_vis,
                         },
                     );
@@ -6978,6 +6988,7 @@ impl GraphIndex {
             overloads,
             files_by_stem,
             modules: modules::Modules::new(imports, &known_files),
+            visible: visible::Visible::new(seen, &known_files, repo_root.as_deref()),
             import_stars_by_file: Map::default(),
             module_stems: known_files
                 .iter()
@@ -7390,7 +7401,7 @@ impl GraphIndex {
         // A local Rust item shadows a glob import. Do not let Base export
         // hydration redirect a same-file reference to an imported namesake.
         let candidates = self
-            .defs_named(labels, name)
+            .defs_named(labels, self.visible.name_there(referrer_file, name))
             .into_iter()
             .filter(|node| node.family == referrer_family)
             .collect::<Vec<_>>();
@@ -7445,6 +7456,7 @@ impl GraphIndex {
         if let Some(id) = self.starred(referrer_file, name, labels) {
             return UniqueResolution::Unique(id);
         }
+        let candidates = self.visible(referrer_file, name, candidates);
         if let Some(id) = Self::resolve_unique(&candidates, referrer_file) {
             return UniqueResolution::Unique(id);
         }
@@ -7722,11 +7734,9 @@ impl GraphIndex {
         let file = edge.file_path.as_str();
         if let Some(module) = text(MODULE) {
             let found = self.member_of_module(file, module, name).or_else(|| {
-                let mut there = self
-                    .defs_named(&USAGE_LABELS, name)
-                    .into_iter()
-                    .filter(NodeLite::seen_from(file))
-                    .filter(|node| names_module(&node.file_path, module));
+                let named = self.defs_named(&USAGE_LABELS, name).into_iter();
+                let named = named.filter(NodeLite::seen_from(file)).collect();
+                let mut there = self.in_module(file, module, module, named).into_iter();
                 there
                     .next()
                     .filter(|_| there.next().is_none())
@@ -8088,13 +8098,9 @@ impl GraphIndex {
                 .into_iter()
                 .filter(NodeLite::seen_from(file))
                 .collect::<Vec<_>>();
-            let in_module = functions
-                .iter()
-                .filter(|node| names_module(&node.file_path, module))
-                .map(|node| node.id)
-                .collect::<Vec<_>>();
+            let in_module = self.in_module(file, local, module, functions.clone());
             if let [target] = in_module.as_slice() {
-                return MemberCall::method(*target);
+                return MemberCall::method(target.id);
             }
             if (module == "std" && resolution_language_family(file) == "c")
                 || file.ends_with(".erl")
@@ -8122,10 +8128,27 @@ impl GraphIndex {
             }
             start = Some((owner.to_string(), file.to_string()));
         } else if let Some(function) = text("fn") {
+            // `shapes.build`
+            let (module, function) = match function.split_once('.') {
+                Some((module, function)) => (Some(module), function),
+                None => (None, function),
+            };
             foreign = self.defs_named(&CALLABLE_LABELS, function).is_empty();
-            start = self
-                .resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
-                .unique_id()
+            let there = module.and_then(|module| {
+                self.member_of_module(file, module, function).or_else(|| {
+                    let named = self.defs_named(&CALLABLE_LABELS, function).into_iter();
+                    let named = named.filter(NodeLite::seen_from(file)).collect();
+                    match self.in_module(file, module, module, named).as_slice() {
+                        [one] => Some(one.id),
+                        _ => None,
+                    }
+                })
+            });
+            start = there
+                .or_else(|| {
+                    self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
+                        .unique_id()
+                })
                 .and_then(|id| {
                     let file = self.by_id.get(&id)?.file_path.clone();
                     Some((self.result_types.get(&id)?.clone(), file))
@@ -8175,7 +8198,7 @@ impl GraphIndex {
             if declared && (1..=MAX_POSSIBLE).contains(&unproven.len()) {
                 return MemberCall::Possible(unproven.iter().map(|node| node.id).collect());
             }
-            if declared || is_container_type(owner) {
+            if declared || is_container_type(owner) || self.is_from_outside(file, owner) {
                 return MemberCall::Outside;
             }
         }
@@ -8241,15 +8264,24 @@ impl GraphIndex {
 
     fn types_named_except(&self, name: &str, file: &str, except: i64) -> Vec<&NodeLite> {
         if let Some((outer, inner)) = name.rsplit_once('.') {
+            if file.ends_with(".go") {
+                let mut types = self.types_of_package(file, outer, inner);
+                types.retain(|node| node.id != except);
+                return types;
+            }
             // `Request.Builder`; the outer name may also be a package.
             if let Some(nested) = self.nested_type(outer, inner, file) {
                 return vec![nested];
             }
             return self.types_named_except(inner, file, except);
         }
-        let mut types = self.defs_named(&TYPE_LABELS, name);
+        let there = self.visible.name_there(file, name);
+        let mut types = self.defs_named(&TYPE_LABELS, there);
         let seen = NodeLite::seen_from(file);
         types.retain(|node| node.id != except && seen(node));
+        if types.iter().all(|node| node.file_path != file) {
+            types = self.visible(file, name, types);
+        }
         if types.len() < 2 {
             return types;
         }
@@ -8475,6 +8507,13 @@ impl GraphIndex {
                     file,
                 ));
                 queue.push(sub.to_string());
+            }
+        }
+        if family == "go" {
+            if let [ty] = self.types_named(path, file).as_slice() {
+                if ty.label == "Interface" {
+                    found.extend(self.implementers(ty, name));
+                }
             }
         }
         found

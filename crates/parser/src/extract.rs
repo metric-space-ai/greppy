@@ -97,29 +97,29 @@ pub fn extract(
             &mut result,
         );
     }
-    if matches!(
-        language,
-        Language::Registered(_) | Language::R | Language::C | Language::Cpp
-    ) {
-        let types_apart = matches!(language, Language::C | Language::Cpp);
-        name_users(&mut result, file_path, types_apart);
-    }
+    // In C a type may have the name of what it defines, so there it is one:
+    // `typedef struct Point Point`.
+    let own_names = matches!(language, Language::Registered(_) | Language::R);
+    name_users(&mut result, file_path, own_names);
     crate::scopes::separate(language.name(), source, file_path, &mut result);
+    if result.imports.is_empty() {
+        result.imports = crate::visible::of(language.name(), source);
+    }
     crate::forget_tree();
     Ok(result)
 }
 
 /// Several passes note every call and use as one of the file. Who calls is the
 /// definition around that line; the file remains the answer only outside of
-/// every definition. With `types_apart` a type may have the name of what it
-/// defines: `typedef struct Point Point`.
-fn name_users(result: &mut ExtractionResult, file_path: &str, types_apart: bool) {
+/// every definition. With `own_names` the name in a definition was noted as a
+/// use, which it is not.
+fn name_users(result: &mut ExtractionResult, file_path: &str, own_names: bool) {
     let file = format!("{file_path}::__file__");
-    if !result
-        .edges
-        .iter()
-        .any(|edge| edge.source_qualified_name == file)
-    {
+    let is_the_files = |edge: &ExtractedEdge| {
+        let kinds = ["CALLS", "USAGE", "USES", "TYPE_REF"];
+        edge.source_qualified_name == file && kinds.contains(&&*edge.edge_type)
+    };
+    if !result.edges.iter().any(is_the_files) {
         return;
     }
     let holds_code = |label: &str| {
@@ -135,10 +135,12 @@ fn name_users(result: &mut ExtractionResult, file_path: &str, types_apart: bool)
         .collect();
     // The innermost comes last and stays.
     definitions.sort_by_key(|node| std::cmp::Reverse(node.end_line - node.start_line));
-    let mut around = std::collections::HashMap::new();
+    let lines = definitions.iter().map(|node| node.end_line).max();
+    let mut around = vec![None; lines.unwrap_or(0) as usize + 1];
     for definition in definitions {
-        for line in definition.start_line..=definition.end_line {
-            around.insert(line, definition);
+        let lines = definition.start_line as usize..=definition.end_line as usize;
+        if let Some(lines) = around.get_mut(lines) {
+            lines.fill(Some(definition));
         }
     }
     let named_here: std::collections::HashSet<_> = result
@@ -148,18 +150,18 @@ fn name_users(result: &mut ExtractionResult, file_path: &str, types_apart: bool)
         .collect();
     let (mut placed, mut names) = (Vec::new(), std::collections::HashSet::new());
     for (at, edge) in result.edges.iter().enumerate() {
-        if edge.source_qualified_name != file || !matches!(&*edge.edge_type, "CALLS" | "USAGE") {
+        if !is_the_files(edge) {
             continue;
         }
         // The name in `function f()` is no use of `f`.
         if edge.edge_type == "USAGE"
-            && !types_apart
+            && own_names
             && edge.properties["ref_name"]
                 .as_str()
                 .is_some_and(|name| named_here.contains(&(edge.line, name)))
         {
             names.insert(at);
-        } else if let Some(definition) = around.get(&edge.line) {
+        } else if let Some(Some(definition)) = around.get(edge.line as usize) {
             placed.push((at, definition.qualified_name.clone()));
         }
     }
@@ -5453,21 +5455,6 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
         }
     }
 
-    // MODULE-SCOPE CALLS PASS.
-    //
-    // The shared `spec_calls` only emits a `CALLS` edge when the call has an
-    // enclosing callable (`enclosing_callable_qname` → `Some`). We additionally
-    // fall back to the *file* node when a call sits at module scope with no
-    // enclosing function, so a top-level `main()` (e.g. under
-    // `if __name__ == "__main__":`) still produces a `CALLS` edge
-    // `<file>::__file__ → main`: walk every `call` whose final callee is an
-    // identifier/attribute and which has NO enclosing `function_definition`,
-    // and emit the edge from the file Module node. The name-based resolver drops
-    // callees that don't resolve (builtins like `print`/`len`), so this never
-    // over-emits resolved edges.
-    let file_module_qname = format!("{file_path}::__file__");
-    emit_python_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
-
     // IMPORTS COLLAPSE.
     //
     // We model an import as ONE edge per import *statement*, targeting the
@@ -5505,6 +5492,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     // Module node at module scope. The
     // indexer resolves `ref_name` against any registered symbol and drops it
     // if not unique, so no real target qname is needed.
+    let file_module_qname = format!("{file_path}::__file__");
     emit_python_usages(source, root, file_path, &file_module_qname, &mut result);
 
     crate::receivers::annotate(Language::Python, source, root, &mut result);
@@ -5684,69 +5672,6 @@ fn emit_python_usages(
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         emit_python_usages(source, child, file_path, file_module_qname, result);
-    }
-}
-
-/// The final callee identifier of a Python `call` node, mirroring the shared
-/// CALLS query (`python_queries::CALLS`): a bare `function: (identifier)` gives
-/// that identifier; a `function: (attribute attribute: (identifier))` gives the
-/// final attribute segment. Returns `None` for other callee shapes (e.g. a call
-/// whose callee is itself a subscript or another call).
-fn python_call_callee_text<'a>(source: &'a [u8], call: Node<'_>) -> Option<&'a str> {
-    let func = call.child_by_field_name("function")?;
-    match func.kind() {
-        "identifier" => Some(node_text(source, func)),
-        "attribute" => {
-            let attr = func.child_by_field_name("attribute")?;
-            if attr.kind() == "identifier" {
-                Some(node_text(source, attr))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Emit `CALLS` edges for `call`s that sit at *module scope* (no enclosing
-/// `function_definition`), sourced from the file's `__file__` Module node.
-/// This is the file-node fallback that the shared `spec_calls` omits (it only
-/// emits when an enclosing callable exists). Recurses through the tree, skipping
-/// the bodies of function definitions (those calls already have an enclosing
-/// callable and are handled by `spec_calls`).
-fn emit_python_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    // A function body's calls are owned by that function — `spec_calls` already
-    // emits them. Do not descend into nested definitions here.
-    if node.kind() == "function_definition" {
-        return;
-    }
-    if node.kind() == "call" {
-        if let Some(text) = python_call_callee_text(source, node) {
-            if !text.is_empty() {
-                result.edges.push(ExtractedEdge {
-                    edge_type: "CALLS".into(),
-                    source_qualified_name: file_module_qname.to_string(),
-                    target_qualified_name: format!("{file_path}::Function::{text}"),
-                    file_path: file_path.to_string(),
-                    line: node.start_position().row as u32 + 1,
-                    properties: serde_json::json!({
-                        "callee_text": text,
-                        "callee_name": text,
-                        "at": node.end_byte(),
-                    }),
-                });
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        emit_python_module_scope_calls(source, child, file_path, file_module_qname, result);
     }
 }
 
@@ -7027,7 +6952,10 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 // CALLS edge below targets the real `file::Function::<text>`
                 // qname (resolved by name when cross-file); the Call node was
                 // never a resolution endpoint, only dead weight + search noise.
-                if let Some(caller_qname) = enclosing_function_qname(source, node, file_path) {
+                // The value of a `const` or `static`: the file calls.
+                let caller_qname = enclosing_function_qname(source, node, file_path)
+                    .unwrap_or_else(|| format!("{file_path}::__file__"));
+                {
                     result.edges.push(ExtractedEdge {
                         edge_type: "CALLS".into(),
                         source_qualified_name: caller_qname,
@@ -7793,6 +7721,46 @@ fn go_enclosing_func_qname(source: &[u8], node: Node<'_>, file_path: &str) -> Op
     None
 }
 
+/// What an interface asks for are methods of it, as in other languages.
+fn go_interface_methods(
+    source: &[u8],
+    file_path: &str,
+    result: &mut ExtractionResult,
+) -> greppy_core::Result<()> {
+    let tree = crate::parse_once(Language::Go, source)?;
+    let root = tree.root_node();
+    let declarations = root.named_children(&mut root.walk()).collect::<Vec<_>>();
+    for declaration in declarations {
+        if declaration.kind() != "type_declaration" {
+            continue;
+        }
+        for spec in declaration.named_children(&mut declaration.walk()) {
+            let body = spec.child_by_field_name("type");
+            let body = body.filter(|body| body.kind() == "interface_type");
+            let (Some(body), Some(owner)) = (body, spec.child_by_field_name("name")) else {
+                continue;
+            };
+            let owner = node_text(source, owner);
+            for method in body.named_children(&mut body.walk()) {
+                let Some(name) = method.child_by_field_name("name") else {
+                    continue;
+                };
+                let name = node_text(source, name);
+                result.nodes.push(ExtractedNode {
+                    label: "Method".into(),
+                    name: name.to_string(),
+                    qualified_name: format!("{file_path}::{owner}::{name}"),
+                    file_path: file_path.to_string(),
+                    start_line: method.start_position().row as u32 + 1,
+                    end_line: crate::last_line(method),
+                    properties: serde_json::json!({}),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionResult> {
     let queries = crate::query::cached_query_set(&Language::Go)
         .map_err(|e| greppy_core::Error::Parse(format!("compile go queries: {e}")))?;
@@ -7827,6 +7795,8 @@ fn extract_go(source: &[u8], file_path: &str) -> greppy_core::Result<ExtractionR
         node.qualified_name = node.qualified_name.replacen(&old_seg, &new_seg, 1);
         node.label = new_label.to_string();
     }
+
+    go_interface_methods(source, file_path, &mut result)?;
 
     // USAGE pass. For each Go reference node — `identifier`,
     // `type_identifier`, `field_identifier`, or `package_identifier` — emit a
@@ -10288,16 +10258,6 @@ fn extract_php(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     // TYPE_REF resolution used by the other certified providers.
     emit_php_type_references(source, root, file_path, &file_module_qname, &mut result);
 
-    // MODULE-SCOPE CALLS PASS.
-    //
-    // The shared `spec_calls` only emits a `CALLS` edge when the call has an
-    // enclosing callable. For a call at module scope, fall back to the file
-    // node, so a top-level `main();` still produces `<file>::__file__ → main`:
-    // walk calls that are NOT inside any function/method definition and emit the
-    // edge from the file Module node. The name-based resolver drops callees that
-    // don't resolve (PHP builtins like `require`/`printf`).
-    emit_php_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
-
     // IMPORTS COLLAPSE (per-namespace).
     //
     // A PHP `use` is one edge per statement, but the target resolves to the
@@ -10486,73 +10446,6 @@ fn emit_php_type_members(
     }
 }
 
-/// The final callee name of a PHP call for the module-scope fallback: a bare
-/// `function_call_expression` (`function: (name)`), a member call
-/// (`->m()` / `?->m()`, `name: (name)`), or a static call (`C::m()`,
-/// `name: (name)`). Returns `None` for other callee shapes (dynamic names,
-/// variable callees) — matching the shared CALLS query's capture set.
-fn php_call_callee_text<'a>(source: &'a [u8], call: Node<'_>) -> Option<&'a str> {
-    let field = match call.kind() {
-        "function_call_expression" => "function",
-        "member_call_expression" | "nullsafe_member_call_expression" | "scoped_call_expression" => {
-            "name"
-        }
-        _ => return None,
-    };
-    let callee = call.child_by_field_name(field)?;
-    if callee.kind() == "name" {
-        Some(node_text(source, callee))
-    } else {
-        None
-    }
-}
-
-/// Emit `CALLS` edges for calls at *module scope* (not inside any
-/// `function_definition` / `method_declaration`), sourced from the file's
-/// `__file__` Module node — the file-node fallback the shared `spec_calls` omits
-/// (it only emits with an enclosing callable). Recurses but does not descend
-/// into function/method bodies — those calls already have an enclosing callable
-/// and are handled by `spec_calls`.
-fn emit_php_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    if matches!(node.kind(), "function_definition" | "method_declaration") {
-        return;
-    }
-    if matches!(
-        node.kind(),
-        "function_call_expression"
-            | "member_call_expression"
-            | "nullsafe_member_call_expression"
-            | "scoped_call_expression"
-    ) {
-        if let Some(text) = php_call_callee_text(source, node) {
-            if !text.is_empty() {
-                result.edges.push(ExtractedEdge {
-                    edge_type: "CALLS".into(),
-                    source_qualified_name: file_module_qname.to_string(),
-                    target_qualified_name: format!("{file_path}::Function::{text}"),
-                    file_path: file_path.to_string(),
-                    line: node.start_position().row as u32 + 1,
-                    properties: serde_json::json!({
-                        "callee_text": text,
-                        "callee_name": text,
-                        "at": node.end_byte(),
-                    }),
-                });
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        emit_php_module_scope_calls(source, child, file_path, file_module_qname, result);
-    }
-}
-
 /// Collapse the shared PHP IMPORTS pass's per-*clause* edges to
 /// per-(source file, namespace) granularity. Every `use` in a file resolves to
 /// the declaring file's Module node and identical edges are deduped, so all
@@ -10683,14 +10576,9 @@ fn extract_bash(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
 
     let tree = crate::parse_once(Language::Bash, source)?;
     let root = tree.root_node();
-    let file_module_qname = format!("{file_path}::__file__");
 
     // (1) module-level `variable_assignment`s → `Variable` nodes.
     bash_emit_module_variables(source, root, file_path, &mut result);
-
-    // (2) module-scope `CALLS` — commands not inside any `function_definition`,
-    //     sourced from the file Module node (the file-node fallback).
-    bash_emit_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
 
     Ok(result)
 }
@@ -10735,54 +10623,6 @@ fn bash_emit_module_variables(
             end_line: crate::last_line(child),
             properties: serde_json::json!({}),
         });
-    }
-}
-
-/// Emit `CALLS` edges for `command`s at *module scope* (not inside any
-/// `function_definition`), sourced from the file's `__file__` Module node — the
-/// file-node fallback the shared `spec_calls` omits (it only emits with an
-/// enclosing callable). The callee is the `command_name`'s `word` text, matching
-/// the `spec_calls` target scheme (`{file}::Function::{callee}`); `source` / `.`
-/// are skipped (owned by the imports pass) and the name-based resolver drops any
-/// callee that does not resolve to a `Function` (bash builtins like `echo` /
-/// `printf`). Recurses over the tree but never descends into a
-/// `function_definition` body — those calls already have an enclosing callable
-/// and are handled by `spec_calls`.
-fn bash_emit_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    if node.kind() == "function_definition" {
-        return;
-    }
-    if node.kind() == "command" {
-        if let Some(name_node) = node.child_by_field_name("name") {
-            // `command_name` wraps a `word` (bare command) — match the spec's
-            // callee capture, which reads the inner `word`.
-            if let Some(word) = find_child_of_kind(name_node, "word") {
-                let text = node_text(source, word);
-                if !text.is_empty() && text != "source" && text != "." {
-                    result.edges.push(ExtractedEdge {
-                        edge_type: "CALLS".into(),
-                        source_qualified_name: file_module_qname.to_string(),
-                        target_qualified_name: format!("{file_path}::Function::{text}"),
-                        file_path: file_path.to_string(),
-                        line: node.start_position().row as u32 + 1,
-                        properties: serde_json::json!({
-                            "callee_text": text,
-                            "callee_name": text,
-                        }),
-                    });
-                }
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        bash_emit_module_scope_calls(source, child, file_path, file_module_qname, result);
     }
 }
 
@@ -10835,11 +10675,7 @@ fn extract_lua(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
     //     `Variable` nodes.
     lua_emit_module_variables(source, root, file_path, &mut result);
 
-    // (3) module-scope `CALLS` — calls not inside any function, sourced from
-    //     the file Module node (C `calls_find_source` file-node fallback).
-    lua_emit_module_scope_calls(source, root, file_path, &file_module_qname, &mut result);
-
-    // (4) `USAGE` edges for identifier references (C `pass_usages`).
+    // (3) `USAGE` edges for identifier references (C `pass_usages`).
     lua_emit_usages(source, root, file_path, &file_module_qname, &mut result);
 
     crate::lua::tables(source, root, file_path, &mut result);
@@ -10850,55 +10686,6 @@ fn extract_lua(source: &[u8], file_path: &str) -> greppy_core::Result<Extraction
 /// containers are `function_call`). An identifier inside one of these is a
 /// call/import argument, never a `USAGE`.
 const LUA_CALL_KINDS: &[&str] = &["function_call"];
-
-/// Emit `CALLS` edges for `function_call`s at *module scope* (not inside any
-/// `function_declaration` / `function_definition`), sourced from the file's
-/// `__file__` Module node — the file-node fallback the shared `spec_calls` omits
-/// (it only emits with an enclosing callable). The callee is the `name:` field
-/// text (bare or dotted), matching the `spec_calls` target scheme
-/// (`{file}::Function::{callee}`); `require` is skipped (owned by the imports
-/// pass) and the name-based resolver drops any callee that does not resolve (Lua
-/// builtins like `print`). Recurses but does not descend into function bodies —
-/// those calls already have an enclosing callable and are handled by
-/// `spec_calls`.
-fn lua_emit_module_scope_calls(
-    source: &[u8],
-    node: Node<'_>,
-    file_path: &str,
-    file_module_qname: &str,
-    result: &mut ExtractionResult,
-) {
-    if matches!(node.kind(), "function_declaration" | "function_definition") {
-        return;
-    }
-    if node.kind() == "function_call" {
-        if let Some(name_node) = node.child_by_field_name("name") {
-            if matches!(
-                name_node.kind(),
-                "identifier" | "dot_index_expression" | "method_index_expression"
-            ) {
-                let text = node_text(source, name_node);
-                if !text.is_empty() && text != "require" {
-                    result.edges.push(ExtractedEdge {
-                        edge_type: "CALLS".into(),
-                        source_qualified_name: file_module_qname.to_string(),
-                        target_qualified_name: format!("{file_path}::Function::{text}"),
-                        file_path: file_path.to_string(),
-                        line: node.start_position().row as u32 + 1,
-                        properties: serde_json::json!({
-                            "callee_text": text,
-                            "callee_name": text,
-                        }),
-                    });
-                }
-            }
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        lua_emit_module_scope_calls(source, child, file_path, file_module_qname, result);
-    }
-}
 
 /// Emit a `Function` node for every anonymous `function_definition` bound to a
 /// name. Walk from the `function_definition` up through its `expression_list` to
@@ -19040,10 +18827,7 @@ fn zig_callee_name<'a>(source: &'a [u8], call: Node<'_>) -> Option<(&'a str, &'a
 /// Emit `CALLS` edges for every Zig `call_expression`:
 /// the source is the enclosing function/test qname or the file Module node; the
 /// callee name is the trailing identifier of the `function:` callee (bare or
-/// member). Generic keywords are skipped. The call graph is deduplicated by
-/// (caller, callee), so two
-/// call sites to the same callee from the same enclosing scope collapse to one
-/// edge — via the per-`(source, callee)` dedup below.
+/// member). Generic keywords are skipped.
 fn emit_zig_calls(
     source: &[u8],
     root: Node<'_>,
@@ -19051,7 +18835,6 @@ fn emit_zig_calls(
     file_module_qname: &str,
     result: &mut ExtractionResult,
 ) {
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "call_expression" {
@@ -19062,20 +18845,17 @@ fn emit_zig_calls(
                 if !full.is_empty() && !callee.is_empty() && !is_zig_keyword(full) {
                     let source_qname = zig_enclosing_qname(source, node, file_path)
                         .unwrap_or_else(|| file_module_qname.to_string());
-                    // Dedup by (caller, callee) — the resolvable trailing name.
-                    if seen.insert((source_qname.clone(), callee.to_string())) {
-                        result.edges.push(ExtractedEdge {
-                            edge_type: "CALLS".into(),
-                            source_qualified_name: source_qname,
-                            target_qualified_name: format!("{file_path}::Function::{callee}"),
-                            file_path: file_path.to_string(),
-                            line: node.start_position().row as u32 + 1,
-                            properties: serde_json::json!({
-                                "callee_text": full,
-                                "callee_name": callee,
-                            }),
-                        });
-                    }
+                    result.edges.push(ExtractedEdge {
+                        edge_type: "CALLS".into(),
+                        source_qualified_name: source_qname,
+                        target_qualified_name: format!("{file_path}::Function::{callee}"),
+                        file_path: file_path.to_string(),
+                        line: node.start_position().row as u32 + 1,
+                        properties: serde_json::json!({
+                            "callee_text": full,
+                            "callee_name": callee,
+                        }),
+                    });
                 }
             }
         }
@@ -19736,10 +19516,6 @@ fn emit_r_variables(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
 /// source is the enclosing function qname or the file Module node;
 /// `library`/`require`/`requireNamespace` callees (imports) and generic keywords
 /// are skipped.
-///
-/// The call graph is **deduplicated by (caller, callee)**, so two call sites to
-/// the same callee from the same enclosing function collapse to a single edge.
-/// Collect per-file, dedup on `(source_qname, callee_text)`, then push.
 fn emit_r_calls(
     source: &[u8],
     root: Node<'_>,
@@ -19750,11 +19526,7 @@ fn emit_r_calls(
     let mut collected: Vec<(String, String, u32)> = Vec::new();
     collect_r_calls(source, root, file_module_qname, &mut collected);
 
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (source_qname, text, line) in collected {
-        if !seen.insert((source_qname.clone(), text.clone())) {
-            continue;
-        }
         result.edges.push(ExtractedEdge {
             edge_type: "CALLS".into(),
             source_qualified_name: source_qname,
@@ -19770,7 +19542,7 @@ fn emit_r_calls(
 }
 
 /// Recursively collect `(source_qname, callee_text, line)` for every R `call`
-/// with a bare-identifier callee (before dedup). Every call is sourced from
+/// with a bare-identifier callee. Every call is sourced from
 /// `file_module_qname` (see `extract_r`): enclosing-function resolution never
 /// recovers an R function name, so all calls fall back to the file node.
 fn collect_r_calls(
@@ -27005,7 +26777,7 @@ test "builds a point" {
 
         // Member/qualified CALLS resolve by the trailing segment; the source is
         // the enclosing (flattened) Function; a call inside the test sources from
-        // the file Module (`__file__`) — a test cannot be named as the source.
+        // that test.
         let calls = calls_edges(&r);
         assert!(
             calls.contains(&("geo.zig::Function::magnitude".into(), "absValue".into())),
@@ -27016,8 +26788,8 @@ test "builds a point" {
             "member call p.magnitude: {calls:?}"
         );
         assert!(
-            calls.contains(&("geo.zig::__file__".into(), "build".into())),
-            "test-body call sources from Module: {calls:?}"
+            calls.contains(&("geo.zig::Function::builds a point".into(), "build".into())),
+            "a call in a test comes from the test: {calls:?}"
         );
 
         // USAGE: a type reference in a signature (`p: Point`) emits a USAGE for

@@ -35,6 +35,7 @@ pub mod spec;
 mod types;
 mod up;
 mod values;
+pub mod visible;
 
 pub use extract::{extract, ExtractedEdge, ExtractedNode, ExtractionResult};
 pub use language::{language_for_path, Language, SUPPORTED_LANGUAGES};

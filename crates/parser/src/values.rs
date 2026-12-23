@@ -9,9 +9,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use crate::up::Up;
 use serde_json::json;
 use tree_sitter::Node;
-use crate::up::Up;
 
 use crate::extract::{ExtractedEdge, ExtractionResult};
 
@@ -503,9 +503,7 @@ impl Pass<'_> {
         if self.language != "python" {
             return false;
         }
-        let list = parameter
-            .up()
-            .filter(|list| list.kind() == "parameters");
+        let list = parameter.up().filter(|list| list.kind() == "parameters");
         let Some(function) = list.and_then(|list| list.up()) else {
             return false;
         };

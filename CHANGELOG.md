@@ -182,8 +182,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   or nothing. Erlang calls reach other modules, Objective-C knows plain
   functions and `.mm` files.
 - Makefile targets, SQL tables and views, Verilog modules and Terraform blocks
-  name who uses them. A Terraform resource is found by its own name; all of them
-  were called `resource`.
+  name who uses them. All Terraform resources were called `resource`.
 - C++ modules (`.cppm`, `.ixx`): exported functions and types are found, and
   `import fmt;` is no longer a variable.
 - Imports of Python, JavaScript and TypeScript lead to the file they name:
@@ -194,6 +193,22 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `items.map(half)`, `route("/", half)`, `{ half }`, `method(:half)`, `&half/1`,
   in every language. Uses outside of any function appear as `<module>`; it used
   to answer "no callers" for a function used only there.
+- Calls outside of any function count, in 45 kinds of files: a script's own
+  lines, the values of fields and constants, `static` blocks. 19 of them had
+  none. Every call of a function is listed, also the second one in Zig and R, and
+  a use in a class body names the class.
+- Of functions, types and constants that several packages or folders have under
+  one name, each has its own uses, by package, import, `#include` or folder, in
+  Go, Java, Kotlin, Scala, C#, PHP, Groovy, Swift, C, C++, R, Protocol Buffers,
+  Solidity and Terraform. They had none, or the wrong ones.
+- Go packages are told apart by their import path, also renamed ones, the one at
+  the root of a module, and paths that end in `/v2`. The methods an interface
+  asks for are definitions, and a call through it lists the types that have them
+  all as possible targets.
+- Terraform blocks go by their address: `aws_vpc.main`, `var.region`,
+  `module.net`. Two resources called `main` could not be told apart.
+- `read LIMIT` and other questions about a constant that several files define
+  list all of them, not the first one alone.
 - A local variable, a parameter or a label is no longer a use of the function or
   method that happens to have its name.
 - Short definitions in Julia (`f(x) = …`) are functions, local variables in

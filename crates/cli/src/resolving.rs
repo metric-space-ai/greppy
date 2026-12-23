@@ -318,6 +318,38 @@ pub(crate) fn resolve_qualified_ids(
     Ok(Some(ids))
 }
 
+/// Definitions whose own name has dots, as the address of a Terraform block:
+/// `aws_vpc.main`, `aws_ami.base` for `data.aws_ami.base`, and
+/// `resource::aws_vpc.main` as it is printed.
+fn named_with_dots(store: &greppy_store::Store, symbol: &str) -> Result<Vec<i64>> {
+    let (kind, address) = symbol.split_once("::").unwrap_or(("", symbol));
+    let last = address.rsplit('.').next().unwrap_or(address);
+    let rows = greppy_search::search_graph(
+        store,
+        &greppy_search::GraphQuery::any()
+            .with_name_contains(format!(".{last}"))
+            .with_limit(10_000),
+    )?;
+    let ends_with = |text: &str, before: &str, end: &str| {
+        text.strip_suffix(end)
+            .is_some_and(|start| start.is_empty() || start.ends_with(before))
+    };
+    let mut ids: Vec<i64> = rows
+        .iter()
+        .filter(|row| is_other_definition_label(&row.label) || row.label == "Variable")
+        .filter(|row| {
+            if kind.is_empty() {
+                ends_with(&row.name, ".", symbol)
+            } else {
+                ends_with(&row.qualified_name, "::", symbol)
+            }
+        })
+        .map(|row| row.id)
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
 /// Resolve a `--symbol`/positional symbol argument to a node id within
 /// the open store. Ranks candidates by [`label_rank`] (preferring
 /// type/def-like labels), breaking ties deterministically by node id, so
@@ -358,17 +390,22 @@ pub(crate) fn resolve_symbol_id(
         // actually disambiguates to. An empty owner match yields `None`
         // (not found) instead of falling back to a bare-name guess that
         // ignores the owner the agent supplied.
-        Some(s) if split_qualified(s).is_some() => resolve_qualified_ids(store, &rows, s)?
-            .and_then(|ids| {
-                rows.iter()
-                    .filter(|r| ids.contains(&r.id))
-                    .min_by(|a, b| {
-                        label_rank(&a.label)
-                            .cmp(&label_rank(&b.label))
-                            .then(a.id.cmp(&b.id))
-                    })
-                    .map(|r| r.id)
-            }),
+        Some(s) if split_qualified(s).is_some() => {
+            let ids = resolve_qualified_ids(store, &rows, s)?.unwrap_or_default();
+            let best = rows
+                .iter()
+                .filter(|r| ids.contains(&r.id))
+                .min_by(|a, b| {
+                    label_rank(&a.label)
+                        .cmp(&label_rank(&b.label))
+                        .then(a.id.cmp(&b.id))
+                })
+                .map(|r| r.id);
+            match best {
+                Some(id) => Some(id),
+                None => named_with_dots(store, s)?.first().copied(),
+            }
+        }
         Some(s) => {
             let best = rows
                 .iter()
@@ -525,11 +562,18 @@ pub(crate) fn resolve_exact_symbol_nodes(
             .and_then(|x| x.rsplit('.').next())
             .unwrap_or(spec);
         let middle = split_qualified(spec).map(|(owner, _)| owner);
-        let rows = symbol_candidate_rows(store, Some(name))?;
+        let mut rows = symbol_candidate_rows(store, Some(name))?;
+        // `main.tf::var.region`: the name itself has a dot.
+        let whole = |row: &greppy_search::graph::SearchGraphRow| {
+            row.name.eq_ignore_ascii_case(spec) && indexed_path_matches_query(&row.file_path, path)
+        };
+        if name != spec && rows.iter().any(whole) {
+            rows.retain(whole);
+        }
         let labelled = |is_meant: fn(&str) -> bool| {
             rows.iter()
                 .filter(|r| {
-                    r.name.eq_ignore_ascii_case(name)
+                    bare_symbol_name_matches(&r.name, name)
                         && is_meant(&r.label)
                         && indexed_path_matches_query(&r.file_path, path)
                 })
@@ -582,7 +626,11 @@ pub(crate) fn resolve_exact_symbol_nodes(
     // guess. An empty owner match returns an empty set so the caller
     // reports "not found" rather than ignoring the owner and guessing.
     if let Some(ids) = resolve_qualified_ids(store, &rows, s)? {
-        return Ok(ids);
+        return Ok(if ids.is_empty() {
+            named_with_dots(store, s)?
+        } else {
+            ids
+        });
     }
     let mut ids: Vec<i64> = rows
         .iter()
@@ -594,7 +642,18 @@ pub(crate) fn resolve_exact_symbol_nodes(
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        // No primary-labelled node — fall back to the single best match
+        // Constants, fields, tables, blocks: all of them, never one at random.
+        ids = rows
+            .iter()
+            .filter(|r| bare_symbol_name_matches(&r.name, s))
+            .filter(|r| {
+                is_addressable_definition_label(&r.label) || is_other_definition_label(&r.label)
+            })
+            .map(|r| r.id)
+            .collect();
+    }
+    if ids.is_empty() {
+        // No definition — fall back to the single best match
         // (e.g. a name that only exists as a Call/Import pseudo-node).
         if let Some(id) = resolve_symbol_id(store, Some(s))? {
             ids.push(id);

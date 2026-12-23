@@ -57,7 +57,10 @@ impl<'a> Pass<'a, '_> {
     }
 
     fn edge(&mut self, kind: &str, key: &str, node: Node<'_>) {
-        let name = self.text(node);
+        self.named_edge(kind, key, self.text(node), node);
+    }
+
+    fn named_edge(&mut self, kind: &str, key: &str, name: &str, node: Node<'_>) {
         if name.is_empty() {
             return;
         }
@@ -126,8 +129,9 @@ impl<'a> Pass<'a, '_> {
         }
     }
 
-    /// `resource "aws_s3_bucket" "logs" {`: `logs`, a resource. Blocks within a
-    /// block are settings of it.
+    /// `resource "aws_s3_bucket" "logs" {`: `aws_s3_bucket.logs`, the name by
+    /// which the rest of the module refers to it. Blocks within a block are
+    /// settings of it.
     fn block(&mut self, node: Node<'_>) {
         let nested = node
             .up()
@@ -142,7 +146,6 @@ impl<'a> Pass<'a, '_> {
             .filter(|child| child.kind() == "string_lit")
             .map(|label| self.text(label).trim_matches('"'))
             .collect();
-        let name = labels.last().copied().unwrap_or(kind);
         let address = if labels.is_empty() {
             kind.to_string()
         } else {
@@ -159,7 +162,13 @@ impl<'a> Pass<'a, '_> {
                 properties: serde_json::json!({}),
             });
         };
-        define("Block", name, kind, &address, node);
+        let name = match kind {
+            "resource" => address.clone(),
+            "variable" => format!("var.{address}"),
+            _ if labels.is_empty() => address.clone(),
+            _ => format!("{kind}.{address}"),
+        };
+        define("Block", &name, kind, &address, node);
         if kind != "locals" {
             return;
         }
@@ -173,27 +182,30 @@ impl<'a> Pass<'a, '_> {
         }) {
             if let Some(name) = value.named_child(0) {
                 let name = std::str::from_utf8(&self.source[name.byte_range()]).unwrap_or("");
-                define("Variable", name, "local", name, value);
+                define("Variable", &format!("local.{name}"), "local", name, value);
             }
         }
     }
 
     /// `var.region`, `module.net.id`, `data.aws_ami.base.id`, `aws_vpc.main.id`.
     fn address(&mut self, node: Node<'_>) {
-        let mut parts = Vec::new();
-        let mut next = node.next_named_sibling();
-        while let Some(part) = next.filter(|part| part.kind() == "get_attr") {
-            parts.extend(part.named_child(0));
-            next = part.next_named_sibling();
-        }
-        let name = match self.text(node) {
-            "each" | "count" | "self" | "path" | "terraform" => None,
-            "data" => parts.get(1),
-            _ => parts.first(),
+        let first = self.text(node);
+        let rest = match first {
+            "each" | "count" | "self" | "path" | "terraform" => return,
+            "data" => 2,
+            _ => 1,
         };
-        if let Some(name) = name {
-            self.usage(*name);
+        let mut name = first.to_string();
+        let mut next = node.next_named_sibling();
+        for _ in 0..rest {
+            let part = next.filter(|part| part.kind() == "get_attr");
+            let Some(attribute) = part.and_then(|part| part.named_child(0)) else {
+                return;
+            };
+            name = format!("{name}.{}", self.text(attribute));
+            next = part.and_then(|part| part.next_named_sibling());
         }
+        self.named_edge("USAGE", "ref_name", &name, node);
     }
 
     fn purescript_name(&mut self, node: Node<'_>) {
@@ -272,9 +284,9 @@ mod tests {
         assert_eq!(
             edges("a.tf", source),
             [
-                edge("aws_vpc.main", "zone", 6),
-                edge("id", "main", 9),
-                edge("locals", "region", 3),
+                edge("aws_vpc.main", "local.zone", 6),
+                edge("id", "aws_vpc.main", 9),
+                edge("locals", "var.region", 3),
             ]
         );
     }

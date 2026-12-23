@@ -13,11 +13,13 @@ pub struct Imports {
     /// The names others can import from this file without a definition of that
     /// name in it. In Python these are the imported ones.
     pub exports: Vec<Row>,
+    /// What the file says it is part of: `com.shop.cart`.
+    pub package: String,
 }
 
 impl Imports {
     pub fn is_empty(&self) -> bool {
-        self.imports.is_empty() && self.exports.is_empty()
+        self.imports.is_empty() && self.exports.is_empty() && self.package.is_empty()
     }
 }
 

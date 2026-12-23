@@ -1,7 +1,7 @@
 //! Constants of a type and members of an enum, and who names them: `LIMIT` in
 //! `Conf.LIMIT`, `One` in `Kind::One`, `MAX` in `conf.MAX`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::up::Up;
 use serde_json::json;
@@ -255,6 +255,7 @@ fn is_access(kind: &str) -> bool {
             | "member_expression"
             | "navigation_expression"
             | "qualified_identifier"
+            | "qualified_type"
             | "scope_resolution"
             | "scoped_property_access_expression"
             | "selector_expression"
@@ -304,7 +305,7 @@ pub(crate) fn add_uses(
         if node.kind() == "import_spec" && language == "go" {
             let path = node.child_by_field_name("path");
             let path = path.map_or("", |path| node_text(source, path).trim_matches('"'));
-            let last = path.rsplit('/').next().unwrap_or(path);
+            let last = crate::visible::go_package(path);
             let name = node.child_by_field_name("name");
             let name = name.map_or(last, |name| node_text(source, name));
             modules.insert(name.to_string(), last.to_string());
@@ -350,10 +351,13 @@ pub(crate) fn add_uses(
         return;
     }
     // Python and JavaScript name modules in upper case, too: `import Conf`.
-    let mut by_place: HashMap<(u32, String), (&str, String)> = HashMap::new();
+    // `a.Box` and `b.Box` may stand on one line.
+    let mut by_place: HashMap<(u32, String), VecDeque<(&str, String)>> = HashMap::new();
     for (line, member, how, owner) in found {
-        by_place.entry((line, member)).or_insert((how, owner));
+        let place = by_place.entry((line, member)).or_default();
+        place.push_back((how, owner));
     }
+    let mut marked = HashSet::new();
     let mark = |properties: &mut serde_json::Value, how: &str, owner: &str, only: bool| match how {
         "" => {}
         how => {
@@ -371,10 +375,12 @@ pub(crate) fn add_uses(
             continue;
         };
         let place = (edge.line, name.to_string());
-        if let Some((how, owner)) = by_place.remove(&place) {
+        let next = by_place.get_mut(&place).and_then(VecDeque::pop_front);
+        if let Some((how, owner)) = next {
             if edge.edge_type != "CALLS" {
                 mark(&mut edge.properties, how, &owner, false);
             }
+            marked.insert((place, owner));
         }
     }
     let definitions = {
@@ -387,8 +393,13 @@ pub(crate) fn add_uses(
         all.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
         all
     };
-    let mut places: Vec<_> = by_place.into_iter().collect();
+    let mut places: Vec<_> = by_place
+        .into_iter()
+        .flat_map(|(place, all)| all.into_iter().map(move |one| (place.clone(), one)))
+        .filter(|(place, (_, owner))| !marked.contains(&(place.clone(), owner.clone())))
+        .collect();
     places.sort();
+    places.dedup();
     let mut edges = Vec::new();
     for ((line, name), (how, owner)) in places {
         let after = definitions.partition_point(|(start, ..)| *start <= line);

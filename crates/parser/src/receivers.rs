@@ -10,7 +10,8 @@
 //!   `this` that the call leaves out, and with `"super"` only the bases count.
 //! - `{"of": "Holder", "path": ["shape", "copy()"]}`: a method of the type of
 //!   `Holder.shape.copy()`, which another file declares. `"fn"` in place of
-//!   `"of"` starts from what a function returns.
+//!   `"of"` starts from what a function returns, `shapes.build` that of the
+//!   module `shapes`.
 //! - `{}`: a value whose type the source does not tell, with `"this"` the
 //!   `this` of a function that stands in no class.
 //!
@@ -645,6 +646,17 @@ impl<'t> Pass<'t, '_> {
                 }
             }
             stack.extend(inner.into_iter().rev());
+        }
+        // Go: an interface with what another one asks for.
+        let interface = node.child_by_field_name("type");
+        if let Some(interface) =
+            interface.filter(|ty| self.lang == Lang::Go && ty.kind() == "interface_type")
+        {
+            for part in named(interface) {
+                if part.kind() == "type_elem" && part.named_child_count() == 1 {
+                    bases.extend(self.type_of(part, scope).map(|ty| ty.name));
+                }
+            }
         }
         // Go: an embedded field.
         if let Some(fields) = node
@@ -2065,7 +2077,7 @@ impl<'t> Pass<'t, '_> {
                     return Some(Of::ty(Ty::plain(name)));
                 }
                 return Some(Of {
-                    start: Start::Function(name.to_string()),
+                    start: Start::Function(format!("{}.{name}", self.text(object))),
                     path: Vec::new(),
                     named: false,
                 });
@@ -2230,6 +2242,11 @@ impl<'t> Pass<'t, '_> {
                     .or_else(|| field("property"))
                     .or_else(|| named(node).pop())?;
                 let mut ty = self.written_type(last, depth + 1)?;
+                if self.lang == Lang::Go {
+                    // `shop.Cart`, which another package may have, too.
+                    ty.name = format!("{}.{}", self.text(field("package")?), ty.name);
+                    return Some(ty);
+                }
                 // `Request.Builder` of another file, which has more than one.
                 let outer = named(node)
                     .into_iter()
