@@ -25,6 +25,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - The first question in a repository no longer fails now and then with
   `background index exited before successful publication`. The question looked
   whether the index was being written, at the moment the writer began.
+- An index of an earlier version keeps the calls from C files to C++ after an
+  update. Calls that an earlier update lost come back with this one.
 
 ### Rename
 

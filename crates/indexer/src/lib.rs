@@ -528,7 +528,12 @@ pub fn index_with_options_and_progress(
         // any changed file altered the *resolvable* definition set, which is
         // the sole reason an edge from an UNCHANGED file could change its
         // resolution. See `resolve_edges_incremental` for the invariant.
-        let def_fp_before = def_fingerprint(store, project_name)?;
+        // It does not hold for files that a later version reads again: that
+        // version may resolve what they have, and what names them, otherwise.
+        let def_fp_before = match reads_files_again(store, project_name)? {
+            true => None,
+            false => Some(def_fingerprint(store, project_name)?),
+        };
 
         let changed_files = run_incremental(
             store,
@@ -549,7 +554,7 @@ pub fn index_with_options_and_progress(
             store,
             project_name,
             &changed_files,
-            &def_fp_before,
+            def_fp_before.as_ref(),
             progress,
         )?;
         progress(IndexBuildProgress::new("resolving_edges", 1, 1));
@@ -4081,6 +4086,15 @@ fn count_edges(store: &Store, project: &str) -> Result<usize> {
     Ok(n as usize)
 }
 
+/// Whether files were read by an older version in a way that no longer counts.
+fn reads_files_again(store: &Store, project: &str) -> Result<bool> {
+    let files = store.list_file_states(project)?;
+    Ok(files.iter().any(|file| {
+        let path = Path::new(&file.rel_path);
+        !greppy_parser::extraction_revision_matches(path, &file.extractor_version)
+    }))
+}
+
 /// PHASE B for the **incremental** path: re-resolve only the edges that this
 /// run's changes could have affected, instead of the whole project's raw
 /// edges (the O(total edges) hotspot).
@@ -4094,8 +4108,9 @@ fn count_edges(store: &Store, project: &str) -> Result<usize> {
 /// - **No file changed** (`changed_files` empty): we re-resolve **nothing**.
 /// - **Files changed but the fingerprint did not**: every surviving edge is
 ///   still correct, and the changed files' own raw edges are resolved.
-/// - **The fingerprint changed**: an unchanged file's edge may lead elsewhere,
-///   so all raw edges are resolved again and compared with what is stored.
+/// - **The fingerprint changed**, or there is none to compare: an unchanged
+///   file's edge may lead elsewhere, so all raw edges are resolved again and
+///   compared with what is stored.
 ///
 /// All IMPORTS are resolved into the index first, as PASS 1 of the full resolver
 /// does, so a reference sees the same imported targets as on a full run.
@@ -4103,7 +4118,7 @@ fn resolve_edges_incremental(
     store: &mut Store,
     project: &str,
     changed_files: &std::collections::HashSet<String>,
-    def_fp_before: &std::collections::BTreeSet<String>,
+    def_fp_before: Option<&std::collections::BTreeSet<String>>,
     progress: &mut dyn FnMut(IndexBuildProgress),
 ) -> Result<usize> {
     // No file changed → nothing cascaded, graph already complete. O(1).
@@ -4138,7 +4153,7 @@ fn resolve_edges_incremental(
     let step = std::time::Instant::now();
     let def_fp_after = def_fingerprint(store, project)?;
     greppy_core::profile::step("incremental: definition fingerprint", step);
-    if *def_fp_before != def_fp_after {
+    if def_fp_before != Some(&def_fp_after) {
         // The resolvable def set changed: a name referenced by an UNCHANGED
         // file may now be ambiguous (or newly resolvable), so its SURVIVING
         // resolved edge could be stale. Resolve every raw edge again — the
@@ -16715,6 +16730,32 @@ pub fn aliased() -> Opcode { Opcode::AddImmediateByte { amount: 2 } }
             index(&mut store, &repo, "p").unwrap();
             let snapshot = graph_snapshot(&mut store, "p");
             assert_eq!(snapshot, full_reindex_snapshot(&repo));
+
+            // A new version reads C++ again. The C file is as it was, and so is
+            // what it calls.
+            fs::write(repo.join("draw.h"), "int draw(int n);\n").unwrap();
+            fs::write(
+                repo.join("draw.cc"),
+                "#include \"draw.h\"\nint draw(int n) { return n; }\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("main.c"),
+                "#include \"draw.h\"\nint main(void) { return draw(1); }\n",
+            )
+            .unwrap();
+            index(&mut store, &repo, "p").unwrap();
+            let snapshot = graph_snapshot(&mut store, "p");
+            assert_eq!(snapshot, full_reindex_snapshot(&repo));
+            store
+                .conn()
+                .execute(
+                    "UPDATE file_state SET extractor_version = 'older' WHERE rel_path = 'draw.cc'",
+                    [],
+                )
+                .unwrap();
+            index(&mut store, &repo, "p").unwrap();
+            assert_eq!(graph_snapshot(&mut store, "p"), snapshot);
 
             // A new version finds the class, whose constructor the old one had.
             let nodes = store.list_nodes_by_name("p", "Reader", 10).unwrap();
