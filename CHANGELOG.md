@@ -45,6 +45,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `fill @12 Turck GmbH :: click @14`.
 - An empty answer with the type of a file, as consent pages send before they lead
   on, is not reported as a download, and the click waits for the next page.
+- `web read` shows a long page to its end: every part names the command for the
+  next one. It used to stop after 4,096 characters without a word about the
+  rest. Parts of a long answer now end with a whole line.
 - A command run by `greppy bash-smart` can call `greppy` also where greppy was
   started by its path and is not installed.
 - An answer always belongs to the address asked for. When the page read before

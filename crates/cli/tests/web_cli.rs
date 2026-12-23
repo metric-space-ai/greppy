@@ -1159,17 +1159,10 @@ fn parent_owned_attach_authorizes_separate_cli_children_and_denies_others() {
     }
 }
 
-/// Several commands of one turn start the browser together, in a checkout that
-/// still remembers the session of an earlier run. Some used to end with
-/// `session_not_found` or `session_not_owned`.
+/// A site that builds every page from its path.
 #[cfg(unix)]
-#[test]
-fn commands_that_start_the_browser_together_all_get_their_page() {
+fn serve_pages(page: impl Fn(&str) -> String + Send + 'static) -> String {
     use std::io::{Read, Write};
-    let Some(runtime) = locate_web_runtime() else {
-        eprintln!("skipping parallel start proof: optional web-runtime binary is not built");
-        return;
-    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let site = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -1177,11 +1170,8 @@ fn commands_that_start_the_browser_together_all_get_their_page() {
             let Ok(mut stream) = stream else { return };
             let mut request = [0u8; 4096];
             let read = stream.read(&mut request).unwrap_or(0);
-            let line = String::from_utf8_lossy(&request[..read]);
-            let body = format!(
-                "<p>Answer of {}</p>",
-                line.split_whitespace().nth(1).unwrap_or("/")
-            );
+            let line = String::from_utf8_lossy(&request[..read]).into_owned();
+            let body = page(line.split_whitespace().nth(1).unwrap_or("/"));
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1189,6 +1179,78 @@ fn commands_that_start_the_browser_together_all_get_their_page() {
             );
         }
     });
+    site
+}
+
+/// A long page used to end in mid-sentence after 4,096 characters, with no word
+/// that more was there or how to get it.
+#[cfg(unix)]
+#[test]
+fn a_long_page_is_read_to_its_end_page_by_page() {
+    let Some(runtime) = locate_web_runtime() else {
+        eprintln!("skipping long page proof: optional web-runtime binary is not built");
+        return;
+    };
+    let entry =
+        |number: usize| format!("Entry {number}: Zusammenschlu\u{00df} der Firma Nr. {number}");
+    let site = serve_pages(move |_| {
+        let rows: String = (0..600).map(|n| format!("<p>{}</p>", entry(n))).collect();
+        format!("<meta charset=utf-8><title>Long</title>{rows}")
+    });
+    let checkout = tempfile::tempdir().unwrap();
+    let web = |args: &[&str]| {
+        let output = Command::new(bin())
+            .arg("web")
+            .args(args)
+            .current_dir(checkout.path())
+            .env("GREPPY_RUN_ID", format!("run_long_{}", std::process::id()))
+            .env("GREPPY_WEB_RUNTIME", &runtime)
+            .env_remove("GREPPY_WEB_RUNTIME_DIST")
+            .env_remove("GREPPY_WEB_SESSION")
+            .env_remove("GREPPY_WEB_VIEW")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{args:?}: {text}");
+        text
+    };
+    let mut page = web(&["read", &site]);
+    let mut lines = Vec::new();
+    let mut pages = 1;
+    loop {
+        assert!(page.len() <= 8192, "{}", page.len());
+        lines.extend(
+            page.lines()
+                .filter(|line| line.starts_with("Entry "))
+                .map(str::to_owned),
+        );
+        let Some((_, next)) = page.split_once("bytes remain; next: greppy web result next ") else {
+            break;
+        };
+        let words: Vec<_> = next
+            .split_whitespace()
+            .map(|w| w.trim_matches('\''))
+            .collect();
+        page = web(&[&["result", "next"], &words[..]].concat());
+        pages += 1;
+        assert!(pages < 20, "no end");
+    }
+    web(&["runtime", "stop"]);
+    assert!(pages > 2, "{pages}");
+    assert_eq!(lines, (0..600).map(entry).collect::<Vec<_>>());
+}
+
+/// Several commands of one turn start the browser together, in a checkout that
+/// still remembers the session of an earlier run. Some used to end with
+/// `session_not_found` or `session_not_owned`.
+#[cfg(unix)]
+#[test]
+fn commands_that_start_the_browser_together_all_get_their_page() {
+    let Some(runtime) = locate_web_runtime() else {
+        eprintln!("skipping parallel start proof: optional web-runtime binary is not built");
+        return;
+    };
+    let site = serve_pages(|path| format!("<p>Answer of {path}</p>"));
     let checkout = tempfile::tempdir().unwrap();
     let web = |run: &str, args: &[&str]| {
         let mut command = Command::new(bin());

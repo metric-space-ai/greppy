@@ -1085,6 +1085,7 @@ fn rpc_with_spawn_legacy(
                             }
                         }
                     }
+                    let response = super::results::with_whole_text(root, json_out, response);
                     emit_response(json_out, response)
                 }
                 Err(error) => {

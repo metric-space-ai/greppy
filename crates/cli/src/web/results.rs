@@ -3,7 +3,7 @@
 use super::common::*;
 use clap::Subcommand;
 use greppy_core::error::Result;
-use greppy_web_client::ErrorObject;
+use greppy_web_client::{ErrorObject, Response};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -251,13 +251,61 @@ fn rpc_in_live_session(
         response = send(payload, &session);
     }
     let code = match response {
-        Ok(response) => emit_response(json_out, response)?,
+        Ok(response) => emit_response(json_out, with_whole_text(root, json_out, response))?,
         Err(error) => emit_error(json_out, error)?,
     };
     if code == 0 {
         let _ = write_current_scope(root, &session, None);
     }
     Ok(code)
+}
+
+/// Above this a page is a file to work with, not a text to turn pages in.
+const PAGED_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A long page comes shortened, with the whole text saved beside it. A reader
+/// turns its pages like those of any other long answer, so put the whole text
+/// back in; the view cuts it and names the command for the next page.
+pub(super) fn with_whole_text(
+    root: Option<&str>,
+    json_out: bool,
+    mut response: Response,
+) -> Response {
+    if json_out || !super::view::enabled() || super::chain_output::machine_active() {
+        return response;
+    }
+    let whole = response.result.as_ref().and_then(|result| {
+        let source = result.get("source")?;
+        if source.get("text_truncated")? != true || source.get("full_text")? != "artifact" {
+            return None;
+        }
+        let session = result.get("session_id")?.as_str()?;
+        let saved = rpc_response(
+            root,
+            "web.artifact.path",
+            json!({ "session_id": session, "id": source.get("digest")?.as_str()? }),
+            Some(session.to_owned()),
+        )
+        .ok()?;
+        let path = saved.result.as_ref()?.get("path")?.as_str()?.to_owned();
+        let size = std::fs::metadata(&path).ok()?.len();
+        (size <= PAGED_TEXT_BYTES)
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+    });
+    // Without it the answer stays as it came: shortened, with the export named.
+    if let (Some(text), Some(source)) = (
+        whole,
+        response
+            .result
+            .as_mut()
+            .and_then(|result| result.get_mut("source")),
+    ) {
+        source["text"] = json!(text);
+        source["text_truncated"] = json!(false);
+        source["full_text"] = json!("inline");
+    }
+    response
 }
 
 pub(super) fn dispatch(command: ResultsCommand, root: Option<&str>) -> Result<i32> {

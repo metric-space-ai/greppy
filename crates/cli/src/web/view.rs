@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) const BUDGET: usize = 8192;
 pub(super) const MIN_BUDGET: usize = 600;
+const LINE_SLACK: usize = 400;
 const TTL: u64 = 24 * 60 * 60;
 const PREFIX: &str = "view1:";
 const ID_LEN: usize = 16;
@@ -870,6 +871,14 @@ fn page(
     }
     if end == offset && offset < snapshot.body.len() {
         return Err("web view budget cannot hold the next character".into());
+    }
+    // End with a whole line where one ends close by.
+    if end < snapshot.body.len() {
+        if let Some(line) = snapshot.body[offset..end].rfind('\n') {
+            if end - offset - line <= LINE_SLACK {
+                end = offset + line + 1;
+            }
+        }
     }
     let next = (end < snapshot.body.len()).then(|| format!("{PREFIX}{id}:{end}"));
     let mut output = format!("{prefix}{}{CLOSE}", &snapshot.body[offset..end]);
