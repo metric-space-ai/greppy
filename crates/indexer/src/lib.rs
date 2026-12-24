@@ -6584,6 +6584,14 @@ impl GraphIndex {
         if greppy_parser::visible::has_packages(resolution_language_family(file)) {
             return self.imported_from_package(file, name);
         }
+        // `import yaml` and `import shop.cart` of Python name modules.
+        if file.ends_with(".py") {
+            let rest = path.strip_prefix(name);
+            let is_in = |rest: &str| rest.starts_with('.') && !rest.ends_with(&format!(".{name}"));
+            if !path.contains('.') || rest.is_some_and(is_in) {
+                return None;
+            }
+        }
         if !file.ends_with(".rs") {
             return self.unique_def_named_with_path(
                 &greppy_resolver::IMPORTABLE_LABELS,
@@ -7883,6 +7891,7 @@ impl GraphIndex {
         let is_read = matches!(&*edge.edge_type, "USAGE" | "USES");
         match member {
             MemberCall::Method { target, .. } if is_read => return Some(*target),
+            MemberCall::Outside if is_read => return None,
             _ if edge.properties.get(greppy_parser::reads::READ).is_some() => return None,
             _ => {}
         }
@@ -7956,7 +7965,9 @@ impl GraphIndex {
                 }
             }
         }
-        (only || !seen.is_empty()).then_some(None)
+        // `Etc::PASSWD` of a module that no file of the project opens.
+        let is_foreign = file.ends_with(".rb") && self.defs_named(&DEF_LABELS, owner).is_empty();
+        (only || !seen.is_empty() || is_foreign).then_some(None)
     }
 
     fn own_target(&self, edge: &ExtractedEdge) -> Option<i64> {
@@ -8367,10 +8378,40 @@ impl GraphIndex {
                 return MemberCall::Outside;
             }
         } else if let Some(value) = text("value") {
-            let first = member.get("path").and_then(|path| path.get(0)?.as_str());
-            let (ty, is_step_used) = self.value_and_step(file, value, first);
-            start = ty;
-            used = usize::from(is_step_used);
+            let steps = member.get("path").and_then(|path| path.as_array());
+            let steps: Vec<_> = steps
+                .into_iter()
+                .flatten()
+                .filter_map(|step| step.as_str())
+                .collect();
+            // `models.fields.Field()`
+            if let Some((below, count)) = self.module_below(file, value, &steps) {
+                let Some(step) = steps.get(count) else {
+                    return match self.named_in(&below, name) {
+                        Some(target) => MemberCall::method(target),
+                        None => MemberCall::Outside,
+                    };
+                };
+                let (called, step) = match step.strip_suffix("()") {
+                    Some(function) => (true, function),
+                    None => (false, *step),
+                };
+                start = self.named_in(&below, step).and_then(|id| {
+                    let node = self.by_id.get(&id)?;
+                    if TYPE_LABELS.contains(&&*node.label) {
+                        return Some((step.to_string(), node.file_path.clone()));
+                    }
+                    match called {
+                        true => self.result_of(id),
+                        false => self.type_of_value(id),
+                    }
+                });
+                used = count + 1;
+            } else {
+                let (ty, is_step_used) = self.value_and_step(file, value, steps.first().copied());
+                start = ty;
+                used = usize::from(is_step_used);
+            }
             if start.is_none() && self.is_foreign_module(file, value) {
                 return MemberCall::Outside;
             }
@@ -8458,7 +8499,17 @@ impl GraphIndex {
                     .flatten()
                     .or_else(|| self.method_of(owner, name, file))
                     .or_else(|| self.field_of(owner, name, file));
-                return read.map_or(MemberCall::ByName, MemberCall::method);
+                // `System.err`: these languages name every other type of the
+                // project in the file or its package.
+                let elsewhere = [".java", ".cs", ".kt", ".kts"];
+                let is_foreign = member.get("static").is_some()
+                    && elsewhere.iter().any(|end| file.ends_with(end))
+                    && self.types_named(owner, file).is_empty();
+                return match read {
+                    Some(target) => MemberCall::method(target),
+                    None if is_foreign => MemberCall::Outside,
+                    None => MemberCall::ByName,
+                };
             }
             if let Some((target, overrides)) = self.method_with_overrides(owner, name, file) {
                 return MemberCall::Method { target, overrides };
@@ -8692,6 +8743,11 @@ impl GraphIndex {
                 types.retain(|node| node.id != except);
                 return types;
             }
+            // `shapes.Box` of a file that imports `shapes`.
+            if let Some(types) = self.types_of_module(file, outer, inner) {
+                let types = types.into_iter();
+                return types.filter(|node| node.id != except).collect();
+            }
             // `Request.Builder`; the outer name may also be a package.
             if let Some(nested) = self.nested_type(outer, inner, file) {
                 return vec![nested];
@@ -8710,9 +8766,13 @@ impl GraphIndex {
         }
         let imported = self.imports_by_file.get(file);
         let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).len();
-        let near: [&dyn Fn(&NodeLite) -> bool; 3] = [
+        // `new shapes.Box()` after `import * as shapes from "./shapes"`.
+        let of_module = std::cell::OnceCell::new();
+        let of_module = || of_module.get_or_init(|| self.files_in_modules(file, there));
+        let near: [&dyn Fn(&NodeLite) -> bool; 4] = [
             &|node| node.file_path == file,
             &|node| imported.is_some_and(|ids| ids.contains(&node.id)),
+            &|node| of_module().contains(&node.file_path),
             &|node| node.file_path[..folder(&node.file_path)] == file[..folder(file)],
         ];
         for is_near in near {
@@ -8927,41 +8987,49 @@ impl GraphIndex {
         let path = owner;
         let owner = simple_type_name(owner);
         let family = resolution_language_family(file);
-        let mut seen = std::collections::HashSet::from([owner.to_string()]);
-        let mut queue = vec![owner.to_string()];
+        let start = self.types_named(path, file);
+        let start: Vec<i64> = start.into_iter().map(|ty| ty.id).collect();
+        let mut seen: std::collections::HashSet<i64> = start.iter().copied().collect();
+        let mut queue = vec![(owner.to_string(), start)];
         let mut found = Vec::new();
-        while let Some(base) = queue.pop() {
+        while let Some((base, meant)) = queue.pop() {
             for id in self.subtypes.get(&base).into_iter().flatten() {
-                let Some(ty) = self.by_id.get(id) else {
+                let ty = self.by_id.get(id).filter(|ty| ty.family == family);
+                let Some(ty) = ty.filter(|_| seen.len() <= 256 && !seen.contains(id)) else {
                     continue;
                 };
-                if ty.family != family {
-                    continue;
-                }
-                // `class Sub(Author.Meta)` says nothing about `Book.Meta`.
+                // `class Sub(Author.Meta)` says nothing about `Book.Meta`, and
+                // `class Q(tree.Node)` nothing about another `Node`.
                 let bases = self.type_facts.get(id).map(|facts| &facts.bases);
                 let mut bases = bases.into_iter().flatten();
-                let another = |other: &String| {
-                    simple_type_name(other) == owner && other.contains('.') && other != path
+                let is_of_meant = |other: &String| {
+                    let mut types = self.types_named(other, &ty.file_path);
+                    if types.iter().any(|own| own.id == *id) {
+                        types = self.types_named_except(other, &ty.file_path, *id);
+                    }
+                    match types.is_empty() || meant.is_empty() {
+                        true => other == &base || other == path,
+                        false => types.iter().any(|ty| meant.contains(&ty.id)),
+                    }
                 };
-                if path != owner && base == owner && bases.any(another) {
+                if !bases.any(|other| simple_type_name(other) == base && is_of_meant(other)) {
                     continue;
                 }
+                seen.insert(*id);
                 let subtype = self.qname_for_id(*id).and_then(|q| q.rsplit("::").next());
                 let Some(sub) = subtype.map(simple_type_name) else {
                     continue;
                 };
-                if seen.len() > 256 || !seen.insert(sub.to_string()) {
-                    continue;
-                }
                 found.extend(self.nearest(
                     &self.methods_declared_by(sub, name, &ty.file_path),
                     &[ty],
                     file,
                 ));
-                queue.push(sub.to_string());
+                queue.push((sub.to_string(), vec![*id]));
             }
         }
+        found.sort_unstable();
+        found.dedup();
         if family == "go" {
             if let [ty] = self.types_named(path, file).as_slice() {
                 if ty.label == "Interface" {

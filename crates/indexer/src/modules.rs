@@ -645,16 +645,94 @@ impl GraphIndex {
 
     /// What `name` is in the module that `file` calls `local`.
     pub(super) fn member_of_module(&self, file: &str, local: &str, name: &str) -> Option<i64> {
+        self.named_in(&self.module_called(file, local)?, name)
+    }
+
+    /// The file of the module that `file` calls `local`.
+    fn module_called(&self, file: &str, local: &str) -> Option<String> {
         let [_, module, there] = self.modules.row(file, local)?;
-        let from = match (family(file)?, there.as_str()) {
-            (_, "") | (Family::Js, "default") => self.module_file(file, module)?,
+        match (family(file)?, there.as_str()) {
+            (_, "") | (Family::Js, "default") => self.module_file(file, module),
             (Family::Python, there) => {
                 let dot = if module.ends_with('.') { "" } else { "." };
-                self.module_file(file, &format!("{module}{dot}{there}"))?
+                self.module_file(file, &format!("{module}{dot}{there}"))
             }
-            (Family::Js, there) => self.module_exported(&self.module_file(file, module)?, there)?,
+            (Family::Js, there) => self.module_exported(&self.module_file(file, module)?, there),
+        }
+    }
+
+    /// What those who import the module `file` find there as `name`.
+    pub(super) fn named_in(&self, file: &str, name: &str) -> Option<i64> {
+        self.exported(file, name, &LABELS, 0, &mut HashSet::new())
+    }
+
+    /// The files that define `name` for the modules that `file` imports whole.
+    pub(super) fn files_in_modules(&self, file: &str, name: &str) -> HashSet<String> {
+        let imports = self.modules.by_file.get(file);
+        let whole = imports.into_iter().flat_map(|own| &own.imports);
+        let whole = whole.filter(|row| row[2].is_empty() || family(file) == Some(Family::Python));
+        whole
+            .filter_map(|row| self.named_in(&self.module_called(file, &row[0])?, name))
+            .filter_map(|id| Some(self.by_id.get(&id)?.file_path.clone()))
+            .collect()
+    }
+
+    /// The type `name` of what `file` calls `module`, or nothing if that is no
+    /// module or not known.
+    pub(super) fn types_of_module(
+        &self,
+        file: &str,
+        module: &str,
+        name: &str,
+    ) -> Option<Vec<&NodeLite>> {
+        let first = module.split('.').next().unwrap_or(module);
+        let steps: Vec<&str> = module.split('.').skip(1).collect();
+        let from = self.module_called(file, module).or_else(|| {
+            let (from, used) = self.module_below(file, first, &steps)?;
+            (used == steps.len()).then_some(from)
+        });
+        let Some(from) = from else {
+            let foreign = self.import_alias_sources_by_file.get(file);
+            let is_foreign = foreign.is_some_and(|names| names.contains_key(first));
+            return (is_foreign && self.imported(file, first).is_none()).then(Vec::new);
         };
-        self.exported(&from, name, &LABELS, 0, &mut HashSet::new())
+        let id = self.named_in(&from, name)?;
+        let found = self.by_id.get(&id)?;
+        // It may have another name there.
+        let real = self.qname_for_id(id)?.rsplit("::").next()?;
+        let mut types = self.defs_named(&super::TYPE_LABELS, super::simple_type_name(real));
+        types.retain(|node| node.file_path == found.file_path);
+        (!types.is_empty()).then_some(types)
+    }
+
+    /// The module that `models.fields` is for a file with `from db import
+    /// models`, and how many of the `steps` after `models` lead to it.
+    pub(super) fn module_below(
+        &self,
+        file: &str,
+        local: &str,
+        steps: &[&str],
+    ) -> Option<(String, usize)> {
+        let mut module = self.module_called(file, local)?;
+        let mut used = 0;
+        for step in steps {
+            let below = match family(&module)? {
+                // A definition of the package comes before a file beside it.
+                _ if self.named_in(&module, step).is_some() => None,
+                Family::Js => self.module_exported(&module, step),
+                Family::Python => {
+                    let is_package = module.rsplit('/').next() == Some("__init__.py");
+                    let beside = is_package
+                        .then(|| self.python_module(&module, &format!(".{step}")))
+                        .flatten();
+                    beside.or_else(|| self.module_called(&module, step))
+                }
+            };
+            let Some(below) = below else { break };
+            module = below;
+            used += 1;
+        }
+        (used > 0).then_some((module, used))
     }
 }
 

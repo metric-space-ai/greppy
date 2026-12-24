@@ -23,6 +23,19 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `Shapes::Box.new` in Ruby is a `Box`.
 - An imported Java type is meant although a class of the file has an inner class
   of that name.
+- Calls through several modules, `models.base.build()` in Python and
+  `a.base.build()` in JavaScript, have a target. They were missing.
+- Of several classes with one name the one of the module is meant:
+  `smtp.EmailBackend()`, `new z.ZodError()`, and `super().clean()` in a
+  `class Low(forms.Field)`, which led to another `Field` in Django 38 times.
+- Which class a subclass extends is known by its file and not only by its name.
+  Methods of `class Q(tree.Node)` are no longer possible targets of calls on
+  another `Node`, and all subclasses of a class are found, not one of each name.
+- `Config{Name: "x"}` in Go uses the field `Name`.
+- `text` in `app.text.Box`, `os.path.sep` or `package text` is no use of a
+  method `text`. The names of modules made up one of ten references in Django.
+- `System.err` and `string.Empty` are no uses of what a project calls so.
+- `who-calls text` no longer asks which one is meant if there is a `Text`.
 - What a function defines in its body is not used by other files because they
   use the same name: a `type Shape` in a test counted as the `Shape` of the
   whole project. In Bash, Lua, PHP and Ruby it is there for all, and so is what

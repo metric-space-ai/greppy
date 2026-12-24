@@ -621,7 +621,13 @@ pub(crate) fn resolve_exact_symbol_nodes(
                     narrowed
                 }
             }
-            None => in_path.iter().map(|r| r.id).collect(),
+            None => {
+                // `a.ts::half` is the function, not the field of some type.
+                if in_path.iter().any(|r| r.label != "Field") {
+                    in_path.retain(|r| r.label != "Field");
+                }
+                in_path.iter().map(|r| r.id).collect()
+            }
         };
         ids.sort_unstable();
         ids.dedup();

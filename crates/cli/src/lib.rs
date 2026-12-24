@@ -3527,6 +3527,11 @@ fn symbol_candidate_rows(
                 .with_name_contains(format!(".{s}"))
                 .with_limit(10_000),
         )?);
+        // `App.Text` is not meant where there is a `text`.
+        let is_exact = |name: &str| name == s || verbatim_dotted_leaf(name) == Some(s);
+        if rows.iter().any(|row| is_exact(&row.name)) {
+            rows.retain(|row| is_exact(&row.name));
+        }
     }
 
     rows.sort_by_key(|row| row.id);

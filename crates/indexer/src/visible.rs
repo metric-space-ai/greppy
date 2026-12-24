@@ -367,8 +367,16 @@ impl GraphIndex {
         self.in_module(file, package, package, types)
     }
 
-    /// Whether `owner` is a type of a Go package from outside of the project.
+    /// Whether `owner` is a type of a package or module from outside of the
+    /// project.
     pub(super) fn is_from_outside(&self, file: &str, owner: &str) -> bool {
+        if super::modules::covers(file) {
+            let Some((module, name)) = owner.rsplit_once('.') else {
+                return false;
+            };
+            let types = self.types_of_module(file, module, name);
+            return types.is_some_and(|types| types.is_empty());
+        }
         let Some((package, _)) = owner.split_once('.').filter(|_| file.ends_with(".go")) else {
             return false;
         };

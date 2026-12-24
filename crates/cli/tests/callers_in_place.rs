@@ -1524,6 +1524,144 @@ fn an_annotation_uses_its_type() {
     }
 }
 
+/// `text` in `app.text.Box` is a package and not the method `text`.
+#[test]
+fn a_part_of_a_package_path_is_no_use() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        ("text", &[
+            ("a.java", "package a;\nclass A { void text() {} }\n"),
+            ("b.java", "package a;\nclass B {\n  app.text.Box x;\n  app.text.low.Box y;\n}\n"),
+        ]),
+        ("err", &[
+            ("a.java", "package a;\nclass A { void err() {} }\n"),
+            ("b.java", "package a;\nclass B {\n  Object f() { return System.err; }\n}\n"),
+        ]),
+        ("Empty", &[
+            ("a.cs", "class A { void Empty() {} }\n"),
+            ("b.cs", "class B {\n  string F() { return string.Empty; }\n  string G() {\n    return String.Empty;\n  }\n}\n"),
+        ]),
+        ("text", &[
+            ("a.scala", "package a\nclass A { def text = 1 }\n"),
+            ("b.scala", "package app.text\nclass B {\n  val x: app.text.Box = null\n}\n"),
+        ]),
+        ("text", &[
+            ("a.go", "package text\ntype A struct{}\nfunc (a A) text() {}\n"),
+            ("b.go", "package text\n"),
+        ]),
+        ("path", &[
+            ("a.py", "class A:\n    def path(self): pass\n"),
+            ("b.py", "import os\nimport os.path\nx = os.path.sep\n"),
+        ]),
+        ("text", &[
+            ("a.py", "def text(): pass\n"),
+            ("b.py", "import text.low\nfrom text.low import x\n"),
+        ]),
+        ("Kit", &[
+            ("a.swift", "class A { func Kit() {} }\n"),
+            ("b.swift", "import Kit\nfunc f() { Kit.exit(1) }\n"),
+        ]),
+        ("io", &[
+            ("a.dart", "class A { void io() {} }\n"),
+            ("b.dart", "import 'dart:io' as io;\nvoid f() { io.exit(1); }\n"),
+        ]),
+        ("detail", &[
+            ("a.cpp", "struct A { void detail(); };\nvoid A::detail() {}\n"),
+            ("b.cpp", "namespace app { namespace detail { struct B {}; } }\nusing namespace app::detail;\n"),
+        ]),
+        ("LIMIT", &[
+            ("a.rb", "class A\n  LIMIT = 1\nend\n"),
+            ("b.rb", "def f\n  Etc::LIMIT\nend\n"),
+        ]),
+    ];
+    for (name, files) in cases {
+        assert_eq!(places(&certain(files, name)), "", "{name} {files:?}");
+    }
+}
+
+/// `models.base.build()`, and which of several modules has the class.
+#[test]
+fn a_name_after_several_modules_is_the_one_of_the_last() {
+    let python: &[(&str, &str)] = &[
+        ("db/__init__.py", ""),
+        ("db/models/__init__.py", ""),
+        ("db/models/base.py", "class Box:\n    def area(self): pass\n    def make(cls): pass\nREG = Box()\ndef build(): pass\n"),
+        ("db/models/other.py", "class Box:\n    def area(self): pass\n"),
+        ("z.py", "class Z:\n    def area(self): pass\n    def make(self): pass\n    def build(self): pass\n"),
+        ("b.py", "from db import models\nimport db\nfrom db.models import base, other\ndef f():\n    models.base.build()\n    db.models.base.build()\n    x = models.base.build\n    models.base.Box().area()\n    models.base.Box.make()\n    models.base.REG.area()\ndef g():\n    base.Box().area()\n    other.Box().area()\nclass Low(other.Box):\n    def f(self): super().area()\nclass Top(models.base.Box):\n    def f(self): super().area()\n"),
+    ];
+    let script: &[(&str, &str)] = &[
+        ("a/base.ts", "export function build() {}\nexport class Box { area() {} }\n"),
+        ("a/index.ts", "export * as base from './base';\n"),
+        ("o.ts", "export class Box { area() {} }\n"),
+        ("z.ts", "export class Z { build() {} area() {} }\n"),
+        ("b.ts", "import * as a from './a';\nimport * as o from './o';\nexport function f() {\n  a.base.build();\n  new a.base.Box().area();\n  const x = new o.Box();\n  x.area();\n  return a.base.build;\n}\n"),
+    ];
+    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+        ("db/models/base.py::build", python, "b.py:5 b.py:6 b.py:7"),
+        (
+            "db/models/base.py::Box.area",
+            python,
+            "b.py:8 b.py:10 b.py:12 b.py:17",
+        ),
+        ("db/models/other.py::Box.area", python, "b.py:13 b.py:15"),
+        ("db/models/base.py::Box.make", python, "b.py:9"),
+        ("a/base.ts::build", script, "b.ts:4 b.ts:8"),
+        ("a/base.ts::Box.area", script, "b.ts:5"),
+        ("o.ts::Box.area", script, "b.ts:7"),
+    ];
+    for (name, files, expected) in cases {
+        assert_eq!(places(&certain(files, name)), *expected, "{name}");
+    }
+}
+
+/// `class Q(tree.Node)` extends that `Node` and no other one.
+#[test]
+fn a_subclass_is_one_of_the_class_that_its_file_means() {
+    let files: &[(&str, &str)] = &[
+        ("tree.py", "class Node:\n    def check(self): pass\n"),
+        (
+            "base.py",
+            "class Node:\n    def check(self): pass\n    def run(self): self.check()\n",
+        ),
+        (
+            "one.py",
+            "import tree\nclass Q(tree.Node):\n    def check(self): pass\n",
+        ),
+        (
+            "two.py",
+            "import base\nclass Low(base.Node):\n    def check(self): pass\n",
+        ),
+        (
+            "three.py",
+            "from base import Node\nclass Low(Node):\n    def check(self): pass\n",
+        ),
+    ];
+    let possible = |name: &str| {
+        let files = files
+            .iter()
+            .map(|(file, text)| ((*file).into(), (*text).into()));
+        Project::new(files)
+            .users(name)
+            .join(" ")
+            .contains("base.py:3")
+    };
+    assert!(possible("two.py::Low.check"));
+    assert!(possible("three.py::Low.check"));
+    assert!(possible("base.py::Node.check"));
+    assert!(!possible("one.py::Q.check"));
+}
+
+/// `Config{Name: "x"}` in Go, also where the literal does not repeat its type.
+#[test]
+fn a_key_of_a_go_literal_uses_its_field() {
+    let files: &[(&str, &str)] = &[
+        ("a.go", "package a\ntype S struct {\n\tSize int\n}\ntype Low struct {\n\tSize int\n}\n"),
+        ("b.go", "package a\nfunc f() {\n\t_ = S{Size: 2}\n\t_ = &Low{Size: 3}\n\t_ = []S{{Size: 4}}\n\t_ = map[string]*Low{\n\t\t\"a\": {Size: 1},\n\t}\n\tSize := 1\n\t_ = map[int]int{Size: 1}\n}\n"),
+    ];
+    assert_eq!(places(&certain(files, "S.Size")), "b.go:3 b.go:5");
+    assert_eq!(places(&certain(files, "Low.Size")), "b.go:4 b.go:7");
+}
+
 /// The uses of `name` in the files `b.*` that are proven.
 fn certain(files: &[(&str, &str)], name: &str) -> Vec<String> {
     let files = files

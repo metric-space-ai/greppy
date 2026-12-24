@@ -27,6 +27,7 @@ pub mod language;
 mod local;
 mod lua;
 pub mod members;
+mod packages;
 pub mod provider;
 pub mod qualified;
 pub mod query;
@@ -68,9 +69,9 @@ pub fn extraction_revision(language: Language) -> &'static str {
         // these, and several definitions of a name have names of their own.
         // Keys have none of that.
         Language::Bash | Language::Lua | Language::R | Language::Zig => {
-            "greppy-extractor-registry-v2"
+            "greppy-extractor-registry-v3"
         }
-        Language::Registered(d) if d.name != "json" => "greppy-extractor-registry-v2",
+        Language::Registered(d) if d.name != "json" => "greppy-extractor-registry-v3",
         _ => LEGACY_EXTRACTION_REVISION,
     }
 }

@@ -218,6 +218,8 @@ enum Receiver<'t> {
 struct Ty {
     name: String,
     arg: Option<Box<Ty>>,
+    /// The module before the name in Python and JavaScript: `shapes.Box`.
+    of: Option<String>,
 }
 
 impl Ty {
@@ -225,14 +227,23 @@ impl Ty {
         Self {
             name: name.into(),
             arg: None,
+            of: None,
+        }
+    }
+
+    /// The name with the module, for those who look it up in other files.
+    fn full(&self) -> String {
+        match &self.of {
+            Some(module) => format!("{module}.{}", self.name),
+            None => self.name.clone(),
         }
     }
 
     /// A list of `element`.
     fn list(element: Ty) -> Self {
         Self {
-            name: "[]".into(),
             arg: Some(Box::new(element)),
+            ..Self::plain("[]")
         }
     }
 
@@ -450,6 +461,10 @@ impl<'t> Pass<'t, '_> {
                     });
                 }
             }
+            // `Box{Size: 2}`
+            if self.lang == Lang::Go && node.kind() == "literal_value" {
+                self.read_keys(node, inner);
+            }
             // `Box::area` is taken for a call.
             let access = self.access(node);
             let access = access.filter(|_| node.kind() != "method_reference");
@@ -473,6 +488,45 @@ impl<'t> Pass<'t, '_> {
             stack.extend(node.named_children(&mut cursor).map(|child| (child, inner)));
             stack[first..].reverse();
         }
+    }
+
+    /// The fields that `Box{Size: 2}` sets.
+    fn read_keys(&mut self, literal: Node<'t>, scope: usize) {
+        for pair in named(literal) {
+            // A key is wrapped in an element of its own.
+            let key = pair
+                .named_child(0)
+                .filter(|_| pair.kind() == "keyed_element" && pair.named_child_count() > 1)
+                .map(|key| key.named_child(0).unwrap_or(key));
+            let is_name = |key: &Node<'_>| matches!(key.kind(), "identifier" | "field_identifier");
+            let Some(name) = key.filter(is_name) else {
+                continue;
+            };
+            self.reads.push(Call {
+                name: self.text(name).to_string(),
+                at: [name.start_byte(), name.end_byte()],
+                line: name.start_position().row as u32 + 1,
+                receiver: self.receiver(Some(literal), literal),
+                scope,
+            });
+        }
+    }
+
+    /// The type of the Go literal `{Size: 2}`, which stands after its type or in
+    /// a literal of several.
+    fn literal_type(&self, literal: Node<'t>, scope: usize, depth: usize) -> Option<Ty> {
+        let mut around = literal.up()?;
+        if around.kind() == "composite_literal" {
+            return self.type_of(around.child_by_field_name("type")?, scope);
+        }
+        while around.kind() != "literal_value" {
+            let is_between = matches!(around.kind(), "literal_element" | "keyed_element");
+            around = around.up().filter(|_| is_between)?;
+        }
+        if depth > 6 {
+            return None;
+        }
+        self.literal_type(around, scope, depth + 1)?.element()
     }
 
     /// `import numpy as np`, `const u = require("./util")`: `u` is `util`.
@@ -698,7 +752,7 @@ impl<'t> Pass<'t, '_> {
                 .into_iter()
                 .find(|child| child.kind() == "type")
                 .and_then(|ty| self.type_of(ty, outer));
-            return self.open(Some(outer), Kind::Type, target.map(|ty| ty.name));
+            return self.open(Some(outer), Kind::Type, target.map(|ty| ty.full()));
         }
         if self.lang == Lang::Zig {
             let name = crate::extract::zig_container_name(self.source, node);
@@ -794,7 +848,7 @@ impl<'t> Pass<'t, '_> {
                         let field = |name: &str| child.child_by_field_name(name);
                         if let (Some(name), Some(value)) = (field("name"), field("value")) {
                             if self.text(name) == "metaclass" {
-                                bases.extend(self.type_of(value, scope).map(|ty| ty.name));
+                                bases.extend(self.type_of(value, scope).map(|ty| ty.full()));
                             }
                         }
                     }
@@ -807,7 +861,7 @@ impl<'t> Pass<'t, '_> {
                     | "delegation_specifier"
                     | "explicit_delegation"
                     | "primary_constructor_base_type" => inner.push(child),
-                    _ => bases.extend(self.type_of(child, scope).map(|ty| ty.name)),
+                    _ => bases.extend(self.type_of(child, scope).map(|ty| ty.full())),
                 }
             }
             stack.extend(inner.into_iter().rev());
@@ -819,7 +873,7 @@ impl<'t> Pass<'t, '_> {
         {
             for part in named(interface) {
                 if part.kind() == "type_elem" && part.named_child_count() == 1 {
-                    bases.extend(self.type_of(part, scope).map(|ty| ty.name));
+                    bases.extend(self.type_of(part, scope).map(|ty| ty.full()));
                 }
             }
         }
@@ -832,7 +886,7 @@ impl<'t> Pass<'t, '_> {
             for field in named(fields) {
                 if field.child_by_field_name("name").is_none() {
                     if let Some(ty) = field.child_by_field_name("type") {
-                        bases.extend(self.type_of(ty, scope).map(|ty| ty.name));
+                        bases.extend(self.type_of(ty, scope).map(|ty| ty.full()));
                     }
                 }
             }
@@ -2335,7 +2389,12 @@ impl<'t> Pass<'t, '_> {
                         Lang::CSharp | Lang::Kotlin | Lang::Cpp | Lang::Swift
                     );
                     let (name, arg) = (ENTRY.to_string(), ty.arg.clone());
-                    return entries.then(|| Of::ty(Ty { name, arg }));
+                    return entries.then(|| {
+                        Of::ty(Ty {
+                            arg,
+                            ..Ty::plain(name)
+                        })
+                    });
                 }
                 Some(Of::ty(ty.element()?))
             }
@@ -2354,13 +2413,19 @@ impl<'t> Pass<'t, '_> {
         if let Some(ty) = of.known().filter(|ty| ty.is_map() && ty.arg.is_some()) {
             match name.trim_end_matches("()") {
                 "values" | "Values" => {
-                    let (name, arg) = ("[]".into(), ty.arg.clone());
-                    return Some(Of::ty(Ty { name, arg }));
+                    let (name, arg) = ("[]", ty.arg.clone());
+                    return Some(Of::ty(Ty {
+                        arg,
+                        ..Ty::plain(name)
+                    }));
                 }
                 // `for (var entry : boxes.entrySet()) entry.getValue().area();`
                 "entrySet" => {
                     let (name, arg) = (ENTRY.to_string(), ty.arg.clone());
-                    return Some(Of::ty(Ty::list(Ty { name, arg })));
+                    return Some(Of::ty(Ty::list(Ty {
+                        arg,
+                        ..Ty::plain(name)
+                    })));
                 }
                 "items" | "entries" | "iteritems" => return Some(of),
                 "keys" | "Keys" | "keySet" | "first" | "last" => return None,
@@ -2642,6 +2707,12 @@ impl<'t> Pass<'t, '_> {
                 })?;
                 self.type_of(ty, scope).map(Of::ty)
             }
+            // The keys of a map are values.
+            "literal_value" => {
+                let ty = self.literal_type(node, scope, 0);
+                ty.filter(|ty| !matches!(&*ty.name, "[]" | "dict"))
+                    .map(Of::ty)
+            }
             "new_expression"
             | "object_creation_expression"
             | "instance_expression"
@@ -2666,8 +2737,11 @@ impl<'t> Pass<'t, '_> {
                     Some(ty) => Some(Box::new(ty)),
                     None => self.common_type(self.elements(node), scope, depth),
                 };
-                let name = "[]".into();
-                Some(Of::ty(Ty { name, arg }))
+                let name = "[]";
+                Some(Of::ty(Ty {
+                    arg,
+                    ..Ty::plain(name)
+                }))
             }
             // Dart reads `boxes.map((b) => b.area())` as `((b) => b).area()`.
             "function_expression" if self.lang == Lang::Dart => {
@@ -2848,8 +2922,11 @@ impl<'t> Pass<'t, '_> {
                 self.common_type(self.elements(list), scope, depth)
             }
         };
-        let name = "[]".into();
-        Some(Of::ty(Ty { name, arg }))
+        let name = "[]";
+        Some(Of::ty(Ty {
+            arg,
+            ..Ty::plain(name)
+        }))
     }
 
     /// `make` is `make()` where no variable has that name.
@@ -2930,8 +3007,8 @@ impl<'t> Pass<'t, '_> {
                 let arg = Some(Box::new(ty.element()?));
                 let name = if name == "enumerate" { "dict" } else { "[]" };
                 return Some(Of::ty(Ty {
-                    name: name.into(),
                     arg,
+                    ..Ty::plain(name)
                 }));
             }
             if self.lang.implicit_this() {
@@ -2975,7 +3052,11 @@ impl<'t> Pass<'t, '_> {
                 && !self.types.contains_key(self.text(object))
             {
                 if self.lang.call_constructs() && name.starts_with(char::is_uppercase) {
-                    return Some(Of::ty(Ty::plain(name)));
+                    let of = self.module_named(object);
+                    return Some(Of::ty(Ty {
+                        of,
+                        ..Ty::plain(name)
+                    }));
                 }
                 return Some(Of {
                     start: Start::Function(format!("{}.{name}", self.text(object))),
@@ -3010,6 +3091,25 @@ impl<'t> Pass<'t, '_> {
         })
     }
 
+    /// `shapes` or `lib.shapes`, if it can be a module of another file.
+    fn module_named(&self, node: Node<'t>) -> Option<String> {
+        let text = self.text(node);
+        let is_low = |part: &str| {
+            part.starts_with(|first: char| first.is_lowercase() || first == '_')
+                && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+        };
+        let first = text.split('.').next().unwrap_or(text);
+        let is_module = matches!(self.lang, Lang::Python | Lang::Js)
+            && text.split('.').all(is_low)
+            && !matches!(first, "self" | "cls" | "this")
+            && !self
+                .scopes
+                .iter()
+                .skip(1)
+                .any(|scope| scope.names.contains_key(first));
+        is_module.then(|| text.to_string())
+    }
+
     fn real_name<'n>(&'n self, name: &'n str) -> &'n str {
         self.aliases.get(name).map_or(name, String::as_str)
     }
@@ -3028,8 +3128,8 @@ impl<'t> Pass<'t, '_> {
         )?;
         match self.text(function.child_by_field_name("name")?) {
             "make_unique" | "make_shared" => Some(Of::ty(Ty {
-                name: "unique_ptr".into(),
                 arg: Some(Box::new(arg)),
+                ..Ty::plain("unique_ptr")
             })),
             "static_cast" | "dynamic_cast" | "reinterpret_cast" | "const_cast" => Some(Of::ty(arg)),
             _ => None,
@@ -3048,6 +3148,7 @@ impl<'t> Pass<'t, '_> {
                     Some(Ty {
                         name,
                         arg: Some(arg),
+                        ..
                     }) if arrow && name.ends_with("_ptr") => Some(Of::ty(Ty::clone(arg))),
                     _ => Some(of),
                 }
@@ -3114,6 +3215,7 @@ impl<'t> Pass<'t, '_> {
             | "constant"
             | "namespace_identifier"
             | "field_identifier"
+            | "property_identifier"
             | "package_identifier" => self.type_name(self.text(node)),
             "predefined_type"
             | "primitive_type"
@@ -3188,6 +3290,7 @@ impl<'t> Pass<'t, '_> {
             | "nested_identifier" => {
                 let last = field("name")
                     .or_else(|| field("attribute"))
+                    // `new shapes.Box()`
                     .or_else(|| field("property"))
                     .or_else(|| named(node).pop())?;
                 let mut ty = self.written_type(last, depth + 1)?;
@@ -3196,6 +3299,8 @@ impl<'t> Pass<'t, '_> {
                     ty.name = format!("{}.{}", self.text(field("package")?), ty.name);
                     return Some(ty);
                 }
+                let before = named(node).into_iter().find(|part| part.id() != last.id());
+                ty.of = before.and_then(|before| self.module_named(before));
                 // `Request.Builder` of another file, which has more than one.
                 let outer = named(node)
                     .into_iter()
@@ -3220,19 +3325,19 @@ impl<'t> Pass<'t, '_> {
                     .or_else(|| field("name"))
                     .or_else(|| named(node).pop());
                 Some(Ty {
-                    name: "[]".into(),
                     arg: element
                         .and_then(|element| self.written_type(element, depth + 1))
                         .map(Box::new),
+                    ..Ty::plain("[]")
                 })
             }
             "map_type" | "dictionary_type" if matches!(self.lang, Lang::Go | Lang::Swift) => {
                 Some(Ty {
-                    name: "dict".into(),
                     arg: field("value")
                         .or_else(|| named(node).pop())
                         .and_then(|value| self.written_type(value, depth + 1))
                         .map(Box::new),
+                    ..Ty::plain("dict")
                 })
             }
             "map_type" | "dictionary_type" | "tuple_type" | "function_type" | "channel_type"
@@ -3364,8 +3469,16 @@ impl<'t> Pass<'t, '_> {
                                 | "constant"
                                 | "namespace_identifier"
                         ) && self.lookup(self.text(node), call.scope).is_none();
-                        if let Some((_, name)) = class {
-                            return Some(json!({ "of": self.text(name), "static": true }));
+                        if let Some((object, name)) = class {
+                            let of = match object {
+                                Receiver::Value { node, .. } => self.module_named(node),
+                                _ => None,
+                            };
+                            let ty = Ty {
+                                of,
+                                ..Ty::plain(self.text(name))
+                            };
+                            return Some(json!({ "of": ty.full(), "static": true }));
                         }
                         let name = self.text(node);
                         let dotted = node.kind() == "attribute" && self.aliases.contains_key(name);
@@ -3406,7 +3519,7 @@ impl<'t> Pass<'t, '_> {
             member.insert("holds".into(), json!(true));
         }
         match of.start {
-            Start::Type(ty) => member.insert("of".into(), json!(ty.name)),
+            Start::Type(ty) => member.insert("of".into(), json!(ty.full())),
             Start::Function(name) => member.insert("fn".into(), json!(name)),
             Start::Fixture(name) => member.insert("fixture".into(), json!(name)),
             Start::Value(name) => member.insert("value".into(), json!(name)),
@@ -3474,7 +3587,12 @@ impl<'t> Pass<'t, '_> {
             let text = |key: &str| member.get(key).and_then(Json::as_str);
             let has_path = member.get("path").is_some();
             let is_told = match text("of") {
-                Some(owner) => has_path || is_project_name(owner),
+                // `String.Empty` is not of the project, which is worth to know
+                // where a name alone counts as a member.
+                Some(owner) => {
+                    let is_static = member.get("static").is_some();
+                    has_path || is_project_name(owner) || is_static && self.lang.implicit_this()
+                }
                 None => ["fn", "fixture", "value"]
                     .iter()
                     .any(|key| text(key).is_some()),
@@ -3563,7 +3681,7 @@ impl<'t> Pass<'t, '_> {
                             let of = self.binding_type(binding, 0);
                             if let Some(ty) = of.as_ref().and_then(Of::known) {
                                 if is_project_name(&ty.name) {
-                                    members.insert(name.clone(), json!(ty.name));
+                                    members.insert(name.clone(), json!(ty.full()));
                                 }
                             }
                         }
@@ -3615,7 +3733,7 @@ fn result_types(list: Node<'_>) -> Vec<Node<'_>> {
 fn written(of: Of) -> Option<String> {
     let start = match of.start {
         Start::Type(ty) if !is_project_name(&ty.name) => return None,
-        Start::Type(ty) => ty.name,
+        Start::Type(ty) => ty.full(),
         Start::Function(name) => format!("{name}()"),
         Start::Fixture(name) => format!("@{name}"),
         Start::Value(name) => format!("*{name}"),

@@ -109,6 +109,10 @@ pub fn extract(
             &mut result,
         );
     }
+    if !language.holds_script() {
+        let tree = crate::parse_once(language, source)?;
+        crate::packages::leave_out(language.name(), source, tree.root_node(), &mut result);
+    }
     crate::reads::enter(language.name(), source, file_path, &mut result);
     if language == Language::Cpp {
         let tree = crate::parse_once(language, source)?;
@@ -5753,9 +5757,16 @@ fn emit_python_usages(
         }
     }
 
+    // `shop` and `cart` of `from shop.cart import total` are modules.
+    let module = match node.kind() {
+        "import_from_statement" => node.child_by_field_name("module_name"),
+        _ => None,
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        emit_python_usages(source, child, file_path, file_module_qname, result);
+        if Some(child) != module {
+            emit_python_usages(source, child, file_path, file_module_qname, result);
+        }
     }
 }
 
