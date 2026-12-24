@@ -95,6 +95,7 @@ use edit::*;
 mod member_rename;
 mod open_reads;
 mod overloads;
+mod rust_foreign;
 mod search;
 use search::*;
 mod read;
@@ -8102,6 +8103,14 @@ fn dispatch_expand(id: Option<&str>, json: bool, root: Option<&str>) -> Result<i
                 println!("{message}");
                 return Ok(1);
             }
+        }
+    }
+    if pack.command == "brief" {
+        let repo = resolve_root(root)?;
+        let tree = nav::brief_tree(&store, &repo, &pack.project, payload_json.as_ref())?;
+        if let Some(tree) = tree {
+            payload_text = tree;
+            payload_json = None;
         }
     }
     if json {

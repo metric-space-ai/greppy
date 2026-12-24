@@ -343,3 +343,222 @@ fn a_method_belongs_to_the_type_its_receiver_comes_to() {
         assert_eq!(listed, expected, "{name}: {out}");
     }
 }
+
+/// `files` in a repository of their own, indexed.
+fn of_files(name: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = fresh_dir(name);
+    let (repo, store) = (base.join("repo"), base.join("store"));
+    std::fs::create_dir_all(&store).unwrap();
+    let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    for (path, text) in [("Cargo.toml", manifest)].iter().chain(files) {
+        let path = repo.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let (code, out, err) = run(&["index", "."], &repo, &store);
+    assert_eq!(code, 0, "{out}{err}");
+    (repo, store)
+}
+
+#[test]
+fn a_path_means_the_function_of_that_module() {
+    let (repo, store) = of_files(
+        "module-paths",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod only;\npub mod other;\nuse std::sync::mpsc;\npub fn f1() {\n    other::open();\n}\npub fn f2() {\n    other::inner::open();\n}\npub fn f3() {\n    other::T::open();\n}\npub fn f4() {\n    only::open();\n}\npub fn open() {}\npub fn f5() {\n    drop(vec![mpsc::open::<u8>()]);\n    unknown!(mpsc::open::<u8>());\n    drop(vec![crate::other::open(), other::inner::open::<u8>()]);\n}\n",
+            ),
+            (
+                "src/only.rs",
+                "pub struct T;\nimpl T {\n    pub fn open() {}\n}\n",
+            ),
+            (
+                "src/other.rs",
+                "pub fn open() {}\npub struct T;\nimpl T {\n    pub fn open() {}\n}\npub mod inner {\n    pub fn open() {}\n}\nmod tests {\n    fn open() {}\n    fn g1() {\n        open();\n        super::open();\n    }\n}\npub fn g2() {\n    fn open() {}\n    open();\n}\n",
+            ),
+        ],
+    );
+    let callers = |symbol: &str| {
+        let out = who_calls(&repo, &store, symbol);
+        let rows = out.lines().filter(|line| line.contains(".rs:"));
+        rows.map(str::trim).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(
+        callers("src/other.rs::Function::open"),
+        "src/other.rs:13  tests::g1\nsrc/lib.rs:5  f1\nsrc/lib.rs:20  f5"
+    );
+    assert_eq!(
+        callers("src/other.rs::inner::open"),
+        "src/lib.rs:8  f2\nsrc/lib.rs:20  f5"
+    );
+    assert_eq!(callers("src/other.rs::T::open"), "src/lib.rs:11  f3");
+    assert_eq!(callers("src/only.rs::T::open"), "");
+    assert_eq!(callers("src/lib.rs::open"), "");
+}
+
+/// The places that `who-calls` lists, without the names.
+fn places(repo: &std::path::Path, store: &std::path::Path, symbol: &str) -> Vec<String> {
+    let out = who_calls(repo, store, symbol);
+    let rows = out.lines().filter(|line| line.contains(".rs:"));
+    let place = |row: &str| row.split_whitespace().next().unwrap().to_string();
+    rows.map(place).collect()
+}
+
+#[test]
+fn modules_that_other_modules_give_on() {
+    let lib = "pub mod net;\npub mod user;\n#[path = \"os/unix.rs\"]\npub mod system;\n";
+    let net = "mod wire;\npub mod futures {\n    pub use super::wire::{send, Packet};\n}\npub mod outer {\n    pub use crate::net::wire;\n}\npub mod tcp;\nmod tests {\n    use super::*;\n    fn check() {\n        assert!(near());\n    }\n}\nfn near() -> bool {\n    true\n}\n";
+    let user = "use crate::net::tcp;\npub fn f1() {\n    crate::net::futures::send();\n}\npub fn f2() {\n    tcp::wire::send();\n}\npub fn f3() {\n    crate::system::halt();\n}\npub fn f4(packet: &crate::net::futures::Packet) {\n    packet.size();\n}\n";
+    let (repo, store) = of_files(
+        "given-on-modules",
+        &[
+            ("src/lib.rs", lib),
+            ("src/net/mod.rs", net),
+            (
+                "src/net/wire.rs",
+                "pub fn send() {}\npub struct Packet;\nimpl Packet {\n    pub fn size(&self) {}\n}\n",
+            ),
+            ("src/net/tcp.rs", "pub use crate::net::wire;\npub fn send() {}\n"),
+            ("src/os/unix.rs", "pub fn halt() {}\n"),
+            ("src/user.rs", user),
+        ],
+    );
+    let places = |symbol: &str| places(&repo, &store, symbol);
+    assert_eq!(
+        places("src/net/wire.rs::send"),
+        ["src/net/mod.rs:3", "src/user.rs:3", "src/user.rs:6"]
+    );
+    assert_eq!(places("src/net/tcp.rs::send"), Vec::<String>::new());
+    assert_eq!(places("halt"), ["src/user.rs:9"]);
+    assert_eq!(places("Packet::size"), ["src/user.rs:12"]);
+    assert_eq!(places("near"), ["src/net/mod.rs:12"]);
+}
+
+#[test]
+fn calls_in_a_standard_macro_beside_an_import_of_all() {
+    let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nrayon = \"1\"\n";
+    let (repo, store) = of_files(
+        "macros-and-globs",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub mod tool;\npub mod hash {\n    pub fn digest() -> u32 {\n        1\n    }\n}\npub fn size() -> u32 {\n    1\n}\n",
+            ),
+            ("src/main.rs", "fn main() {}\n"),
+            (
+                "src/tool.rs",
+                "use crate::hash::digest;\nuse crate::*;\nuse rayon::prelude::*;\npub fn show() -> String {\n    println!(\"{}\", size());\n    digest();\n    format!(\"{}\", digest())\n}\n",
+            ),
+        ],
+    );
+    let places = |symbol: &str| places(&repo, &store, symbol);
+    assert_eq!(places("size"), ["src/tool.rs:5"]);
+    assert_eq!(places("digest"), ["src/tool.rs:6", "src/tool.rs:7"]);
+}
+
+#[test]
+fn the_type_that_a_path_names_has_the_method() {
+    let (repo, store) = of_files(
+        "written-types",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod dense;\npub mod sparse;\npub mod value;\n",
+            ),
+            (
+                "src/dense.rs",
+                "pub struct Table;\nimpl Table {\n    pub fn len(&self) -> usize {\n        1\n    }\n}\n",
+            ),
+            (
+                "src/sparse.rs",
+                "use crate::dense;\npub struct Table {\n    inner: dense::Table,\n}\nimpl Table {\n    pub fn len(&self) -> usize {\n        self.inner.len()\n    }\n}\npub fn from(table: &dense::Table) -> usize {\n    table.len()\n}\npub fn own(table: &Table, other: Option<&crate::dense::Table>) -> usize {\n    table.len()\n        + other.map(|other| other.len()).unwrap_or(0)\n}\n",
+            ),
+            (
+                "src/value.rs",
+                "pub struct Value;\nimpl Value {\n    pub fn as_array(&self) {}\n}\npub fn own(value: &Value) {\n    value.as_array();\n}\n",
+            ),
+            (
+                "src/bin/tool.rs",
+                "fn main() {}\nfn other(value: &std::option::Option<u8>, json: &serde_json::Value) {\n    json.as_array();\n}\n",
+            ),
+            (
+                "tool/Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nserde_json = \"1\"\n",
+            ),
+        ],
+    );
+    let places = |symbol: &str| places(&repo, &store, symbol);
+    assert_eq!(
+        places("src/dense.rs::Table::len"),
+        ["src/sparse.rs:7", "src/sparse.rs:11", "src/sparse.rs:15"]
+    );
+    assert_eq!(places("src/sparse.rs::Table::len"), ["src/sparse.rs:14"]);
+    assert_eq!(places("Value::as_array"), ["src/value.rs:6"]);
+}
+
+#[test]
+fn items_within_a_macro_are_known() {
+    let (repo, store) = of_files(
+        "item-macros",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod task;\nuse task::spawn;\npub fn start() -> u32 {\n    task::spawn(1) + spawn(2)\n}\n",
+            ),
+            (
+                "src/task.rs",
+                "cfg_rt! {\n    /// Starts a task.\n    pub fn spawn(size: u32) -> u32 {\n        Sleep::new(size).run()\n    }\n}\npin_project! {\n    pub struct Sleep {\n        #[pin]\n        size: u32,\n    }\n}\nimpl Sleep {\n    cfg_rt! {\n        pub fn new(size: u32) -> Self {\n            Sleep { size }\n        }\n    }\n    pub fn run(&self) -> u32 {\n        self.size\n    }\n}\ncfg_if::cfg_if! {\n    if #[cfg(unix)] {\n        pub fn on_unix() {}\n    } else {\n        pub fn elsewhere() {}\n    }\n}\n",
+            ),
+        ],
+    );
+    let out = who_calls(&repo, &store, "spawn");
+    assert!(out.contains("src/lib.rs:4  start"), "{out}");
+    let out = who_calls(&repo, &store, "Sleep::new");
+    assert!(out.contains("src/task.rs:4  spawn"), "{out}");
+    let out = who_calls(&repo, &store, "src/task.rs::Sleep");
+    assert!(out.contains("src/task.rs:4  spawn"), "{out}");
+    let out = who_calls(&repo, &store, "Sleep::run");
+    assert!(out.contains("src/task.rs:4  spawn"), "{out}");
+    let (_, out, err) = run(&["read", "spawn"], &repo, &store);
+    assert!(
+        out.contains("pub fn spawn(size: u32) -> u32 {"),
+        "{out}{err}"
+    );
+    for (name, line) in [("on_unix", 25), ("elsewhere", 27)] {
+        let (_, out, err) = run(&["search-symbol", name], &repo, &store);
+        assert!(out.contains(&format!("src/task.rs:{line}")), "{out}{err}");
+    }
+}
+
+#[test]
+fn a_method_that_a_path_names_without_a_call() {
+    let (repo, store) = of_files(
+        "method-values",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod rt;\nuse rt::{Draw, Handle};\npub fn value() {\n    let _ = Some(1).map(Handle::of);\n    let _ = Some(Handle::of(1)).map(Draw::paint);\n    let _ = Some(1).map(rt::Handle::of);\n}\npub fn tokens() {\n    unknown!(Handle::of(1), Draw::paint(&x));\n}\nmacro_rules! all {\n    ($x:expr) => {\n        Handle::of($x);\n        $crate::rt::Handle::of($x);\n    };\n}\n",
+            ),
+            (
+                "src/rt.rs",
+                "pub struct Handle(u32);\npub trait Draw {\n    fn paint(self);\n}\nimpl Handle {\n    pub fn of(size: u32) -> Self {\n        Handle(size)\n    }\n}\nimpl Draw for Handle {\n    fn paint(self) {}\n}\n",
+            ),
+        ],
+    );
+    let out = who_calls(&repo, &store, "Handle::of");
+    for line in [4, 5, 6, 9, 13, 14] {
+        assert!(
+            out.contains(&format!("src/lib.rs:{line}  ")),
+            "{line}: {out}"
+        );
+    }
+    let out = who_calls(&repo, &store, "Draw::paint");
+    for line in [5, 9] {
+        assert!(
+            out.contains(&format!("src/lib.rs:{line}  ")),
+            "{line}: {out}"
+        );
+    }
+}

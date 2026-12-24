@@ -13,9 +13,11 @@ use greppy_edit::verbs::{
     outside_constructors, overload_sites, own_export_sites, prototype_sites,
     rename_definition_sites, rename_identifier_sites,
 };
+use greppy_parser::script::code_tree;
 use greppy_parser::{SyntaxNode, SyntaxTree};
 use greppy_store::{Node, Store};
 
+use crate::rust_foreign::names_foreign;
 use crate::{line_range_to_bytes, overloads, EditRefusal, EditResult};
 
 const LIMIT: usize = 100_000;
@@ -771,11 +773,20 @@ pub(crate) fn plan_rust(
         .cloned()
         .collect::<Vec<_>>();
     let others = resolved_lines(store, &others, false)?;
+    // `Flag::Arg` beside a type `Arg`.
+    let variants = store
+        .list_nodes_by_name(&first.project, name, LIMIT)?
+        .into_iter()
+        .filter(|node| is_rust(&node.file_path) && node.label == "EnumVariant")
+        .collect::<Vec<_>>();
+    let variants = resolved_lines(store, &variants, false)?;
     let is_value = matches!(&*first.label, "Function" | "Method" | "AssocConst");
     // From the disk: a file that came after the index has uses, too.
     let Ok(files) = greppy_discover::walk(root) else {
         return Ok(None);
     };
+    let paths = files.iter().map(|entry| entry.rel_path.as_str());
+    let crates = greppy_indexer::foreign::foreign_crates(root, paths);
     for entry in &files {
         let path = entry.rel_path.as_str();
         if !is_rust(path) {
@@ -803,19 +814,45 @@ pub(crate) fn plan_rust(
         // The parameter of a closure stays unproven.
         let is_local =
             |site: &(usize, usize)| locals.contains(site) && !in_closure_over(&source, name, *site);
-        let tree = greppy_parser::parse(greppy_parser::Language::Rust, &source).ok();
-        let leads_on = |site: &(usize, usize)| {
-            is_value && tree.as_ref().is_some_and(|tree| leads_on(tree, *site))
+        let tree = code_tree(greppy_parser::Language::Rust, &source).map(|(_, tree)| tree);
+        // The only one of the name in `use a::{\n    b,\n    Name,\n};`, whose
+        // import stands with the first line.
+        let all_sites = sites.clone();
+        let is_other_import = |site: &(usize, usize)| {
+            let import = tree.as_ref().and_then(|tree| import_around(tree, *site));
+            import.is_some_and(|import| {
+                let first = line_at(&source, import.start);
+                let last = line_at(&source, import.end);
+                let of_name = all_sites.iter().filter(|site| import.contains(&site.0));
+                of_name.count() == 1
+                    && (first..=last).any(|line| others.contains(&(path.to_string(), line)))
+            })
         };
-        let (paths, sites): (Vec<_>, Vec<_>) = sites.into_iter().partition(leads_on);
-        for (start, _) in paths {
+        let is_elsewhere = |site: &(usize, usize)| {
+            let before = source[..site.0].trim_ascii_end();
+            let called_on = before.ends_with(b".") && !before.ends_with(b"..");
+            let of_enum = before.ends_with(b"::")
+                && variants.contains(&(path.to_string(), line_at(&source, site.0)));
+            // `command.spawn()` is never the function `spawn`.
+            !planned.contains(site)
+                && (called_on && first.label != "Method" || of_enum || is_other_import(site))
+                || tree.as_ref().is_some_and(|tree| {
+                    is_value && leads_on(tree, *site)
+                        || !planned.contains(site)
+                            && !is_value
+                            && is_of_type_parameter(tree, &source, *site, name)
+                        || !planned.contains(site) && names_foreign(tree, &source, *site, &crates)
+                })
+        };
+        let (elsewhere, sites): (Vec<_>, Vec<_>) = sites.into_iter().partition(is_elsewhere);
+        for (start, _) in elsewhere {
             let line = line_at(&source, start);
             if !sites.iter().any(|site| line_at(&source, site.0) == line) {
                 open.remove(&(path.to_string(), line));
             }
         }
         let mut on_line: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-        for site in sites {
+        for site in sites.iter().copied() {
             let line = line_at(&source, site.0);
             // A field or a constant of the name is a definition of its own.
             let another = defined.contains(&site) || fields.contains(&site) || is_local(&site);
@@ -854,6 +891,49 @@ pub(crate) fn plan_rust(
     }))
 }
 
+/// Whether the Rust name at `site` is the `Item` of `fn first<Item>() -> Item`.
+fn is_of_type_parameter(
+    tree: &greppy_parser::SyntaxTree,
+    source: &[u8],
+    site: (usize, usize),
+    name: &str,
+) -> bool {
+    let mut around = tree.root_node().descendant_for_byte_range(site.0, site.1);
+    if around.is_some_and(|name| !starts_path(name)) {
+        return false;
+    }
+    while let Some(node) = around {
+        if let Some(parameters) = node.child_by_field_name("type_parameters") {
+            let mut all = (0..parameters.named_child_count())
+                .filter_map(|at| parameters.named_child(at))
+                .filter_map(|parameter| parameter.child_by_field_name("name"));
+            if all.any(|parameter| source.get(parameter.byte_range()) == Some(name.as_bytes())) {
+                return true;
+            }
+        }
+        around = node.parent();
+    }
+    false
+}
+
+/// Whether nothing of a path stands before `name`.
+fn starts_path(name: greppy_parser::SyntaxNode) -> bool {
+    name.prev_sibling()
+        .is_none_or(|before| before.kind() != "::")
+}
+
+/// The bytes of the `use` that the Rust name at `site` stands in.
+fn import_around(
+    tree: &greppy_parser::SyntaxTree,
+    site: (usize, usize),
+) -> Option<std::ops::Range<usize>> {
+    let mut node = tree.root_node().descendant_for_byte_range(site.0, site.1)?;
+    while node.kind() != "use_declaration" {
+        node = node.parent()?;
+    }
+    Some(node.byte_range())
+}
+
 /// Whether more of a path follows the Rust name at `site`: `greet` in
 /// `crate::greet::Host` is a module, and no function.
 fn leads_on(tree: &greppy_parser::SyntaxTree, site: (usize, usize)) -> bool {
@@ -873,7 +953,7 @@ fn leads_on(tree: &greppy_parser::SyntaxTree, site: (usize, usize)) -> bool {
 /// Whether the Rust name at `site` stands in a closure that has a parameter of
 /// that name.
 fn in_closure_over(source: &[u8], name: &str, site: (usize, usize)) -> bool {
-    let Ok(tree) = greppy_parser::parse(greppy_parser::Language::Rust, source) else {
+    let Some((_, tree)) = code_tree(greppy_parser::Language::Rust, source) else {
         return true;
     };
     let mut around = tree.root_node().descendant_for_byte_range(site.0, site.1);
@@ -902,7 +982,12 @@ fn rebound(tree: &SyntaxTree, source: &[u8], site: (usize, usize), name: &str) -
             if wanted(node) {
                 return true;
             }
-            stack.extend((0..node.named_child_count()).filter_map(|at| node.named_child(at)));
+            // `if is_open(door)` behind the pattern of a match arm binds nothing.
+            let guard = (node.kind() == "match_pattern")
+                .then(|| node.child_by_field_name("condition"))
+                .flatten();
+            let parts = (0..node.named_child_count()).filter_map(|at| node.named_child(at));
+            stack.extend(parts.filter(|part| Some(*part) != guard));
         }
         false
     };

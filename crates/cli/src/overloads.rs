@@ -1,5 +1,7 @@
 //! Names of definitions that share their name: `over`, `over#2`, `Book.Meta`.
 
+use std::collections::hash_map::Entry;
+
 use greppy_core::Result;
 use greppy_search::graph::SearchGraphRow;
 use greppy_store::{Node, Store};
@@ -163,13 +165,23 @@ pub(crate) fn standing_in<'a>(
     let Some(last) = wanted.last() else {
         return Ok(Vec::new());
     };
+    // By their projects, as there may be hundreds of rows for `String::new`.
+    let mut named = std::collections::HashMap::new();
     let mut inside = Vec::new();
     for row in rows {
-        let around = store.list_nodes_by_name(&row.project, last, 1_000)?;
+        let around = match named.entry(&*row.project) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let mut around = store.list_nodes_by_name(&row.project, last, 1_000)?;
+                around.retain(|node| {
+                    !matches!(&*node.label, "Module" | "File" | "Variable" | "Field")
+                });
+                new.insert(around)
+            }
+        };
         let stands = around.iter().any(|node| {
             node.id != row.id
                 && node.file_path == row.file_path
-                && !matches!(&*node.label, "Module" | "File" | "Variable" | "Field")
                 && (node.start_line..=node.end_line).contains(&row.start_line)
                 && node.end_line >= row.end_line
                 && (node.start_line, node.end_line) != (row.start_line, row.end_line)

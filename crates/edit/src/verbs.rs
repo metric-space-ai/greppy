@@ -1361,7 +1361,7 @@ pub fn own_export_sites(path: &Path, content: &[u8], name: &str) -> Vec<(usize, 
     if !language.is_js_family() {
         return Vec::new();
     }
-    let Ok(tree) = greppy_parser::parse(language, content) else {
+    let Some((_, tree)) = greppy_parser::script::code_tree(language, content) else {
         return Vec::new();
     };
     let own = |(start, end): &(usize, usize)| {
@@ -2369,6 +2369,11 @@ fn call_argument_sites(
     Some(out)
 }
 
+/// Whether a file is worth parsing for a name.
+fn contains(content: &[u8], name: &[u8]) -> bool {
+    !name.is_empty() && content.windows(name.len()).any(|bytes| bytes == name)
+}
+
 fn count_workspace_calls(
     workspace_root: &Path,
     language: Language,
@@ -2430,6 +2435,9 @@ fn count_workspace_calls(
                         source,
                     })?
                 };
+                if !contains(&content, name) {
+                    continue;
+                }
                 count += call_argument_sites(language, &content, &[(0, usize::MAX)], name)
                     .unwrap_or_default()
                     .len();
@@ -2738,6 +2746,9 @@ fn count_workspace_residuals(
                         source,
                     })?
                 };
+                if !contains(&content, name) {
+                    continue;
+                }
                 count += identifier_sites(language, &content, (0, content.len()), name)
                     .map(|sites| sites.len())
                     .unwrap_or_else(|| {
@@ -2850,6 +2861,139 @@ pub fn rename_symbol_files_scoped(
     rename_symbol_files_with_residual_scope(workspace_root, scopes, from, to, options, true)
 }
 
+/// What a rename does to one file.
+struct RenamedFile {
+    plan: SemanticFilePlan,
+    /// None of the names was found.
+    is_missing: bool,
+    /// All of them have the new name.
+    is_done: bool,
+    /// Where the old name stays as the key of an object.
+    keys: Vec<usize>,
+}
+
+fn plan_renamed_file(
+    workspace_root: &Path,
+    scope: &RenameFileScope,
+    from: &str,
+    to: &str,
+    options: &VerbOptions,
+    keys_follow: bool,
+) -> Result<RenamedFile> {
+    let abs = workspace_root.join(&scope.rel_path);
+    let snapshot = Snapshot::read(&abs)?;
+    let language = greppy_parser::language_for_path(&abs);
+    let mut sites = Vec::new();
+    let mut replacement_sites = Vec::new();
+    for &(start, end) in &scope.spans {
+        let range = (start, end.min(snapshot.content.len()));
+        if range.0 > range.1 {
+            continue;
+        }
+        if let Some(mut found) =
+            identifier_sites(language, &snapshot.content, range, from.as_bytes())
+        {
+            sites.append(&mut found);
+        }
+        if let Some(mut found) = identifier_sites(language, &snapshot.content, range, to.as_bytes())
+        {
+            replacement_sites.append(&mut found);
+        }
+    }
+    sites.sort_unstable();
+    sites.dedup();
+    replacement_sites.sort_unstable();
+    replacement_sites.dedup();
+    let is_missing = sites.is_empty() && scope.others.is_empty();
+    let is_done = sites.is_empty() && !replacement_sites.is_empty();
+    let mut keys = if keys_follow {
+        Vec::new()
+    } else {
+        shorthand_keys(language, &snapshot.content, &sites)
+    };
+    keys.retain(|start| !scope.keys.contains(start));
+    let others = scope.others.iter().enumerate();
+    let others = others.map(|(index, (start, end, text))| PlannedOp {
+        id: format!("rename-{}-other-{index}", scope.rel_path),
+        range: (*start, *end),
+        replacement: text.clone().into_bytes(),
+    });
+    let mut ops: Vec<PlannedOp> = sites
+        .iter()
+        .enumerate()
+        .map(|(index, &(start, end))| PlannedOp {
+            id: format!("rename-{}-{index}", scope.rel_path),
+            range: (start, end),
+            replacement: if scope.keys.contains(&start) {
+                format!("{to}: {from}").into_bytes()
+            } else if keys.contains(&start) {
+                format!("{from}: {to}").into_bytes()
+            } else {
+                to.as_bytes().to_vec()
+            },
+        })
+        .chain(others)
+        .collect();
+    ops.sort_by_key(|op| op.range);
+    let plan = plan_semantic_file(
+        &scope.rel_path,
+        snapshot,
+        ops,
+        language,
+        &format!("rename-{}", scope.rel_path),
+        scope.spans.len() + scope.others.len(),
+        options,
+    )?;
+    Ok(RenamedFile {
+        plan,
+        is_missing,
+        is_done,
+        keys,
+    })
+}
+
+/// `plan` of every file, in their order. Each is parsed several times to prove
+/// that the edit breaks nothing, so many files are shared among the processors.
+fn for_each_file<S: Sync, T: Send>(files: &[S], plan: impl Fn(&S) -> T + Sync) -> Vec<T> {
+    const MAX_THREADS: usize = 8;
+    const STACK: usize = 16 << 20;
+    let processors = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let threads = processors.min(MAX_THREADS).min(files.len() / 2);
+    if threads < 2 {
+        return files.iter().map(plan).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = &next;
+    let plan = &plan;
+    let work = move || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(file) = files.get(index) else {
+                return done;
+            };
+            done.push((index, plan(file)));
+        }
+    };
+    let mut planned: Vec<(usize, T)> = std::thread::scope(|scope| {
+        // Code may be nested deeply.
+        let thread = || std::thread::Builder::new().stack_size(STACK);
+        let others: Vec<_> = (1..threads)
+            .filter_map(|_| thread().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut planned = work();
+        for thread in others {
+            match thread.join() {
+                Ok(done) => planned.extend(done),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        planned
+    });
+    planned.sort_by_key(|(index, _)| *index);
+    planned.into_iter().map(|(_, planned)| planned).collect()
+}
+
 fn rename_symbol_files_with_residual_scope(
     workspace_root: &Path,
     scopes: &[RenameFileScope],
@@ -2903,78 +3047,18 @@ fn rename_symbol_files_with_residual_scope(
     let mut already_renamed = true;
     let mut all_valid = true;
     let mut kept_keys = Vec::new();
-    for scope in scopes {
-        let abs = workspace_root.join(&scope.rel_path);
-        let snapshot = Snapshot::read(&abs)?;
-        let language = greppy_parser::language_for_path(&abs);
-        let mut sites = Vec::new();
-        let mut replacement_sites = Vec::new();
-        for &(start, end) in &scope.spans {
-            let range = (start, end.min(snapshot.content.len()));
-            if range.0 > range.1 {
-                continue;
-            }
-            if let Some(mut found) =
-                identifier_sites(language, &snapshot.content, range, from.as_bytes())
-            {
-                sites.append(&mut found);
-            }
-            if let Some(mut found) =
-                identifier_sites(language, &snapshot.content, range, to.as_bytes())
-            {
-                replacement_sites.append(&mut found);
-            }
-        }
-        sites.sort_unstable();
-        sites.dedup();
-        replacement_sites.sort_unstable();
-        replacement_sites.dedup();
-        missing_scope |= sites.is_empty() && scope.others.is_empty();
-        already_renamed &= sites.is_empty() && !replacement_sites.is_empty();
-        let mut keys = if keys_follow {
-            Vec::new()
-        } else {
-            shorthand_keys(language, &snapshot.content, &sites)
-        };
-        keys.retain(|start| !scope.keys.contains(start));
-        kept_keys.extend(keys.iter().map(|start| (scope.rel_path.as_str(), *start)));
-        let others = scope.others.iter().enumerate();
-        let others = others.map(|(index, (start, end, text))| PlannedOp {
-            id: format!("rename-{}-other-{index}", scope.rel_path),
-            range: (*start, *end),
-            replacement: text.clone().into_bytes(),
-        });
-        let mut ops: Vec<PlannedOp> = sites
-            .iter()
-            .enumerate()
-            .map(|(index, &(start, end))| PlannedOp {
-                id: format!("rename-{}-{index}", scope.rel_path),
-                range: (start, end),
-                replacement: if scope.keys.contains(&start) {
-                    format!("{to}: {from}").into_bytes()
-                } else if keys.contains(&start) {
-                    format!("{from}: {to}").into_bytes()
-                } else {
-                    to.as_bytes().to_vec()
-                },
-            })
-            .chain(others)
-            .collect();
-        ops.sort_by_key(|op| op.range);
-        let plan = plan_semantic_file(
-            &scope.rel_path,
-            snapshot,
-            ops,
-            language,
-            &format!("rename-{}", scope.rel_path),
-            scope.spans.len() + scope.others.len(),
-            options,
-        )?;
-        all_valid &= plan.valid;
-        if let Some(publication) = plan.publication {
-            publications.push(publication);
-        }
-        reports.push(plan.report);
+    let planned = for_each_file(scopes, |scope| {
+        plan_renamed_file(workspace_root, scope, from, to, options, keys_follow)
+    });
+    for (scope, planned) in scopes.iter().zip(planned) {
+        let planned = planned?;
+        missing_scope |= planned.is_missing;
+        already_renamed &= planned.is_done;
+        let keys = planned.keys.into_iter();
+        kept_keys.extend(keys.map(|start| (scope.rel_path.as_str(), start)));
+        all_valid &= planned.plan.valid;
+        publications.extend(planned.plan.publication);
+        reports.push(planned.plan.report);
     }
 
     let mut status = if from == to || already_renamed {

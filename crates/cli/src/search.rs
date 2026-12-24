@@ -1087,41 +1087,110 @@ mod case_insensitive_diagnostic_tests {
     }
 }
 
-fn search_pattern_rows(
-    project: &str,
-    root_path: &std::path::Path,
-    hits: &[greppy_search::CodeHit],
-    kind: Option<&str>,
-    progress: &query_progress::LocalQueryProgress,
-) -> Result<Vec<SearchPatternRow>> {
-    let mut source_cache: std::collections::HashMap<String, Option<Vec<String>>> =
-        Default::default();
-    let mut live_nodes: std::collections::HashMap<String, Vec<greppy_store::Node>> =
-        Default::default();
-    let mut rows = Vec::new();
-    progress.phase("enriching_matches", hits.len(), "matches");
-    for (index, hit) in hits.iter().enumerate() {
-        progress.completed(index);
-        let Some(match_line) = parse_search_code_match(hit) else {
-            continue;
-        };
-        if !live_nodes.contains_key(&match_line.file) {
-            let nodes = live_search_pattern_nodes(root_path, project, &match_line.file)?;
-            live_nodes.insert(match_line.file.clone(), nodes);
+/// The definitions around the matches of a `search-pattern`, by their files.
+struct SearchPatternDefinitions<'a> {
+    root: &'a std::path::Path,
+    project: &'a str,
+    index: Option<greppy_store::Store>,
+    nodes: std::collections::HashMap<String, Vec<greppy_store::Node>>,
+    lines: std::collections::HashMap<String, Option<Vec<String>>>,
+}
+
+impl<'a> SearchPatternDefinitions<'a> {
+    fn new(root: &'a std::path::Path, project: &'a str) -> Self {
+        // Only what is there: a search for text neither makes nor mends an index.
+        let path = workspace_locator::store_path(root);
+        let index = path.exists().then(|| {
+            greppy_store::Store::open_with(&path, greppy_store::OpenOptions::read_only()).ok()
+        });
+        Self {
+            root,
+            project,
+            index: index.flatten(),
+            nodes: Default::default(),
+            lines: Default::default(),
         }
-        let nodes = &live_nodes[&match_line.file];
-        let is_around = |node: &&greppy_store::Node| {
-            node.start_line <= match_line.line && match_line.line <= node.end_line
-        };
-        let in_function = greppy_search::graph::assigns_attributes(&match_line.file)
-            && nodes
-                .iter()
-                .filter(is_around)
-                .any(|node| greppy_search::graph::is_function(&node.label));
-        let node = nodes
+    }
+
+    fn of(&mut self, file: &str) -> Result<&[greppy_store::Node]> {
+        if !self.nodes.contains_key(file) {
+            let nodes = self.read(file)?;
+            self.nodes.insert(file.to_owned(), nodes);
+        }
+        Ok(&self.nodes[file])
+    }
+
+    fn read(&self, file: &str) -> Result<Vec<greppy_store::Node>> {
+        let path = self.root.join(file);
+        let language = greppy_parser::language_for_path(&path);
+        if !language.is_supported() {
+            return Ok(Vec::new());
+        }
+        let source = std::fs::read(&path)
+            .map_err(|error| Error::io(format!("read scoped match {}", path.display()), error))?;
+        if let Some(nodes) = self.indexed(file, language, &source) {
+            return Ok(nodes);
+        }
+        let extracted = greppy_parser::extract(language, &source, file)?;
+        Ok(extracted
+            .nodes
+            .into_iter()
+            .map(|node| greppy_store::Node {
+                id: 0,
+                project: self.project.to_owned(),
+                label: node.label,
+                name: node.name,
+                qualified_name: node.qualified_name,
+                file_path: file.to_owned(),
+                start_line: i64::from(node.start_line),
+                end_line: i64::from(node.end_line),
+                properties: node.properties,
+            })
+            .collect())
+    }
+
+    /// What the index has of a file with exactly these bytes. To extract it
+    /// again takes a hundred times as long.
+    fn indexed(
+        &self,
+        file: &str,
+        language: greppy_parser::Language,
+        source: &[u8],
+    ) -> Option<Vec<greppy_store::Node>> {
+        let store = self.index.as_ref()?;
+        let state = store.get_file_state(self.project, file).ok()??;
+        let is_same = state.size == source.len() as i64
+            && state.extractor_version == greppy_parser::extraction_revision(language)
+            && state.sha256 == edit::edit_sha256_hex(source);
+        if !is_same {
+            return None;
+        }
+        let mut nodes = store.list_nodes_for_file(self.project, file).ok()?;
+        // The file itself, which stands for its first line.
+        nodes.retain(|node| {
+            !is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
+        });
+        (!nodes.is_empty()).then_some(nodes)
+    }
+
+    fn describe(&mut self, row: &mut SearchPatternRow) -> Result<()> {
+        let (file, line) = (&row.hit.file, row.hit.line);
+        let nodes = self.of(file)?;
+        let is_around =
+            |node: &&greppy_store::Node| node.start_line <= line && line <= node.end_line;
+        let in_function = nodes
             .iter()
             .filter(is_around)
-            .filter(|node| !(in_function && node.label == "Field"))
+            .any(|node| greppy_search::graph::is_function(&node.label));
+        let assigns = greppy_search::graph::assigns_attributes(file);
+        // `static ONCE` in a function is where it is, but not what it is in.
+        let is_part = |node: &greppy_store::Node| {
+            in_function && (node.label == "Variable" || node.label == "Field" && assigns)
+        };
+        row.node = nodes
+            .iter()
+            .filter(is_around)
+            .filter(|node| !is_part(node))
             .min_by(|left, right| {
                 right
                     .start_line
@@ -1130,24 +1199,44 @@ fn search_pattern_rows(
                     .then_with(|| left.qualified_name.cmp(&right.qualified_name))
             })
             .cloned();
-        if kind.is_some()
-            && node
-                .as_ref()
-                .is_none_or(|node| !search_kind_matches(root_path, node, kind))
-        {
-            continue;
+        if let Some(node) = &row.node {
+            let lines = self.lines.entry(node.file_path.clone());
+            let lines = lines.or_insert_with(|| nav_file_lines(self.root, &node.file_path));
+            row.test = nav_is_test(lines.as_ref(), node);
         }
-        let test = node.as_ref().is_some_and(|node| {
-            let lines = source_cache
-                .entry(node.file_path.clone())
-                .or_insert_with(|| nav_file_lines(root_path, &node.file_path));
-            nav_is_test(lines.as_ref(), node)
-        });
-        rows.push(SearchPatternRow {
-            hit: match_line,
-            node,
-            test,
-        });
+        Ok(())
+    }
+}
+
+/// The matches in the order they are shown. Of which definition one is part is
+/// only known here if a kind is asked for; otherwise it is found for the rows
+/// that are shown.
+fn search_pattern_rows(
+    definitions: &mut SearchPatternDefinitions<'_>,
+    hits: &[greppy_search::CodeHit],
+    kind: Option<&str>,
+    progress: &query_progress::LocalQueryProgress,
+) -> Result<Vec<SearchPatternRow>> {
+    let mut rows = Vec::new();
+    progress.phase("enriching_matches", hits.len(), "matches");
+    for (index, hit) in hits.iter().enumerate() {
+        progress.completed(index);
+        let Some(hit) = parse_search_code_match(hit) else {
+            continue;
+        };
+        let mut row = SearchPatternRow {
+            hit,
+            node: None,
+            test: false,
+        };
+        if kind.is_some() {
+            definitions.describe(&mut row)?;
+            let is_meant = |node| search_kind_matches(definitions.root, node, kind);
+            if !row.node.as_ref().is_some_and(is_meant) {
+                continue;
+            }
+        }
+        rows.push(row);
     }
     progress.completed(hits.len());
     let mut per_file: std::collections::BTreeMap<String, usize> = Default::default();
@@ -1161,36 +1250,6 @@ fn search_pattern_rows(
             .then_with(|| left.hit.line.cmp(&right.hit.line))
     });
     Ok(rows)
-}
-
-fn live_search_pattern_nodes(
-    root_path: &std::path::Path,
-    project: &str,
-    file: &str,
-) -> Result<Vec<greppy_store::Node>> {
-    let path = root_path.join(file);
-    let language = greppy_parser::language_for_path(&path);
-    if !language.is_supported() {
-        return Ok(Vec::new());
-    }
-    let source = std::fs::read(&path)
-        .map_err(|error| Error::io(format!("read scoped match {}", path.display()), error))?;
-    let extracted = greppy_parser::extract(language, &source, file)?;
-    Ok(extracted
-        .nodes
-        .into_iter()
-        .map(|node| greppy_store::Node {
-            id: 0,
-            project: project.to_owned(),
-            label: node.label,
-            name: node.name,
-            qualified_name: node.qualified_name,
-            file_path: file.to_owned(),
-            start_line: i64::from(node.start_line),
-            end_line: i64::from(node.end_line),
-            properties: node.properties,
-        })
-        .collect())
 }
 
 fn search_pattern_row_json(
@@ -1314,6 +1373,21 @@ fn print_search_pattern_definition_source(
     Ok(true)
 }
 
+/// Which of `total` rows are printed.
+fn search_pattern_window(total: usize, all: bool) -> std::ops::Range<usize> {
+    const FULL_LIMIT: usize = 25;
+    // Five rows made agents re-query for the next page on every larger
+    // result (v3 bench: "40 matches; showing 5"); twenty stays compact.
+    const SUMMARY_ROWS: usize = 20;
+    let summarize = !all && total > FULL_LIMIT;
+    let default_shown = if summarize { SUMMARY_ROWS } else { total };
+    let start = cli_result_offset().min(total);
+    let shown = default_shown
+        .min(cli_result_limit_raw().unwrap_or(usize::MAX))
+        .min(total - start);
+    start..start + shown
+}
+
 fn print_search_pattern_rows(
     rows: &[SearchPatternRow],
     code: bool,
@@ -1323,21 +1397,13 @@ fn print_search_pattern_rows(
     root_path: &std::path::Path,
 ) -> Result<()> {
     let fixed = mode.fixed;
-    const FULL_LIMIT: usize = 25;
-    // Five rows made agents re-query for the next page on every larger
-    // result (v3 bench: "40 matches; showing 5"); twenty stays compact.
-    const SUMMARY_ROWS: usize = 20;
     let mut per_file: std::collections::BTreeMap<&str, usize> = Default::default();
     for row in rows {
         *per_file.entry(&row.hit.file).or_insert(0) += 1;
     }
-    let summarize = !all && rows.len() > FULL_LIMIT;
-    let default_shown = if summarize { SUMMARY_ROWS } else { rows.len() };
     let offset = cli_result_offset();
-    let start = offset.min(rows.len());
-    let shown = default_shown
-        .min(cli_result_limit_raw().unwrap_or(usize::MAX))
-        .min(rows.len() - start);
+    let window = search_pattern_window(rows.len(), all);
+    let (start, shown) = (window.start, window.len());
     let buffered = OUTPUT_CAPTURE.with(|capture| capture.borrow().is_some());
     if buffered {
         NAV_TEXT_WINDOW.with(|window| {
@@ -1502,12 +1568,16 @@ pub(crate) fn dispatch_search_code(
             .is_some_and(|(file, _)| path_filters.matches(file))
     });
 
-    let rows = search_pattern_rows(&project, &root_path, &all_hits, kind, &local_progress)?;
+    let mut definitions_of = SearchPatternDefinitions::new(&root_path, &project);
+    let mut rows = search_pattern_rows(&mut definitions_of, &all_hits, kind, &local_progress)?;
     if json {
         let mut shown: Vec<serde_json::Value> = Vec::new();
         let mut definitions = std::collections::HashMap::<String, usize>::new();
         let shown_matches = cli_result_limit_unless_all(SEARCH_CODE_LIMIT, all).min(rows.len());
-        for row in rows.iter().take(shown_matches) {
+        for row in rows.iter_mut().take(shown_matches) {
+            if kind.is_none() {
+                definitions_of.describe(row)?;
+            }
             let value = search_pattern_row_json(row, &root_path, code)?;
             let key = value
                 .get("qualified_name")
@@ -1603,6 +1673,12 @@ pub(crate) fn dispatch_search_code(
         // grep's code, as the prompt promises for the search commands. The
         // status block above carries the guidance.
         return Ok(1);
+    }
+    if kind.is_none() {
+        let window = search_pattern_window(rows.len(), all);
+        for row in &mut rows[window] {
+            definitions_of.describe(row)?;
+        }
     }
     print_search_pattern_rows(&rows, code, all, q, mode, &root_path)?;
     Ok(0)

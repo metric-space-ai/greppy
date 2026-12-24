@@ -48,6 +48,18 @@ pub(crate) fn owner(source: &[u8], value: Node<'_>) -> Option<String> {
     }
 }
 
+/// The path to [`owner`], where the type is written with one.
+pub(crate) fn owner_path(source: &[u8], value: Node<'_>) -> Option<String> {
+    let pass = Pass {
+        source,
+        ways: false,
+    };
+    match pass.value(value, 0)? {
+        Ty::One(ty) => crate::extract::rust_receiver_type_path(source, ty),
+        _ => None,
+    }
+}
+
 /// The way to `value`, for the index, which knows the types of all files: a
 /// type as it is written, or `path()` for what a function gives, and then one
 /// step after the other:

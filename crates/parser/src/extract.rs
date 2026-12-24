@@ -90,6 +90,10 @@ pub fn extract(
     if !is_written_by_hand(language.name(), source) {
         return Ok(ExtractionResult::default());
     }
+    let opened = (language == Language::Rust)
+        .then(|| crate::item_macros::open(source))
+        .flatten();
+    let source = opened.as_ref().map_or(source, |opened| &opened.source);
     let mut result = extract_language(language, source, file_path)?;
     if !language.holds_script() {
         let tree = crate::parse_once(language, source)?;
@@ -117,6 +121,9 @@ pub fn extract(
         crate::packages::leave_out(language.name(), source, tree.root_node(), &mut result);
     }
     crate::reads::enter(language.name(), source, file_path, &mut result);
+    if let Some(opened) = &opened {
+        result.edges.extend(opened.uses(file_path));
+    }
     crate::attributes::leave_out(language.name(), source, &mut result);
     if language == Language::Cpp {
         let tree = crate::parse_once(language, source)?;
@@ -1994,6 +2001,27 @@ fn rust_deref_wrapper(name: &str) -> bool {
 /// `Deref` wrappers above are transparent, `Self` is the enclosing impl type,
 /// and `dyn Trait` / `impl Trait` name the trait. `fs::File` of the standard
 /// library is `std::File`, so that it is no `File` of the project.
+fn path_in_type<'t>(source: &[u8], node: Node<'t>, owner: &str) -> Option<Node<'t>> {
+    if node.kind() == "scoped_type_identifier" {
+        let name = node.child_by_field_name("name")?;
+        return (node_text(source, name) == owner).then_some(node);
+    }
+    (0..node.named_child_count())
+        .filter_map(|index| node.named_child(index))
+        .find_map(|child| path_in_type(source, child, owner))
+}
+
+/// `serde_json::Value` for `&serde_json::Value`, the type whose methods a value
+/// of `ty` has, if a path leads to it.
+pub(crate) fn rust_receiver_type_path(source: &[u8], ty: Node<'_>) -> Option<String> {
+    let mut names = Vec::new();
+    type_identifiers_in(source, ty, &mut names);
+    let owner = names.into_iter().find(|name| !rust_deref_wrapper(name))?;
+    let path = node_text(source, path_in_type(source, ty, owner)?);
+    let is_plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | ':');
+    path.chars().all(is_plain).then(|| path.to_string())
+}
+
 pub(crate) fn rust_receiver_type_owner(
     source: &[u8],
     ty: Node<'_>,
@@ -2005,16 +2033,7 @@ pub(crate) fn rust_receiver_type_owner(
     if owner == "Self" {
         return enclosing_impl_type(source, at).map(str::to_string);
     }
-    fn path_to<'t>(source: &[u8], node: Node<'t>, owner: &str) -> Option<Node<'t>> {
-        if node.kind() == "scoped_type_identifier" {
-            let name = node.child_by_field_name("name")?;
-            return (node_text(source, name) == owner).then_some(node);
-        }
-        (0..node.named_child_count())
-            .filter_map(|index| node.named_child(index))
-            .find_map(|child| path_to(source, child, owner))
-    }
-    let is_std = path_to(source, ty, owner).is_some_and(|path| {
+    let is_std = path_in_type(source, ty, owner).is_some_and(|path| {
         crate::rust_elements::is_std_path(source, path, node_text(source, path))
     });
     Some(match is_std {
@@ -2672,16 +2691,19 @@ fn rust_node_is_call_target(node: Node<'_>, call: Node<'_>) -> bool {
             // Turbofish arguments belong to the call's type/value inputs,
             // not its callee. Suppressing the entire generic_function loses
             // parse::<Response>() and parse::<module::Response>().
-            if function.kind() == "generic_function" {
-                for index in 0..function.named_child_count() {
-                    if function.named_child(index).is_some_and(|child| {
-                        child.kind() == "type_arguments" && node_contains(child, node)
-                    }) {
-                        return false;
-                    }
-                }
+            // Neither are they in `Vec::<Response>::new()`, nor is what
+            // `<Response as Default>::default()` names in its brackets.
+            if !node_contains(function, node) {
+                return false;
             }
-            node_contains(function, node)
+            let mut around = node.up();
+            while let Some(outer) = around.filter(|outer| outer.id() != function.id()) {
+                if matches!(outer.kind(), "type_arguments" | "bracketed_type") {
+                    return false;
+                }
+                around = outer.up();
+            }
+            true
         })
         .unwrap_or(false)
 }
@@ -2771,13 +2793,19 @@ fn rust_usage_has_local_value_binding(source: &[u8], reference: Node<'_>, name: 
         if matches!(pattern.kind(), "identifier" | "shorthand_field_identifier") {
             return node_text(source, pattern) == name;
         }
+        // `Poll::Ready =>`
+        if pattern.kind() == "scoped_identifier" {
+            return false;
+        }
         let constructor = pattern.child_by_field_name("type");
         let field_label = (pattern.kind() == "field_pattern")
             .then(|| pattern.child_by_field_name("name"))
             .flatten();
+        // `if is_open(door)` behind the pattern of a match arm.
+        let guard = pattern.child_by_field_name("condition");
         (0..pattern.named_child_count())
             .filter_map(|index| pattern.named_child(index))
-            .filter(|child| Some(*child) != constructor && Some(*child) != field_label)
+            .filter(|child| ![constructor, field_label, guard].contains(&Some(*child)))
             .any(|child| binds(source, child, name))
     }
     // A pattern's declaration is not a read of a same-named module value.
@@ -2875,7 +2903,9 @@ fn rust_usage_has_local_value_binding(source: &[u8], reference: Node<'_>, name: 
         }
         if scope.kind() == "match_arm"
             && scope.child_by_field_name("pattern").is_some_and(|pattern| {
-                !node_contains(pattern, reference) && binds(source, pattern, name)
+                let guard = pattern.child_by_field_name("condition");
+                let is_in = |node| node_contains(node, reference);
+                (!is_in(pattern) || guard.is_some_and(is_in)) && binds(source, pattern, name)
             })
         {
             return true;
@@ -2909,6 +2939,10 @@ fn rust_local_call_initializer<'a>(
     fn binds(source: &[u8], pattern: Node<'_>, name: &str) -> bool {
         if matches!(pattern.kind(), "identifier" | "shorthand_field_identifier") {
             return node_text(source, pattern) == name;
+        }
+        // `Poll::Ready =>`
+        if pattern.kind() == "scoped_identifier" {
+            return false;
         }
         let constructor = pattern.child_by_field_name("type");
         let field_label = (pattern.kind() == "field_pattern")
@@ -3029,6 +3063,9 @@ fn rust_local_call_initializer<'a>(
 // Tree-sitter also uses type_identifier for the owner/name of struct-style
 // enum construction and patterns. Those paths must keep variant resolution.
 fn rust_reference_is_type_usage(reference: Node<'_>) -> bool {
+    if rust_leads_a_path(reference) {
+        return true;
+    }
     if reference.kind() != "type_identifier" {
         return false;
     }
@@ -3081,6 +3118,74 @@ fn rust_usage_has_local_type_binding(source: &[u8], reference: Node<'_>, name: &
     false
 }
 
+/// Emits `Handle` of `Handle::new` and of `rt::Handle::new`.
+fn rust_type_before<'t, F: FnMut(Node<'t>, &str, Option<&str>)>(
+    source: &[u8],
+    scoped: Node<'t>,
+    emit: &mut F,
+) {
+    let Some(mut path) = scoped.child_by_field_name("path") else {
+        return;
+    };
+    if path.kind() == "generic_type" {
+        match path.child_by_field_name("type") {
+            Some(ty) => path = ty,
+            None => return,
+        }
+    }
+    let is_path = matches!(path.kind(), "scoped_identifier" | "scoped_type_identifier");
+    if !is_path && !matches!(path.kind(), "identifier" | "type_identifier") {
+        return;
+    }
+    let name = rust_reference_leaf(path);
+    let text = node_text(source, name);
+    // Others are modules.
+    if text.starts_with(|first: char| first.is_uppercase()) && !is_rust_keyword_or_self(text) {
+        emit(name, text, is_path.then(|| node_text(source, path)));
+    }
+}
+
+fn rust_is_in_import_or_macro(node: Node<'_>) -> bool {
+    let mut around = node.up();
+    while let Some(outer) = around {
+        if outer.kind() == "macro_invocation"
+            || RUST_USAGE_IMPORT_SUPPRESSORS.contains(&outer.kind())
+        {
+            return true;
+        }
+        if outer.kind() == "block" {
+            return false;
+        }
+        around = outer.up();
+    }
+    false
+}
+
+/// Whether `name` stands before a `::`, as `Handle` in `rt::Handle::new`.
+fn rust_leads_a_path(name: Node<'_>) -> bool {
+    let is_scoped = |node: Node<'_>| node.kind().starts_with("scoped_");
+    let is = |field: &str, outer: Node<'_>, node: Node<'_>| {
+        outer.child_by_field_name(field).map(|child| child.id()) == Some(node.id())
+    };
+    let Some(mut outer) = name.up() else {
+        return false;
+    };
+    let mut inner = name;
+    if is_scoped(outer) && is("name", outer, name) || outer.kind() == "generic_type" {
+        let Some(next) = outer.up() else {
+            return false;
+        };
+        (inner, outer) = (outer, next);
+        if outer.kind() == "generic_type" {
+            let Some(next) = outer.up() else {
+                return false;
+            };
+            (inner, outer) = (outer, next);
+        }
+    }
+    is_scoped(outer) && is("path", outer, inner)
+}
+
 /// The Rust USAGE walker. Visits every
 /// node in the subtree rooted at `node` (pre-order), and for each
 /// reference-kind node that is NOT inside a call/import,
@@ -3121,8 +3226,21 @@ fn walk_rust_usages<'t, F: FnMut(Node<'t>, &str, Option<&str>)>(
             emit(name_node, text, ref_path);
         }
         if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
+            let mut path = Some(node);
+            while let Some(scoped) = path {
+                rust_type_before(source, scoped, emit);
+                path = scoped.child_by_field_name("path");
+                let parts = path.map_or(0, |path| path.named_child_count());
+                for part in (0..parts).filter_map(|at| path?.named_child(at)) {
+                    if matches!(part.kind(), "type_arguments" | "qualified_type") {
+                        walk_rust_usages(source, part, emit);
+                    }
+                }
+            }
             return;
         }
+    } else if node.kind() == "scoped_identifier" && !rust_is_in_import_or_macro(node) {
+        rust_type_before(source, node, emit);
     }
     // `Make<Ink = u8>` names the `Ink` of `Make`.
     if node.kind() == "type_binding" {
@@ -3634,10 +3752,60 @@ fn note_rust_modules(
                     let scope = crate::scopes::scope(file_path, name, lines);
                     result.nodes.push(scope);
                     pending.push(body);
+                } else if node == root {
+                    result
+                        .edges
+                        .extend(rust_module_elsewhere(source, item, name, file_path));
                 }
             }
         }
     }
+}
+
+/// The file of `#[path = "unix/wire.rs"] mod wire;`.
+fn rust_module_elsewhere(
+    source: &[u8],
+    item: Node<'_>,
+    name: Node<'_>,
+    file_path: &str,
+) -> Option<ExtractedEdge> {
+    let mut before = item.prev_named_sibling();
+    let written = loop {
+        let attribute = before.filter(|before| {
+            matches!(
+                before.kind(),
+                "attribute_item" | "line_comment" | "block_comment"
+            )
+        })?;
+        let text = node_text(source, attribute);
+        let path = text.strip_prefix("#[path").map(str::trim_start);
+        if let Some(path) = path.and_then(|path| path.strip_prefix('=')) {
+            break path.trim_start().strip_prefix('"')?.split('"').next()?;
+        }
+        before = attribute.prev_named_sibling();
+    };
+    let mut parts: Vec<&str> = file_path.split('/').collect();
+    parts.pop();
+    for part in written.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part),
+        }
+    }
+    let name = node_text(source, name);
+    Some(ExtractedEdge {
+        edge_type: "IMPORTS".into(),
+        source_qualified_name: format!("{file_path}::__file__"),
+        target_qualified_name: format!("{file_path}::Import::{name}"),
+        file_path: file_path.to_string(),
+        line: item.start_position().row as u32 + 1,
+        properties: serde_json::json!({
+            "imported_name": name, "path": name, "module_file": parts.join("/"),
+        }),
+    })
 }
 
 /// Enclosing inline `mod` items, outermost first. File modules (`fn` in
@@ -6392,6 +6560,29 @@ fn rust_receiver_facts(
     }
 }
 
+/// Whether the tokens after a name call it: `(…)`, or `::<u8>(…)`.
+fn is_call_of_tokens(source: &[u8], after: &[Node<'_>]) -> bool {
+    let text = |at: usize| after.get(at).map_or("", |token| node_text(source, *token));
+    let mut at = 0;
+    if text(0) == "::" && text(1).starts_with('<') {
+        let mut open = 0i32;
+        for token in 1..after.len() {
+            match text(token) {
+                "<" | "<<" => open += text(token).len() as i32,
+                ">" | ">>" => open -= text(token).len() as i32,
+                ";" => return false,
+                _ => {}
+            }
+            if open <= 0 {
+                at = token + 1;
+                break;
+            }
+        }
+    }
+    let arguments = after.get(at);
+    arguments.is_some_and(|tokens| tokens.kind() == "token_tree") && text(at).starts_with('(')
+}
+
 /// Calls and plain argument references inside macro token trees, which
 /// tree-sitter does not parse into expressions: `tokio::select!` arms,
 /// `tokio::join!`, `json!` and any other macro. The scan reads the token
@@ -6440,13 +6631,10 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                             continue;
                         }
                         let previous = index.checked_sub(1).map(|i| children[i]);
-                        let next = children.get(index + 1).copied();
                         // Keywords may surface as identifier tokens inside a
                         // token tree, so compare token text, not node kinds.
                         let previous_kind = previous.map(|n| node_text(source, n)).unwrap_or("");
-                        let is_call = next.is_some_and(|next| {
-                            next.kind() == "token_tree" && node_text(source, next).starts_with('(')
-                        });
+                        let is_call = is_call_of_tokens(source, &children[index + 1..]);
                         let line = child.start_position().row as u32 + 1;
                         if !is_call && previous_kind == "." {
                             // `source.article_type` inside `json!(..)`: a field
@@ -6492,7 +6680,8 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                         if !is_call {
                             // A bare argument (`serve(&kinds, carry_out)`) is a
                             // reference to the named value or function.
-                            let next_kind = next.map(|n| node_text(source, n)).unwrap_or(")");
+                            let next = children.get(index + 1);
+                            let next_kind = next.map_or(")", |n| node_text(source, *n));
                             if matches!(previous_kind, "(" | "," | "&")
                                 && matches!(next_kind, ")" | ",")
                             {
@@ -7354,6 +7543,11 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 .flatten()
                 .and_then(|receiver| crate::rust_elements::owner(source, receiver));
                 let receiver_owner = receiver_owner.or(element_owner.as_deref());
+                let receiver_path = (callee_form == "receiver" && receiver_owner.is_some())
+                    .then(|| node.up()?.child_by_field_name("value"))
+                    .flatten()
+                    .and_then(|receiver| crate::rust_elements::owner_path(source, receiver))
+                    .filter(|path| path.rsplit("::").next() == receiver_owner);
                 let receiver_chain = (callee_form == "receiver" && receiver_owner.is_none())
                     .then(|| node.up()?.child_by_field_name("value"))
                     .flatten()
@@ -7417,6 +7611,9 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                     "receiver_option_pattern".into(),
                                     serde_json::json!(true),
                                 );
+                            }
+                            if let Some(path) = receiver_path {
+                                properties["receiver_path"] = serde_json::json!(path);
                             }
                             if let (Some(owner), Some(object)) =
                                 (receiver_owner, properties.as_object_mut())

@@ -1,7 +1,8 @@
 //! Scripts without a file extension: their first line names the interpreter.
 
 use crate::Language;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -86,7 +87,52 @@ fn language_of_line(line: &[u8]) -> Option<Language> {
 
 /// The tree that holds the definitions of a file, and its language: in a
 /// component that of the script, whose bytes stand where they do in the file.
+///
+/// The last trees are kept: a rename asks for that of the same file dozens of
+/// times.
 pub fn code_tree(language: Language, source: &[u8]) -> Option<(Language, tree_sitter::Tree)> {
+    let is_it = |known: &KnownTree| known.asked == language && known.source == source;
+    let known = TREES.with_borrow_mut(|trees| {
+        let known = trees.remove(trees.iter().position(is_it)?)?;
+        let found = (known.language, known.tree.clone());
+        trees.push_front(known);
+        Some(found)
+    });
+    if known.is_some() {
+        return known;
+    }
+    let (found, tree) = parse_code(language, source)?;
+    TREES.with_borrow_mut(|trees| {
+        trees.push_front(KnownTree {
+            asked: language,
+            source: source.to_vec(),
+            language: found,
+            tree: tree.clone(),
+        });
+        let mut size = 0;
+        trees.retain(|known| {
+            size += known.source.len();
+            size <= KEPT_SOURCE
+        });
+    });
+    Some((found, tree))
+}
+
+/// How much source the trees may be kept of; they take some ten times as much.
+const KEPT_SOURCE: usize = 4 << 20;
+
+struct KnownTree {
+    asked: Language,
+    source: Vec<u8>,
+    language: Language,
+    tree: tree_sitter::Tree,
+}
+
+thread_local! {
+    static TREES: RefCell<VecDeque<KnownTree>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn parse_code(language: Language, source: &[u8]) -> Option<(Language, tree_sitter::Tree)> {
     let script = language
         .holds_script()
         .then(|| component_script(source))
@@ -95,6 +141,9 @@ pub fn code_tree(language: Language, source: &[u8]) -> Option<(Language, tree_si
         Some(script) => {
             let tree = crate::parse(script.language, &script.code).ok()?;
             Some((script.language, tree))
+        }
+        None if language == Language::Rust => {
+            Some((language, crate::item_macros::tree(source).ok()?))
         }
         None => Some((language, crate::parse(language, source).ok()?)),
     }

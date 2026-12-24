@@ -54,10 +54,45 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `impact` and `trace` name the definitions if a name stands for several, as
   `who-calls` and `brief` do. `impact` answered for all of them at once and
   `trace` for the first, and neither said so.
+- `brief` answers in a fraction of a second. In a large Rust repository it took
+  2 to 10 seconds, as it sketched the whole call tree below the function for the
+  offer to expand it, and looked up `String` once for every `new`. The tree is
+  now sketched when it is expanded, from the source as it then is.
 - `isolate` says why there is no answer for a name that is unknown or stands for
   several definitions. It listed `direct callers and usages: 0` first.
 - `options.setdefault()` with `**options` in Python calls no `setdefault` of the
   project.
+- In Rust, `who-calls` finds the calls in `assert_eq!(..)`, `println!(..)` and
+  `format!(..)` of files that say `use crate::*;` in a crate with a `lib.rs` and
+  a `main.rs`, or `use rayon::prelude::*;`. There it had none of them.
+- Functions and types within a macro are known: `cfg_rt! { pub fn spawn() .. }`,
+  `pin_project! { .. }`, `cfg_if! { .. }` and `lazy_static! { .. }`.
+- Paths of Rust lead to what they name: into `mod hash { .. }` of a file, to what
+  a module only hands on with `pub use`, to the file of `#[path = ".."] mod a;`,
+  and with `use a::{self, ..}` into the crate `a`. `other::open()` is no longer
+  taken for the method `open` of a type in `other`.
+- A type counts where a path begins with it, `Handle::new()` and
+  `Vec::<Handle>::new()`, and a method where it is handed on, `map(Handle::of)`.
+- Rust types that are written with a path have the methods of that very type:
+  `table.len()` with `table: &dense::Table` was taken for the `Table` of the same
+  file, and `value.as_array()` with `value: &serde_json::Value` for that of a
+  `Value` in the project.
+- `if is_open(door)` behind the pattern of a `match` arm and `Poll::Ready` in it
+  bind no names. Calls of `is_open` or `Ready` in the arm were lost.
+
+### Search
+
+- `search-pattern` reads only files that can have a match, and is 30 to 100 times
+  as fast in large repositories. It names the function around a match, and no
+  longer the `static` within it.
+
+### Rename
+
+- `rename` is 2 to 20 times as fast.
+- Rust functions, methods and types are renamed where it refused before: if the
+  name is also one of the standard library or of another crate, a variant of an
+  enum, a type parameter or a method that is called on a value, if
+  `Handle::new()` occurs, and if an import of several lines has the name.
 
 ## [0.4.12] — 2026-12-24
 
