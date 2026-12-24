@@ -457,7 +457,7 @@ impl GraphIndex {
         let own = self
             .defs_named(labels, name)
             .into_iter()
-            .filter(|node| node.file_path == file)
+            .filter(|node| node.file_path == file && !node.is_local)
             .min_by_key(|node| {
                 let rank = navigation_label_rank(&node.label);
                 (is_inner(node), rank, self.place(node))
@@ -664,6 +664,23 @@ impl GraphIndex {
     /// What those who import the module `file` find there as `name`.
     pub(super) fn named_in(&self, file: &str, name: &str) -> Option<i64> {
         self.exported(file, name, &LABELS, 0, &mut HashSet::new())
+    }
+
+    /// What `file` finds as `name` in `module`.
+    pub(super) fn exported_there(&self, file: &str, module: &str, name: &str) -> Option<i64> {
+        self.named_in(&self.module_file(file, module)?, name)
+    }
+
+    /// Whether `local` of the JavaScript `file` is a module of the project, whose
+    /// exports say all that it has. What a module exports by default is none, and
+    /// `module.exports` may be anything.
+    pub(super) fn is_module_here(&self, file: &str, local: &str) -> bool {
+        let row = self.modules.row(file, local).filter(|_| is_js(file));
+        row.is_some_and(|[_, _, there]| there != "default")
+            && self
+                .module_called(file, local)
+                .and_then(|module| self.modules.by_file.get(&module))
+                .is_some_and(|module| module.package == "module")
     }
 
     /// The files that define `name` for the modules that `file` imports whole.

@@ -457,8 +457,12 @@ fn covers(language: &str, root: Node<'_>, name: &Range<usize>) -> Range<usize> {
             let other = parts
                 .iter()
                 .find(|(_, field)| language == "rust" && *field == Some("alternative"));
+            let body = parts
+                .iter()
+                .find(|(part, _)| language == "swift" && part.kind() == "statements");
             let to = match other {
                 Some((part, _)) => part.start_byte(),
+                _ if body.is_some() => body.map_or(0, |(part, _)| part.end_byte()),
                 // Go's `for run := 0; run < 3; run++` has the block beside it.
                 _ if kind == "for_clause" => around.up().map_or(0, |all| all.end_byte()),
                 _ => around.end_byte(),
@@ -921,6 +925,10 @@ impl Pass<'_> {
                 .filter(|_| self.language != "clojure")
                 .unwrap_or("");
             let kind = frame.kind;
+            // `<Box/>` is no definition of `Box`, and has a use of its own.
+            if kind.starts_with("jsx_") && field == "name" {
+                return Role::None;
+            }
             match frame.class {
                 Class::Label => return Role::Label,
                 Class::Element => return Role::Value,

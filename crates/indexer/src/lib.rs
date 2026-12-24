@@ -1941,28 +1941,7 @@ fn resolve_edges_in(
         if edge.properties.get("also").is_some() {
             naming_more.push(edge.clone());
         }
-        let target_id = match edge
-            .properties
-            .get("imported_name")
-            .and_then(|v| v.as_str())
-        {
-            Some(name) if !name.is_empty() => {
-                let path = edge
-                    .properties
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                index.resolve_import_target(
-                    &src_file,
-                    name,
-                    path,
-                    edge.properties.get("imported_items"),
-                )
-            }
-            // Brace groups / globs / renames leave imported_name empty —
-            // a future expansion pass owns those.
-            _ => None,
-        };
+        let target_id = index.import_target(&src_file, edge);
         let Some(target_id) = target_id else {
             return Ok(());
         };
@@ -2022,26 +2001,8 @@ fn resolve_edges_in(
                 let src_id = src.id;
                 let src_file = src.file_path.clone();
                 index.record_import_items(&edge, &src_file);
-                let Some(name) = edge
-                    .properties
-                    .get("imported_name")
-                    .and_then(|value| value.as_str())
-                    .filter(|name| !name.is_empty())
-                else {
-                    continue;
-                };
-                let path = edge
-                    .properties
-                    .get("path")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
                 if let Some(target_id) = index
-                    .resolve_import_target(
-                        &src_file,
-                        name,
-                        path,
-                        edge.properties.get("imported_items"),
-                    )
+                    .import_target(&src_file, &edge)
                     .filter(|target_id| *target_id != src_id)
                 {
                     index.record_import(&src_file, target_id);
@@ -3393,22 +3354,11 @@ pub fn recover_persisted_js_ts_usages(
             let file = source.file_path.clone();
             let source_id = source.id;
             index.record_import_items(edge, &file);
-            if let Some(name) = edge
-                .properties
-                .get("imported_name")
-                .and_then(|v| v.as_str())
+            if let Some(target) = index
+                .import_target(&file, edge)
+                .filter(|target| *target != source_id)
             {
-                let path = edge
-                    .properties
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if let Some(target) = index
-                    .resolve_import_target(&file, name, path, edge.properties.get("imported_items"))
-                    .filter(|target| *target != source_id)
-                {
-                    index.record_import(&file, target);
-                }
+                index.record_import(&file, target);
             }
         }
     }
@@ -4006,6 +3956,7 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
                 THEN json_extract(properties, '$.extends')
             WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
                 THEN json_extract(properties, '$.members')
+            WHEN label = 'Variable' THEN json_extract(properties, '$.holds')
             WHEN label = 'Module' THEN json_extract(properties, '$.exports') END,
         json_extract(properties, '$.local'),
         start_line";
@@ -4238,26 +4189,7 @@ fn resolve_edges_incremental(
         let src_file = src.file_path.clone();
         let is_own = changed_files.contains(source_file_of(edge));
         index.record_import_items(edge, &src_file);
-        let target_id = match edge
-            .properties
-            .get("imported_name")
-            .and_then(|v| v.as_str())
-        {
-            Some(name) if !name.is_empty() => {
-                let path = edge
-                    .properties
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                index.resolve_import_target(
-                    &src_file,
-                    name,
-                    path,
-                    edge.properties.get("imported_items"),
-                )
-            }
-            _ => None,
-        };
+        let target_id = index.import_target(&src_file, edge);
         let Some(target_id) = target_id else {
             return Ok(());
         };
@@ -5503,6 +5435,8 @@ struct GraphIndex {
     /// reject a by-value adapter that can hide Option::as_ref.
     as_ref_receivers: Map<String, String>,
     open_traits: std::collections::HashSet<i64>,
+    /// `const size = 4;`, which nothing can call.
+    plain_values: std::collections::HashSet<i64>,
     /// Rust methods of `impl Trait for Type`, by node id → trait name.
     rust_trait_impl_methods: Map<i64, String>,
     /// What `greppy_parser::receivers` found out about types, by node id.
@@ -6567,6 +6501,19 @@ fn rust_module_files_below_alias(
 }
 
 impl GraphIndex {
+    /// The definition that the import `edge` of `file` names.
+    fn import_target(&self, file: &str, edge: &ExtractedEdge) -> Option<i64> {
+        let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let name = text("imported_name").filter(|name| !name.is_empty())?;
+        let path = text("path").unwrap_or("");
+        // `export { a as b } from "./a"` binds no name here.
+        if edge.properties.get("reexport").is_some() && modules::is_js(file) {
+            let there = text("original_name").filter(|there| !there.is_empty())?;
+            return self.exported_there(file, path, there);
+        }
+        self.resolve_import_target(file, name, path, edge.properties.get("imported_items"))
+    }
+
     fn resolve_import_target(
         &self,
         file: &str,
@@ -6734,6 +6681,7 @@ impl GraphIndex {
         let mut rust_inline_scopes = Map::default();
         let mut as_ref_receivers = Map::default();
         let mut open_traits = std::collections::HashSet::new();
+        let mut plain_values = std::collections::HashSet::new();
         let mut rust_trait_impl_methods = Map::default();
         let mut rust_return_types = Map::default();
         let mut type_facts = Map::default();
@@ -6848,7 +6796,11 @@ impl GraphIndex {
                     if let Some(result) = result_or_bases {
                         result_types.insert(id, result);
                     }
-                    if let Some(extended) = extended_or_members {
+                    if label == "Variable" {
+                        if extended_or_members.is_some() {
+                            plain_values.insert(id);
+                        }
+                    } else if let Some(extended) = extended_or_members {
                         extensions
                             .entry((extended, name.clone()))
                             .or_default()
@@ -7132,6 +7084,7 @@ impl GraphIndex {
             rust_inline_scopes,
             as_ref_receivers,
             open_traits,
+            plain_values,
             rust_trait_impl_methods,
             type_facts,
             result_types,
@@ -7879,7 +7832,18 @@ impl GraphIndex {
         if let Some(own) = self.own_target(edge) {
             return Some(own);
         }
-        let resolved = self.resolve_call_by_name(src_id, edge, name)?;
+        let resolved = match self.resolve_call_by_name(src_id, edge, name) {
+            Some(resolved) => {
+                let there = self.by_id.get(&resolved);
+                let is_near = there.is_none_or(|node| node.file_path == edge.file_path);
+                let value = || self.called_value(edge, src_id, name, true);
+                Some(resolved)
+                    .filter(|_| is_near)
+                    .or_else(value)
+                    .unwrap_or(resolved)
+            }
+            None => return self.called_value(edge, src_id, name, false),
+        };
         // In these languages a method is never called without its object.
         let file = edge.file_path.as_str();
         let explicit = [
@@ -7995,6 +7959,73 @@ impl GraphIndex {
             .or(text("type_name"))?;
         self.nested_type(outer, name, &edge.file_path)
             .map(|node| node.id)
+    }
+
+    /// `useStore()`, where that is no function but `const useStore = create();`.
+    /// If `near`, it has to be in the file or imported by name.
+    fn called_value(
+        &self,
+        edge: &ExtractedEdge,
+        src_id: i64,
+        name: &str,
+        near: bool,
+    ) -> Option<i64> {
+        let has = |key: &str| edge.properties.get(key).is_some();
+        let form = edge.properties.get("callee_form");
+        let form = form.and_then(|form| form.as_str()).unwrap_or("direct");
+        let other = [
+            "member",
+            "callee_path",
+            "ref_local_binding",
+            "js_member_method_only",
+            "makes",
+        ];
+        if form != "direct" || other.into_iter().any(has) {
+            return None;
+        }
+        self.value_meant(&edge.file_path, src_id, name, near)
+            .filter(|id| !self.plain_values.contains(id))
+    }
+
+    /// The variable or constant `name` that is meant in the definition `src_id`
+    /// of `file`.
+    fn value_meant(&self, file: &str, src_id: i64, name: &str, near: bool) -> Option<i64> {
+        if let Some(there) = self.imported(file, name) {
+            let there = self.by_id.get(&there);
+            let there = there.filter(|there| there.label == "Variable");
+            return there.map(|there| there.id);
+        }
+        let mut values = self.defs_named(&["Variable"], name);
+        values.retain(|node| !node.is_local);
+        values.retain(NodeLite::seen_from(file));
+        let one = |values: Vec<&NodeLite>| match values.as_slice() {
+            [one] => Some(one.id),
+            _ => None,
+        };
+        // One of the file, or of the class around the call.
+        let around = self.qname_for_id(src_id).unwrap_or("");
+        let around = around.rsplit_once("::").map_or("", |(around, _)| around);
+        let is_here = |node: &&NodeLite| {
+            let own = self.qname_for_id(node.id).unwrap_or("");
+            let owner = own.rsplit_once("::").map_or("", |(owner, _)| owner);
+            node.file_path == file && (owner == format!("{file}::Variable") || owner == around)
+        };
+        // Of a macro in C, a second one may be taken for a variable.
+        let is_c = resolution_language_family(file) == "c";
+        let here: Vec<_> = values.iter().copied().filter(is_here).collect();
+        if !here.is_empty() || near {
+            return one(here).filter(|_| !(near && is_c));
+        }
+        // Only these know the names of other files without an import.
+        let shared = [".go", ".kt", ".kts", ".swift", ".c", ".h"];
+        if !shared.iter().any(|end| file.ends_with(end)) {
+            return None;
+        }
+        values.retain(|node| node.file_path != file);
+        if file.ends_with(".go") {
+            values.retain(|node| modules::folder(&node.file_path) == modules::folder(file));
+        }
+        one(self.visible(file, name, values))
     }
 
     fn resolve_call_by_name(&self, src_id: i64, edge: &ExtractedEdge, name: &str) -> Option<i64> {
@@ -8361,6 +8392,21 @@ impl GraphIndex {
             if start.is_none() && self.is_foreign_module(file, local) {
                 return MemberCall::Outside;
             }
+            // `const Box = require("./box"); Box.make()`
+            let class = self.imported(file, local).filter(|_| modules::is_js(file));
+            let class = class.and_then(|id| self.by_id.get(&id));
+            if class.is_some_and(|class| TYPE_LABELS.contains(&class.label.as_str())) {
+                if let Some((target, overrides)) = self.method_with_overrides(local, name, file) {
+                    return MemberCall::Method { target, overrides };
+                }
+            }
+            // `filepath.Match()`, or something that the module has not got.
+            let is_go = file.ends_with(".go");
+            if is_go && self.is_from_outside(file, &format!("{local}.{name}"))
+                || self.is_module_here(file, local)
+            {
+                return MemberCall::Outside;
+            }
             let functions = self
                 .defs_named(&["Function", "Class", "Struct"], name)
                 .into_iter()
@@ -8369,6 +8415,14 @@ impl GraphIndex {
             let in_module = self.in_module(file, local, module, functions.clone());
             if let [target] = in_module.as_slice() {
                 return MemberCall::method(target.id);
+            }
+            if is_go && functions.is_empty() {
+                let mut values = self.defs_named(&["Variable"], name);
+                values.retain(|node| !node.is_local);
+                values.retain(NodeLite::seen_from(file));
+                if let [value] = self.in_module(file, local, module, values).as_slice() {
+                    return MemberCall::method(value.id);
+                }
             }
             if (module == "std" && resolution_language_family(file) == "c")
                 || file.ends_with(".erl")
@@ -8452,7 +8506,13 @@ impl GraphIndex {
                 function,
                 "getattr" | "next" | "copy" | "deepcopy" | "max" | "min" | "reduce" | "cast"
             );
-            foreign = !passes_on && self.defs_named(&CALLABLE_LABELS, function).is_empty();
+            // `const make: () => Box = create();`
+            let value = || self.value_meant(file, src_id, function, true);
+            let value = module.is_none().then(value).flatten();
+            let value = value.filter(|id| self.result_types.contains_key(id));
+            foreign = !passes_on
+                && value.is_none()
+                && self.defs_named(&CALLABLE_LABELS, function).is_empty();
             let there = module.and_then(|module| {
                 self.member_of_module(file, module, function).or_else(|| {
                     let named = self.defs_named(&CALLABLE_LABELS, function).into_iter();
@@ -8464,6 +8524,7 @@ impl GraphIndex {
                 })
             });
             start = there
+                .or(value)
                 .or_else(|| {
                     self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
                         .unique_id()
@@ -8746,6 +8807,18 @@ impl GraphIndex {
         types
     }
 
+    /// `import Shape from "./box"`, where that is a `class Box`: the type, and
+    /// its name there.
+    fn default_type(&self, name: &str, file: &str) -> Option<(&NodeLite, &str)> {
+        if !modules::is_js(file) {
+            return None;
+        }
+        let ty = self.by_id.get(&self.imported(file, name)?)?;
+        let own = self.qname_for_id(ty.id)?.rsplit("::").next()?;
+        let is_type = TYPE_LABELS.contains(&ty.label.as_str());
+        (is_type && own != name).then_some((ty, own))
+    }
+
     fn types_named_except(&self, name: &str, file: &str, except: i64) -> Vec<&NodeLite> {
         if let Some((outer, inner)) = name.rsplit_once('.') {
             if file.ends_with(".go") {
@@ -8763,6 +8836,11 @@ impl GraphIndex {
                 return vec![nested];
             }
             return self.types_named_except(inner, file, except);
+        }
+        if let Some((ty, _)) = self.default_type(name, file) {
+            if ty.id != except {
+                return vec![ty];
+            }
         }
         let there = self.visible.name_there(file, name);
         let mut types = self.defs_named(&TYPE_LABELS, there);
@@ -8834,7 +8912,10 @@ impl GraphIndex {
         let mut queue = std::collections::VecDeque::from([start]);
         // What an interface only declares, a base class may define.
         let mut declared = None;
-        while let Some((owner, file, except)) = queue.pop_front() {
+        while let Some((mut owner, mut file, except)) = queue.pop_front() {
+            if let Some((ty, own)) = self.default_type(&owner, &file) {
+                (owner, file) = (own.to_string(), ty.file_path.clone());
+            }
             let types = match except {
                 0 => self.types_named(&owner, &file),
                 _ => self.types_named_except(&owner, &file, except),
@@ -8883,7 +8964,10 @@ impl GraphIndex {
         let mut seen = std::collections::HashSet::new();
         let start = (owner.to_string(), file.to_string());
         let mut queue = std::collections::VecDeque::from([start]);
-        while let Some((owner, file)) = queue.pop_front() {
+        while let Some((mut owner, mut file)) = queue.pop_front() {
+            if let Some((ty, own)) = self.default_type(&owner, &file) {
+                (owner, file) = (own.to_string(), ty.file_path.clone());
+            }
             if seen.len() > 32 || !seen.insert((owner.clone(), file.clone())) {
                 continue;
             }
@@ -9812,6 +9896,16 @@ impl GraphIndex {
         }
         if let Some(own) = self.own_of_class_body(edge, src_id) {
             return Some(own);
+        }
+        // `import * as schemas from "./schemas"` names a file.
+        if edge.properties.get(greppy_parser::ACCESS).is_none() {
+            let name = edge
+                .properties
+                .get("ref_name")
+                .and_then(|name| name.as_str());
+            if name.is_some_and(|name| self.is_module_here(&edge.file_path, name)) {
+                return None;
+            }
         }
         if edge
             .properties

@@ -16,7 +16,7 @@ pub const STATIC: &str = "static";
 /// The module that the name before the member stands for.
 pub const MODULE: &str = "module";
 
-fn is_type(label: &str) -> bool {
+pub(crate) fn is_type(label: &str) -> bool {
     matches!(
         label,
         "Class" | "Struct" | "Interface" | "Enum" | "Trait" | "Type" | "Object" | "Record"

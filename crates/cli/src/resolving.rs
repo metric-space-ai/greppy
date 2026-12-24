@@ -693,6 +693,19 @@ pub(crate) fn resolve_exact_symbol_nodes(
             })
             .map(|r| r.id)
             .collect();
+        // `const { load } = require("./api")` is one more name of `load`.
+        if ids.len() > 1 {
+            let mut defined = Vec::new();
+            for id in &ids {
+                let node = store.get_node(*id)?;
+                if node.is_some_and(|node| node.properties.get("import").is_none()) {
+                    defined.push(*id);
+                }
+            }
+            if !defined.is_empty() {
+                ids = defined;
+            }
+        }
     }
     if ids.is_empty() && overloads::split_number(s).is_none() {
         // No definition — fall back to the single best match

@@ -1366,7 +1366,7 @@ fn a_value_of_another_file_has_the_methods_of_its_type() {
 /// A getter, a property or a field is read without `()`.
 #[test]
 fn a_member_that_is_read_is_used() {
-    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+    let cases: &[Case] = &[
         (
             "A.size",
             &[
@@ -1485,7 +1485,7 @@ fn a_field_and_a_method_of_one_name_are_two() {
 /// `@Mark` in Java and Groovy, `[Mark]` in C#, a constant in Dart.
 #[test]
 fn an_annotation_uses_its_type() {
-    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+    let cases: &[Case] = &[
         (
             "a/Mark.java::Mark",
             &[
@@ -1596,7 +1596,7 @@ fn a_name_after_several_modules_is_the_one_of_the_last() {
         ("z.ts", "export class Z { build() {} area() {} }\n"),
         ("b.ts", "import * as a from './a';\nimport * as o from './o';\nexport function f() {\n  a.base.build();\n  new a.base.Box().area();\n  const x = new o.Box();\n  x.area();\n  return a.base.build;\n}\n"),
     ];
-    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+    let cases: &[Case] = &[
         ("db/models/base.py::build", python, "b.py:5 b.py:6 b.py:7"),
         (
             "db/models/base.py::Box.area",
@@ -1723,4 +1723,210 @@ fn a_member_of_an_unknown_value_is_a_possible_use() {
     );
     let ink = project.users("Pen.ink");
     assert_eq!(ink, ["no callers"]);
+}
+
+/// `this.size = size` and `this.size`: the lines that use the field.
+#[test]
+fn a_class_uses_its_own_fields() {
+    let cases: &[(&str, &str, &[u32])] = &[
+        ("a.ts", "export class A {\n  size: number;\n  constructor(size: number) {\n    this.size = size;\n  }\n  twice() {\n    return this.size + this.size;\n  }\n}\n", &[4, 7]),
+        ("a.js", "export class A {\n  size = 1;\n  constructor(size) {\n    this.size = size;\n  }\n  twice() {\n    return this.size * 2;\n  }\n}\n", &[4, 7]),
+        ("a.php", "<?php\nclass A {\n  private $size;\n  function __construct($size) {\n    $this->size = $size;\n  }\n  function g() {\n    return $this->size;\n  }\n}\n", &[5, 8]),
+        ("a.dart", "class A {\n  int size = 0;\n  A(int size) {\n    this.size = size;\n  }\n  int g() {\n    return this.size;\n  }\n}\n", &[4, 7]),
+        ("A.java", "class A {\n  int size;\n  A(int size) {\n    this.size = size;\n  }\n  int g() {\n    return this.size;\n  }\n}\n", &[4, 7]),
+        ("a.cs", "class A {\n  int size;\n  A(int size) {\n    this.size = size;\n  }\n  int G() {\n    return this.size;\n  }\n}\n", &[4, 7]),
+        ("a.kt", "class A {\n  var size: Int = 0\n  fun f(size: Int) {\n    this.size = size\n  }\n  fun g(): Int {\n    return this.size\n  }\n}\n", &[4, 7]),
+        ("a.swift", "class A {\n  var size: Int\n  init(size: Int) {\n    self.size = size\n  }\n  func g() -> Int {\n    return self.size\n  }\n}\n", &[4, 7]),
+        ("a.scala", "class A {\n  var size: Int = 0\n  def f(size: Int): Unit = {\n    this.size = size\n  }\n  def g: Int = this.size\n}\n", &[4, 6]),
+        ("a.cpp", "class A {\n  int size;\n  void f(int size) {\n    this->size = size;\n  }\n  int g() {\n    return this->size;\n  }\n};\n", &[4, 7]),
+        ("a.go", "package a\n\ntype A struct {\n\tsize int\n}\n\nfunc (a *A) f(size int) {\n\ta.size = size\n}\n\nfunc (a *A) g() int {\n\treturn a.size\n}\n", &[8, 12]),
+        ("a.rs", "struct A {\n    size: u8,\n}\nimpl A {\n    fn f(&mut self, size: u8) {\n        self.size = size;\n    }\n    fn g(&self) -> u8 {\n        self.size\n    }\n}\n", &[6, 9]),
+        ("a.py", "class A:\n    size = 0\n\n    def __init__(self, size):\n        self.size = size\n\n    def g(self):\n        return self.size\n", &[5, 8]),
+        ("a.groovy", "class A {\n  int size\n  void f(int size) {\n    this.size = size\n  }\n  int g() {\n    return this.size\n  }\n}\n", &[4, 7]),
+        ("b.dart", "class A {\n  int size = 0;\n}\nclass B {\n  int size = 0;\n}\nvoid f(A a, B b) {\n  a.size = 1;\n  b.size = 2;\n  a\n    ..size = 3\n    ..size = 4;\n  a.size++;\n  a?.size += 2;\n}\n", &[8, 11, 12, 13, 14]),
+        ("b.swift", "class A {\n  var size = 0\n  func f() {\n    let size = 3\n    g(size)\n  }\n  func h() {\n    g(size)\n  }\n}\nfunc k(a: A) {\n  a.size = 1\n  a.size += 2\n}\n", &[8, 12, 13]),
+    ];
+    for (file, text, expected) in cases {
+        let files = [((*file).to_owned(), (*text).to_owned())];
+        let answer = Project::new(files).users("A.size");
+        let mut lines: Vec<u32> = Vec::new();
+        for row in &answer {
+            let places = row.strip_prefix(&format!("{file}:"));
+            let places = places.and_then(|row| row.split_whitespace().next());
+            for place in places.unwrap_or_default().split(',') {
+                let (from, to) = place.split_once('-').unwrap_or((place, place));
+                if let (Ok(from), Ok(to)) = (from.parse::<u32>(), to.parse()) {
+                    lines.extend(from..=to);
+                }
+            }
+        }
+        lines.sort_unstable();
+        assert_eq!(&lines, expected, "{file}: {answer:#?}");
+    }
+}
+
+/// Another name for a class or a module, given where it is imported.
+#[test]
+fn an_import_under_another_name_is_what_it_names() {
+    let class = "class Box {\n  open() {}\n  static make() {}\n}\n";
+    let use_js = "const Shape = require(\"./box\");\nconst all = [Shape];\nnew Shape().open();\nShape.make();\nclass Low extends Shape {\n  go() {\n    this.open();\n  }\n}\n";
+    let use_tsx = "import Shape from \"./box\";\nexport const all = [Shape];\nexport function f(shape: Shape) {\n  shape.open();\n  Shape.make();\n}\nexport const view = <Shape/>;\n";
+    let project = |files: &[(&str, String)]| {
+        let files = files.iter().cloned();
+        Project::new(files.map(|(file, text)| (file.to_owned(), text)))
+    };
+    let other = "export class Box {\n  open() {}\n  static make() {}\n}\n".to_string();
+    let js = project(&[
+        ("box.js", format!("{class}module.exports = Box;\n")),
+        ("other.js", other.clone()),
+        ("use.js", use_js.into()),
+    ]);
+    let answer = |project: &Project, name: &str| places(&project.users(name));
+    assert_eq!(answer(&js, "box.js::Box.open"), "use.js:3 use.js:7");
+    assert_eq!(answer(&js, "box.js::Box.make"), "use.js:4");
+    let ts = project(&[
+        ("box.ts", format!("export default {class}")),
+        ("other.ts", other),
+        ("use.tsx", use_tsx.into()),
+    ]);
+    assert_eq!(answer(&ts, "box.ts::Box.open"), "use.tsx:4");
+    assert_eq!(answer(&ts, "box.ts::Box.make"), "use.tsx:5");
+    let users = answer(&ts, "box.ts::Box");
+    for line in [2, 3, 7] {
+        assert!(users.contains(&format!("use.tsx:{line}")), "{users}");
+    }
+}
+
+/// What a module does not have, no definition of that name elsewhere is.
+#[test]
+fn a_member_of_a_module_is_looked_for_in_it() {
+    let files = [
+        ("go.mod", "module example.com/app\n"),
+        ("reg/reg.go", "package reg\n\ntype Reg struct{}\n\nfunc (r *Reg) Match(s string) bool { return true }\n"),
+        ("run/run.go", "package run\n\nimport \"path/filepath\"\n\nfunc Run() {\n\tfilepath.Match(\"a\", \"b\")\n}\n"),
+        ("low.ts", "export function _slug() {}\n"),
+        ("checks.ts", "export { _slug as slug } from \"./low\";\n"),
+        ("schemas.ts", "import * as checks from \"./checks\";\nimport * as low from \"./low\";\nexport function slug() {\n  checks.slug();\n  low.slug();\n  return [low];\n}\n"),
+        ("values.ts", "export const low = 1;\n"),
+        ("make.ts", "import type { Pen } from \"./pen\";\nexport const make: (size: number) => Pen = other();\n"),
+        ("pen.ts", "export class Pen {\n  draw() {}\n}\nexport class Pencil {\n  draw() {}\n}\n"),
+        ("draw.ts", "import { make } from \"./make\";\nmake(1).draw();\n"),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    let answer = |name: &str| project.users(name).join("\n");
+    assert_eq!(answer("Match"), "no callers");
+    assert_eq!(answer("schemas.ts::slug"), "no callers");
+    assert_eq!(answer("values.ts::low"), "no callers");
+    let slug = answer("_slug");
+    assert!(slug.contains("schemas.ts:4"), "{slug}");
+    assert!(!slug.contains("schemas.ts:5"), "{slug}");
+    assert!(answer("Pen.draw").starts_with("draw.ts:2"));
+}
+
+/// `const useStore = create();` is called as a function is.
+#[test]
+fn a_call_of_what_a_variable_holds() {
+    let cases: &[Case] = &[
+        (
+            "useStore",
+            &[
+                (
+                    "s.ts",
+                    "export const useStore = create(1);\nfunction own() {\n  useStore();\n}\n",
+                ),
+                (
+                    "b.ts",
+                    "import { useStore } from \"./s\";\nexport const f = () => useStore();\n",
+                ),
+                ("c.ts", "function g(useStore: any) {\n  useStore();\n}\n"),
+            ],
+            "b.ts:2 s.ts:3",
+        ),
+        (
+            "run",
+            &[
+                ("s.js", "const run = wrap(1);\nmodule.exports = { run };\n"),
+                (
+                    "b.js",
+                    "const { run } = require(\"./s\");\nfunction f() {\n  run();\n}\n",
+                ),
+            ],
+            "b.js:3 s.js:2",
+        ),
+        (
+            "Run",
+            &[
+                ("go.mod", "module e.com/a\n"),
+                (
+                    "s/s.go",
+                    "package s\n\nvar Run = wrap(1)\n\nfunc own() {\n\tRun()\n}\n",
+                ),
+                ("s/t.go", "package s\n\nfunc two() {\n\tRun()\n}\n"),
+                (
+                    "b/b.go",
+                    "package b\n\nimport \"e.com/a/s\"\n\nfunc F() {\n\ts.Run()\n}\n",
+                ),
+                ("x/x.go", "package x\n\nfunc F() {\n\tRun()\n}\n"),
+            ],
+            "b/b.go:6 s/s.go:6 s/t.go:4",
+        ),
+        (
+            "start",
+            &[
+                ("s.kt", "val start = wrap(1)\nfun own() {\n  start()\n}\n"),
+                ("b.kt", "fun f() {\n  start()\n}\n"),
+            ],
+            "b.kt:2 s.kt:3",
+        ),
+        (
+            "start",
+            &[(
+                "s.swift",
+                "let start = wrap(1)\nfunc own() {\n  start()\n}\n",
+            )],
+            "s.swift:3",
+        ),
+        (
+            "START",
+            &[(
+                "src/lib.rs",
+                "static START: fn() = go;\nfn go() {}\nfn own() {\n    START();\n}\n",
+            )],
+            "src/lib.rs:4",
+        ),
+        (
+            "start",
+            &[(
+                "s.c",
+                "static void (*start)(int) = go;\nvoid own(void) {\n  start(1);\n}\n",
+            )],
+            "s.c:3",
+        ),
+        (
+            "start",
+            &[(
+                "s.scala",
+                "object A {\n  val start = wrap(1)\n  def own() = {\n    start(2)\n  }\n}\n",
+            )],
+            "s.scala:4",
+        ),
+        (
+            "start",
+            &[(
+                "s.lua",
+                "local start = wrap(1)\nfunction own()\n  start()\nend\n",
+            )],
+            "s.lua:3",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        let files = files.iter().copied();
+        let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+        let mut found: Vec<_> = places(&project.users(name))
+            .split(' ')
+            .map(String::from)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found.join(" "), *expected, "{name}");
+    }
 }

@@ -16,6 +16,24 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `query` there is. It counted as a use of it, as did `query` alone, in an import
   or in a type: `from django.utils import timezone` used the `timezone` of a
   database class, and `errors.Issue` in zod the `errors` of a class 130 times.
+- `this.size = size` and `self.size` are uses of the field `size`, and so is
+  `box..size = 3` in Dart.
+- `import Shape from "./box"` and `const Shape = require("./box")` mean the
+  `class Box` that the file exports, with its methods and in `extends Shape`.
+  `who-calls Box.open` said `no callers`.
+- `export { load as fetch } from "./api"` is a use of `load`.
+- `filepath.Match()` in Go is no call of a method `Match` of the project, and
+  `checks.slug()` in JavaScript none of a `slug` that `./checks` does not have.
+  The name of an imported module is no use of a variable of that name: in zod
+  600 uses of `z` and `schemas` were wrong.
+- `useStore()` is a call of `const useStore = create()`, in the file, where it
+  is imported and, in Go, C, Kotlin and Swift, in the files that see it.
+  `who-calls` listed the import only; in Django 670 calls of `gettext_lazy`,
+  `path` and others were missing.
+- `const { load } = require("./api")` is one more name of `load`, not a second
+  definition that makes `who-calls load` ask which one is meant.
+- What `const make: () => Box` gives is a `Box`.
+- `[Box]` counts as a use in a file that has `<Box/>`, too.
 - Fields are symbols in Go, TypeScript, PHP, Dart and Python, and in the constructors of
   Kotlin, Scala and TypeScript, as are `attr_reader` in Ruby, `b` of `int a, b;`
   and fields that hold a function in C. `who-calls` said `no symbol`.
@@ -60,6 +78,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
   in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
   `total` is a parameter of `fr`.
+- `export { load as fetch } from "./api"` is changed with `load`. It was left as
+  it is, which broke the module.
 - In `let run = run(1)` the call is renamed and the variable stays, and so do the
   variables of loops, `catch` and `if let`, outside of which the name means the
   renamed function or field again.

@@ -2,7 +2,7 @@
 //! is a getter, a property or a field of the type of `box`. As a call, such a
 //! read says whose member it means, and not only how that is called.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -27,11 +27,18 @@ pub struct Read {
 pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut ExtractionResult) {
     let mut reads = std::mem::take(&mut result.reads);
     if reads.iter().any(|read| read.only_field) {
-        let nodes = result.nodes.iter();
-        let fields: std::collections::HashSet<&str> = nodes
-            .filter(|node| node.label == "Field")
+        let nodes = || result.nodes.iter();
+        let types: HashSet<&str> = nodes()
+            .filter(|node| crate::members::is_type(&node.label))
             .map(|node| &*node.name)
             .collect();
+        // Swift and Scala have variables in their classes.
+        let is_field = |node: &&crate::extract::ExtractedNode| {
+            let mut path = node.qualified_name.rsplit("::").skip(1);
+            node.label == "Field"
+                || node.label == "Variable" && path.next().is_some_and(|of| types.contains(of))
+        };
+        let fields: HashSet<&str> = nodes().filter(is_field).map(|node| &*node.name).collect();
         reads.retain(|read| !read.only_field || fields.contains(&*read.name));
     }
     if reads.is_empty() {

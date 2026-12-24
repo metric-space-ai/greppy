@@ -5186,6 +5186,7 @@ fn emit_js_ts_declarators(
         let Some(name_node) = vd.child_by_field_name("name") else {
             continue;
         };
+        let before = result.nodes.len();
         match name_node.kind() {
             "object_pattern" | "array_pattern" => {
                 emit_js_ts_destructured(name_node, vd, source, file_path, effect_import, result);
@@ -5199,6 +5200,11 @@ fn emit_js_ts_declarators(
                     effect_import,
                     result,
                 );
+            }
+        }
+        if crate::imports::is_import(vd, source) {
+            for node in &mut result.nodes[before..] {
+                node.properties = serde_json::json!({ "import": true });
             }
         }
     }
@@ -5311,8 +5317,35 @@ fn push_js_ts_variable(
         file_path: file_path.to_string(),
         start_line: decl.start_position().row as u32 + 1,
         end_line: crate::last_line(decl),
-        properties: serde_json::json!({}),
+        properties: if js_ts_plain_value(decl, source, effect_import) {
+            serde_json::json!({ "holds": "value" })
+        } else {
+            serde_json::json!({})
+        },
     });
+}
+
+/// Whether nothing can call what the variable holds.
+fn js_ts_plain_value(decl: Node<'_>, source: &[u8], effect_import: bool) -> bool {
+    let is_name = |name: Node<'_>| name.kind() == "identifier";
+    if !decl.child_by_field_name("name").is_some_and(is_name) {
+        return false;
+    }
+    let Some(value) = decl.child_by_field_name("value") else {
+        return false;
+    };
+    match value.kind() {
+        "number" | "string" | "template_string" | "true" | "false" | "null" | "array"
+        | "object" | "regex" => decl.up().is_some_and(|parent| {
+            let kind = parent.child_by_field_name("kind");
+            kind.is_some_and(|kind| node_text(source, kind) == "const")
+        }),
+        "call_expression" if effect_import => {
+            let function = value.child_by_field_name("function");
+            function.is_some_and(|function| node_text(source, function) == "Effect.gen")
+        }
+        _ => false,
+    }
 }
 
 /// Effect.fn(name)(callback) creates a callable binding; Effect.gen and

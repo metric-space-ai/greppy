@@ -373,13 +373,15 @@ pub(crate) fn plan_rust(
         let planned = plan.scopes.get(path).map(Vec::as_slice).unwrap_or(&[]);
         let fields = key_sites(file, &source, &sites);
         let locals = local_sites(file, &source, name, planned).sites;
+        // The parameter of a closure stays unproven.
+        let is_local =
+            |site: &(usize, usize)| locals.contains(site) && !in_closure_over(&source, name, *site);
         let tree = greppy_parser::parse(greppy_parser::Language::Rust, &source).ok();
         let mut on_line: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
         for site in sites {
             let line = line_at(&source, site.0);
             // A field or a constant of the name is a definition of its own.
-            let another =
-                defined.contains(&site) || fields.contains(&site) || locals.contains(&site);
+            let another = defined.contains(&site) || fields.contains(&site) || is_local(&site);
             if planned.contains(&site) {
                 on_line.entry(line).or_default().push(site);
                 if first.label == "Function"
@@ -402,6 +404,29 @@ pub(crate) fn plan_rust(
         }
     }
     Ok(Some(if open.is_empty() { Ok(plan) } else { Err(open) }))
+}
+
+/// Whether the Rust name at `site` stands in a closure that has a parameter of
+/// that name.
+fn in_closure_over(source: &[u8], name: &str, site: (usize, usize)) -> bool {
+    let Ok(tree) = greppy_parser::parse(greppy_parser::Language::Rust, source) else {
+        return true;
+    };
+    let mut around = tree.root_node().descendant_for_byte_range(site.0, site.1);
+    while let Some(node) = around {
+        let parameters = node
+            .child_by_field_name("parameters")
+            .filter(|_| node.kind() == "closure_expression");
+        if let Some(parameters) = parameters {
+            let text = String::from_utf8_lossy(&source[parameters.byte_range()]).into_owned();
+            let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+            if words.any(|word| word == name) {
+                return true;
+            }
+        }
+        around = node.parent();
+    }
+    false
 }
 
 /// Whether the Rust name at `site` may be a variable: a pattern around it has

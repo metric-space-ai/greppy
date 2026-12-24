@@ -325,6 +325,8 @@ struct Pass<'t, 's> {
     reads: Vec<Call<'t>>,
     /// What this file calls an imported name: alias → its real name.
     aliases: HashMap<String, String>,
+    /// Those of `aliases` that are what a JavaScript module exports as a whole.
+    required: HashSet<String>,
     /// Extension functions: name, row, extended type.
     extensions: Vec<(String, usize, Node<'t>)>,
     /// `using Fast = Table<int>`: another name of a type, its row and that type.
@@ -356,6 +358,7 @@ pub(crate) fn annotate(
         calls: Vec::new(),
         reads: Vec::new(),
         aliases: HashMap::new(),
+        required: HashSet::new(),
         extensions: Vec::new(),
         same: HashMap::new(),
     };
@@ -403,6 +406,9 @@ impl<'t> Pass<'t, '_> {
         let mut stack = vec![(root, file)];
         while let Some((node, outer)) = stack.pop() {
             if let Some((alias, name)) = self.import_alias(node) {
+                if self.lang == Lang::Js && node.kind() == "variable_declarator" {
+                    self.required.insert(alias.clone());
+                }
                 self.aliases.insert(alias, name);
             }
             if let Some((name, ty)) = crate::alias::of(self.language, node) {
@@ -1099,6 +1105,7 @@ impl<'t> Pass<'t, '_> {
         let is_name = |name: &Node<'_>| matches!(name.kind(), "identifier" | "property_identifier");
         if let Some(name) = name.filter(is_name) {
             let ty = node.child_by_field_name("return_type");
+            let ty = ty.or_else(|| declared_result(around));
             let (text, row) = (self.text(name).to_string(), name.start_position().row);
             self.add_result(node, text, owner, row, ty, inner);
         }
@@ -1110,10 +1117,15 @@ impl<'t> Pass<'t, '_> {
         let (Some(name), Some(value)) = (field("name"), field("value")) else {
             return;
         };
+        let text = self.text(name).to_string();
+        let is_lambda = matches!(value.kind(), "arrow_function" | "function_expression");
+        if let Some(ty) = declared_result(node).filter(|_| !is_lambda) {
+            self.add_result(node, text, None, name.start_position().row, Some(ty), scope);
+            return;
+        }
         if scope != 0 || name.kind() != "identifier" || value.kind() != "member_expression" {
             return;
         }
-        let text = self.text(name).to_string();
         let key = (String::new(), text.clone());
         self.returns_of.insert(key, self.returns.len());
         self.returns.push(Returns {
@@ -2179,6 +2191,19 @@ impl<'t> Pass<'t, '_> {
                     (children.first().copied(), name)
                 }
             },
+            // `box.size = 1` in Dart.
+            "assignable_expression" if self.lang == Lang::Dart => {
+                (field("object"), field("property")?)
+            }
+            // `box..size = 1`
+            "cascade_section" => {
+                let selector = node.named_child(0)?;
+                let name = selector.named_child(0)?;
+                if selector.kind() != "cascade_selector" || name.kind() != "identifier" {
+                    return None;
+                }
+                (Some(before_cascade(node)?), name)
+            }
             "method_reference" => {
                 let children = named(node);
                 let name = *children.last().filter(|_| children.len() > 1)?;
@@ -2219,11 +2244,7 @@ impl<'t> Pass<'t, '_> {
                 self.access(node).map(|(receiver, name)| (name, receiver))
             }
             "cascade_call_expression" => {
-                let section = node.up()?;
-                let mut before = section.prev_named_sibling()?;
-                while before.kind() == "cascade_section" {
-                    before = before.prev_named_sibling()?;
-                }
+                let before = before_cascade(node.up()?)?;
                 Some((field("property")?, self.receiver(Some(before), node)))
             }
             "call" | "call_expression" | "invocation_expression" => {
@@ -3403,6 +3424,9 @@ impl<'t> Pass<'t, '_> {
             | "Object" | "dynamic" | "mixed" | "never" | "interface" => None,
             "string" | "str" => Some(Ty::plain("String")),
             "self" | "static" | "this" | "Self" => Some(Ty::plain("Self")),
+            // `const Box = require("./shapes")`: how the class is called there,
+            // the file does not say.
+            _ if self.required.contains(name) => Some(Ty::plain(name)),
             _ => Some(Ty::plain(self.real_name(name))),
         }
     }
@@ -3715,6 +3739,15 @@ fn is_object(declarator: Node<'_>) -> bool {
         && given.iter().all(is_name)
 }
 
+/// `Box` for `make: (size: number) => Box` in TypeScript.
+fn declared_result(declarator: Node<'_>) -> Option<Node<'_>> {
+    let ty = declarator.child_by_field_name("type")?;
+    let function = named(ty)
+        .into_iter()
+        .find(|ty| ty.kind() == "function_type")?;
+    function.child_by_field_name("return_type")
+}
+
 /// The types in `(a, b Box, err error)`, one for each result.
 fn result_types(list: Node<'_>) -> Vec<Node<'_>> {
     let mut found = Vec::new();
@@ -3752,6 +3785,15 @@ fn is_type_label(label: &str) -> bool {
         label,
         "Class" | "Interface" | "Struct" | "Trait" | "Enum" | "Type"
     )
+}
+
+/// The value whose members the `..size` at `section` and those before it name.
+fn before_cascade(section: Node<'_>) -> Option<Node<'_>> {
+    let mut before = section.prev_named_sibling()?;
+    while before.kind() == "cascade_section" {
+        before = before.prev_named_sibling()?;
+    }
+    Some(before)
 }
 
 /// The value of `const Box = struct { … }`.

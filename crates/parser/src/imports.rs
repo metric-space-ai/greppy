@@ -248,6 +248,17 @@ fn loaded_module<'a>(value: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
         .then(|| string(source, module))
 }
 
+/// Whether `const { run } = require("./run")` only gives names to what is
+/// defined elsewhere, as an `import` does. `const fs = require("fs")` is all
+/// that the project has of `fs`.
+pub(crate) fn is_import(declarator: Node<'_>, source: &[u8]) -> bool {
+    let field = |name| declarator.child_by_field_name(name);
+    let module = field("value").and_then(|value| loaded_module(value, source));
+    module.is_some_and(|module| {
+        module.starts_with('.') || field("name").is_some_and(|name| name.kind() == "object_pattern")
+    })
+}
+
 fn destructure(name: Node<'_>, source: &[u8], module: &str, out: &mut Vec<Row>) {
     if name.kind() == "identifier" {
         out.push(row(text(source, name), module, ""));

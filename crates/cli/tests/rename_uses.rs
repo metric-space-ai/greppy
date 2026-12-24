@@ -424,4 +424,39 @@ fn a_variable_hides_a_name_only_where_it_is_bound() {
     rename("A.size", &[("a.dart", "class A {\n  int ‹size› = 0;\n  int f() {\n    for (var size in [1]) {\n      print(size);\n    }\n    for (int size = 0; size < 3; size++) {\n      print(size);\n    }\n    return ‹size›;\n  }\n}\n")]);
     rename("a.js::run", &[("a.js", "export function ‹run›(x) {\n  return x;\n}\nexport function h() {\n  for (const run of [1]) {\n    g(run);\n  }\n  return ‹run›(2);\n}\n")]);
     rename("a.js::run", &[("a.js", "export function ‹run›(x) {\n  return x;\n}\nexport function h() {\n  if (x) {\n    let run = 3;\n    g(run);\n  }\n  try {\n  } catch (run) {\n    g(run);\n  }\n  return ‹run›(2);\n}\n")]);
+    rename("A.size", &[("a.swift", "class A {\n  var ‹size›: Int = 1\n  func f() {\n    if let size = h(‹size›), size > 1 {\n      g(size)\n    } else {\n      g(‹size›)\n    }\n    while let size = h(‹size›) {\n      g(size)\n    }\n    g(‹size›)\n  }\n}\n")]);
+}
+
+#[test]
+fn a_name_that_is_exported_under_another() {
+    rename(
+        "low.ts::_slug",
+        &[
+            ("low.ts", "export function ‹_slug›() {}\nexport function _trim() {}\n"),
+            ("index.ts", "export * from \"./low.js\";\n"),
+            (
+                "checks.ts",
+                "export {\n  _trim as trim,\n  ‹_slug› as slug,\n} from \"./index.js\";\n",
+            ),
+            (
+                "use.ts",
+                "import * as checks from \"./checks.js\";\nexport function slug() {\n  return checks.slug();\n}\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_variable_that_is_called() {
+    rename(
+        "s.ts::useStore",
+        &[
+            ("s.ts", "export const ‹useStore› = create(1);\nfunction own() {\n  ‹useStore›();\n}\n"),
+            (
+                "b.ts",
+                "import { ‹useStore› } from \"./s\";\nexport const f = () => ‹useStore›((s) => s.a);\n",
+            ),
+            ("c.ts", "function g(useStore: any) {\n  useStore();\n}\n"),
+        ],
+    );
 }
