@@ -378,3 +378,50 @@ fn a_parameter_or_variable_with_the_name_of_a_field_stays() {
         assert_eq!(found, expected, "{file}: {said}");
     }
 }
+
+/// What a function binds is meant from there on and to the end of its block.
+#[test]
+fn a_variable_hides_a_name_only_where_it_is_bound() {
+    rename("a.py::run", &[("a.py", "def ‹run›(x):\n    return x\n\ndef f(run):\n    return run(1)\n\ndef g():\n    run = 3\n    return run\n\ndef h():\n    f(run=‹run›)\n    return ‹run›(2)\n"), ("b.py", "from a import ‹run›\n\ndef k(run=1):\n    return run\n\ndef m():\n    k(run=2)\n    return ‹run›(3)\n")]);
+    rename("a.js::run", &[("a.js", "export function ‹run›(x) {\n  return x;\n}\nexport function f(run) {\n  return run(1);\n}\nexport const g = (run) => run + 1;\nexport function h() {\n  const { run } = f(1);\n  return { run };\n}\n")]);
+    rename("a.js::Box", &[("a.js", "export class ‹Box› {}\nexport function f(Box) {\n  return new Box();\n}\nexport function h() {\n  return new ‹Box›();\n}\n")]);
+    rename("A.run", &[("A.java", "class A {\n  int ‹run›() { return 1; }\n  int f(int run) { return run + ‹run›(); }\n  int g() { int run = ‹run›(); return run; }\n}\n")]);
+    rename("a.kt::run2", &[("a.kt", "fun ‹run2›(x: Int): Int = x\nfun f(run2: Int): Int = run2\nfun g(): Int {\n  val run2 = ‹run2›(1)\n  return f(run2 = run2)\n}\n")]);
+    rename("a.go::run", &[("a.go", "package a\n\nfunc ‹run›(x int) int { return x }\n\nfunc f(run int) int { return run }\n\nfunc g() int {\n\ty := ‹run›(2)\n\trun := 3\n\treturn run + y\n}\n")]);
+    rename("A.run", &[("a.rb", "class A\n  def ‹run›\n    1\n  end\n\n  def f(run)\n    run + 1\n  end\n\n  def g\n    ‹run›()\n  end\nend\n")]);
+    rename("a.php::run", &[("a.php", "<?php\nfunction ‹run›($x) { return $x; }\nfunction f($run) { return $run; }\nfunction g() { return ‹run›(1); }\n")]);
+    rename("a.swift::run", &[("a.swift", "func ‹run›(_ x: Int) -> Int { return x }\nfunc f(run: Int) -> Int { return run }\nfunc g() -> Int {\n  return f(run: ‹run›(1))\n}\n")]);
+    rename("A.Limit", &[("a.cs", "class A {\n  const int ‹Limit› = 3;\n  int F(int Limit) { return Limit; }\n  int G() { return F(Limit: ‹Limit›); }\n}\nclass B { int H() { return A.‹Limit›; } }\n")]);
+    rename("a.c::run", &[("a.c", "int ‹run›(int x) { return x; }\nint f(int run) { return run; }\nint g(void) { return f(‹run›(1)); }\n")]);
+    rename("a.cpp::run", &[("a.cpp", "int ‹run›(int x) { return x; }\nint f(int run) { return run; }\nint g() { int y = ‹run›(1); int run = y; return run; }\n")]);
+    rename("a.rs::run", &[("a.rs", "fn ‹run›(x: u8) -> u8 {\n    x\n}\nfn f(run: u8) -> u8 {\n    run\n}\nfn g() -> u8 {\n    f(‹run›(1))\n}\n")]);
+    rename("A.run", &[("a.scala", "object A {\n  def ‹run›(x: Int): Int = x\n  def f(run: Int): Int = run\n  def g: Int = f(run = ‹run›(1))\n}\n")]);
+    rename("a.lua::run", &[("a.lua", "function ‹run›(x)\n  return x\nend\nfunction f(run)\n  return run\nend\nfunction g()\n  return f(‹run›(1))\nend\n")]);
+    rename("A.size", &[("a.ts", "export interface A {\n  ‹size›: number;\n}\n"), ("b.ts", "import { A } from './a';\nexport function f(a: A, size: number) {\n  return a.‹size› + size;\n}\nexport function g(size: number) {\n  return size;\n}\n"), ("c.ts", "export function k(size: number) {\n  return size;\n}\n")]);
+    rename(
+        "A.size",
+        &[
+            ("a.py", "class A:\n    ‹size› = 1\n"),
+            (
+                "b.py",
+                "from a import A\n\ndef f(size):\n    return A().‹size› + size\n",
+            ),
+            (
+                "c.py",
+                "def k(size):\n    return size\n\ndef m():\n    return k(size=1)\n",
+            ),
+        ],
+    );
+    rename("a.go::run", &[("a.go", "package a\n\nfunc ‹run›(x int) []int { return nil }\n\nfunc g() int {\n\tfor _, run := range ‹run›(2) {\n\t\tprintln(run)\n\t}\n\tfor run := 0; run < 3; run++ {\n\t\tprintln(run)\n\t}\n\tif run := ‹run›(1); run != nil {\n\t\tprintln(run)\n\t}\n\tx := ‹run›(3)\n\treturn len(x)\n}\n")]);
+    rename("a.kt::run2", &[("a.kt", "fun ‹run2›(x: Int): List<Int> = listOf(x)\nfun g(): Int {\n  for (run2 in ‹run2›(1)) {\n    println(run2)\n  }\n  if (true) {\n    val run2 = 3\n    println(run2)\n  }\n  return ‹run2›(2).size\n}\n")]);
+    rename("a.cpp::run", &[("a.cpp", "int ‹run›(int x) { return x; }\nint g() {\n  for (int run = 0; run < 3; run++) {\n    f(run);\n  }\n  {\n    int run = 2;\n    f(run);\n  }\n  return ‹run›(1);\n}\n")]);
+    rename("A.size", &[("A.java", "class A {\n  int ‹size›;\n  int f() {\n    for (int size : list) {\n      g(size);\n    }\n    try (R size = open()) {\n      g(size);\n    } catch (E size) {\n      g(size);\n    }\n    return ‹size›;\n  }\n}\n")]);
+    rename("A.size", &[("a.cs", "class A {\n  int ‹size›;\n  int F(object o) {\n    foreach (var size in list) {\n      G(size);\n    }\n    if (o is int size) {\n      G(size);\n    }\n    return 1;\n  }\n  int H() { return ‹size›; }\n}\n")]);
+    rename("A.size", &[("a.swift", "class A {\n  var ‹size›: Int = 1\n  func f() -> Int {\n    for size in [1] {\n      g(size)\n    }\n    guard let size = h(‹size›) else { return 1 }\n    if let size = h(size), size > 1 {\n      g(size)\n    }\n    return size\n  }\n  func k() -> Int {\n    return ‹size›\n  }\n}\n")]);
+    rename("A.size", &[("a.rs", "struct A {\n    ‹size›: Option<u8>,\n}\nfn f(a: A) {\n    for size in 0..3 {\n        g(size);\n    }\n    if let Some(size) = a.‹size› {\n        g(size);\n    } else {\n        g(a.‹size›);\n    }\n    match a.‹size› {\n        Some(size) => g(size),\n        None => {}\n    }\n}\n")]);
+    rename("a.rs::run", &[("a.rs", "fn ‹run›(x: u8) -> u8 {\n    x\n}\nfn g() -> u8 {\n    let run = ‹run›(1);\n    println!(\"{}\", run);\n    run + 1\n}\n")]);
+    rename("A.size", &[("a.scala", "class A {\n  var ‹size›: Int = 1\n  def f: Int = {\n    for (size <- List(1)) {\n      println(size)\n    }\n    x match {\n      case size: Int => size\n    }\n    this.‹size›\n  }\n  def g: Int = ‹size›\n}\n")]);
+    rename("A.size", &[("a.dart", "class A {\n  int ‹size› = 0;\n  int f() {\n    for (var size in [1]) {\n      print(size);\n    }\n    for (int size = 0; size < 3; size++) {\n      print(size);\n    }\n    return ‹size›;\n  }\n}\n")]);
+    rename("a.js::run", &[("a.js", "export function ‹run›(x) {\n  return x;\n}\nexport function h() {\n  for (const run of [1]) {\n    g(run);\n  }\n  return ‹run›(2);\n}\n")]);
+    rename("a.js::run", &[("a.js", "export function ‹run›(x) {\n  return x;\n}\nexport function h() {\n  if (x) {\n    let run = 3;\n    g(run);\n  }\n  try {\n  } catch (run) {\n    g(run);\n  }\n  return ‹run›(2);\n}\n")]);
+}

@@ -297,28 +297,38 @@ pub fn locals(
     pass.walk(tree.root_node());
     let is_name = |range: &Range<usize>| source.get(range.clone()) == Some(name.as_bytes());
     let place = |range: &Range<usize>| (range.start, range.end);
-    // Whether a scope binds the name, and whether that is another one.
-    let bound: Vec<Option<bool>> = pass
+    let apart = pass.apart.take().unwrap_or_default();
+    // Where each scope binds the name, which code that is for, and whether
+    // another one is meant than the one at `own`.
+    let root = tree.root_node();
+    let bound: Vec<Vec<(Range<usize>, bool)>> = pass
         .scopes
         .iter()
         .map(|names| {
-            let mut names = names.iter().filter(|(range, _)| is_name(range)).peekable();
-            names.peek()?;
-            Some(!names.any(|(range, _)| own.contains(&place(range))))
+            let names = names.iter().filter(|(range, _)| is_name(range));
+            let names: Vec<_> = names.map(|(range, _)| range).collect();
+            let another = !names.iter().any(|range| own.contains(&place(range)));
+            let covered = |range: &Range<usize>| match apart.parameters.contains(&range.start) {
+                true => 0..usize::MAX,
+                false => covers(pass.language, root, range),
+            };
+            names
+                .into_iter()
+                .map(|range| (covered(range), another))
+                .collect()
         })
         .collect();
-    let is_local = |mut scope: usize| {
+    let is_local = |at: usize, mut scope: usize| {
         while scope != 0 {
-            if let Some(another) = bound[scope] {
-                return another;
+            if let Some((_, another)) = bound[scope].iter().find(|(range, _)| range.contains(&at)) {
+                return *another;
             }
             scope = pass.parents[scope];
         }
         false
     };
-    let apart = pass.apart.take().unwrap_or_default();
     for (scope, names) in pass.scopes.iter().enumerate().skip(1) {
-        if bound[scope] == Some(true) {
+        if bound[scope].iter().any(|(_, another)| *another) {
             let names = names.iter().filter(|(range, _)| is_name(range));
             found.sites.extend(names.map(|(range, _)| place(range)));
             found.takers.extend(apart.heads[scope].iter().cloned());
@@ -335,7 +345,8 @@ pub fn locals(
         let after = source[item.name.end..].trim_ascii_start();
         let member = before.ends_with(b".") && !before.ends_with(b"..")
             || pass.language == "rust" && after.starts_with(b":") && !after.starts_with(b"::");
-        if is_name(&item.name) && !item.function && !member && is_local(item.scope) {
+        if is_name(&item.name) && !item.function && !member && is_local(item.name.start, item.scope)
+        {
             found.sites.push(place(&item.name));
         }
     }
@@ -344,7 +355,6 @@ pub fn locals(
     found.sites.extend(loose);
     found.sites.sort_unstable();
     found.sites.dedup();
-    let root = tree.root_node();
     let is_shorthand = |(start, end): &(usize, usize)| {
         root.descendant_for_byte_range(*start, *end)
             .is_some_and(|node| {
@@ -363,11 +373,110 @@ pub fn locals(
     found
 }
 
+/// The code in which a variable of a function that is bound at `name` is meant.
+/// `let run = run(1); run + 2`: only the last one.
+fn covers(language: &str, root: Node<'_>, name: &Range<usize>) -> Range<usize> {
+    // Whether the value it gets may name the variable itself.
+    let sees_itself = match language {
+        "rust" | "go" | "kotlin" | "swift" | "lua" | "elixir" | "zig" => false,
+        "c" | "cpp" | "java" | "csharp" | "dart" | "scala" => true,
+        // A name is that of the whole block or function in these.
+        "javascript" | "typescript" | "tsx" => true,
+        _ => return 0..usize::MAX,
+    };
+    let is_js = matches!(language, "javascript" | "typescript" | "tsx");
+    let Some(mut node) = root.descendant_for_byte_range(name.start, name.end) else {
+        return 0..usize::MAX;
+    };
+    while let Some(around) = node.up() {
+        let kind = around.kind();
+        if is_js && kind == "variable_declaration" {
+            // `var` is of the whole function.
+            return 0..usize::MAX;
+        }
+        let holds = kind.contains("block")
+            || kind.ends_with("body")
+            || matches!(
+                kind,
+                "statements" | "statement_list" | "compound_statement" | "chunk"
+            );
+        if holds {
+            let from = match sees_itself {
+                _ if is_js => around.start_byte(),
+                true => name.end,
+                false => node.end_byte(),
+            };
+            return from..around.end_byte();
+        }
+        let controls = kind.split('_').any(|word| {
+            matches!(
+                word,
+                "for"
+                    | "foreach"
+                    | "while"
+                    | "if"
+                    | "catch"
+                    | "try"
+                    | "using"
+                    | "switch"
+                    | "match"
+                    | "when"
+                    | "case"
+                    | "arm"
+            )
+        });
+        if controls && !kind.ends_with("pattern") {
+            // `for run in run(1) { … }`: what comes after the value.
+            let mut cursor = around.walk();
+            let mut parts = Vec::new();
+            if cursor.goto_first_child() {
+                loop {
+                    let part = cursor.node();
+                    if part.is_named() && part.start_byte() >= node.end_byte() {
+                        parts.push((part, cursor.field_name()));
+                    }
+                    if !cursor.goto_next_sibling() {
+                        break;
+                    }
+                }
+            }
+            let is_value = |(_, field): &&(Node<'_>, Option<&str>)| {
+                matches!(field, Some("right" | "value" | "collection" | "iterable"))
+            };
+            let is_arm = kind.contains("arm") || kind.contains("case") || kind.contains("when");
+            let next = match parts.iter().find(|part| is_arm || !is_value(part)) {
+                // Kotlin's grammar has no names for the parts.
+                Some((_, None)) if kind.starts_with("for") => parts.last(),
+                next => next,
+            };
+            let from = match next {
+                // `if let run = run(1), run > 2` in Swift.
+                Some((part, Some("condition"))) if language == "swift" => part.end_byte(),
+                _ => next.map_or(name.end, |(part, _)| part.start_byte()),
+            };
+            let other = parts
+                .iter()
+                .find(|(_, field)| language == "rust" && *field == Some("alternative"));
+            let to = match other {
+                Some((part, _)) => part.start_byte(),
+                // Go's `for run := 0; run < 3; run++` has the block beside it.
+                _ if kind == "for_clause" => around.up().map_or(0, |all| all.end_byte()),
+                _ => around.end_byte(),
+            };
+            return from..to;
+        }
+        node = around;
+    }
+    0..usize::MAX
+}
+
 /// What only [`locals`] asks for.
 #[derive(Default)]
 struct Apart {
     /// Parameters of a function without a body.
     loose: Vec<Range<usize>>,
+    /// Where the other parameters start.
+    parameters: HashSet<usize>,
     /// What the function of each scope is called by.
     heads: Vec<Vec<String>>,
     labels: Vec<(Range<usize>, String)>,
@@ -667,12 +776,18 @@ impl Pass<'_> {
                         self.scopes[self.parents[scope]].push((name.clone(), line));
                     }
                 }
-                let parameter = |frame: &Frame| frame.kind.contains("param");
+                let mut frames = self.frames.iter().rev();
+                let is_parameter = frames
+                    .find(|frame| frame.kind.contains("param"))
+                    .is_some_and(|frame| !frame.kind.contains("catch"));
                 match &mut self.apart {
-                    Some(apart) if scope == 0 && self.frames.iter().any(parameter) => {
-                        apart.loose.push(name);
+                    Some(apart) if scope == 0 && is_parameter => apart.loose.push(name),
+                    apart => {
+                        if let Some(apart) = apart.as_mut().filter(|_| is_parameter) {
+                            apart.parameters.insert(name.start);
+                        }
+                        self.scopes[scope].push((name, line));
                     }
-                    _ => self.scopes[scope].push((name, line)),
                 }
             }
             Role::Defined if self.apart.is_some() => {}
@@ -779,6 +894,10 @@ impl Pass<'_> {
             return if parameter { Role::Bound } else { Role::None };
         }
         if node.kind() == "shorthand_field_identifier" {
+            return Role::Bound;
+        }
+        // `if let half = …` in Swift.
+        if own.field == Some("bound_identifier") {
             return Role::Bound;
         }
         let mut child = own;

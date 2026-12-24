@@ -372,12 +372,14 @@ pub(crate) fn plan_rust(
         };
         let planned = plan.scopes.get(path).map(Vec::as_slice).unwrap_or(&[]);
         let fields = key_sites(file, &source, &sites);
+        let locals = local_sites(file, &source, name, planned).sites;
         let tree = greppy_parser::parse(greppy_parser::Language::Rust, &source).ok();
         let mut on_line: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
         for site in sites {
             let line = line_at(&source, site.0);
             // A field or a constant of the name is a definition of its own.
-            let another = defined.contains(&site) || fields.contains(&site);
+            let another =
+                defined.contains(&site) || fields.contains(&site) || locals.contains(&site);
             if planned.contains(&site) {
                 on_line.entry(line).or_default().push(site);
                 if first.label == "Function"

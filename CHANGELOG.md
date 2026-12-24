@@ -60,6 +60,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
   in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
   `total` is a parameter of `fr`.
+- In `let run = run(1)` the call is renamed and the variable stays, and so do the
+  variables of loops, `catch` and `if let`, outside of which the name means the
+  renamed function or field again.
 - `rename` no longer changes `connection.alias` when the `alias` of another class
   is meant. It says that it may be meant.
 - `rename` changes fields in Go, TypeScript, Kotlin, Scala, Dart and PHP, and
