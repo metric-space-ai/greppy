@@ -12,10 +12,19 @@ use crate::extract::{ExtractedEdge, ExtractionResult};
 /// other pass has noted the name.
 pub const READ: &str = "read";
 
+/// Pairs of a line and the byte at which the name starts, for a line that has
+/// the name several times: `a.size + b.size`.
+pub const PLACES: &str = "places";
+
+/// Lines that are longer are not looked through for each of their names.
+const MAX_LINE: usize = 2_000;
+
 /// A member that is read, and what is known of the value before it.
 #[derive(Debug, Clone)]
 pub struct Read {
     pub(crate) line: u32,
+    /// The byte at which the name starts.
+    pub(crate) start: usize,
     pub(crate) name: String,
     /// Nothing, if the file does not tell the type.
     pub(crate) member: Option<Value>,
@@ -70,6 +79,19 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
         .map(|node| (node.start_line, node.end_line, &*node.qualified_name))
         .collect();
     definitions.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    let mut places: HashMap<(u32, &str), Vec<(&Option<Value>, usize)>> = HashMap::new();
+    for read in &reads {
+        let all = places.entry((read.line, &*read.name)).or_default();
+        all.push((&read.member, read.start));
+    }
+    let places_of = |read: &Read| {
+        let all = &places[&(read.line, &*read.name)];
+        let same = all.iter().filter(|(member, _)| **member == read.member);
+        is_one_of_several(source, read.start, &read.name).then(|| {
+            let places = same.map(|(_, start)| json!([read.line, start]));
+            Value::Array(places.collect())
+        })
+    };
     let mut seen: HashMap<(u32, &str), Vec<&Option<Value>>> = HashMap::new();
     let (mut told, mut added) = (Vec::new(), Vec::new());
     for read in &reads {
@@ -80,7 +102,8 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
         }
         let uses = known.get(&key).filter(|_| is_alone(read.line, &read.name));
         if let Some(at) = uses.and_then(|uses| uses.get(before.len())) {
-            told.push((*at, read.member.clone().unwrap_or_else(|| json!({}))));
+            let member = read.member.clone().unwrap_or_else(|| json!({}));
+            told.push((*at, member, places_of(read)));
             before.push(&read.member);
             continue;
         }
@@ -95,6 +118,9 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
             .find(|(_, end, _)| *end >= read.line);
         let mut properties = json!({ "ref_name": read.name, "member": member });
         properties[READ] = json!(true);
+        if let Some(places) = places_of(read) {
+            properties[PLACES] = places;
+        }
         // Kotlin keeps the kinds of its uses apart.
         let edge_type = match language {
             "kotlin" => {
@@ -115,10 +141,25 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
             properties,
         });
     }
-    for (at, member) in told {
+    for (at, member, places) in told {
         result.edges[at].properties["member"] = member;
+        if let Some(places) = places {
+            result.edges[at].properties[PLACES] = places;
+        }
     }
     result.edges.extend(added);
+}
+
+/// Whether the line that has `name` at the byte `start` has it more than once.
+pub(crate) fn is_one_of_several(source: &[u8], start: usize, name: &str) -> bool {
+    let is_end = |byte: &u8| *byte == b'\n';
+    let before = &source[start.saturating_sub(MAX_LINE)..start];
+    let after = &source[start..source.len().min(start + MAX_LINE)];
+    let first = before.iter().rposition(is_end);
+    let last = after.iter().position(is_end);
+    let from = start - before.len() + first.map_or(0, |at| at + 1);
+    let to = start + last.unwrap_or(after.len());
+    mentions(&source[from..to], name.as_bytes(), None) > 1
 }
 
 /// How often `name` stands in `line` as a word, after `sign` if there is one.

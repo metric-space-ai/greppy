@@ -519,3 +519,118 @@ fn a_type_and_a_value_of_one_name() {
         ],
     );
 }
+
+/// Places that say less or more than the name.
+#[test]
+fn what_names_it_in_another_way() {
+    rename(
+        "a.py::run",
+        &[
+            ("a.py", "__all__ = [\"‹run›\", \"other\"]\n\n\ndef ‹run›():\n    return \"run\"\n\n\ndef other():\n    pass\n"),
+            ("b.py", "from a import ‹run›\n\n__all__ = (\"‹run›\",) + (\"x\",)\n__all__ += [\"‹run›\"]\n__all__.append(\"‹run›\")\n"),
+            ("c.py", "from a import ‹run› as go\n\n__all__ = [\"go\", \"run\"]\n"),
+        ],
+    );
+    rename(
+        "TagAttribute",
+        &[("a.cs", "namespace N {\n  public class ‹TagAttribute› : System.Attribute {}\n  [‹Tag›]\n  class C { [N.‹Tag›] int x; [‹TagAttribute›] int y; int Tag; }\n}\n")],
+    );
+    rename(
+        "App.Lid",
+        &[
+            ("a.ex", "defmodule App.‹Lid› do\n  def open(x), do: x\nend\n"),
+            ("b.ex", "defmodule App.B do\n  alias App.‹Lid›\n  def f(x), do: ‹Lid›.open(%‹Lid›{a: x})\nend\n"),
+            ("c.ex", "defmodule App.C do\n  alias App.{‹Lid›, Box}\n  def f(x), do: ‹Lid›.open(x)\nend\n"),
+            ("d.ex", "defmodule App.D do\n  alias App.‹Lid›, as: L\n  def f(x), do: L.open(x) + Lid.open(x) + App.‹Lid›.open(x)\nend\n"),
+            ("e.ex", "defmodule App.E do\n  alias Other.Lid\n  def f(x), do: Lid.open(x)\nend\n"),
+        ],
+    );
+}
+
+#[test]
+fn an_attribute_in_ruby() {
+    rename(
+        "Cup.@hot",
+        &[("a.rb", "class Cup\n  def initialize\n    @‹hot› = 1\n  end\n\n  def cool\n    @‹hot› -= 1\n  end\nend\nclass Mug\n  def f\n    @hot\n  end\nend\n")],
+    );
+    // `attr_reader` ties the attribute to a method of its name.
+    let text = "class Cup\n  attr_reader :rim\n  def initialize(rim)\n    @rim = rim\n  end\nend\n";
+    for symbol in ["Cup.@rim", "Cup.rim"] {
+        let said = rename(symbol, &[("a.rb", text)]);
+        assert!(said.contains("attr_reader :rim"), "{said}");
+    }
+}
+
+/// `a.size + b.size`, where only `a` is of the type.
+#[test]
+fn one_of_several_in_a_line() {
+    for (symbol, file, text) in [
+        ("Box.size", "a.py", "class Box:\n    def __init__(self):\n        self.‹size› = 1\n\n\ndef f(arr, box: Box):\n    return arr.size + box.‹size› + len(size=1)\n"),
+        ("Hat.fit", "a.py", "class Hat:\n    def ‹fit›(self):\n        return 1\n\n\ndef f(a: Hat, b):\n    return a.‹fit›() + b.fit()\n"),
+        ("Cup.lid", "a.ts", "export class Cup {\n  ‹lid› = 1;\n}\nexport function f(a: any, b: Cup, c: HTMLElement) {\n  return a.lid + b.‹lid› + c.lid;\n}\n"),
+        ("Cat.purr", "a.ts", "class Cat { ‹purr›() { return 1; } }\nclass Dog { purr() { return 1; } }\nfunction f(a: Cat, b: Dog, c: any) { return a.‹purr›() + b.purr() + c.purr() + a.‹purr›(); }\n"),
+        ("Jar.top", "a.go", "package c\n\ntype Jar struct{ ‹top› int }\n\nfunc f(j Jar, x other.T) int { return j.‹top› + x.top }\n"),
+        ("Tin.rim", "A.java", "class Tin {\n  int ‹rim›;\n  int f(Tin t, Other o) { return t.‹rim› + o.rim + o.x().rim; }\n}\n"),
+        ("Lamp.glow", "a.kt", "class Lamp(val ‹glow›: Int) { fun dim() = 1 }\nfun f(a: Lamp, b: Other) = a.‹glow› + b.glow + a.dim() + b.dim()\n"),
+        ("Lamp.dim", "a.kt", "class Lamp(val glow: Int) { fun ‹dim›() = 1 }\nfun f(a: Lamp, b: Other) = a.glow + b.glow + a.‹dim›() + b.dim()\n"),
+        ("Owl.hoot", "a.rb", "class Owl\n  def ‹hoot›\n    1\n  end\nend\nx = Owl.new\nx.‹hoot› + y.hoot\n"),
+    ] {
+        let said = rename(symbol, &[(file, text)]);
+        assert!(said.contains("still `"), "{symbol}: {said}");
+    }
+}
+
+/// `{ size: 1 }`, where the code says what it is.
+#[test]
+fn a_key_of_an_object_with_a_type() {
+    rename(
+        "Box.size",
+        &[
+            ("a.ts", "export interface Box { ‹size›: number; }\n"),
+            (
+                "b.ts",
+                "import type { Box } from './a';\nconst d: Box = { ‹size›: 1 };\nfunction mk({ ‹size›: size, x: y }: Box = d): number { return size; }\nconst f = (): Box => ({ ‹size›: 3 });\nconst g = { ‹size›: 3 } as Box;\nconst h = { ‹size›: 3 } satisfies Box;\nclass A { o: Box = { ‹size›: 3 }; async m(): Promise<Box> { return { ‹size›: 2 }; } }\nconst q: Box[] = [{ ‹size›: 4 }];\nconst z: Other = { size: 4 };\n",
+            ),
+        ],
+    );
+}
+
+/// `Row(cell=1)` sets the field, `dict(cell=1)` does not.
+#[test]
+fn a_field_that_a_call_sets_by_name() {
+    for (symbol, file, text) in [
+        ("Row.cell", "a.py", "@dataclass\nclass Row:\n    ‹cell›: int = 0\n\n\ndef f(r: Row):\n    return Row(‹cell›=1), r.‹cell›, dict(cell=1)\n"),
+        ("Key.cut", "a.kt", "class Key(val ‹cut›: Int)\nfun f(k: Key, o: Other) = Key(‹cut› = 1).copy(‹cut› = k.‹cut›) + o.cut\n"),
+    ] {
+        rename(symbol, &[(file, text)]);
+    }
+    // A parameter of the constructor is no attribute.
+    rename(
+        "Pen.ink",
+        &[
+            (
+                "a.py",
+                "class Pen:\n    def __init__(self, ink):\n        self.‹ink› = ink\n",
+            ),
+            ("b.py", "from a import Pen\n\nprint(Pen(ink=1).‹ink›)\n"),
+        ],
+    );
+}
+
+/// Several signatures are one method.
+#[test]
+fn overloads_in_typescript() {
+    let class = "export abstract class Zed {\n  ‹refine›(a: string): number;\n  ‹refine›(a: number): number;\n  ‹refine›(a: any): number { return 1; }\n  other() {}\n}\nexport interface Zod { refine(a: string): number; }\n";
+    rename("Zed.refine", &[("a.ts", class)]);
+    rename(
+        "Zod.refine",
+        &[("a.ts", "export interface Zod {\n  ‹refine›(a: string): number;\n  size: number;\n  ‹refine›(a: number): number;\n}\nclass Zed { refine() {} }\n")],
+    );
+    rename(
+        "a.ts::go",
+        &[
+            ("a.ts", "export function ‹go›(a: string): number;\nexport function ‹go›(a: number): number;\nexport function ‹go›(a: any): number { return 1; }\n"),
+            ("b.ts", "export function go() {}\n"),
+        ],
+    );
+}

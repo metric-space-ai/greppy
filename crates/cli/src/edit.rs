@@ -4447,6 +4447,8 @@ fn rename_symbol(
     } else {
         new_name
     };
+    let in_full = crate::spellings::full_name(&def_nodes[0], new_name);
+    let new_name = in_full.as_deref().unwrap_or(new_name);
     if let Some(tied) = crate::member_rename::tied_in_ruby(&store, root_path, &def_nodes[0])? {
         return Ok(Err(tied));
     }
@@ -4465,7 +4467,13 @@ fn rename_symbol(
         None => None,
     };
     let is_known = rust.is_some();
-    let members = match rust {
+    let mut others = crate::spellings::others(&store, root_path, &def_nodes[0], new_name)?;
+    let module = crate::spellings::module_in_elixir(&store, root_path, &def_nodes[0], new_name)?;
+    let module = module.map(|(plan, short)| {
+        others = short;
+        plan
+    });
+    let members = match rust.or(module) {
         Some(plan) => Some(plan),
         None => {
             match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
@@ -4791,16 +4799,22 @@ fn rename_symbol(
     let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>,
                    keys: BTreeMap<String, Vec<usize>>,
                    exact: bool| {
+        let mut scopes = scopes;
+        for file in others.keys() {
+            scopes.entry(file.clone()).or_default();
+        }
         let scopes: Vec<greppy_edit::verbs::RenameFileScope> = scopes
             .into_iter()
             .map(|(rel_path, mut spans)| {
                 spans.sort_unstable();
                 spans.dedup();
                 let keys = keys.get(&rel_path).cloned().unwrap_or_default();
+                let others = others.get(&rel_path).cloned().unwrap_or_default();
                 greppy_edit::verbs::RenameFileScope {
                     rel_path,
                     spans,
                     keys,
+                    others,
                 }
             })
             .collect();

@@ -998,7 +998,7 @@ fn renaming_a_method_leaves_the_same_name_of_other_types() {
         .replace("    .area()", "    .surface()")
         .replace("r.area()", "r.surface()");
     assert_eq!(read("use.ts"), expected);
-    // Two types on one line cannot be told apart by line.
+    // Two types on one line.
     let both = "import { Shape, Net } from './shape';\nexport function e(s: Shape, n: Net) { return s.surface() + n.surface(); }\n";
     std::fs::write(root.join("both.ts"), both).unwrap();
     std::fs::write(root.join("shape.ts"), shape.replace("area", "surface")).unwrap();
@@ -1009,11 +1009,11 @@ fn renaming_a_method_leaves_the_same_name_of_other_types() {
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        said.contains("both.ts:2 calls `surface` of several types"),
-        "{said}"
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        read("both.ts"),
+        both.replace("n.surface()", "n.size()"),
+        "{output:?}"
     );
-    assert!(read("shape.ts").contains("class Net {\n  surface()"));
+    assert!(read("shape.ts").contains("class Net {\n  size()"));
 }

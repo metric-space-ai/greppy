@@ -467,16 +467,23 @@ impl<'t> Pass<'t, '_> {
                 }
             }
             // `const { size, length: all } = box;`
-            if self.lang == Lang::Js && node.kind() == "object_pattern" {
-                let value = node
-                    .up()
-                    .filter(|around| around.kind() == "variable_declarator")
-                    .and_then(|around| around.child_by_field_name("value"));
+            if self.lang == Lang::Js && matches!(node.kind(), "object" | "object_pattern") {
+                let around = node.up();
+                let is_open = node.kind() == "object_pattern"
+                    && around.is_some_and(|around| around.child_by_field_name("type").is_none());
+                let value = around
+                    .filter(|around| is_open && around.kind() == "variable_declarator")
+                    .and_then(|around| around.child_by_field_name("value"))
+                    // `const box: Box = { size: 1 };`
+                    .or_else(|| self.object_type(node, inner, 0).map(|_| node));
                 let names = named(node)
                     .into_iter()
                     .filter_map(|part| match part.kind() {
-                        "shorthand_property_identifier_pattern" => Some(part),
-                        "pair_pattern" => part.child_by_field_name("key"),
+                        "shorthand_property_identifier"
+                        | "shorthand_property_identifier_pattern" => Some(part),
+                        "pair" | "pair_pattern" => part
+                            .child_by_field_name("key")
+                            .filter(|key| key.kind() == "property_identifier"),
                         "object_assignment_pattern" => part.child_by_field_name("left"),
                         _ => None,
                     });
@@ -538,6 +545,46 @@ impl<'t> Pass<'t, '_> {
                 receiver: self.receiver(Some(literal), literal),
                 scope,
             });
+        }
+    }
+
+    /// The type that is written for a JavaScript object, a pattern or an array:
+    /// that of what it is given to, or of the function that returns it.
+    fn object_type(&self, node: Node<'t>, scope: usize, depth: usize) -> Option<Ty> {
+        let around = node.up().filter(|_| depth < 6)?;
+        let field = |name: &str| around.child_by_field_name(name);
+        let of_result = |function: Node<'t>| {
+            let ty = self.type_of(function.child_by_field_name("return_type")?, scope)?;
+            match ty.name.as_str() {
+                "Promise" => ty.element(),
+                _ => Some(ty),
+            }
+        };
+        match around.kind() {
+            "variable_declarator"
+            | "public_field_definition"
+            | "required_parameter"
+            | "optional_parameter" => self.type_of(field("type")?, scope),
+            "as_expression" | "satisfies_expression" => {
+                let ty = around.named_child(1).filter(|ty| ty.id() != node.id())?;
+                self.type_of(ty, scope)
+            }
+            "parenthesized_expression" | "ternary_expression" => {
+                self.object_type(around, scope, depth + 1)
+            }
+            "array" => self.object_type(around, scope, depth + 1)?.element(),
+            "arrow_function" => of_result(around),
+            "return_statement" => {
+                let mut function = around.up()?;
+                while function.child_by_field_name("parameters").is_none() {
+                    if function.kind() == "arrow_function" {
+                        return None;
+                    }
+                    function = function.up()?;
+                }
+                of_result(function)
+            }
+            _ => None,
         }
     }
 
@@ -2752,6 +2799,9 @@ impl<'t> Pass<'t, '_> {
                 self.type_of(ty, scope).map(Of::ty)
             }
             // The keys of a map are values.
+            "object" | "object_pattern" if self.lang == Lang::Js => {
+                Some(Of::ty(self.object_type(node, scope, 0)?))
+            }
             "literal_value" => {
                 let ty = self.literal_type(node, scope, 0);
                 ty.filter(|ty| !matches!(&*ty.name, "[]" | "dict"))
@@ -3586,8 +3636,10 @@ impl<'t> Pass<'t, '_> {
     fn write_calls(&self, result: &mut ExtractionResult) {
         let mut verdicts: HashMap<(usize, &str), Json> = HashMap::new();
         let mut lines = HashMap::new();
+        let mut starts = HashMap::new();
         for call in &self.calls {
             lines.extend(call.at.map(|at| ((at, call.name.as_str()), call.line)));
+            starts.extend(call.at.map(|at| ((at, call.name.as_str()), call.at[0])));
             if let Some(verdict) = self.verdict(call) {
                 for at in call.at {
                     verdicts.insert((at, call.name.as_str()), verdict.clone());
@@ -3610,8 +3662,15 @@ impl<'t> Pass<'t, '_> {
             if let Some(line) = lines.get(&key) {
                 edge.line = *line;
             }
+            let start = starts.get(&key).copied();
+            let start =
+                start.filter(|start| crate::reads::is_one_of_several(self.source, *start, name));
             if let Some(member) = verdicts.get(&key) {
                 edge.properties["member"] = member.clone();
+            }
+            // Which of `a.size() + b.size()` it is.
+            if let Some(start) = start {
+                edge.properties[crate::reads::PLACES] = json!([[edge.line, start]]);
             }
         }
     }
@@ -3649,6 +3708,7 @@ impl<'t> Pass<'t, '_> {
             if is_told || self.lang.implicit_this() {
                 result.reads.push(crate::reads::Read {
                     line: read.line,
+                    start: read.at[0],
                     name: read.name.clone(),
                     member: is_told.then_some(member),
                     only_field,

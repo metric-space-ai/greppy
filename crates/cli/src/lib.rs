@@ -81,6 +81,7 @@ mod isolate;
 mod query_progress;
 mod sibling_seed;
 mod source_text;
+mod spellings;
 use freshness::*;
 mod emit;
 use emit::*;

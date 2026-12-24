@@ -1295,6 +1295,7 @@ impl Pass<'_> {
                             | "preserve_reference_kind"
                             | "callee_name"
                             | "callee_text"
+                            | crate::reads::PLACES
                     )
                 })
             });

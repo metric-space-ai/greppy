@@ -4833,6 +4833,35 @@ fn rust_deref_payload(declared: &str) -> &str {
     }
 }
 
+/// Which of several names of a line an edge means, as far as all of its rows
+/// for that line say so.
+#[derive(Default)]
+struct SitePlaces {
+    known: std::collections::BTreeSet<(u64, u64)>,
+    unknown: std::collections::BTreeSet<u64>,
+}
+
+impl SitePlaces {
+    fn add(&mut self, edge: &NewEdge, lines: impl Iterator<Item = u64>) {
+        let places = edge.properties.get(greppy_parser::reads::PLACES);
+        let places = places.and_then(|places| places.as_array());
+        let pairs = places.into_iter().flatten().filter_map(|pair| {
+            let at = |index: usize| pair.get(index).and_then(|number| number.as_u64());
+            Some((at(0)?, at(1)?))
+        });
+        let pairs: Vec<_> = pairs.collect();
+        let is_known = |line: &u64| pairs.iter().any(|(known, _)| known == line);
+        self.unknown.extend(lines.filter(|line| !is_known(line)));
+        self.known.extend(pairs);
+    }
+
+    fn all(self) -> Vec<(u64, u64)> {
+        let mut known = self.known;
+        known.retain(|(line, _)| !self.unknown.contains(line));
+        known.into_iter().collect()
+    }
+}
+
 /// One graph edge per (source, target, type) — but a caller that calls the
 /// same target several times has one site per call. Fold every site line of
 /// a pair into `lines` (ascending, `line` = the first) so navigation reports
@@ -4860,10 +4889,12 @@ fn merge_edge_sites(edges: &[NewEdge]) -> Vec<std::borrow::Cow<'_, NewEdge>> {
     }
     let mut sites: Map<(i64, i64, &str), Vec<u64>> =
         Map::with_capacity_and_hasher(repeated.len(), Default::default());
+    let mut places: Map<(i64, i64, &str), SitePlaces> = Map::default();
     for edge in edges {
         let key = (edge.source_id, edge.target_id, edge.edge_type.as_str());
         if repeated.contains(&key) {
             sites.entry(key).or_default().extend(edge_lines(edge));
+            places.entry(key).or_default().add(edge, edge_lines(edge));
         }
     }
     let mut merged = Vec::with_capacity(last.len());
@@ -4885,6 +4916,14 @@ fn merge_edge_sites(edges: &[NewEdge]) -> Vec<std::borrow::Cow<'_, NewEdge>> {
             }
             if lines.len() > 1 {
                 map.insert("lines".into(), serde_json::json!(lines));
+            }
+            map.remove(greppy_parser::reads::PLACES);
+            let places = places.remove(&key).unwrap_or_default().all();
+            if !places.is_empty() {
+                map.insert(
+                    greppy_parser::reads::PLACES.into(),
+                    serde_json::json!(places),
+                );
             }
         }
         merged.push(std::borrow::Cow::Owned(edge));

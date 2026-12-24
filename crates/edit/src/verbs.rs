@@ -1411,6 +1411,55 @@ pub fn rename_identifier_sites(
     Some(sites)
 }
 
+/// The names of the other TypeScript signatures of the function or method whose
+/// name is at `site`: `area(): number; area(of: string): number;`.
+pub fn overload_sites(path: &Path, content: &[u8], site: (usize, usize)) -> Vec<(usize, usize)> {
+    let language = greppy_parser::language_of(path, content);
+    let Some((language, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return Vec::new();
+    };
+    if !matches!(language, Language::TypeScript { .. }) {
+        return Vec::new();
+    }
+    let is_signed = |node: &greppy_parser::SyntaxNode<'_>| {
+        matches!(
+            node.kind(),
+            "method_signature"
+                | "abstract_method_signature"
+                | "method_definition"
+                | "function_signature"
+                | "function_declaration"
+        )
+    };
+    let root = tree.root_node();
+    let name = root.descendant_for_byte_range(site.0, site.1);
+    let own = name.and_then(|name| name.parent()).filter(is_signed);
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    let exported = |node: greppy_parser::SyntaxNode<'_>| {
+        node.parent()
+            .is_some_and(|around| around.kind() == "export_statement")
+    };
+    let Some(body) = (match exported(own) {
+        true => own.parent().and_then(|export| export.parent()),
+        false => own.parent(),
+    }) else {
+        return Vec::new();
+    };
+    let mut cursor = body.walk();
+    let all = body.named_children(&mut cursor).filter_map(|node| {
+        let node = match node.kind() {
+            "export_statement" => node.child_by_field_name("declaration")?,
+            _ => node,
+        };
+        let name = node.child_by_field_name("name")?;
+        let is_same = is_signed(&node) && content[name.byte_range()] == content[site.0..site.1];
+        is_same.then(|| (name.start_byte(), name.end_byte()))
+    });
+    all.collect()
+}
+
 /// The places of `name` that mean a variable or a parameter of a function, if it
 /// is not the one that is defined at one of `own`.
 pub fn local_sites(
@@ -2187,7 +2236,12 @@ pub struct RenameFileScope {
     /// Starts of names that are a field and a variable at once, `{ size }`, and
     /// of which only the field is renamed: `{ length: size }`.
     pub keys: Vec<usize>,
+    /// Places that name the symbol in another way.
+    pub others: Vec<Replacement>,
 }
+
+/// A range of bytes and its new text.
+pub type Replacement = (usize, usize, String);
 
 struct SemanticFilePlan {
     report: OperationReport,
@@ -2453,7 +2507,12 @@ fn count_rename_scope_residuals(
         for (index, (start, _)) in ordered.into_iter().enumerate() {
             // `{ load }` became `{ load: fetchAll }`.
             keys += usize::from(kept_keys.contains(&(scope.rel_path.as_str(), start)));
-            let mapped_start = start.saturating_add_signed(replacement_delta * index as isize)
+            let before = scope.others.iter().filter(|other| other.0 < start);
+            let others: isize = before
+                .map(|(start, end, text)| text.len() as isize - (end - start) as isize)
+                .sum();
+            let mapped_start = start
+                .saturating_add_signed(replacement_delta * index as isize + others)
                 + keys * (name.len() + ": ".len());
             let mapped_end = mapped_start.saturating_add(name.len());
             projected_spans.push((mapped_start, mapped_end));
@@ -2578,7 +2637,7 @@ fn rename_symbol_files_with_residual_scope(
         sites.dedup();
         replacement_sites.sort_unstable();
         replacement_sites.dedup();
-        missing_scope |= sites.is_empty();
+        missing_scope |= sites.is_empty() && scope.others.is_empty();
         already_renamed &= sites.is_empty() && !replacement_sites.is_empty();
         let mut keys = if keys_follow {
             Vec::new()
@@ -2587,7 +2646,13 @@ fn rename_symbol_files_with_residual_scope(
         };
         keys.retain(|start| !scope.keys.contains(start));
         kept_keys.extend(keys.iter().map(|start| (scope.rel_path.as_str(), *start)));
-        let ops: Vec<PlannedOp> = sites
+        let others = scope.others.iter().enumerate();
+        let others = others.map(|(index, (start, end, text))| PlannedOp {
+            id: format!("rename-{}-other-{index}", scope.rel_path),
+            range: (*start, *end),
+            replacement: text.clone().into_bytes(),
+        });
+        let mut ops: Vec<PlannedOp> = sites
             .iter()
             .enumerate()
             .map(|(index, &(start, end))| PlannedOp {
@@ -2601,14 +2666,16 @@ fn rename_symbol_files_with_residual_scope(
                     to.as_bytes().to_vec()
                 },
             })
+            .chain(others)
             .collect();
+        ops.sort_by_key(|op| op.range);
         let plan = plan_semantic_file(
             &scope.rel_path,
             snapshot,
             ops,
             language,
             &format!("rename-{}", scope.rel_path),
-            scope.spans.len(),
+            scope.spans.len() + scope.others.len(),
             options,
         )?;
         all_valid &= plan.valid;

@@ -1973,3 +1973,14 @@ fn a_type_and_a_value_of_one_name_are_one_answer() {
     assert_eq!(places(&users), "s.ts:5 s.ts:6 t.ts:2 t.ts:3");
     assert_eq!(places(&project.users("Outer")), "q/Use.java:2");
 }
+
+/// `again = again()` calls what the variable holds, however often the line has
+/// the name.
+#[test]
+fn a_local_variable_that_is_called_in_a_line_with_its_name() {
+    let project = Project::new([(
+        "a.py".into(),
+        "def again(x):\n    return x\n\n\ndef live(rows):\n    for again in rows:\n        again = again()\n    return again\n\n\ndef two():\n    return again(1) + again(2)\n".into(),
+    )]);
+    assert_eq!(places(&project.users("again")), "a.py:12");
+}

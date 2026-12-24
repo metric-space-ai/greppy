@@ -9,7 +9,8 @@ use std::path::Path;
 
 use greppy_core::Result;
 use greppy_edit::verbs::{
-    key_sites, local_sites, own_export_sites, rename_definition_sites, rename_identifier_sites,
+    key_sites, local_sites, overload_sites, own_export_sites, rename_definition_sites,
+    rename_identifier_sites,
 };
 use greppy_parser::{SyntaxNode, SyntaxTree};
 use greppy_store::{Node, Store};
@@ -275,7 +276,9 @@ pub(crate) fn plan_free(
             is_inherited |= same.insert(id);
         }
     }
-    if !alone && !is_inherited && definitions.iter().all(|node| same.contains(&node.id)) {
+    // `other.size` may be the field of a type that is not in the project.
+    let is_sure = first.label != "Field" && !is_inherited;
+    if !alone && is_sure && definitions.iter().all(|node| same.contains(&node.id)) {
         return Ok(None);
     }
     let (mut plan, mut possible) = match places(store, root, &definitions, &same, name, symbol)? {
@@ -317,6 +320,23 @@ pub(crate) fn plan_free(
             open.push((path.to_string(), line_at(&source, start)));
         }
     }
+    if first.label == "Field" {
+        let files = open.iter().map(|(path, _)| path.clone());
+        let files = files.chain(plan.scopes.keys().cloned()).collect();
+        let is_only = definitions.iter().all(|def| same.contains(&def.id));
+        add_unowned(store, root, first, files, is_only, &mut plan, &mut possible)?;
+        let line = |path: &str, start: usize| {
+            let source = std::fs::read(root.join(path)).unwrap_or_default();
+            (path.to_string(), line_at(&source, start))
+        };
+        let known: HashSet<Line> = plan
+            .scopes
+            .iter()
+            .filter(|(path, _)| open.iter().any(|(open, _)| open == *path))
+            .flat_map(|(path, sites)| sites.iter().map(|site| line(path, site.0)))
+            .collect();
+        open.retain(|place| !known.contains(place));
+    }
     let resolved = resolved_lines(store, &definitions)?;
     possible.extend(open.into_iter().filter(|line| !resolved.contains(line)));
     for other in definitions.iter().filter(|def| !same.contains(&def.id)) {
@@ -325,6 +345,92 @@ pub(crate) fn plan_free(
     }
     plan.note(name, "not proven to be this one", &possible);
     Ok(Some(Ok(plan)))
+}
+
+/// Add the places that name the field `field` with no value before it: `size` in
+/// the class itself, and `Box(size: 1)`.
+fn add_unowned(
+    store: &Store,
+    root: &Path,
+    field: &Node,
+    files: BTreeSet<String>,
+    is_only: bool,
+    plan: &mut MemberRename,
+    possible: &mut BTreeSet<Line>,
+) -> Result<()> {
+    let Some(owner) = owner_of(field) else {
+        return Ok(());
+    };
+    let types = store.list_nodes_by_name(&field.project, owner, LIMIT)?;
+    let types: Vec<_> = types
+        .iter()
+        .filter(|node| TYPES.contains(&&*node.label))
+        .filter(|node| language_family(&node.file_path) == language_family(&field.file_path))
+        .collect();
+    let around = types.iter().filter(|ty| {
+        ty.file_path == field.file_path && (ty.start_line..=ty.end_line).contains(&field.start_line)
+    });
+    let around: Vec<_> = around.map(|ty| (ty.start_line, ty.end_line)).collect();
+    let locals = |path: &str, source: &[u8]| {
+        let own = plan.scopes.get(path).map_or(&[][..], Vec::as_slice);
+        let own = if path == field.file_path { own } else { &[] };
+        local_sites(Path::new(path), source, &field.name, own)
+    };
+    let source = std::fs::read(root.join(&field.file_path)).unwrap_or_default();
+    // `Box(size: 1)` is a parameter of its constructor, if that has one.
+    let is_named = types.len() == 1
+        && !(locals(&field.file_path, &source).takers.iter()).any(|taker| taker == owner);
+    let mut found = Vec::new();
+    for path in files {
+        let Ok(source) = std::fs::read(root.join(&path)) else {
+            continue;
+        };
+        let file = Path::new(&path);
+        let all = [(0, usize::MAX)];
+        let sites = rename_identifier_sites(file, &source, &all, &field.name).unwrap_or_default();
+        let locals = locals(&path, &source);
+        let keys = key_sites(file, &source, &sites);
+        for site in sites {
+            let label = locals.labels.iter().find(|(at, _)| *at == site);
+            let line = line_at(&source, site.0) as i64;
+            let is_meant = match label {
+                Some((_, called)) => is_named && (called == owner || is_only && called == "copy"),
+                None => {
+                    path == field.file_path
+                        && !field.file_path.ends_with(".py")
+                        && around
+                            .iter()
+                            .any(|(start, end)| (*start..=*end).contains(&line))
+                        && (!is_member(&path, &source, site.0)
+                            // `Box({this.size = 0})`
+                            || path.ends_with(".dart") && source[..site.0].ends_with(b"this."))
+                        && !locals.sites.contains(&site)
+                        && !keys.contains(&site)
+                }
+            };
+            if is_meant {
+                found.push((path.clone(), site));
+            }
+        }
+    }
+    for (path, site) in found {
+        let sites = plan.scopes.entry(path.clone()).or_default();
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+        let source = std::fs::read(root.join(&path)).unwrap_or_default();
+        let line = line_at(&source, site.0);
+        let range = line_range_to_bytes(&source, line, line);
+        let on_line = rename_identifier_sites(Path::new(&path), &source, &[range], &field.name);
+        if on_line
+            .unwrap_or_default()
+            .iter()
+            .all(|site| sites.contains(site))
+        {
+            possible.remove(&(path, line));
+        }
+    }
+    Ok(())
 }
 
 /// The plan for the Rust function, method or type `selected`, if the graph knows
@@ -643,6 +749,39 @@ pub(crate) fn listed(places: &BTreeSet<Line>) -> String {
     }
 }
 
+/// Which of the names in a line are meant, for the lines that have several and
+/// where all edges tell.
+#[derive(Default)]
+struct Places {
+    known: HashMap<Line, HashSet<usize>>,
+    unknown: HashSet<Line>,
+}
+
+impl Places {
+    fn add(&mut self, path: &str, properties: &serde_json::Value) {
+        let places = properties.get(greppy_parser::reads::PLACES);
+        let places = places.and_then(|places| places.as_array());
+        let mut told = HashSet::new();
+        for pair in places.into_iter().flatten() {
+            let at = |index: usize| Some(pair.get(index)?.as_u64()? as usize);
+            if let (Some(line), Some(start)) = (at(0), at(1)) {
+                told.insert(line);
+                let known = self.known.entry((path.to_string(), line)).or_default();
+                known.insert(start);
+            }
+        }
+        let open = lines_of(properties).filter(|line| !told.contains(line));
+        self.unknown
+            .extend(open.map(|line| (path.to_string(), line)));
+    }
+
+    fn on(&self, line: &Line) -> Option<&HashSet<usize>> {
+        self.known
+            .get(line)
+            .filter(|_| !self.unknown.contains(line))
+    }
+}
+
 /// The definitions in `family`, the uses resolved to them, and the lines that
 /// may name them and stay.
 #[allow(clippy::type_complexity)]
@@ -658,6 +797,8 @@ fn places(
     let mut meant: BTreeSet<Line> = BTreeSet::new();
     let mut possible: BTreeSet<Line> = BTreeSet::new();
     let mut other: HashSet<Line> = HashSet::new();
+    let mut meant_at = Places::default();
+    let (mut others_at, mut possible_at) = (Places::default(), Places::default());
     for method in methods {
         let in_family = family.contains(&method.id);
         for edge in store.incoming_edges(method.id, None, LIMIT)? {
@@ -668,6 +809,7 @@ fn places(
                     let Some(source) = store.get_node(edge.source_id)? else {
                         continue;
                     };
+                    others_at.add(&source.file_path, &edge.properties);
                     other.extend(lines_of(&edge.properties).map(|l| (source.file_path.clone(), l)));
                     continue;
                 }
@@ -676,6 +818,11 @@ fn places(
             let Some(source) = store.get_node(edge.source_id)? else {
                 continue;
             };
+            let places = match &*edge.edge_type {
+                "POSSIBLE_CALLS" => &mut possible_at,
+                _ => &mut meant_at,
+            };
+            places.add(&source.file_path, &edge.properties);
             target.extend(lines_of(&edge.properties).map(|l| (source.file_path.clone(), l)));
         }
     }
@@ -723,7 +870,13 @@ fn places(
         let Some(site) = site else {
             return Ok(Err(unreadable(path)));
         };
-        plan.scopes.entry(path.clone()).or_default().push(site);
+        let sites = plan.scopes.entry(path.clone()).or_default();
+        sites.push(site);
+        for other in overload_sites(file, &source, site) {
+            if !sites.contains(&other) {
+                sites.push(other);
+            }
+        }
     }
     let defined = plan.scopes.clone();
     let own = |path: &str| defined.get(path).map(Vec::as_slice).unwrap_or(&[]);
@@ -772,7 +925,21 @@ fn places(
             }
         }
         let here = (path.clone(), *line);
-        if sites.len() > 1 && (other.contains(&here) || possible.contains(&here)) {
+        let mut is_open = false;
+        if let Some(at) = meant_at.on(&here) {
+            sites.retain(|site| at.contains(&site.0));
+        } else {
+            for (lines, places) in [
+                (other.contains(&here), &others_at),
+                (possible.contains(&here), &possible_at),
+            ] {
+                match places.on(&here) {
+                    Some(at) => sites.retain(|site| !at.contains(&site.0)),
+                    None => is_open |= lines,
+                }
+            }
+        }
+        if sites.len() > 1 && is_open {
             return Ok(Err(EditRefusal::new(
                 "ambiguous_reference",
                 format!(
@@ -819,14 +986,19 @@ fn places(
         };
         let locals = locals(path, &source);
         for site in sites {
-            if locals.sites.contains(&site) {
+            let label = |(at, called): &(_, String)| *at == site && locals.takers.contains(called);
+            if locals.sites.contains(&site) || locals.labels.iter().any(label) {
                 continue;
             }
             let here = (path.clone(), line_at(&source, site.0));
             let stays = [spans, &definitions, &keys]
                 .iter()
                 .all(|known| !known.contains(&site));
-            if stays && !other.contains(&here) && !read.contains(&here) {
+            let is_other = match others_at.on(&here) {
+                Some(at) => at.contains(&site.0),
+                None => other.contains(&here),
+            };
+            if stays && !is_other && !read.contains(&here) {
                 left.insert(here);
             }
         }

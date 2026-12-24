@@ -87,6 +87,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
   in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
   `total` is a parameter of `fr`.
+- `{ size: 1 }` is a use of `Box.size` where the TypeScript code says that it is
+  a `Box`: `const b: Box = …`, `… as Box`, a parameter or a returned value.
+- All signatures of an overloaded TypeScript method or function are changed.
+  `rename` changed the first one of a method.
+- In `a.size + b.size` only the `size` that is meant is changed, also where the
+  type of `b` is not known, and the line is listed. `rename` changed both, or
+  refused where the other type is in the project too.
+- `"run"` in Python's `__all__` is changed with `run`, `[Tag]` in C# with
+  `TagAttribute`, and `Lid` in Elixir with `App.Lid` where the file has
+  `alias App.Lid`. They kept the old name.
 - `Outer` is changed in `import p.Outer.Inner;`, and `Box` in
   `const Box: Make<Box>`. Both were left, which broke the file.
 - A field that a subclass sets anew is renamed with that of its base class.
