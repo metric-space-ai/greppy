@@ -1975,7 +1975,10 @@ fn rust_value_owner(source: &[u8], receiver: Node<'_>, at: Node<'_>) -> Option<S
     if let Some(owner) = rust_option_pattern_owner(source, at, receiver_text) {
         return owner.map(str::to_string);
     }
-    rust_named_value_owner(source, at, receiver_text, 0)
+    rust_named_value_owner(source, at, receiver_text, 0).or_else(|| {
+        // `Can.paint()` with `struct Can;`
+        crate::rust_elements::is_type_name(receiver_text).then(|| receiver_text.to_string())
+    })
 }
 
 /// Smart pointers whose methods a Rust receiver reaches through `Deref`:
@@ -3088,6 +3091,20 @@ fn walk_rust_usages<'t, F: FnMut(Node<'t>, &str, Option<&str>)>(
             return;
         }
     }
+    // `Make<Ink = u8>` names the `Ink` of `Make`.
+    if node.kind() == "type_binding" {
+        let of = node.up().and_then(|list| list.up());
+        let of = of.and_then(|all| all.child_by_field_name("type"));
+        let of = of.map(|of| node_text(source, rust_reference_leaf(of)));
+        let name = node.child_by_field_name("name");
+        let is_std = |of: &&str| {
+            of.ends_with("Iterator") || matches!(*of, "Future" | "Stream" | "Deref" | "Fn")
+        };
+        if let (Some(of), Some(name)) = (of.filter(|of| !is_std(of)), name) {
+            let text = node_text(source, name);
+            emit(name, text, Some(&format!("{of}::{text}")));
+        }
+    }
     // Descend into every child.
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
@@ -3687,6 +3704,49 @@ fn generic_bounds(source: &[u8], func: Node<'_>) -> Vec<GenericBound> {
     }
 
     out
+}
+
+/// The trait of the `impl` around `item`.
+fn rust_trait_of_impl<'a>(source: &'a [u8], item: Node<'_>) -> Option<&'a str> {
+    let around = item.up().and_then(|list| list.up());
+    let of = around
+        .filter(|around| around.kind() == "impl_item")
+        .and_then(|around| around.child_by_field_name("trait"))?;
+    Some(impl_type_name(source, of)).filter(|name| !name.is_empty())
+}
+
+fn rust_associated(source: &[u8], item: Node<'_>, owner: &str, kind: &str) -> serde_json::Value {
+    let mut properties = serde_json::json!({ "owner": owner, "kind": kind });
+    if let Some(of) = rust_trait_of_impl(source, item) {
+        properties["rust_trait_impl"] = serde_json::json!(of);
+    }
+    properties
+}
+
+/// The traits that the type parameter `name` has where `at` stands.
+fn rust_bounds_of(source: &[u8], at: Node<'_>, name: &str) -> Vec<String> {
+    let mut around = at.up();
+    while let Some(item) = around {
+        if matches!(item.kind(), "function_item" | "impl_item" | "trait_item") {
+            let is_own = |parameters: Node<'_>| {
+                (0..parameters.named_child_count())
+                    .filter_map(|index| parameters.named_child(index))
+                    .filter(|parameter| parameter.kind() == "type_parameter")
+                    .filter_map(|parameter| named_child_of_kinds(parameter, &["type_identifier"]))
+                    .any(|its| node_text(source, its) == name)
+            };
+            if item
+                .child_by_field_name("type_parameters")
+                .is_some_and(is_own)
+            {
+                let mut bounds = generic_bounds(source, item);
+                bounds.retain(|bound| bound.type_param == name);
+                return bounds.into_iter().map(|bound| bound.bound).collect();
+            }
+        }
+        around = item.up();
+    }
+    Vec::new()
 }
 
 /// Push one [`GenericBound`] per concrete trait inside a `trait_bounds` node
@@ -6383,6 +6443,10 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                             "callee_name": text,
                             "rust_macro_tokens": name,
                         });
+                        if crate::reads::is_one_of_several(source, child.start_byte(), text) {
+                            properties[crate::reads::PLACES] =
+                                serde_json::json!([[line, child.start_byte()]]);
+                        }
                         if previous_kind == "." {
                             properties["callee_form"] = serde_json::json!("receiver");
                             let receiver = index.checked_sub(2).map(|i| children[i]);
@@ -6908,17 +6972,22 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     crate::scopes::COLUMN.into(),
                     serde_json::json!(def_node.start_position().column),
                 );
+                // `trait Loud: Draw`
+                if let Some(bounds) = def_node
+                    .child_by_field_name("bounds")
+                    .filter(|_| label == "Interface")
+                {
+                    let mut all = Vec::new();
+                    push_trait_bounds(source, bounds, "", &mut all);
+                    if !all.is_empty() {
+                        let all: Vec<_> = all.into_iter().map(|of| of.bound).collect();
+                        properties.insert("bases".into(), serde_json::json!(all));
+                    }
+                }
                 // A method of `impl Trait for Type` is reached through every
                 // call of the trait's method on a `dyn Trait` / generic value.
                 if label == "Method" {
-                    let trait_impl = def_node
-                        .up()
-                        .and_then(|list| list.up())
-                        .filter(|item| item.kind() == "impl_item")
-                        .and_then(|item| item.child_by_field_name("trait"))
-                        .map(|name| impl_type_name(source, name))
-                        .filter(|name| !name.is_empty());
-                    if let Some(trait_name) = trait_impl {
+                    if let Some(trait_name) = rust_trait_of_impl(source, def_node) {
                         properties.insert(
                             "rust_trait_impl".into(),
                             serde_json::Value::String(trait_name.to_string()),
@@ -7238,6 +7307,11 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             });
                             properties[crate::scopes::COLUMN] =
                                 serde_json::json!(node.start_position().column);
+                            if crate::reads::is_one_of_several(source, node.start_byte(), text) {
+                                let line = node.start_position().row + 1;
+                                properties[crate::reads::PLACES] =
+                                    serde_json::json!([[line, node.start_byte()]]);
+                            }
                             if let Some(owner) = anyhow_factory_owner {
                                 properties["receiver_anyhow_factory_owner"] =
                                     serde_json::json!(owner);
@@ -7260,12 +7334,28 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                     "receiver_owner".into(),
                                     serde_json::Value::String(owner.to_string()),
                                 );
+                                let bounds = rust_bounds_of(source, node, owner);
+                                if !bounds.is_empty() {
+                                    object.insert(
+                                        "receiver_bounds".into(),
+                                        serde_json::json!(bounds),
+                                    );
+                                }
                             }
                             if let (Some(owner), Some(object)) =
                                 (receiver_return_of, properties.as_object_mut())
                             {
                                 // The receiver is what this call returns:
                                 // the resolver reads its declared return type.
+                                // `T::make(1).paint()`
+                                let of = owner.rsplit_once("::").map_or("", |(of, _)| of);
+                                let bounds = rust_bounds_of(source, node, of);
+                                if !bounds.is_empty() {
+                                    object.insert(
+                                        "receiver_bounds".into(),
+                                        serde_json::json!(bounds),
+                                    );
+                                }
                                 object.insert(
                                     "receiver_return_of".into(),
                                     serde_json::Value::String(owner.to_string()),
@@ -7291,6 +7381,16 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                         "rust_local_type_owner".into(),
                                         serde_json::json!(true),
                                     );
+                                    // `T::make()`
+                                    let of = path.strip_suffix(text);
+                                    let of = of.and_then(|path| path.strip_suffix("::"));
+                                    let bounds = rust_bounds_of(source, node, of.unwrap_or(""));
+                                    if !bounds.is_empty() {
+                                        object.insert(
+                                            "receiver_bounds".into(),
+                                            serde_json::json!(bounds),
+                                        );
+                                    }
                                 }
                                 object.insert(
                                     "callee_path".into(),
@@ -7373,6 +7473,11 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 line: node.start_position().row as u32 + 1,
                 properties: {
                     let mut properties = serde_json::json!({ "ref_name": text });
+                    if crate::reads::is_one_of_several(source, node.start_byte(), text) {
+                        let line = node.start_position().row + 1;
+                        properties[crate::reads::PLACES] =
+                            serde_json::json!([[line, node.start_byte()]]);
+                    }
                     if rust_reference_is_type_usage(node) {
                         properties["rust_type_reference"] = serde_json::json!(true);
                         if ref_path.is_none()
@@ -7413,6 +7518,12 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             path.split("::").next().unwrap_or(""),
                         ) {
                             object.insert("ref_local_binding".into(), serde_json::json!(true));
+                            let of = path.strip_suffix(text);
+                            let of = of.and_then(|path| path.strip_suffix("::"));
+                            let bounds = rust_bounds_of(source, node, of.unwrap_or(""));
+                            if !bounds.is_empty() {
+                                object.insert("receiver_bounds".into(), serde_json::json!(bounds));
+                            }
                         }
                         object.insert(
                             "ref_path".into(),
@@ -7626,10 +7737,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             file_path: file_path.to_string(),
                             start_line: item.start_position().row as u32 + 1,
                             end_line: crate::last_line(item),
-                            properties: serde_json::json!({
-                                "owner": owner,
-                                "kind": "associated_const",
-                            }),
+                            properties: rust_associated(source, item, owner, "associated_const"),
                         });
                     }
                 }
@@ -7649,10 +7757,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             file_path: file_path.to_string(),
                             start_line: item.start_position().row as u32 + 1,
                             end_line: crate::last_line(item),
-                            properties: serde_json::json!({
-                                "owner": owner,
-                                "kind": "associated_type",
-                            }),
+                            properties: rust_associated(source, item, owner, "associated_type"),
                         });
                     }
                 }

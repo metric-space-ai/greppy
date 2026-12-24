@@ -33,6 +33,8 @@ const MAX_LISTED: usize = 12;
 #[derive(Default)]
 pub(crate) struct MemberRename {
     pub scopes: BTreeMap<String, Vec<(usize, usize)>>,
+    /// The lines of which the graph says where in them the uses are.
+    exact: HashSet<Line>,
     /// `{ size }`, where the variable keeps its name and the field does not.
     pub keys: BTreeMap<String, Vec<usize>>,
     /// Places that may mean the method and keep the old name.
@@ -462,16 +464,78 @@ fn add_unowned(
     Ok(())
 }
 
+/// Why there is no plan for a Rust name.
+pub(crate) enum Open {
+    /// The graph does not know what these places mean.
+    At(BTreeSet<Line>),
+    Never(EditRefusal),
+}
+
+pub(crate) fn unproven(name: &str, symbol: &str, places: &BTreeSet<Line>) -> String {
+    format!(
+        "`{name}` is not proven to be or not to be `{symbol}` at {} — nothing written",
+        listed(places)
+    )
+}
+
+/// `const EDGE` and `type Ink` in a trait or an `impl`.
+fn is_associated(node: &Node) -> bool {
+    matches!(node.label.as_str(), "AssocConst" | "AssocType")
+}
+
+/// The other methods that have to keep the name of one.
+enum OfTrait {
+    /// It is of no trait.
+    None,
+    /// What the trait declares, and what the types make of it.
+    All(Vec<i64>),
+    /// This trait is not in the project, or there are several of that name.
+    Unknown(String),
+}
+
+fn with_the_trait(store: &Store, selected: &[Node], methods: &[Node]) -> Result<OfTrait> {
+    let of_trait = |def: &Node| {
+        let name = def.properties.get("rust_trait_impl")?.as_str()?;
+        Some(name.to_owned())
+    };
+    let project = &selected[0].project;
+    let is_trait = |name: &str| -> Result<usize> {
+        let types = store.list_nodes_by_name(project, name, LIMIT)?;
+        let traits = types
+            .iter()
+            .filter(|ty| ty.file_path.ends_with(".rs"))
+            .filter(|ty| matches!(ty.label.as_str(), "Interface" | "Trait"));
+        Ok(traits.count())
+    };
+    let name = match selected.iter().find_map(of_trait) {
+        Some(name) => name,
+        None => match full_owner_of(&selected[0]) {
+            Some(owner) if is_trait(owner)? > 0 => owner.to_owned(),
+            _ => return Ok(OfTrait::None),
+        },
+    };
+    // `impl Draw for Dot` beside `impl Dot`, both with a `paint`.
+    let is_of = |def: &Node| match of_trait(def) {
+        Some(of) => of == name,
+        None => full_owner_of(def) == Some(&*name),
+    };
+    if is_trait(&name)? != 1 || !selected.iter().all(is_of) {
+        return Ok(OfTrait::Unknown(name));
+    }
+    let all = methods.iter().filter(|def| is_of(def)).map(|def| def.id);
+    Ok(OfTrait::All(all.collect()))
+}
+
 /// The plan for the Rust function, method or type `selected`, if the graph knows
 /// for every place in the project that has its name whether it is meant. `Err`
-/// has the places that it does not know.
+/// has the places that it does not know, or why nobody can do it.
 pub(crate) fn plan_rust(
     store: &Store,
     root: &Path,
     selected: &[Node],
     name: &str,
     symbol: &str,
-) -> Result<Option<std::result::Result<MemberRename, BTreeSet<Line>>>> {
+) -> Result<Option<std::result::Result<MemberRename, Open>>> {
     let Some(first) = selected.first() else {
         return Ok(None);
     };
@@ -479,6 +543,7 @@ pub(crate) fn plan_rust(
     let known = |node: &Node| {
         TYPES.contains(&node.label.as_str())
             || matches!(node.label.as_str(), "Function" | "Method" | "Impl")
+            || is_associated(node)
     };
     if !is_rust(&first.file_path)
         || !selected
@@ -492,20 +557,24 @@ pub(crate) fn plan_rust(
         .into_iter()
         .filter(|node| is_rust(&node.file_path) && known(node))
         .collect::<Vec<_>>();
-    if first.label == "Method" {
-        // A trait has its methods in many types, and some traits are not here.
-        let of_trait = |def: &Node| def.properties.get("rust_trait_impl").is_some();
-        let owner = full_owner_of(first);
-        let traits = store.list_nodes_by_name(&first.project, owner.unwrap_or(""), LIMIT)?;
-        if selected.iter().any(of_trait)
-            || traits
-                .iter()
-                .any(|ty| matches!(ty.label.as_str(), "Interface" | "Trait"))
-        {
-            return Ok(None);
+    let mut ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
+    let mut is_of_trait = false;
+    if first.label == "Method" || is_associated(first) {
+        match with_the_trait(store, selected, &definitions)? {
+            OfTrait::None => {}
+            OfTrait::All(all) => {
+                is_of_trait = true;
+                ids.extend(all);
+            }
+            OfTrait::Unknown(of) => {
+                return Ok(Some(Err(Open::Never(EditRefusal::new(
+                    "unresolved_reference_identity",
+                    format!("`{symbol}` has the name that `{of}` asks for — nothing written"),
+                    12,
+                )))));
+            }
         }
     }
-    let ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
     // A use that nobody can say the place of.
     for id in &ids {
         let uses = store.incoming_edges(*id, None, LIMIT)?;
@@ -516,8 +585,10 @@ pub(crate) fn plan_rust(
             return Ok(None);
         }
     }
-    let Ok((plan, possible)) = places(store, root, &definitions, &ids, name, symbol)? else {
-        return Ok(None);
+    let (plan, possible) = match places(store, root, &definitions, &ids, name, symbol)? {
+        Ok(found) => found,
+        Err(refusal) if is_of_trait => return Ok(Some(Err(Open::Never(refusal)))),
+        Err(_) => return Ok(None),
     };
     let mut open = possible;
     let others = definitions
@@ -577,14 +648,25 @@ pub(crate) fn plan_rust(
                 open.insert((path.to_string(), line));
             }
         }
-        on_line.retain(|_, sites| sites.len() > 1);
+        on_line.retain(|line, sites| {
+            sites.len() > 1 && !plan.exact.contains(&(path.to_string(), *line))
+        });
         for (line, sites) in on_line {
             if !alike(store, &first.project, path, &source, line, &sites, name)? {
                 open.insert((path.to_string(), line));
             }
         }
     }
-    Ok(Some(if open.is_empty() { Ok(plan) } else { Err(open) }))
+    Ok(Some(match open.is_empty() {
+        true => Ok(plan),
+        // The trait and its types only go together, which nobody checks later.
+        false if is_of_trait => Err(Open::Never(EditRefusal::new(
+            "unresolved_reference_identity",
+            unproven(name, symbol, &open),
+            12,
+        ))),
+        false => Err(Open::At(open)),
+    }))
 }
 
 /// Whether the Rust name at `site` stands in a closure that has a parameter of
@@ -956,6 +1038,7 @@ fn places(
         let here = (path.clone(), *line);
         let mut is_open = false;
         if let Some(at) = meant_at.on(&here) {
+            plan.exact.insert(here.clone());
             sites.retain(|site| at.contains(&site.0));
         } else {
             for (lines, places) in [

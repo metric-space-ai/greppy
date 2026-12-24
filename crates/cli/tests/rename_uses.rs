@@ -709,3 +709,46 @@ fn a_member_that_is_only_declared() {
         rename(symbol, &[(file, text)]);
     }
 }
+
+/// What a Rust trait declares has one name in the trait, in every type that has
+/// it, and where a bound, a path or a macro names it.
+#[test]
+fn an_item_of_a_rust_trait() {
+    let draw = |paint: &str, can: &str, edge: &str, ink: &str| {
+        format!("use std::fmt;\npub trait Make {{\n    const {edge}: u8 = 1;\n    type {ink};\n    fn make(n: u8) -> Self;\n}}\npub trait Draw {{\n    fn {paint}(&self) -> u8;\n    fn twice(&self) -> u8 {{\n        self.{paint}() * 2\n    }}\n}}\npub trait Loud: Draw {{\n    fn shout(&self) -> u8 {{\n        self.{paint}()\n    }}\n}}\npub struct Can;\nimpl Can {{\n    pub fn {can}(&self) -> u8 {{\n        1\n    }}\n}}\nimpl fmt::Display for Can {{\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{\n        write!(f, \"{{}}\", self.{can}())\n    }}\n}}\n")
+    };
+    let dot = |paint: &str, edge: &str, ink: &str| {
+        format!("use crate::draw::{{Draw, Loud, Make}};\npub struct Dot {{\n    pub hue: u8,\n}}\nimpl Draw for Dot {{\n    fn {paint}(&self) -> u8 {{\n        self.hue + Self::{edge}\n    }}\n}}\nimpl Make for Dot {{\n    const {edge}: u8 = 2;\n    type {ink} = u8;\n    fn make(n: u8) -> Self {{\n        Dot {{ hue: n }}\n    }}\n}}\nimpl Loud for Dot {{}}\n")
+    };
+    let user = |paint: &str, can: &str, edge: &str, ink: &str| {
+        format!("mod dot;\nmod draw;\nuse dot::Dot;\nuse draw::{{Can, Draw, Loud, Make}};\npub struct Page<T: Draw> {{\n    top: T,\n    rest: Vec<Box<dyn Draw>>,\n}}\nimpl<T> Page<T>\nwhere\n    T: Draw + Clone,\n{{\n    pub fn all(&self, c: &Can) -> u8 {{\n        let n = self.top.{paint}() + c.{can}();\n        let rest = self.rest.iter().map(|d| d.{paint}()).sum::<u8>();\n        n + rest + <T as Draw>::{paint}(&self.top) + T::{paint}(&self.top)\n    }}\n}}\npub fn one<T: Loud + Make<{ink} = u8>>(t: T) -> u8 {{\n    let made = T::make(1);\n    t.{paint}() + made.{paint}() + T::{edge} + <Dot as Make>::{edge}\n}}\npub fn ink<T: Make<{ink} = u8>>(i: T::{ink}) -> u8 {{\n    assert_eq!(Dot::make(1).{paint}(), 2, \"{{}}\", Can.{can}());\n    assert_eq!(Dot {{ hue: 1 }}.{paint}(), 2);\n    i\n}}\n")
+    };
+    let manifest = "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    for symbol in [
+        "Draw.paint",
+        "Dot.paint",
+        "Can.paint",
+        "Make.EDGE",
+        "Dot.EDGE",
+        "Make.Ink",
+    ] {
+        let part = |of: &[&str], name: &str| match of.contains(&symbol) {
+            true => format!("‹{name}›"),
+            false => name.to_string(),
+        };
+        let paint = part(&["Draw.paint", "Dot.paint"], "paint");
+        let can = part(&["Can.paint"], "paint");
+        let edge = part(&["Make.EDGE", "Dot.EDGE"], "EDGE");
+        let ink = part(&["Make.Ink"], "Ink");
+        let said = rename(
+            symbol,
+            &[
+                ("Cargo.toml", manifest),
+                ("src/draw.rs", &draw(&paint, &can, &edge, &ink)),
+                ("src/dot.rs", &dot(&paint, &edge, &ink)),
+                ("src/lib.rs", &user(&paint, &can, &edge, &ink)),
+            ],
+        );
+        assert!(!said.contains("still"), "{said}");
+    }
+}

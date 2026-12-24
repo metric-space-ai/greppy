@@ -1296,6 +1296,7 @@ fn is_defined_here(node: greppy_parser::SyntaxNode) -> bool {
         | "keyword_argument"
         | "value_argument"
         | "argument_name_spec"
+        | "type_binding"
         | "type_arguments" => false,
         // `class A::B` defines, `A::B.new` does not.
         "scope_resolution" => is_defined_here(parent),

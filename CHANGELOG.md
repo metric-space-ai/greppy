@@ -103,6 +103,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   fulfil it.
 - `struct Mug { let rim: Int; func top() .. }` on one line has a `Mug.rim`.
 - In Swift the `q` of `s.size + q.size` and of `!q.ok` has its type.
+- Rust: `t.paint()` and `T::paint(&t)` with `T: Draw`, `Draw::paint(&t)`,
+  `<Dot as Draw>::paint(&t)`, what a trait has of another one, and receivers like
+  `Dot { hue: 1 }` and `Can` in macros are calls of the method they mean.
+- `rename Draw::paint` changes the trait and all types that have it, and also
+  works for its constants and types. Before, it was refused, or changed only
+  the trait or only the type, which does not compile. The name that a trait of
+  another crate asks for, like `fmt`, is refused with that reason.
 - `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
   their signature, too. Of a method alone it says which interface asks for it.
 - `({ title }) => ..` is a use of `Props.title` in

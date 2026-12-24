@@ -4457,11 +4457,9 @@ fn rename_symbol(
     let rust = crate::member_rename::plan_rust(&store, root_path, &def_nodes, &short_name, symbol)?;
     let rust = match rust {
         Some(Ok(plan)) => Some(plan),
-        Some(Err(places)) => {
-            *open = Some(format!(
-                "`{short_name}` is not proven to be or not to be `{symbol}` at {} — nothing written",
-                crate::member_rename::listed(&places)
-            ));
+        Some(Err(crate::member_rename::Open::Never(refusal))) => return Ok(Err(refusal)),
+        Some(Err(crate::member_rename::Open::At(places))) => {
+            *open = Some(crate::member_rename::unproven(&short_name, symbol, &places));
             None
         }
         None => None,

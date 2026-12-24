@@ -3945,7 +3945,7 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             THEN json_extract(properties, '$.rust_trait_impl') END,
         CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
             THEN json_extract(properties, '$.return_type') END,
-        CASE WHEN file_path LIKE '%.rs' AND label != 'Type' THEN NULL
+        CASE WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface') THEN NULL
             WHEN label IN ('Method', 'Function', 'Variable')
                 THEN json_extract(properties, '$.returns')
             WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
@@ -7948,7 +7948,7 @@ impl GraphIndex {
             .and_then(|value| value.as_bool())
             == Some(true)
         {
-            return None;
+            return self.of_rust_bounds(edge);
         }
         let src = self.by_qname(&edge.source_qualified_name)?;
         let src_id = src.id;
@@ -8202,6 +8202,9 @@ impl GraphIndex {
                     .or_else(|| self.rust_chain_method(src_id, edge, name));
             }
             if edge.properties.get("receiver_owner").is_none() {
+                if let Some(id) = self.made_by_rust_bounds(edge) {
+                    return Some(id);
+                }
                 if let Some((owner, owner_file)) = self.return_owner(src_id, edge) {
                     return self.resolve_receiver_method(&owner_file, &owner, name);
                 }
@@ -8243,13 +8246,22 @@ impl GraphIndex {
                 if let Some((there, same)) = self.rust_type_alias(&edge.file_path, owner) {
                     return self.resolve_receiver_method(there, same, name);
                 }
+                if let Some(id) = self.rust_trait_item(&edge.file_path, owner, name) {
+                    return Some(id);
+                }
                 let id = self.resolve_rust_type_path(&edge.file_path, owner)?;
                 let owner_file = self.file_of(id)?;
                 let owner_name = self.qname_for_id(id)?.rsplit("::").next()?;
                 let method = self.by_qname(&format!("{owner_file}::{owner_name}::{name}"))?;
                 return (method.label == "Method").then_some(method.id);
             }
-            return self.resolve_receiver_method(&edge.file_path, owner, name);
+            // `t: T` has what the traits of `T` ask for, not what a type `T` has.
+            if edge.properties.get("receiver_bounds").is_some() {
+                return self.of_rust_bounds(edge);
+            }
+            // `self.paint()` in `trait Loud: Draw`
+            let own = self.resolve_receiver_method(&edge.file_path, owner, name);
+            return own.or_else(|| self.rust_trait_item(&edge.file_path, owner, name));
         }
         // A module-qualified Rust call names its complete module path. Resolve
         // it against the referrer's namespace and that module's imports before
@@ -8308,12 +8320,14 @@ impl GraphIndex {
                 if let Some(id) = self.resolve_rust_inline_module_call(src_id, name, &sites) {
                     return Some(id);
                 }
-                return self.resolve_associated_member(
+                let member = self.resolve_associated_member(
                     src_id,
                     ref_path,
                     name,
                     &["Method", "EnumVariant"],
                 );
+                // `Draw::paint(&dot)`
+                return member.or_else(|| self.of_rust_trait_path(src_id, ref_path));
             }
             let in_module = self.rust_module_export_targets(&module_files, name, &CALLABLE_LABELS);
             match in_module.as_slice() {
@@ -10064,7 +10078,8 @@ impl GraphIndex {
             .and_then(|value| value.as_bool())
             == Some(true)
         {
-            return None;
+            // `T::EDGE`
+            return self.of_rust_bounds(edge);
         }
         if edge
             .properties
@@ -10131,12 +10146,12 @@ impl GraphIndex {
                 .iter()
                 .any(|file| self.known_files.contains(file))
             {
-                return (labels.contains(&"Variable"))
-                    .then(|| {
-                        let labels = &["EnumVariant", "AssocConst"];
-                        self.resolve_associated_member(src_id, ref_path, name, labels)
-                    })
-                    .flatten();
+                let labels: &[&str] = match labels.contains(&"Variable") {
+                    true => &["EnumVariant", "AssocConst"],
+                    false => &["AssocType"],
+                };
+                let member = self.resolve_associated_member(src_id, ref_path, name, labels);
+                return member.or_else(|| self.of_rust_trait_path(src_id, ref_path));
             }
             // Never discard syntactic qualification and retry this as an
             // unqualified same-file/import lookup.
