@@ -192,7 +192,7 @@ impl Store {
     /// ordered by `(edge_type, id)`.
     ///
     /// This is the building block for "how are these two symbols connected"
-    /// queries. Served by `idx_edges_source(source_id, edge_type)`.
+    /// queries. Served by `UNIQUE(source_id, target_id, edge_type)`.
     pub fn get_edges_between(&self, source_id: i64, target_id: i64) -> Result<Vec<Edge>> {
         let mut stmt = self.conn().prepare_cached(
             "SELECT id, project, source_id, target_id, edge_type, properties

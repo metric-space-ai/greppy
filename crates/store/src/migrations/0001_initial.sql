@@ -65,13 +65,14 @@ CREATE TABLE IF NOT EXISTS workspace_state (
 CREATE INDEX IF NOT EXISTS idx_nodes_label         ON nodes(project, label);
 CREATE INDEX IF NOT EXISTS idx_nodes_name          ON nodes(project, name);
 CREATE INDEX IF NOT EXISTS idx_nodes_file          ON nodes(project, file_path);
-CREATE INDEX IF NOT EXISTS idx_edges_source        ON edges(source_id, edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_target        ON edges(target_id, edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_type          ON edges(project, edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_target_type   ON edges(project, target_id, edge_type);
 CREATE INDEX IF NOT EXISTS idx_edges_source_type   ON edges(project, source_id, edge_type);
-CREATE INDEX IF NOT EXISTS idx_edges_url_path      ON edges(project, url_path_gen);
-CREATE INDEX IF NOT EXISTS idx_file_state_project  ON file_state(project);
+-- No index on edges(source_id, ..), on edges(project, url_path_gen) or on
+-- file_state(project): the first and the last begin a UNIQUE or PRIMARY KEY,
+-- and nothing asks for the second. Earlier versions made them; see
+-- `Store::drop_redundant_indexes`.
 
 -- FTS5 contentless virtual table for BM25 full-text search.
 -- Contentless (`content=''`) means FTS5 stores only the inverted index,

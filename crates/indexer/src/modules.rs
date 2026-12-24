@@ -38,6 +38,8 @@ pub(super) struct Modules {
     packages: Map<String, Package>,
     /// What `module_file` answered, by importer and module.
     found: std::sync::Mutex<Found>,
+    /// What `named_in` answered, by module and name.
+    named: std::sync::Mutex<Map<String, Map<String, Option<i64>>>>,
 }
 
 /// A `package.json`: its folder, and the files it gives for `"."` and others.
@@ -663,7 +665,17 @@ impl GraphIndex {
 
     /// What those who import the module `file` find there as `name`.
     pub(super) fn named_in(&self, file: &str, name: &str) -> Option<i64> {
-        self.exported(file, name, &LABELS, 0, &mut HashSet::new())
+        let known = self.modules.named.lock().ok();
+        let known = known.and_then(|named| named.get(file)?.get(name).copied());
+        if let Some(known) = known {
+            return known;
+        }
+        let found = self.exported(file, name, &LABELS, 0, &mut HashSet::new());
+        if let Ok(mut named) = self.modules.named.lock() {
+            let names = named.entry(file.to_string()).or_default();
+            names.insert(name.to_string(), found);
+        }
+        found
     }
 
     /// What the Python `"shop.cart.Cart.total"` in a string of `file` names. `path`

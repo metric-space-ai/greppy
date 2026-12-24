@@ -34,5 +34,4 @@ CREATE TABLE IF NOT EXISTS raw_edges (
     properties   TEXT    NOT NULL DEFAULT '{}'
 );
 
-CREATE INDEX IF NOT EXISTS idx_raw_edges_project ON raw_edges(project);
 CREATE INDEX IF NOT EXISTS idx_raw_edges_file    ON raw_edges(project, file_path);

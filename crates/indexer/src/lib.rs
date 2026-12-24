@@ -2541,8 +2541,12 @@ fn rust_anyhow_bindings(
     }
     // Authored glob exports participate in cache certification too. A normal
     // source refresh that changes these file fingerprints must replay callers.
-    let globs = {
-        let mut stmt = store.conn().prepare("SELECT e.project,e.file_path,g.value FROM raw_edges e, json_each(CASE WHEN json_type(e.properties,'$.receiver_anyhow_glob_files')='array' THEN json_extract(e.properties,'$.receiver_anyhow_glob_files') ELSE '[]' END) g WHERE json_extract(e.properties,'$.receiver_anyhow_factory_owner') IS NOT NULL AND (?1 IS NULL OR e.project=?1)").map_err(sqlite_err)?;
+    // Every query asks for this binding, so only a project with a proven
+    // `anyhow` reads its edges for it.
+    let globs = if allowed.is_empty() {
+        Vec::new()
+    } else {
+        let mut stmt = store.conn().prepare("SELECT e.project,e.file_path,g.value FROM raw_edges e, json_each(CASE WHEN json_type(e.properties,'$.receiver_anyhow_glob_files')='array' THEN json_extract(e.properties,'$.receiver_anyhow_glob_files') ELSE '[]' END) g WHERE e.file_path LIKE '%.rs' AND instr(e.properties,'receiver_anyhow_glob_files')>0 AND json_extract(e.properties,'$.receiver_anyhow_factory_owner') IS NOT NULL AND (?1 IS NULL OR e.project=?1)").map_err(sqlite_err)?;
         let rows = stmt
             .query_map(rusqlite::params![only_project], |row| {
                 Ok((
@@ -19500,6 +19504,32 @@ pub fn shadowed(value: Option<i32>, predicate: fn(i32) -> bool) -> bool {
             .unwrap()
             .is_empty());
         fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn without_anyhow_the_edges_are_not_read_for_its_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open_memory().unwrap();
+        store
+            .upsert_project(&greppy_store::Project {
+                name: "test".into(),
+                indexed_at: String::new(),
+                root_path: root.path().to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let before = rust_anyhow_bindings(&store, Some("test")).unwrap();
+        // Every query asks for the binding: that a broken row does no harm shows
+        // that no row was read.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO raw_edges(project,file_path,source_qname,target_qname,edge_type,properties)
+                 VALUES('test','a.rs','a','b','CALLS','{\"receiver_anyhow_glob_files\": broken')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(rust_anyhow_bindings(&store, Some("test")).unwrap(), before);
+        assert!(before.0.is_empty());
     }
 
     #[test]
