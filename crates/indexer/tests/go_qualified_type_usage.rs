@@ -93,7 +93,7 @@ fn base_v4_does_not_certify_unrepaired_private_js_without_go() {
         .conn()
         .execute_batch(
             "DELETE FROM main.raw_edges WHERE file_path='delta.tsx' AND edge_type='USAGE';
-         DELETE FROM main.overlay_edges WHERE edge_type='USAGE'
+         DELETE FROM main.overlay_edges WHERE edge_type IN ('CALLS','USAGE')
            AND source_qualified_name='delta.tsx::Function::PrivateView';
          DELETE FROM main.schema_meta WHERE key='greppy.js_ts_usage_repair_v4';",
         )
@@ -114,7 +114,7 @@ fn base_v4_does_not_certify_unrepaired_private_js_without_go() {
         .unwrap()
         .unwrap();
     assert!(!overlay
-        .incoming_edges(boundary.id, Some("USAGE"), 30)
+        .incoming_edges(boundary.id, Some("CALLS"), 30)
         .unwrap()
         .iter()
         .any(|edge| edge.source_id == caller.id));
@@ -125,7 +125,7 @@ fn base_v4_does_not_certify_unrepaired_private_js_without_go() {
         "Base-v4 must not certify unvalidated private JS facts"
     );
     assert!(overlay
-        .incoming_edges(boundary.id, Some("USAGE"), 30)
+        .incoming_edges(boundary.id, Some("CALLS"), 30)
         .unwrap()
         .iter()
         .any(|edge| edge.source_id == caller.id));
