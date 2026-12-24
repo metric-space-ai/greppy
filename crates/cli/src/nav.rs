@@ -1157,6 +1157,9 @@ pub(crate) fn dispatch_impact(
     } else {
         starts
     };
+    if let Some(code) = refuse_several(&store, symbol, &starts, json)? {
+        return Ok(code);
+    }
     // A trait-impl method is reached through every call of the trait method.
     if matches!(dir, greppy_search::ReachDirection::Incoming) {
         let dispatch = trait_dispatch_declarations(&store, &project, &starts)?;
@@ -3294,6 +3297,21 @@ pub(crate) fn nav_refuse_ambiguous(
         println!("{file}:{line}  {address}");
     }
     Ok(Some(1))
+}
+
+/// [`nav_refuse_ambiguous`], or an error with the same names where the answer
+/// is to be JSON.
+pub(crate) fn refuse_several(
+    store: &greppy_store::Store,
+    target: Option<&str>,
+    ids: &[i64],
+    json: bool,
+) -> Result<Option<i32>> {
+    match target {
+        Some(target) if json => ensure_unambiguous_target(store, target, ids).map(|()| None),
+        Some(target) => nav_refuse_ambiguous(store, target, ids),
+        None => Ok(None),
+    }
 }
 
 /// True when the definitions belong to different owners in their files.

@@ -7446,6 +7446,10 @@ fn dispatch_trace(
         println!("(symbol not found)");
         return Ok(1);
     };
+    let same = resolve_related_nodes(&store, symbol)?;
+    if let Some(code) = nav::refuse_several(&store, symbol, &same, json)? {
+        return Ok(code);
+    }
     let steps = greppy_search::trace_path(&store, start, dir, edge_filter, depth)?;
     let shown = steps.len().min(cli_result_limit(NAV_LIMIT));
     let shown_steps = &steps[..shown];
