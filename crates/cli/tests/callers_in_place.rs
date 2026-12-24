@@ -744,7 +744,10 @@ fn a_header_is_of_the_language_that_is_written_in_it() {
         ("area", "main.cpp:4 shape.cpp:6"),
         ("make", "main.cpp:3"),
         // The constructor in the other file is a part of the class.
-        ("Shape", "main.cpp:3 shape.h:8 shape.cpp:4 shape.cpp:5 shape.cpp:6"),
+        (
+            "Shape",
+            "main.cpp:3 shape.h:8 shape.cpp:4 shape.cpp:5 shape.cpp:6",
+        ),
     ] {
         let answer = project.users(name);
         assert_eq!(places(&answer), expected, "{name}\n{}", answer.join("\n"));
@@ -2026,4 +2029,66 @@ fn a_type_in_brackets_in_python() {
         "a.py:12 a.py:13 a.py:14 a.py:15 a.py:16 a.py:21"
     );
     assert_eq!(places(&project.users("Pen.area")), "a.py:17");
+}
+
+/// A module of TypeScript is handed on by name and with all that it exports, and
+/// `z.Card` is a type of it, too.
+#[test]
+fn types_and_calls_behind_the_name_of_a_module() {
+    let files = [
+        ("s/card.ts", "export class Card { a = 1 }\n"),
+        ("other.ts", "export class Card { b = 1 }\n"),
+        (
+            "s/index.ts",
+            "import * as z from \"./card.js\";\nexport { z };\nexport * from \"./card.js\";\n",
+        ),
+        ("top.ts", "export * from \"./s/index.js\";\n"),
+        ("ns.ts", "export * as ns from \"./s/card.js\";\n"),
+        (
+            "u1.ts",
+            "import { z } from \"./s/index.js\";\nnew z.Card();\n",
+        ),
+        (
+            "u2.ts",
+            "import { z } from \"./top.js\";\nnew z.Card();\nlet a: z.Card;\n",
+        ),
+        (
+            "u3.ts",
+            "import * as z from \"./top.js\";\nfunction f(b: z.Card): z.Card[] { return b; }\n",
+        ),
+        (
+            "u4.ts",
+            "import { ns as k } from \"./ns.js\";\nlet a: k.Card;\n",
+        ),
+        (
+            "u5.ts",
+            "import * as z from \"somewhere\";\nlet a: z.Card;\n",
+        ),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    assert_eq!(
+        places(&project.users("s/card.ts::Card")),
+        "u1.ts:2 u3.ts:2 u4.ts:2 u2.ts:2 u2.ts:3"
+    );
+    assert_eq!(places(&project.users("other.ts::Card")), "");
+}
+
+/// A file may use a definition outside of every function, and call it there.
+#[test]
+fn uses_beside_a_call_outside_of_every_function() {
+    let files = [
+        ("card.ts", "export class Card { a = 1 }\n"),
+        (
+            "a.ts",
+            "import { Card } from \"./card\";\nnew Card();\nlet a: Card;\n",
+        ),
+        ("m.py", "def run():\n    pass\n"),
+        (
+            "b.py",
+            "from m import (\n    run,\n)\n\nrun()\nTABLE = [\n    run,\n]\n",
+        ),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    assert_eq!(places(&project.users("Card")), "a.ts:2 a.ts:3");
+    assert_eq!(places(&project.users("run")), "b.py:5 b.py:7");
 }

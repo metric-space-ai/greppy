@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use greppy_parser::imports::{Imports, Row};
-use greppy_parser::Language;
+use greppy_parser::{ExtractedEdge, Language};
 
 use super::{navigation_label_rank, GraphIndex, Map, NodeLite};
 
@@ -833,25 +833,54 @@ impl GraphIndex {
     }
 
     /// The module that `file` exports as `name`: `export * as api from "./api"`,
-    /// or `import * as api from "./api"; export { api }`, also further on.
+    /// or `import * as api from "./api"; export { api }`, also further on, and
+    /// behind `export * from "./index"`.
     fn module_exported(&self, file: &str, name: &str) -> Option<String> {
-        let mut file = file.to_string();
-        let mut name = name.to_string();
-        for _ in 0..MAX_HOPS {
-            let here = self.modules.by_file.get(&file)?;
-            let row = here.exports.iter().find(|row| row[0] == name)?;
-            let local = if row[2].is_empty() { &row[0] } else { &row[2] };
-            let row = match row[1].is_empty() {
-                true => here.imports.iter().find(|row| &row[0] == local)?,
-                false => row,
-            };
-            let from = self.module_file(&file, &row[1])?;
-            if row[2].is_empty() {
-                return Some(from);
-            }
-            (file, name) = (from, row[2].clone());
+        self.module_exported_in(file, name, &mut HashSet::new())
+    }
+
+    fn module_exported_in(
+        &self,
+        file: &str,
+        name: &str,
+        seen: &mut HashSet<(String, String)>,
+    ) -> Option<String> {
+        if seen.len() > MAX_HOPS * 4 || !seen.insert((file.to_string(), name.to_string())) {
+            return None;
         }
-        None
+        let here = self.modules.by_file.get(file)?;
+        let Some(row) = here.exports.iter().find(|row| row[0] == name) else {
+            let all = here.exports.iter().filter(|row| row[0] == "*");
+            let mut found = all.filter_map(|row| {
+                self.module_exported_in(&self.module_file(file, &row[1])?, name, seen)
+            });
+            let first = found.next()?;
+            return found.all(|other| other == first).then_some(first);
+        };
+        let local = if row[2].is_empty() { &row[0] } else { &row[2] };
+        let row = match row[1].is_empty() {
+            true => here.imports.iter().find(|row| &row[0] == local)?,
+            false => row,
+        };
+        let from = self.module_file(file, &row[1])?;
+        match row[2].is_empty() {
+            true => Some(from),
+            false => self.module_exported_in(&from, &row[2], seen),
+        }
+    }
+
+    /// What the type `api.Box` of a file in TypeScript is, where `api` is a module
+    /// that it imports. `None` if that is not known.
+    pub(super) fn type_of_module(&self, edge: &ExtractedEdge) -> Option<Option<i64>> {
+        let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let (file, local) = (&*edge.file_path, text(greppy_parser::members::MODULE)?);
+        let [_, module, _] = self.modules.row(file, local)?;
+        if let Some(found) = self.member_of_module(file, local, text("type_name")?) {
+            return Some(Some(found));
+        }
+        // `React.Node`
+        let is_foreign = !module.starts_with('.') && self.module_file(file, module).is_none();
+        is_foreign.then_some(None)
     }
 }
 

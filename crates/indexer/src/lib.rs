@@ -8068,9 +8068,12 @@ impl GraphIndex {
         }
         match edge.edge_type.as_str() {
             "CALLS" => self.resolve_call_target_as(edge, member),
-            "TYPE_REF" => self
-                .own_target(edge)
-                .or_else(|| self.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS)),
+            "TYPE_REF" => match self.type_of_module(edge) {
+                Some(target) => target,
+                None => self
+                    .own_target(edge)
+                    .or_else(|| self.resolve_direct_or_name(edge, "type_name", &TYPE_LABELS)),
+            },
             // No node exists for the `__ref__` guess of these two, so they go
             // by the name.
             "USES" => match self.named_member(edge) {

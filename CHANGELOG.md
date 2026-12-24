@@ -114,6 +114,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `rename` in C and C++ works where another file has the name, too, such as two
   `static` functions `run`. It ended with `failed its postcondition`. It takes the
   prototypes of a function along, and says which places it left.
+- `z.Card` in TypeScript is the type of the module `z`, also where another module
+  has a type `Card`, and also where `z` reaches the file through
+  `export * from "./index"`. These uses were missing, or went to the other type.
+- `who-calls` lists the uses outside of every function of a file that also calls
+  the definition there: `let a: Card;` beside `new Card()`.
 - `rename` says so where it leaves something that only looks like another
   definition of the name. `shop::Box box;` in C++ was one of these.
 - `shop::Box` in C++ is the class where a source file has its constructor, too:
@@ -186,7 +191,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   condition. They said `FAILED — runtime reported an error`, as for a browser
   that broke. The exit codes stay.
 - The examples in the help of nine browser commands stand on lines of their own.
-- `web wait time:3000` and `web wait timeout=5s` are a pause. They went to the
+- `web wait time:3000` and `web wait timeout:5s` are a pause. They went to the
   page as a selector and came back as a JavaScript syntax error.
 - `web js "const t = document.title; return t"` gives `t`, and `await` works
   outside of a function, too. Both were syntax errors.

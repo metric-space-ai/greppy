@@ -3208,6 +3208,7 @@ pub(crate) fn nav_refuse_ambiguous(
     }
     let path_qualified = split_path_qualified(target).is_some();
     let mut sites: Vec<(String, i64, String)> = Vec::new();
+    let mut whole = Vec::new();
     for id in overloads::without_parts(store, ids)? {
         let Some(node) = store.get_node(id)? else {
             continue;
@@ -3225,7 +3226,12 @@ pub(crate) fn nav_refuse_ambiguous(
             file == &node.file_path && (*line == start || *other == name)
         }) {
             sites.push((node.file_path.clone(), start, name));
+            whole.push(overloads::family(&node).to_string());
         }
+    }
+    // `a.ts::Variable::box`, which names it alone.
+    for (site, whole) in sites.iter_mut().zip(whole) {
+        site.2 = whole;
     }
     if sites.len() < 2 {
         return Ok(None);
@@ -3785,6 +3791,37 @@ pub(crate) fn module_callers(
     Ok(callers)
 }
 
+/// Whether `line` is a part of a statement that imports something or hands it on.
+fn is_in_import(source: &[String], line: usize) -> bool {
+    let starts = |text: &str| {
+        let text = text.trim_start();
+        let words = [
+            "import ", "import{", "from ", "use ", "pub use ", "using ", "#include", "export {",
+            "export{", "export *", "require", "} from ",
+        ];
+        words.iter().any(|word| text.starts_with(word))
+            || text.contains("require(") && !text.contains("require().")
+    };
+    let Some(own) = line.checked_sub(1).and_then(|at| source.get(at)) else {
+        return false;
+    };
+    if starts(own) {
+        return true;
+    }
+    // A name of a list over several lines: `from shop import (` above it.
+    let is_listed = |text: &str| {
+        text.trim().chars().all(|c| {
+            c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '$' | ',' | ')' | '}')
+        })
+    };
+    if !is_listed(own) {
+        return false;
+    }
+    let above = source[..line - 1].iter().rev().take(200);
+    let head = above.skip_while(|text| is_listed(text)).next();
+    head.is_some_and(|head| starts(head) && head.trim_end().ends_with(['(', '{', ',']))
+}
+
 /// All that calls, uses or only imports one of `targets`.
 pub(crate) fn caller_edges(
     store: &greppy_store::Store,
@@ -4074,25 +4111,6 @@ pub(crate) fn dispatch_who_calls(
     let shown = total.min(cap);
     let preferred_site_lines =
         |node_id: i64| sorted_site_lines(call_sites.get(&node_id).or_else(|| sites.get(&node_id)));
-    // Every site of a caller, not only the first, and not only its calls: an
-    // agent changing the target must visit all of them. A file that calls it
-    // outside of every definition uses it besides in its import, which says
-    // nothing more.
-    let files = nodes
-        .iter()
-        .filter(|node| is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name))
-        .map(|node| node.id)
-        .collect::<std::collections::HashSet<_>>();
-    let all_site_lines = |node_id: i64| {
-        let calls = call_sites
-            .get(&node_id)
-            .filter(|_| files.contains(&node_id));
-        let lines = calls.or_else(|| sites.get(&node_id));
-        let mut lines = lines.cloned().unwrap_or_default();
-        lines.sort_unstable();
-        lines.dedup();
-        lines
-    };
     let repo_root = resolve_root(root)?;
     let mut sources: std::collections::HashMap<String, Option<Vec<String>>> = Default::default();
     let mut evidence: std::collections::HashMap<i64, (u32, (u32, u32))> = Default::default();
@@ -4110,6 +4128,29 @@ pub(crate) fn dispatch_who_calls(
         };
         evidence.insert(node.id, (site, span));
     }
+    // Every site of a caller, not only the first, and not only its calls: an
+    // agent changing the target must visit all of them. A file that calls it
+    // outside of every definition names it besides in its import, which says
+    // nothing more.
+    let files = nodes
+        .iter()
+        .filter(|node| is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name))
+        .map(|node| (node.id, node.file_path.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let all_site_lines = |node_id: i64| {
+        let mut lines = sites.get(&node_id).cloned().unwrap_or_default();
+        lines.sort_unstable();
+        lines.dedup();
+        let calls = call_sites.get(&node_id);
+        if let (Some(calls), Some(file)) = (calls, files.get(&node_id)) {
+            let source = sources.get(*file).and_then(Option::as_ref);
+            lines.retain(|line| {
+                calls.contains(line)
+                    || source.is_some_and(|source| !is_in_import(source, *line as usize))
+            });
+        }
+        lines
+    };
     // The expand pack exists only for the JSON consumer now: in text mode
     // everything the pack could carry is one flag away, so offering it would be
     // a second spelling of `--all` plus a handle to remember.

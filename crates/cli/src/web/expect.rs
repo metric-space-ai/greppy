@@ -49,8 +49,10 @@ mod response_tests {
         assert_eq!(pause_of(&["5s"]), Some(Duration::from_secs(5)));
         assert_eq!(pause_of(&["500ms"]), Some(Duration::from_millis(500)));
         assert_eq!(pause_of(&["time:3000"]), Some(Duration::from_secs(3)));
-        assert_eq!(pause_of(&["timeout=5"]), Some(Duration::from_secs(5)));
-        assert_eq!(pause_of(&["time=250ms"]), Some(Duration::from_millis(250)));
+        assert_eq!(pause_of(&["timeout:5"]), Some(Duration::from_secs(5)));
+        assert_eq!(pause_of(&["time:250ms"]), Some(Duration::from_millis(250)));
+        // An unknown kind of query, as ever.
+        assert_eq!(pause_of(&["time=250ms"]), None);
         for other in [
             "css=#late",
             "5 items",
@@ -979,10 +981,11 @@ fn pause(condition: &Condition) -> Option<Duration> {
         return None;
     }
     let query = condition.query.as_deref()?.trim();
-    // `time:3000` and `timeout=5s`, which are no selectors either.
-    let named = ["timeout", "time"]
+    // `time:3000`, which is no selector either. `time=3000` asks for a query of
+    // the unknown kind `time`, and is told so.
+    let named = ["timeout:", "time:"]
         .iter()
-        .find_map(|word| query.strip_prefix(word)?.strip_prefix([':', '=']));
+        .find_map(|word| query.strip_prefix(word));
     let query = named.unwrap_or(query);
     let digits = query.find(|c: char| !c.is_ascii_digit());
     let (number, unit) = query.split_at(digits.unwrap_or(query.len()));

@@ -493,7 +493,25 @@ pub(crate) fn add_uses(
         .map(|row| (row[0].clone(), row[0].clone()))
         .collect();
     let mut found: Vec<(u32, String, &str, String)> = Vec::new();
+    // `api.Box` and `Box` by line and name: which module has the type, if all of
+    // the line say the same.
+    let mut types_of: HashMap<(u32, String), Option<String>> = HashMap::new();
+    let is_typescript = matches!(language, "typescript" | "tsx");
     each(root, &mut |node| {
+        if is_typescript && node.kind() == "type_identifier" {
+            let path = node.up().filter(|up| up.kind() == "nested_type_identifier");
+            let module = path.and_then(|path| path.child_by_field_name("module"));
+            let module = module.map(|module| node_text(source, module).to_string());
+            let module = module.filter(|module| modules.contains_key(module));
+            let place = (
+                node.start_position().row as u32 + 1,
+                node_text(source, node).to_string(),
+            );
+            let known = types_of.entry(place).or_insert_with(|| module.clone());
+            if *known != module {
+                *known = None;
+            }
+        }
         if node.kind() == "import_spec" && language == "go" {
             let path = node.child_by_field_name("path");
             let path = path.map_or("", |path| node_text(source, path).trim_matches('"'));
@@ -539,6 +557,15 @@ pub(crate) fn add_uses(
             found.push((line, member.to_string(), "", String::new()));
         }
     });
+    for edge in &mut result.edges {
+        let name = edge.properties.get("type_name").and_then(|v| v.as_str());
+        let Some(name) = name.filter(|_| is_typescript && edge.edge_type == "TYPE_REF") else {
+            continue;
+        };
+        if let Some(Some(module)) = types_of.get(&(edge.line, name.to_string())) {
+            edge.properties[MODULE] = json!(module);
+        }
+    }
     if found.is_empty() {
         return;
     }
