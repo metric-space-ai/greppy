@@ -100,8 +100,8 @@ export function z(items: Item[]) { items.concat(items).flatMap(i => [i.twice()])
         ],
         &[(
             "Item::twice",
-            "a b c d e f g h i j k l m o p q r s t u v x y z",
-            "n w",
+            "a b c d e f g h i j k l m o p q r s t u v w x y z",
+            "n",
         )],
     );
 }
@@ -129,7 +129,7 @@ func m(xs: [String: [Item]]) -> Int { xs.values.flatMap { $0 }.map { $0.twice() 
 class V { var item: Item?; lazy var it: Item = Item(); func n() { item?.twice(); it.twice(); self.item!.twice() } }
 "#,
         )],
-        &[("Item::twice", "a b c d e f g h i j m n", "k l")],
+        &[("Item::twice", "a b c d e f g h i j k l m n", "")],
     );
 }
 
@@ -508,7 +508,7 @@ def m(s: Shelf):
 "#,
             ),
         ],
-        &[("Item::twice", "b c d f g h i j k l m", "a e")],
+        &[("Item::twice", "b c d e f g h i j k l m", "a")],
     );
 }
 
@@ -1052,5 +1052,336 @@ int d (good_t g) { return g.size; }
             ("data_s::size", "b", ""),
             ("last_s::size", "c", ""),
         ],
+    );
+}
+
+#[test]
+fn rust_takes_out_of_a_container_into_a_variable() {
+    check(
+        &[(
+            "a.rs",
+            r#"use std::{cell::RefCell, rc::Rc, sync::{Arc, Mutex}};
+pub struct Item { pub size: usize }
+pub struct Other { pub size: usize }
+impl Item { pub fn load(&self) -> usize { self.size } }
+impl Other { pub fn load(&self) -> usize { self.size } }
+pub fn a(items: Vec<Item>) { let s = items.first().unwrap(); s.load(); }
+pub fn b(items: &[Item]) { let s = items.last().expect("one"); s.load(); }
+pub fn c(o: Option<Item>) { let s = o.unwrap_or_else(|| panic!()); s.load(); }
+pub fn d(o: Option<Item>) -> Option<usize> { let s = o?; Some(s.load()) }
+pub fn e(m: Arc<Mutex<Item>>) { let s = m.lock().unwrap(); s.load(); }
+pub fn f(m: Rc<RefCell<Item>>) { m.borrow().load(); }
+pub fn g(m: RefCell<Item>) { let s = m.borrow_mut(); s.load(); }
+pub struct Shop { cell: RefCell<Item> }
+impl Shop { pub fn h(&self) { let s = self.cell.borrow(); s.load(); } }
+pub fn i(o: Option<Item>) { let s = o.clone(); s.unwrap().load(); }
+"#,
+        )],
+        &[
+            ("Item::load", "a b c d e f g h i", ""),
+            ("Other::load", "", ""),
+        ],
+    );
+}
+
+#[test]
+fn csharp_awaits_and_queries() {
+    check(
+        &[(
+            "a.cs",
+            r#"using System.Collections.Generic;
+class Item { public int Load() => 1; }
+class Other { public int Load() => 2; }
+class Shop {
+  async void a(System.Threading.Tasks.Task<Item> t) { (await t).Load(); }
+  async void b(System.Threading.Tasks.Task<Item> t) { var x = await t; x.Load(); }
+  void c(Dictionary<string, Item> m) { if (m.TryGetValue("a", out var v)) v.Load(); }
+  void d(SortedDictionary<string, Item> m) { if (!m.TryGetValue("a", out var v)) return; v.Load(); }
+  void e(List<Item> xs) { var q = from x in xs select x.Load(); }
+  void f(Source s) { s.TryRead(out var v); v.Load(); }
+}
+"#,
+        )],
+        &[("Item::Load", "a b c d e", "f")],
+    );
+}
+
+#[test]
+fn cpp_optional_and_braces() {
+    check(
+        &[(
+            "a.cpp",
+            r#"#include <memory>
+#include <optional>
+struct Item { int load() { return 1; } };
+struct Other { int load() { return 2; } };
+void a(std::optional<Item> o) { o->load(); }
+void b(std::optional<Item> o) { o.value().load(); }
+void c() { Item{}.load(); }
+void d(std::unique_ptr<Item> p) { (*p).load(); }
+void e(std::unique_ptr<Item> p) { p.get()->load(); }
+"#,
+        )],
+        &[("Item::load", "a b c d e", "")],
+    );
+}
+
+#[test]
+fn swift_and_kotlin_and_dart_casts() {
+    check(
+        &[(
+            "a.swift",
+            r#"class Item { func load() -> Int { 1 } }
+class Other { func load() -> Int { 2 } }
+func a(o: Any) { (o as! Item).load() }
+func b(o: Any) { switch o { case let x as Item: x.load(); default: break } }
+"#,
+        )],
+        &[("Item::load", "a b", "")],
+    );
+    check(
+        &[(
+            "a.kt",
+            r#"class Item { fun load() = 1 }
+class Other { fun load() = 2 }
+val late by lazy { Item() }
+class Shop { val best by lazy { Item() }; fun b() { best.load() } }
+fun a() { late.load() }
+"#,
+        )],
+        &[("Item::load", "a b", "")],
+    );
+    check(
+        &[(
+            "a.dart",
+            r#"class Item { int load() => 1; }
+class Other { int load() => 2; }
+void a(Object o) { (o as Item).load(); }
+void b() { Item()..load(); }
+void c(Item x) { x..load()..load(); }
+void d(Map<String, Item> m) { m.forEach((k, v) => v.load()); }
+"#,
+        )],
+        &[("Item::load", "a b c d", "")],
+    );
+}
+
+#[test]
+fn scala_options_and_places() {
+    check(
+        &[(
+            "a.scala",
+            r#"class Item { def load(): Int = 1 }
+class Other { def load(): Int = 2 }
+object U {
+  def a(xs: List[Item]) = xs(0).load()
+  def b(m: Map[String, Item]) = m("a").load()
+  def c(o: Option[Item]) = o.get.load()
+  def d(o: Option[Item]) = o match { case Some(x) => x.load(); case None => 0 }
+  def e(m: Map[String, Item]) = m.get("a").map(_.load())
+}
+"#,
+        )],
+        &[("Item::load", "a b c d e", "")],
+    );
+}
+
+#[test]
+fn go_types_without_a_name() {
+    check(
+        &[(
+            "a.go",
+            r#"package m
+
+type Item struct{ Size int }
+type Other struct{ Size int }
+
+func (i *Item) Load() int  { return 1 }
+func (i *Other) Load() int { return 2 }
+
+type Shop struct{ Inner struct{ It *Item } }
+
+func a() {
+	tests := []struct {
+		name string
+		it   *Item
+		Size int
+	}{{"a", nil, 1}, {name: "b", it: &Item{}, Size: 3}}
+	for _, tt := range tests {
+		tt.it.Load()
+		_ = tt.Size
+	}
+}
+func b(s *Shop)            { s.Inner.It.Load() }
+func c()                   { xs := make([]*Item, 3); xs[0].Load() }
+func d()                   { m := make(map[string]*Item); m["a"].Load() }
+func e(make func() *Item)  { make().Load() }
+func f(xs ...*Item)        { for i := range xs { xs[i].Load() } }
+func g()                   { m := map[string]struct{ it *Item }{}; for _, x := range m { x.it.Load() } }
+"#,
+        )],
+        &[
+            ("Item::Load", "a b c d e f g", ""),
+            // The `Size` of the tests is that of no type with a name.
+            ("Item::Size", "", ""),
+        ],
+    );
+}
+
+#[test]
+fn typescript_types_without_a_name() {
+    check(
+        &[(
+            "a.ts",
+            r#"export class Item { load() { return 1 } size = 1 }
+export class Other { load() { return 2 } size = 2 }
+export function a(o: { it: Item }) { o.it.load(); }
+export function b({ it }: { it: Item }) { it.load(); }
+export function c(o: { deep: { it: Item } }) { o.deep.it.load(); }
+export const d = ({ it }: { it: Item }) => it.load();
+export function e(os: { it: Item }[]) { os.forEach(o => o.it.load()); }
+export function f([first, ...rest]: Item[]) { const [x, ...all] = rest; all[0].load(); }
+export function g(o: Pick<Shop, "items">) { o.items[0].load(); }
+export function h(o: { size: number }) { return o.size; }
+export function i(items: Item[]) { return items.map(({ size }) => size); }
+interface Shop { items: Item[] }
+"#,
+        )],
+        &[("Item::load", "a b c d e f g", ""), ("Item::size", "i", "")],
+    );
+}
+
+#[test]
+fn python_types_in_strings_and_aliases() {
+    check(
+        &[(
+            "a.py",
+            r#"from typing import Callable, Optional, TypeAlias, Union, cast
+import typing
+class Item:
+    def load(self): return 1
+    @classmethod
+    def make(cls): return cls()
+class Other:
+    def load(self): return 2
+Rows = list[Item]
+Maybe: TypeAlias = Optional[Item]
+def a(xs: "list[Item]"): xs[0].load()
+def b(xs: "dict[str, Item]"): xs["a"].load()
+def c(o: "Item | None"): o.load()
+def d(o: Union[Item, None]): o.load()
+def e(xs: Rows): xs[0].load()
+def f(x: Maybe): x.load()
+def g(o): typing.cast(Item, o).load()
+def h(o): cast("Item", o).load()
+def i(xs: Rows): x, *rest = xs; x.load()
+def j(xs: Rows): (x := xs[0]).load()
+def k(*xs: Item): xs[0].load()
+def l(**xs: Item): xs["a"].load()
+def m(make: Callable[[int], Item]): make(1).load()
+def n(kind: type[Item]): kind().load()
+def o(kind: type[Item]): kind.make().load()
+def p(**options: typing.Any): options.load()
+"#,
+        )],
+        &[
+            ("Item::load", "a b c d e f g h i j k l m n o", ""),
+            ("Item::make", "o", ""),
+        ],
+    );
+}
+
+#[test]
+fn php_types_in_comments() {
+    check(
+        &[(
+            "a.php",
+            r#"<?php
+class Item { function load() { return 1; } }
+class Other { function load() { return 2; } }
+class Shop {
+    /** @var Item[] */
+    private array $items;
+    /** @var Item|null */
+    private $one;
+    /** @return Item[] */
+    function all(): array { return $this->items; }
+    /** @return ?Item */
+    function first() { return $this->items[0]; }
+    function a() { foreach ($this->items as $x) { $x->load(); } }
+    function b() { $this->one->load(); }
+    function c(Shop $s) { foreach ($s->all() as $x) { $x->load(); } }
+    function d() { $this->first()->load(); }
+    /** @param array<string, Item> $m by name */
+    function e(array $m) { foreach ($m as $k => $x) { $x->load(); } }
+    /** @param Collection<int, Item> $m */
+    function f($m) { foreach ($m as $x) { $x->load(); } }
+    /**
+     * @param Other $x is wrong
+     * @param \App\Item $y
+     */
+    function g(Item $x, $y) { $x->load(); $y->load(); }
+    function h($o) { /** @var Item $x */ $x = $o->x; $x->load(); }
+    function i(Item ...$m) { foreach ($m as $x) { $x->load(); } }
+    /** @template T
+      * @param T $x */
+    function j($x) { $x->load(); }
+}
+"#,
+        )],
+        &[
+            ("Item::load", "a b c d e f g h i", "j"),
+            ("Other::load", "", "j"),
+        ],
+    );
+}
+
+#[test]
+fn javascript_types_in_comments() {
+    check(
+        &[(
+            "a.js",
+            r#"export class Item { load() { return 1 } }
+export class Other { load() { return 2 } }
+/** @param {Item} x */
+export function a(x) { x.load(); }
+/** @param {Array.<Item>} [xs=[]] all of them */
+export function b(xs) { for (const x of xs) x.load(); }
+/** @param {Object<string, Item>} m */
+export const c = (m) => { m.a.load(); };
+/** @type {Item} */
+const one = globalThis.item;
+export function d() { one.load(); }
+/** @returns {Promise<Item>} */
+export async function late() { return globalThis.x; }
+export async function e() { (await late()).load(); }
+class Shop { /** @type {Item} */ it = null; f() { this.it.load(); } }
+// @param {Item} x
+export function g(x) { x.load(); }
+"#,
+        )],
+        &[("Item::load", "a b c d e f", "g")],
+    );
+}
+
+#[test]
+fn ruby_hands_on_the_value_itself() {
+    check(
+        &[(
+            "a.rb",
+            r#"class Item
+  def load; 1; end
+end
+class Other
+  def load; 2; end
+end
+class Shop
+  def initialize; @items = [Item.new]; end
+  def a; Item.new.tap { |x| x.load }; end
+  def b; for x in @items do x.load end; end
+end
+"#,
+        )],
+        &[("Item::load", "a b", "")],
     );
 }

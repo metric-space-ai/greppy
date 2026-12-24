@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
-use crate::extract::{enclosing_impl_type, rust_receiver_type_owner};
+use crate::extract::{enclosing_impl_type, rust_holds_another, rust_receiver_type_owner};
 use crate::up::{by_name, Up};
 
 const MAX_DEPTH: usize = 12;
@@ -745,6 +745,13 @@ impl Pass<'_> {
             _ => self.value(object, depth + 1)?,
         };
         match (object, method) {
+            // A `RefCell` gives what it holds, which the way to it tells.
+            (Ty::One(ty), "borrow" | "borrow_mut")
+                if rust_receiver_type_owner(self.source, ty, node)
+                    .is_some_and(|owner| rust_holds_another(&owner)) =>
+            {
+                None
+            }
             (ty, "clone" | "as_ref" | "as_mut" | "borrow" | "borrow_mut" | "to_owned") => Some(ty),
             (
                 ty @ (Ty::Many(_) | Ty::Option(_) | Ty::Pairs(..)),

@@ -58,6 +58,10 @@ impl Ty {
     /// The name with the module, for those who look it up in other files.
     pub fn full(&self) -> String {
         let mark = if self.at_least { AT_LEAST } else { "" };
+        // No other file knows what `{ box: Box }` of this one is.
+        if self.name.starts_with("{}") {
+            return format!("{mark}{{}}");
+        }
         match &self.of {
             Some(module) => format!("{mark}{module}.{}", self.name),
             None => format!("{mark}{}", self.name),
@@ -93,14 +97,12 @@ impl Ty {
 
     pub fn is_map(&self) -> bool {
         self.name.contains("Map")
+            || self.name.ends_with("Dictionary")
             || matches!(
                 self.name.as_str(),
                 "[:]"
                     | "dict"
                     | "Dict"
-                    | "Dictionary"
-                    | "IDictionary"
-                    | "IReadOnlyDictionary"
                     | "defaultdict"
                     | "OrderedDict"
                     | "Mapping"
@@ -338,6 +340,8 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
             "first" | "last" | "head" | "single" | "firstOrNull" | "lastOrNull" | "min" | "max" => {
                 Held::Type(element)
             }
+            // Scala's `found.get.area()`
+            "get" if lang == Lang::Scala => Held::Type(element),
             "tail" | "init" | "reversed" | "lazy" | "reverse" | "sorted" | "indexed" => same(),
             // `useRef<Box>()`, `ref(box)`, `Task<Box>`
             "current" | "value" | "Value" if ty.name.contains("Ref") || is_cell(&ty.name) => {
@@ -349,6 +353,11 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
     }
     let optional = || Held::Type(Ty::with("Optional", ty.arg.clone()));
     match name {
+        "value" | "value_or" if lang == Lang::Cpp && ty.name == "optional" => Held::Type(element),
+        "get" if lang == Lang::Cpp && ty.name.ends_with("_ptr") => Held::Type(element),
+        "get" if lang == Lang::Scala && ty.is_map() => {
+            Held::Type(Ty::with("Option", ty.arg.clone()))
+        }
         // Java's `Stream` answers with an `Optional`.
         "findFirst" | "findAny" if lang == Lang::Java => optional(),
         "max" | "min" | "reduce" if lang == Lang::Java => optional(),
@@ -416,6 +425,7 @@ fn is_cell(name: &str) -> bool {
 pub(crate) fn is_project_name(name: &str) -> bool {
     // `make(Box)().area()`
     !name.contains(['(', ' '])
+        && !name.starts_with("{}")
         && !matches!(
             name,
             "[]" | "{}"

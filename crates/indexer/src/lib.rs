@@ -8921,8 +8921,10 @@ impl GraphIndex {
                 }
                 // `self.size` where each subclass has a `size` of its own.
                 let below = self.members_below(owner, name, file, true);
+                // `o.size` with `o: { size: number }`, which the file knows.
+                let is_unnamed = owner == "{}" && member.get("path").is_none();
                 return match below.len() {
-                    _ if is_foreign => MemberCall::Outside,
+                    _ if is_foreign || is_unnamed => MemberCall::Outside,
                     1..=MAX_POSSIBLE => MemberCall::Possible(below),
                     _ => MemberCall::ByName,
                 };

@@ -20,6 +20,7 @@
 mod alias;
 mod attributes;
 mod component;
+mod doc;
 pub mod extract;
 pub mod grounded_hint;
 mod header;
@@ -65,11 +66,11 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
-        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v5",
-        Language::C => "greppy-extractor-c-v6",
-        Language::Cpp => "greppy-extractor-cpp-v8",
-        Language::Rust => "greppy-extractor-rust-v5",
-        _ if receivers::supports(language) => "greppy-extractor-receivers-v3",
+        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v6",
+        Language::C => "greppy-extractor-c-v7",
+        Language::Cpp => "greppy-extractor-cpp-v9",
+        Language::Rust => "greppy-extractor-rust-v6",
+        _ if receivers::supports(language) => "greppy-extractor-receivers-v4",
         // Calls name the function they stand in, more file names belong to
         // these, and several definitions of a name have names of their own.
         // Keys have none of that.

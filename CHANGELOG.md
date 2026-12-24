@@ -4,6 +4,32 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Navigation
+
+- `who-calls` finds the calls on a value that was taken out of a container into a
+  variable in Rust: `let s = items.first().unwrap()`, `let s = found?`,
+  `lock.lock().unwrap()` and `cell.borrow()`. It said `no callers`, as it did
+  for `await` on a `System.Threading.Tasks.Task<Box>` in C#, for `box->open()`
+  on a `std::optional` and for a Python parameter of the type `Union[Box, None]`.
+- Types that only a comment tells count, too: `@param`, `@var` and `@return` in
+  PHP, `@param`, `@type` and `@returns` in JavaScript. Those calls were
+  `possible`.
+- So do types without a name: `tests := []struct{ in *Box }{ .. }` in Go and
+  `({ box }: { box: Box })` in TypeScript. What is read of them is no longer a
+  `possible use` of all fields with that name.
+- And these: a type in a string (`"list[Box] | None"`), `Rows = list[Box]`,
+  `cast(Box, x)`, `*boxes: Box`, `**boxes: Box`, `type[Box]`,
+  `Callable[[], Box]`, `(x := boxes[0])` and `x, *rest = boxes` in Python;
+  `TryGetValue(key, out var box)` and `from box in boxes` in C#; `make([]Box, 3)`
+  and `...Box` in Go; `by lazy` in Kotlin; `boxes(0)`, `found.get` and
+  `case Some(box)` in Scala; `as! Box` and `case let box as Box` in Swift;
+  `(x as Box)` in Dart; `Box{}`, `optional.value()` and `(*box)` in C++; `tap`
+  and `for` in Ruby; `Pick<Shop, "boxes">`, `[first, ...rest]` and
+  `boxes.map(({ size }) => size)` in TypeScript.
+- `box..open()` in Dart is a call and no use.
+- `options.setdefault()` with `**options` in Python calls no `setdefault` of the
+  project.
+
 ## [0.4.12] — 2026-12-24
 
 ### Speed

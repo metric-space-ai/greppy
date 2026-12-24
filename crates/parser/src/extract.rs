@@ -2042,6 +2042,31 @@ fn rust_payload_preserving_method(name: &str) -> bool {
     )
 }
 
+/// Types of the library that give what they hold: `items.first().unwrap()` is
+/// no `Vec`, and `crate::rust_elements` tells what it is.
+pub(crate) fn rust_holds_another(name: &str) -> bool {
+    matches!(
+        name,
+        "Option"
+            | "Result"
+            | "Vec"
+            | "VecDeque"
+            | "HashMap"
+            | "BTreeMap"
+            | "HashSet"
+            | "BTreeSet"
+            | "BinaryHeap"
+            | "LinkedList"
+            | "Mutex"
+            | "RwLock"
+            | "RefCell"
+            | "Cell"
+            | "OnceLock"
+            | "OnceCell"
+            | "Weak"
+    )
+}
+
 /// The owner type of a `let` initializer: a struct literal, `Type::f(..)`,
 /// `recv.method(..)` on a receiver of known owner, a free `function(..)`
 /// (the last three deferred to their declared return type), another local,
@@ -2064,7 +2089,9 @@ fn rust_initializer_owner(
             let inner = value
                 .child_by_field_name("value")
                 .or_else(|| value.named_child(0))?;
+            let is_taken_out = value.kind() == "try_expression";
             rust_initializer_owner(source, inner, at, depth + 1)
+                .filter(|owner| !(is_taken_out && rust_holds_another(owner)))
         }
         "struct_expression" => {
             let type_node = value
@@ -2099,7 +2126,9 @@ fn rust_initializer_owner(
                     let method = node_text(source, function.child_by_field_name("field")?);
                     let receiver = function.child_by_field_name("value")?;
                     if rust_payload_preserving_method(method) {
-                        return rust_initializer_owner(source, receiver, at, depth + 1);
+                        let is_copy = matches!(method, "clone" | "to_owned");
+                        return rust_initializer_owner(source, receiver, at, depth + 1)
+                            .filter(|owner| is_copy || !rust_holds_another(owner));
                     }
                     // What the receiver's method returns; one level only.
                     let owner = match receiver.kind() {
@@ -2115,7 +2144,8 @@ fn rust_initializer_owner(
                         ),
                         _ => None,
                     }?;
-                    (!owner.ends_with("()")).then(|| format!("{owner}::{method}()"))
+                    (!owner.ends_with("()") && !rust_holds_another(&owner))
+                        .then(|| format!("{owner}::{method}()"))
                 }
                 "scoped_identifier" => {
                     let path = function.child_by_field_name("path")?;
@@ -16031,13 +16061,13 @@ fn dart_emit_calls(source: &[u8], root: Node<'_>, file_path: &str, result: &mut 
         for child in node.named_children(&mut cursor) {
             stack.push(child);
         }
-        if node.kind() != "call_expression" {
-            continue;
-        }
-        let Some(function) = node.child_by_field_name("function") else {
-            continue;
+        let function = match node.kind() {
+            "call_expression" => node.child_by_field_name("function"),
+            // `box..open()`
+            "cascade_call_expression" => node.child_by_field_name("property"),
+            _ => None,
         };
-        let Some(callee) = dart_call_name_node(function) else {
+        let Some(callee) = function.and_then(dart_call_name_node) else {
             continue;
         };
         let name = node_text(source, callee);
@@ -16153,6 +16183,7 @@ fn dart_emit_usages(
         && !is_inside_kind(node, DART_IMPORT_KINDS)
         && !is_definition_name(node)
         && !dart_is_pattern_type_qualifier(node)
+        && !dart_is_cascade_call(node)
     {
         let text = node_text(source, node);
         if !text.is_empty() && !is_dart_usage_keyword(text) {
@@ -16188,6 +16219,14 @@ const DART_CALL_SKIP_KINDS: &[&str] = &[
     "null_aware_member_expression",
     "new_expression",
 ];
+
+/// `open` in `box..open()`, which is a call.
+fn dart_is_cascade_call(node: Node<'_>) -> bool {
+    let around = node
+        .up()
+        .filter(|up| up.kind() == "cascade_call_expression");
+    around.and_then(|call| call.child_by_field_name("property")) == Some(node)
+}
 
 /// True if `node` is the *type qualifier* of a `constant_pattern` — the `X` in a
 /// `case X.member:` enum-value pattern (`constant_pattern > identifier(X) . name`).
