@@ -61,6 +61,7 @@ mod capabilities;
 mod cli_surface;
 mod delivery;
 mod desktop;
+mod go_interfaces;
 mod help;
 mod json_schema;
 mod mcp;

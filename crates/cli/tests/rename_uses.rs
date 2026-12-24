@@ -645,3 +645,51 @@ fn a_component_of_a_record_and_a_field_of_several_parts() {
         rename(symbol, &[(file, text)]);
     }
 }
+
+/// Who has all methods of a Go interface fulfils it, and does so no longer if
+/// only one of the two gets another name.
+#[test]
+fn a_method_of_a_go_interface() {
+    let st = |reader: &str, file: &str| {
+        format!("package st\n\ntype Row struct{{}}\ntype Reader interface{{ {reader}(id int, k string) (Row, error) }}\ntype RW interface {{\n\tReader\n\tSave(r Row) error\n}}\ntype File struct{{}}\n\nfunc (f *File) {file}(n int, key string) (Row, error) {{ return Row{{}}, nil }}\nfunc (f *File) Save(r Row) error {{ return nil }}\n\ntype Odd struct{{}}\n\nfunc (o Odd) Load(k string) Row {{ return Row{{}} }}\n")
+    };
+    let user = |net: &str, reader: &str, file: &str| {
+        format!("package a\n\nimport \"x/st\"\n\ntype Net struct{{}}\n\nfunc (Net) {net}(a int, b string) (st.Row, error) {{ return st.Row{{}}, nil }}\nfunc g(r st.Reader, f *st.File, o st.Odd) {{ r.{reader}(1, \"\"); f.{file}(1, \"\"); o.Load(\"\") }}\n")
+    };
+    let (new, old) = ("‹Load›", "Load");
+    let said = rename(
+        "Reader.Load",
+        &[
+            ("go.mod", "module x\n"),
+            ("st/s.go", &st(new, new)),
+            ("b.go", &user(new, new, new)),
+        ],
+    );
+    assert!(!said.contains("still"), "{said}");
+    let said = rename(
+        "File.Load",
+        &[
+            ("go.mod", "module x\n"),
+            ("st/s.go", &st(old, new)),
+            ("b.go", &user(old, old, new)),
+        ],
+    );
+    assert!(
+        said.contains("still `Load`, of an interface that needs both alike: st/s.go:4"),
+        "{said}"
+    );
+}
+
+/// The component says of which type its properties are, and a caller that does
+/// not is named.
+#[test]
+fn a_property_of_a_component() {
+    let said = rename(
+        "CardProps.title",
+        &[
+            ("card.tsx", "export interface CardProps { ‹title›: string; }\nexport const Card: React.FC<CardProps> = ({ ‹title›: label }) => <b>{label}</b>;\nexport const Other = ({ title }) => <b>{title}</b>;\n"),
+            ("page.tsx", "import { Card } from './card';\nexport function Page() { return <Card title=\"a\" />; }\n"),
+        ],
+    );
+    assert!(said.contains("card.tsx:3 page.tsx:2"), "{said}");
+}

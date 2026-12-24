@@ -561,6 +561,7 @@ impl<'t> Pass<'t, '_> {
             }
         };
         match around.kind() {
+            "required_parameter" if field("type").is_none() => self.component_type(around, scope),
             "variable_declarator"
             | "public_field_definition"
             | "required_parameter"
@@ -586,6 +587,19 @@ impl<'t> Pass<'t, '_> {
             }
             _ => None,
         }
+    }
+
+    /// `Props` for the first parameter in
+    /// `const Card: React.FC<Props> = ({ title }) => ..`.
+    fn component_type(&self, parameter: Node<'t>, scope: usize) -> Option<Ty> {
+        let all = parameter.up()?;
+        let function = all.up().filter(|_| all.named_child(0) == Some(parameter))?;
+        let declared = function
+            .up()
+            .filter(|around| around.kind() == "variable_declarator")?;
+        let ty = self.type_of(declared.child_by_field_name("type")?, scope)?;
+        let name = ty.name.rsplit('.').next()?;
+        matches!(name, "FC" | "FunctionComponent" | "VFC").then(|| ty.arg.map(|arg| *arg))?
     }
 
     /// The type of the Go literal `{Size: 2}`, which stands after its type or in

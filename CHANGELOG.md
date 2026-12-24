@@ -94,6 +94,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `Shape & { rad: number }`, `Shape | null` and `Readonly<Shape>` are known.
 - `{ size: 1 }` is a use of `Box.size` where the TypeScript code says that it is
   a `Box`: `const b: Box = …`, `… as Box`, a parameter or a returned value.
+- `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
+  their signature, too. Of a method alone it says which interface asks for it.
+- `({ title }) => ..` is a use of `Props.title` in
+  `const Card: React.FC<Props> = ..`, and listed where the type is not known.
 - All signatures of an overloaded TypeScript method or function are changed.
   `rename` changed the first one of a method.
 - In `a.size + b.size` only the `size` that is meant is changed, also where the

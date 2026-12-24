@@ -68,7 +68,7 @@ pub(crate) fn plan(
         .into_iter()
         .filter(|node| matches!(node.label.as_str(), "Method" | "Function"))
         .collect::<Vec<_>>();
-    let family = match family(store, project, selected, owner, &methods)? {
+    let mut family = match family(store, project, selected, owner, &methods)? {
         Ok(family) => family,
         Err(several) => {
             return Ok(Some(Err(EditRefusal::new(
@@ -81,10 +81,20 @@ pub(crate) fn plan(
         }
     };
 
+    let (with, asked) = crate::go_interfaces::with_one_name(store, root, &selected[0])?;
+    family.extend(with.iter().map(|method| method.id));
     let (mut plan, mut possible) = match places(store, root, &methods, &family, name, symbol)? {
         Ok(found) => found,
         Err(refusal) => return Ok(Some(Err(refusal))),
     };
+    if !asked.is_empty() {
+        let lines = asked.iter().filter(|method| !family.contains(&method.id));
+        let lines: BTreeSet<Line> = lines
+            .map(|method| (method.file_path.clone(), method.start_line.max(1) as usize))
+            .collect();
+        plan.note(name, "of an interface that needs both alike", &lines);
+        possible.retain(|line| !lines.contains(line));
+    }
     possible.extend(unseen_members(store, root, selected, &plan, name)?);
     plan.note(name, "receiver type not proven", &possible);
     Ok(Some(Ok(plan)))
@@ -987,7 +997,9 @@ fn places(
         let locals = locals(path, &source);
         for site in sites {
             let label = |(at, called): &(_, String)| *at == site && locals.takers.contains(called);
-            if locals.sites.contains(&site) || locals.labels.iter().any(label) {
+            // `({ size }) => size`: a variable, and a field of who knows what.
+            let is_field = of_data && locals.shorthand.contains(&site.0);
+            if locals.sites.contains(&site) && !is_field || locals.labels.iter().any(label) {
                 continue;
             }
             let here = (path.clone(), line_at(&source, site.0));
