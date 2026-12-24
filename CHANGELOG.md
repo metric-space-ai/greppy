@@ -275,7 +275,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - The first index after an update to a new version takes a third of the time in
   a large repository, 15 seconds instead of 46 for Django.
 
-## [0.4.11] — 2026-12-24
+## [0.4.11] — Not published, part of 0.4.12
 
 ### Navigation
 
