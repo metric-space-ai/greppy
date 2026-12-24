@@ -911,7 +911,9 @@ impl<'t> Pass<'t, '_> {
     }
 
     fn bases(&self, node: Node<'t>, scope: usize) -> Vec<String> {
-        let mut bases = Vec::new();
+        let mixed_in = self.mixed_in(node).into_iter();
+        let mixed_in = mixed_in.filter_map(|name| self.type_of(name, scope));
+        let mut bases: Vec<_> = mixed_in.map(|ty| ty.full()).collect();
         let mut stack = Vec::new();
         for child in named(node) {
             if matches!(
@@ -991,6 +993,41 @@ impl<'t> Pass<'t, '_> {
             }
         }
         bases
+    }
+
+    /// `use Half;` in a class of PHP, `include Half` in one of Ruby.
+    fn mixed_in(&self, node: Node<'t>) -> Vec<Node<'t>> {
+        let body = node.child_by_field_name("body");
+        let Some(body) = body.filter(|_| matches!(self.lang, Lang::Php | Lang::Ruby)) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for part in named(body) {
+            let names = match part.kind() {
+                "use_declaration" => part,
+                "call"
+                    if part.child_by_field_name("receiver").is_none()
+                        && part.child_by_field_name("method").is_some_and(|name| {
+                            matches!(self.text(name), "include" | "prepend")
+                        }) =>
+                {
+                    let Some(names) = part.child_by_field_name("arguments") else {
+                        continue;
+                    };
+                    names
+                }
+                _ => continue,
+            };
+            let mut names = named(names);
+            names.retain(|name| {
+                matches!(
+                    name.kind(),
+                    "name" | "qualified_name" | "constant" | "scope_resolution"
+                )
+            });
+            found.extend(names);
+        }
+        found
     }
 
     /// The owner and name of a C++ function declarator below `node`.

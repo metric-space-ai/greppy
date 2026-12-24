@@ -1206,6 +1206,20 @@ fn identifier_sites(
         {
             out.push((node.start_byte(), node.end_byte()));
         }
+        // Ruby's `map(&:area)` and `private :area`
+        if node.kind() == "simple_symbol"
+            && node.start_byte() + 1 >= def_range.0
+            && node.end_byte() <= def_range.1
+            && content[node.start_byte()..node.end_byte()].strip_prefix(b":") == Some(name)
+            && node.parent().is_some_and(|around| {
+                matches!(
+                    around.kind(),
+                    "argument_list" | "block_argument" | "pair" | "array"
+                )
+            })
+        {
+            out.push((node.start_byte() + 1, node.end_byte()));
+        }
         if node.end_byte() >= def_range.0
             && node.start_byte() <= def_range.1
             && cursor.goto_first_child()

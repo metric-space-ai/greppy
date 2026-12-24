@@ -752,3 +752,31 @@ fn an_item_of_a_rust_trait() {
         assert!(!said.contains("still"), "{said}");
     }
 }
+
+/// A type can fulfil several that know nothing of each other, with a field or a
+/// method.
+#[test]
+fn what_one_type_fulfils_for_several() {
+    for (symbol, file, text) in [
+        ("Shape.area", "a.php", "<?php\ninterface Shape { function ‹area›(): int; }\ntrait Half {\n    abstract function ‹area›(): int;\n    function half() { return $this->‹area›() / 2; }\n}\nclass Sq implements Shape { use Half; function ‹area›(): int { return 1; } }\nclass Dot { function area() { return 9; } }\n"),
+        ("Shape.size", "a.dart", "abstract class Shape {\n  int get ‹size›;\n}\nclass Sq implements Shape {\n  @override\n  final int ‹size› = 2;\n}\nint f(Shape s, Sq q) => s.‹size› + q.‹size›;\n"),
+        ("Named.label", "a.scala", "trait Named {\n  def ‹label›: String\n}\ncase class Tag(‹label›: String) extends Named\nclass Pin extends Named {\n  val ‹label› = \"p\"\n}\nobject Uses {\n  def f(n: Named, t: Tag, p: Pin) = n.‹label› + t.‹label› + p.‹label›\n}\n"),
+        ("Opts.onDone", "a.ts", "export interface Opts { ‹onDone›: () => void }\nexport class Impl implements Opts { ‹onDone›() {} }\nexport function f(o: Opts, i: Impl) { o.‹onDone›(); i.‹onDone›(); }\n"),
+        ("Half.half", "a.rb", "module Half\n  def ‹half›\n    1\n  end\nend\nclass Sq\n  include Half\nend\ndef f\n  q = Sq.new\n  q.‹half›\nend\n"),
+    ] {
+        rename(symbol, &[(file, text)]);
+    }
+}
+
+/// Ruby names a method in a symbol, too.
+#[test]
+fn a_method_that_a_ruby_symbol_names() {
+    let said = rename(
+        "PostsController.load",
+        &[("a.rb", "class PostsController < Base\n  before_action :‹load›, only: [:‹load›]\n  rescue_from Lost, with: :‹load›\n\n  def show\n    send(:‹load›)\n    render :load\n  end\n\n  def ‹load›\n    1\n  end\n  private :‹load›\nend\n\nclass Post\n  def load\n    1\n  end\nend\n\ndef run(posts)\n  posts.map(&:load)\nend\n")],
+    );
+    assert!(
+        said.contains("still `load`, receiver type not proven: a.rb:7 a.rb:23"),
+        "{said}"
+    );
+}

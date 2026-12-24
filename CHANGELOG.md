@@ -110,6 +110,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   works for its constants and types. Before, it was refused, or changed only
   the trait or only the type, which does not compile. The name that a trait of
   another crate asks for, like `fmt`, is refused with that reason.
+- `before_action :load`, `send(:load)`, `private :load` and `map(&:load)` in Ruby
+  are uses of `load`, `use Half;` in PHP and `include Half` make a class one of
+  `Half`, and a field in Dart, Scala, TypeScript, Python or Swift fulfils what
+  asks for a getter or method. `rename` left these places without a word.
 - `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
   their signature, too. Of a method alone it says which interface asks for it.
 - `({ title }) => ..` is a use of `Props.title` in

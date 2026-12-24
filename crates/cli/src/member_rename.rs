@@ -65,11 +65,11 @@ pub(crate) fn plan(
         return Ok(None);
     }
     let project = &selected[0].project;
-    let methods = store
-        .list_nodes_by_name(project, name, LIMIT)?
-        .into_iter()
-        .filter(|node| matches!(node.label.as_str(), "Method" | "Function"))
-        .collect::<Vec<_>>();
+    let mut methods = store.list_nodes_by_name(project, name, LIMIT)?;
+    methods.retain(|node| {
+        matches!(node.label.as_str(), "Method" | "Function")
+            || (one_name_for_all(&node.file_path) && is_of_type(store, node).unwrap_or(false))
+    });
     let mut family = match family(store, project, selected, owner, &methods)? {
         Ok(family) => family,
         Err(several) => {
@@ -282,11 +282,11 @@ pub(crate) fn plan_free(
     let mut is_inherited = false;
     let owner = full_owner_of(first);
     if let Some(owner) = owner.filter(|_| is_of_type(store, first).unwrap_or(false)) {
-        let fields = definitions
-            .iter()
-            .filter(|node| matches!(&*node.label, "Field" | "Variable"));
-        let mut fields: Vec<_> = fields.cloned().collect();
-        fields.retain(|field| is_of_type(store, field).unwrap_or(false));
+        let mut fields = definitions.clone();
+        fields.retain(|field| match &*field.label {
+            "Method" => one_name_for_all(&field.file_path),
+            _ => is_of_type(store, field).unwrap_or(false),
+        });
         let ids = family(store, &first.project, selected, owner, &fields)?;
         for id in ids.unwrap_or_default() {
             is_inherited |= same.insert(id);
@@ -361,6 +361,13 @@ pub(crate) fn plan_free(
     }
     plan.note(name, "not proven to be this one", &possible);
     Ok(Some(Ok(plan)))
+}
+
+/// Whether a type has a value or a method of a name, not both, so that one can
+/// fulfil the other: `size = 1` in Dart what `int get size;` asks for.
+fn one_name_for_all(path: &str) -> bool {
+    let language = greppy_parser::language_for_path(Path::new(path));
+    language.is_js_family() || matches!(language.name(), "dart" | "python" | "scala" | "swift")
 }
 
 /// Whether `node` is a value that a type declares. In Swift that is a
@@ -1313,9 +1320,17 @@ fn family(
         }
         seen
     };
-    let mut roots = reach(vec![owner.to_string()], &bases);
-    roots.retain(|ty| ty == owner || declares(ty));
-    let types = reach(roots.into_iter().collect(), &subtypes);
+    // A type can fulfil several that know nothing of each other.
+    let mut types = HashSet::from([owner.to_string()]);
+    loop {
+        let mut roots = reach(types.iter().cloned().collect(), &bases);
+        roots.retain(|ty| types.contains(ty) || declares(ty));
+        let all = reach(roots.into_iter().collect(), &subtypes);
+        if all.len() == types.len() {
+            break;
+        }
+        types = all;
+    }
     let mut ids = selected.iter().map(|def| def.id).collect::<HashSet<_>>();
     let unique_owner = declared.get(owner).copied().unwrap_or(0) < 2;
     for method in methods {

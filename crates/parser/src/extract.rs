@@ -8319,7 +8319,120 @@ fn extract_ruby(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
     ruby_emit_references(source, root, file_path, &file_module_qname, &mut result);
 
     crate::receivers::annotate(Language::Ruby, source, root, &mut result);
+    ruby_symbols(source, root, file_path, &mut result);
     Ok(result)
+}
+
+/// `map(&:area)` calls the `area` of what it goes through, and
+/// `before_action :check` or `private :check` name a method of the class.
+fn ruby_symbols(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let methods: std::collections::HashSet<String> = result
+        .nodes
+        .iter()
+        .filter(|node| node.label == "Method")
+        .map(|node| node.qualified_name.clone())
+        .collect();
+    let mut found = Vec::new();
+    crate::members::each(root, &mut |node| {
+        if node.kind() != "simple_symbol" {
+            return;
+        }
+        let name = node_text(source, node).trim_start_matches(':');
+        let Some(around) = node.up() else { return };
+        let member = if around.kind() == "block_argument" {
+            serde_json::json!({})
+        } else {
+            // `rescue_from Lost, with: :handle`, `only: [:show]`
+            let part = match around.kind() {
+                "array" => around.up(),
+                _ => Some(around),
+            };
+            let list = match part.map(|part| part.kind()) {
+                Some("pair") => part.and_then(|part| part.up()),
+                _ => part,
+            };
+            let call = list
+                .filter(|list| list.kind() == "argument_list")
+                .and_then(|list| list.up());
+            let Some(call) = call.filter(|call| call.kind() == "call") else {
+                return;
+            };
+            let called = call.child_by_field_name("method");
+            let called = called.map_or("", |called| node_text(source, called));
+            let receiver = call.child_by_field_name("receiver");
+            let is_own = receiver.is_none_or(|of| of.kind() == "self");
+            let class = ruby_class_around(source, node);
+            let Some(class) = class.filter(|_| is_own && !called.starts_with("attr_")) else {
+                return;
+            };
+            if !methods.contains(&format!("{file_path}::{class}::{name}")) {
+                return;
+            }
+            match names_own_method(called) {
+                true => serde_json::json!({ "of": class }),
+                false => serde_json::json!({}),
+            }
+        };
+        let start = node.start_byte() + 1;
+        let line = node.start_position().row as u32 + 1;
+        let mut properties = serde_json::json!({
+            "callee_text": name,
+            "callee_name": name,
+            "member": member,
+        });
+        if crate::reads::is_one_of_several(source, start, name) {
+            properties[crate::reads::PLACES] = serde_json::json!([[line, start]]);
+        }
+        found.push(ExtractedEdge {
+            edge_type: "CALLS".into(),
+            source_qualified_name: ruby_enclosing_qname(source, node, file_path)
+                .unwrap_or_else(|| format!("{file_path}::__file__")),
+            target_qualified_name: format!("{file_path}::Function::{name}"),
+            file_path: file_path.to_string(),
+            line,
+            properties,
+        });
+    });
+    result.edges.extend(found);
+}
+
+fn ruby_class_around<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
+    let mut around = node.up();
+    while let Some(at) = around {
+        if matches!(at.kind(), "class" | "module") {
+            return Some(node_text(source, at.child_by_field_name("name")?));
+        }
+        around = at.up();
+    }
+    None
+}
+
+/// Whether the symbols that `call` is given name methods of the class.
+fn names_own_method(call: &str) -> bool {
+    let is_hook = [
+        "before_", "after_", "around_", "skip_", "prepend_", "append_",
+    ]
+    .iter()
+    .any(|start| call.starts_with(start));
+    is_hook
+        || matches!(
+            call,
+            "validate"
+                | "helper_method"
+                | "private"
+                | "public"
+                | "protected"
+                | "private_class_method"
+                | "module_function"
+                | "method"
+                | "instance_method"
+                | "send"
+                | "__send__"
+                | "public_send"
+                | "respond_to?"
+                | "alias_method"
+                | "rescue_from"
+        )
 }
 
 /// Mark Ruby calls whose receiver is a statically named constant as receiver
