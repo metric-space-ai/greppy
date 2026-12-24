@@ -7051,6 +7051,14 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     crate::scopes::COLUMN.into(),
                     serde_json::json!(def_node.start_position().column),
                 );
+                // `type Rows = Vec<(usize, Row)>;`
+                if let Some(ty) = def_node
+                    .child_by_field_name("type")
+                    .filter(|_| def_node.kind() == "type_item")
+                    .filter(|_| def_node.child_by_field_name("type_parameters").is_none())
+                {
+                    properties.insert("stands_for".into(), node_text(source, ty).into());
+                }
                 // `trait Loud: Draw`
                 if let Some(bounds) = def_node
                     .child_by_field_name("bounds")
@@ -7104,6 +7112,10 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                     .unwrap_or(serde_json::Value::Null),
                             );
                         }
+                    }
+                    let takes = crate::rust_elements::takes(source, def_node);
+                    if !takes.is_empty() {
+                        properties.insert("takes".into(), serde_json::Value::Object(takes));
                     }
                     if let Some(signature) = function_source_signature(source, def_node) {
                         properties.insert(

@@ -35,6 +35,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `run(box => box.open())` with `run(cb: (box: Box) => void)`, `Action<Box>` in
   C#, `Consumer<Box>` and interfaces of one method in Java, and the like in
   Kotlin, Swift, Scala and Dart. `boxes.each(&:open)` in Ruby counts, too.
+- In Rust, too: `shop.run(|box| box.open())` with `F: Fn(&Box)`, a field
+  `on: Box<dyn Fn(&Box)>`, what `make()(1)` gives, and `type Rows = Vec<(u8, Box)>`
+  of any file.
+- Rust aliases that stand for each other, `type A = B; type B = A;`, ended the
+  whole index with a stack overflow.
+- What a pattern leaves out counts: `|_, _, box|` in Rust took the type of the
+  second place, and `const [, box] = pair` in TypeScript had none.
+- Scala's functions with several parameters are read, `(name, box) => ...` and
+  `boxes.foldLeft(0)((sum, box) => ...)`, and from the right the element comes first.
 - `for i, (name, box) in enumerate(pairs)` in Python took `name` for the box.
 - `box..open()` in Dart is a call and no use.
 - `isolate` says why there is no answer for a name that is unknown or stands for

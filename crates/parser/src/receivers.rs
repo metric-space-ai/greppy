@@ -2039,6 +2039,12 @@ impl<'t> Pass<'t, '_> {
         let outer = self.scopes[scope].parent.unwrap_or(scope);
         let mut call = lambda.up()?;
         for _ in 0..5 {
+            // Scala's `boxes.foldLeft(0)((sum, box) => ..)`
+            let first = call.child_by_field_name("function");
+            let first = first.filter(|first| first.kind() == "call_expression");
+            if let Some(first) = first.filter(|_| self.lang == Lang::Scala) {
+                call = first;
+            }
             let is_order = self.callee(call).is_some_and(|(name, before)| {
                 // `sorted(Comparator.comparing(box -> box.size()))`
                 self.text(name).starts_with("comparing")
@@ -2101,7 +2107,9 @@ impl<'t> Pass<'t, '_> {
             | "Aggregate"
                 if count > 1 =>
             {
-                (index == 1).then_some(From::Element)?
+                // The element comes first from the right, but in JavaScript.
+                let is_first = name.ends_with("Right") && self.lang != Lang::Js;
+                (index == usize::from(!is_first)).then_some(From::Element)?
             }
             "then" | "thenAccept" | "thenApply" | "thenCompose" | "andThen" if index == 0 => {
                 From::Awaited
@@ -2160,11 +2168,9 @@ impl<'t> Pass<'t, '_> {
                 Some((around.up()?, scope, From::Member(key)))
             }
             "array_pattern" => {
-                let index = named(around).iter().position(|other| *other == part)?;
                 // `[, second]` has no node for what it leaves out.
-                let text = &self.source[around.start_byte()..part.start_byte()];
-                let commas = text.iter().filter(|byte| **byte == b',').count();
-                (commas == index).then_some((around, scope, From::Item(index)))
+                let index = apart::commas_before(around, part);
+                Some((around, scope, From::Item(index)))
             }
             _ => None,
         }
@@ -2479,6 +2485,26 @@ impl<'t> Pass<'t, '_> {
                         self.declare_lambda_parameter(inner, parameter, node, (0, 1));
                     } else {
                         self.declare_pattern(inner, parameter);
+                    }
+                }
+            }
+            // Scala's `(name, box) => ..`
+            "bindings" => {
+                let children = named(node);
+                let lambda = node.up().filter(|up| is_lambda(*up));
+                for (place, child) in children.iter().enumerate() {
+                    let Some(name) = child.child_by_field_name("name") else {
+                        continue;
+                    };
+                    match (child.child_by_field_name("type"), lambda) {
+                        (None, Some(lambda)) => {
+                            let place = (place, children.len());
+                            self.declare_lambda_parameter(outer, name, lambda, place);
+                        }
+                        (ty, _) => {
+                            let name = text(self, name);
+                            self.declare(outer, &name, ty, None);
+                        }
                     }
                 }
             }
@@ -3244,9 +3270,7 @@ impl<'t> Pass<'t, '_> {
                         "variable_declaration" | "multi_variable_declaration"
                     )
                 };
-                let Some(at) = children.iter().position(is_name) else {
-                    return None;
-                };
+                let at = children.iter().position(is_name)?;
                 let one = Some(children[at]).filter(|c| c.kind() == "variable_declaration");
                 (
                     one.map_or(Some(children[at]), |one| one.named_child(0)),

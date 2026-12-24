@@ -13,7 +13,9 @@ fn check(files: &[(&str, &str)], questions: &[(&str, &'static str, &'static str)
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(&store).unwrap();
     for (path, text) in files {
-        std::fs::write(root.join(path), text).unwrap();
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
     let init = Command::new("git").args(["init", "-q"]).arg(&root).status();
     assert!(init.unwrap().success());
@@ -1834,5 +1836,352 @@ def f(x: Item):
 "#,
         )],
         &[("Item::load", "a d f", "e"), ("Other::load", "b c", "e")],
+    );
+}
+
+#[test]
+fn rust_tuples_and_callbacks() {
+    check(
+        &[(
+            "src/lib.rs",
+            r##"use std::collections::{HashMap, BTreeMap};
+use std::sync::mpsc;
+pub struct Item { pub size: usize }
+pub struct Other;
+impl Item { pub fn load(&self) -> usize { self.size } }
+impl Other { pub fn load(&self) -> usize { 1 } }
+type Cb = Box<dyn Fn(&Item) -> usize>;
+type Rows = Vec<(usize, Item)>;
+fn run(f: impl Fn(&Item) -> usize) {}
+fn run2<F: Fn(&Item) -> usize>(f: F) {}
+fn run3<F>(f: F) where F: FnMut(usize, &Item) -> usize {}
+fn pair() -> (usize, Item) { todo!() }
+fn a1(p: (usize, Item)) { p.1.load(); }
+fn a2(p: (usize, Item)) { let (n, x) = p; x.load(); }
+fn a3(ps: Vec<(usize, Item)>) { for (n, x) in ps { x.load(); } }
+fn a4(ps: &[(usize, Item)]) { ps.iter().map(|(n, x)| x.load()); }
+fn a5(ps: &Rows) { ps.iter().for_each(|p| { p.1.load(); }); }
+fn a6() { let (n, x) = pair(); x.load(); }
+fn a7() { pair().1.load(); }
+fn a8() { run(|x| x.load()); }
+fn a9() { run2(|x| x.load()); }
+fn b1() { run3(|n, x| x.load()); }
+fn b2() { let f: Cb = Box::new(|x| x.load()); }
+fn b3(m: HashMap<String, (usize, Item)>) { for (k, (n, x)) in &m { x.load(); } }
+fn b4(m: BTreeMap<String, Item>) { for (i, (k, x)) in m.iter().enumerate() { x.load(); } }
+fn b5(xs: Vec<Item>) { for (i, x) in xs.iter().enumerate() { x.load(); } }
+fn b6(xs: Vec<Item>, ys: Vec<Other>) { for (x, y) in xs.iter().zip(ys.iter()) { x.load(); } }
+fn b7(rx: mpsc::Receiver<Item>) { while let Ok(x) = rx.recv() { x.load(); } }
+fn b8(p: Option<(usize, Item)>) { if let Some((n, x)) = p { x.load(); } }
+fn b9(p: Result<Item, String>) { match p { Ok(x) => { x.load(); } Err(_) => {} } }
+fn c1() { let x = (1, Item { size: 1 }); x.1.load(); }
+fn c2() { let (n, x) = (1, Item { size: 1 }); x.load(); }
+fn c3(xs: Vec<Item>) { xs.iter().fold(0, |s, x| s + x.load()); }
+fn c4(xs: Vec<Item>) { xs.iter().max_by_key(|x| x.load()).unwrap().load(); }
+fn c5(xs: Vec<Item>) { let mut it = xs.iter(); while let Some(x) = it.next() { x.load(); } }
+fn c6(xs: Vec<Item>) { let mut it = xs.iter().peekable(); it.peek().unwrap().load(); }
+fn c7(xs: Vec<Item>) { xs.windows(2).for_each(|w| { w[0].load(); }); }
+fn c8(xs: Vec<Item>) { for c in xs.chunks(2) { for x in c { x.load(); } } }
+fn c9(xs: Vec<Vec<Item>>) { xs.iter().flatten().for_each(|x| { x.load(); }); }
+fn d1(m: HashMap<String, Item>) { m.values().for_each(|x| { x.load(); }); }
+fn d2(m: &mut HashMap<String, Item>) { m.entry("a".into()).or_insert(Item { size: 1 }).load(); }
+fn d3(m: HashMap<String, Item>) { let Some(x) = m.get("a") else { return }; x.load(); }
+fn d4(m: HashMap<String, Item>) { m["a"].load(); }
+fn d5(x: Item) { let f = |y: &Item| y.load(); f(&x); }
+fn d6(x: Item) { let x = &x; let y = x; y.load(); }
+fn d7(xs: [Item; 3]) { let [a, b, c] = xs; b.load(); }
+fn d8(xs: &[Item]) { if let [first, ..] = xs { first.load(); } }
+fn d9(xs: Vec<Item>) { let (a, b): (Vec<Item>, Vec<Item>) = xs.into_iter().partition(|x| x.load() > 1); a[0].load(); }
+fn e1(xs: Vec<Item>) { let v: Vec<&Item> = xs.iter().collect(); v[0].load(); }
+fn e2(xs: Vec<Item>) { let v = xs.iter().collect::<Vec<_>>(); v[0].load(); }
+fn e3(xs: Vec<Option<Item>>) { xs.iter().flatten().map(|x| x.load()); xs[0].as_ref().unwrap().load(); }
+fn e4(xs: Vec<Item>) { xs.iter().filter(|x| x.load() > 1).map(|x| x.load()).sum::<usize>(); }
+fn e5(xs: Vec<Item>) { xs.iter().find(|x| x.size > 1).map(|x| x.load()); }
+fn e6(x: std::borrow::Cow<'_, Item>) { x.load(); }
+fn e7(x: &dyn AsRef<Item>) { x.as_ref().load(); }
+"##,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2 b3 b4 b5 b6 b7 b8 b9 c1 c2 c3 c4 c5 c6 c7 c8 c9 d1 d2 d3 d4 d5 d6 d7 d8 d9 e1 e2 e3 e4 e5 e6 e7", "")],
+    );
+}
+
+#[test]
+fn rust_callbacks_and_aliases_of_other_files() {
+    check(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub mod shop;\npub mod uses;\n"),
+            (
+                "src/shop.rs",
+                r##"pub struct Item { pub size: usize }
+pub struct Other;
+impl Item { pub fn load(&self) -> usize { self.size } }
+impl Other { pub fn load(&self) -> usize { 1 } }
+pub type Cb = Box<dyn Fn(&Item) -> usize + Send>;
+pub type Rows = Vec<(usize, Item)>;
+pub type Loop = Pool;
+pub type Pool = Loop;
+pub struct Shop { pub on: Cb, pub off: Option<Box<dyn Fn(&Other, &Item)>>, pub make: fn(usize) -> Item }
+impl Shop {
+    pub fn new(cb: impl Fn(&Item)) -> Self { todo!() }
+    pub fn run<F>(&self, n: usize, f: F) where F: Fn(&Item) {}
+    pub fn map<T>(&self, f: impl Fn(&Other) -> T) -> T { todo!() }
+    pub fn set(&mut self, cb: Cb) {}
+    pub fn with<R>(&self, f: &dyn Fn(&mut Item) -> R) -> R { todo!() }
+}
+pub trait Each { fn each(&self, f: &mut dyn FnMut(&Item)); }
+pub fn each(xs: &[Item], f: impl for<'a> FnMut(&'a Item)) {}
+pub fn make() -> impl Fn(usize) -> Item { |n| Item { size: n } }
+pub struct Pool2<F: Fn(Item)> { f: F }
+impl<F: Fn(Item)> Pool2<F> { pub fn new(f: F) -> Self { Self { f } } }
+"##,
+            ),
+            (
+                "src/uses.rs",
+                r##"use crate::shop::{self, each, make, Cb, Each, Item, Loop, Other, Pool2, Rows, Shop};
+fn a1(s: &Shop) { s.run(1, |x| { x.load(); }); }
+fn a2(s: &mut Shop) { s.set(Box::new(|x| x.load())); }
+fn a3() { each(&[], |x| { x.load(); }); }
+fn a4() { shop::each(&[], |x| { x.load(); }); }
+fn a5() { Shop::new(|x| { x.load(); }); }
+fn a6() { let s = Shop { on: Box::new(|x| x.load()), off: None, make: |n| Item { size: n } }; }
+fn a7(s: &mut Shop) { s.on = Box::new(|x| x.load()); }
+fn a8(s: &Shop) { (s.make)(1).load(); }
+fn a9() { make()(1).load(); }
+fn b1() { let f = make(); f(1).load(); }
+fn b2(rows: &Rows) { rows.iter().for_each(|r| { r.1.load(); }); }
+fn b3(rows: &Rows) { for (n, x) in rows { x.load(); } }
+fn b4(e: &dyn Each) { e.each(&mut |x| { x.load(); }); }
+fn b5(s: &Shop) { s.with(&|x| x.load()); }
+fn b6() { Pool2::new(|x| { x.load(); }); }
+fn b7(xs: Vec<Item>) { let get = |i: usize| &xs[i]; get(0).load(); }
+fn b8() -> impl Fn(&Item) -> usize { |x| x.load() }
+fn b9() -> Cb { Box::new(move |x| x.load()) }
+fn c1(each: impl Fn(Box<dyn Fn(&Item)>)) { each(Box::new(|x| { x.load(); })); }
+fn c2(x: &dyn AsRef<Item>) { x.as_ref().load(); }
+fn c3(x: impl Into<Item>) { x.into().load(); }
+fn c4(s: &mut Shop) { s.off = Some(Box::new(|o, x| { x.load(); })); }
+fn d1(s: &Shop) { s.map(|x| x.load()); }
+fn d2(s: &mut Shop) { s.off = Some(Box::new(|x, i| { x.load(); })); }
+fn d3(each: impl Fn(Box<dyn Fn(&Other)>)) { each(Box::new(|x| { x.load(); })); }
+fn d4(l: Loop) { l.load(); }
+fn d5(xs: Vec<Other>) { let make = |i: usize| &xs[i]; make(0).load(); }
+"##,
+            ),
+        ],
+        &[
+            (
+                "Item::load",
+                "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2 b3 b4 b5 b6 b7 b8 b9 c1 c2 c3 c4",
+                "",
+            ),
+            ("Other::load", "d1 d2 d3 d5", ""),
+        ],
+    );
+}
+
+/// `T` is no struct of that name, and `Some` in a pattern no variable.
+#[test]
+fn rust_callbacks_of_a_type_parameter() {
+    check(
+        &[(
+            "src/lib.rs",
+            r##"pub struct Item;
+impl Item { pub fn load(&self) {} }
+pub struct T;
+pub struct Other;
+impl Other { pub fn load(&self) {} }
+pub struct Set<T> { all: Vec<T> }
+impl<T> Set<T> {
+    pub fn each<F: FnMut(&mut T)>(&mut self, f: F) {}
+    pub fn both<U>(&mut self, f: impl Fn(&Item, U)) {}
+    pub fn four(&self, f: fn(Other, u8, (u8, Item, Other), &Item)) {}
+}
+fn a(s: &mut Set<Item>) { s.each(|x| x.load()); }
+fn b(s: &mut Set<Item>) { s.both(|x, y| x.load()); }
+fn c(s: &mut Set<Item>) { s.both(|x, y| y.load()); }
+fn d(o: Option<Item>) {
+    let same = match o { Some(x) => Some(x), None => None };
+    if let Some(x) = same.as_ref() { x.load(); }
+}
+fn e(s: &Set<Item>) { s.four(|_, _, _, x| x.load()); }
+fn f(s: &Set<Item>) { s.four(|_, _, (_, x, _), _| x.load()); }
+fn g(s: &Set<Item>) { s.four(|_, _, (_, .., x), _| x.load()); }
+fn h(xs: Vec<Item>) { xs.iter().fold(0, |_, x| { x.load(); 0 }); }
+fn i(xs: Vec<(u8, Item, Other)>) { for (_, _, x) in xs { x.load(); } }
+fn j(xs: Vec<(u8, Item, Other)>) { for (_, x, ..) in xs { x.load(); } }
+"##,
+        )],
+        &[
+            ("Item::load", "b d e f h j", "a c"),
+            ("Other::load", "g i", "a c"),
+        ],
+    );
+}
+
+/// It once ended the whole index with a stack overflow.
+#[test]
+fn rust_aliases_of_each_other() {
+    check(
+        &[(
+            "src/lib.rs",
+            r##"pub struct Item;
+impl Item { pub fn load(&self) {} }
+pub type Loop = Pool;
+pub type Pool = Loop;
+pub type Many<T> = Few<T>;
+pub type Few<T> = Many<T>;
+type Outer = Vec<Inner>;
+type Inner = Option<Outer>;
+fn a(l: Loop, v: Vec<Loop>, m: Many<Item>, n: Outer) {
+    l.load();
+    v[0].load();
+    m[0].load();
+    n[0].unwrap()[0].load();
+    Loop::new().load();
+    l.on.load();
+    l.make().load();
+}
+fn b(i: Item) { i.load(); }
+"##,
+        )],
+        &[("Item::load", "b", "a")],
+    );
+}
+
+/// `[, box]` and `(_, box)`: what is left out counts.
+#[test]
+fn parts_that_are_left_out() {
+    check(
+        &[(
+            "a.ts",
+            r#"export class Item { load() { return 1 } }
+export class Other { load() { return 2 } }
+function p(): [Other, Item, Other] { return null as any }
+function run(cb: (a: Other, b: Item) => void) {}
+export function a() { const [, x] = p(); x.load(); }
+export function b() { run((_, x) => x.load()); }
+export function c() { const [, x, y] = p(); y.load(); }
+export function d(m: Map<Other, Item>) { for (const [, x] of m) x.load(); }
+export function e([, x]: [Other, Item]) { x.load(); }
+"#,
+        )],
+        &[("Item::load", "a b d e", ""), ("Other::load", "c", "")],
+    );
+    check(
+        &[(
+            "a.kt",
+            r#"class Item { fun load() = 1 }
+class Other { fun load() = 2 }
+fun p(): Triple<Other, Item, Other> = TODO()
+fun run(cb: (Other, Item) -> Unit) {}
+fun a() { val (_, x) = p(); x.load() }
+fun b() { run { _, x -> x.load() } }
+fun c() { val (_, _, x) = p(); x.load() }
+fun d(m: Map<Other, Item>) { for ((_, x) in m) x.load() }
+"#,
+        )],
+        &[("Item::load", "a b d", ""), ("Other::load", "c", "")],
+    );
+    check(
+        &[(
+            "a.swift",
+            r#"class Item { func load() -> Int { 1 } }
+class Other { func load() -> Int { 2 } }
+func p() -> (Other, Item, Other) { fatalError() }
+func run(_ cb: (Other, Item) -> Void) {}
+func a() { let (_, x, _) = p(); x.load() }
+func b() { run { _, x in x.load() } }
+func c() { let (_, _, x) = p(); x.load() }
+func d(m: [Other: Item]) { for (_, x) in m { x.load() } }
+"#,
+        )],
+        &[("Item::load", "a b d", ""), ("Other::load", "c", "")],
+    );
+    check(
+        &[(
+            "a.scala",
+            r#"class Item { def load() = 1 }
+class Other { def load() = 2 }
+object S {
+def run(f: (Other, Item) => Unit) = {}
+def one(f: Item => Unit) = {}
+def b() = { run((_, x) => x.load()) }
+def c() = { run((n, x) => x.load()) }
+def d() = { run { (n, x) => x.load() } }
+def e() = { one(x => x.load()) }
+def f() = { run((_, x) => { x.load() }) }
+def g() = { one(_.load()) }
+def h(xs: List[Item]) = { xs.foldLeft(0)((_, x) => x.load()) }
+def j(o: Int) = { run((n: Other, x: Item) => x.load()) }
+def k(xs: List[Other]) = { xs.foldLeft(0)((_, x) => x.load()) }
+def l(xs: List[Other]) = { xs.foldRight(new Item)((x, y) => { x.load(); y }) }
+def i(m: Map[Other, Item]) = { m.foreach { case (_, x) => x.load() } }
+}
+"#,
+        )],
+        &[
+            ("Item::load", "b c d e f g h i j", ""),
+            ("Other::load", "k l", ""),
+        ],
+    );
+    check(
+        &[(
+            "a.go",
+            r#"package a
+type Item struct{}
+func (Item) load() {}
+type Other struct{}
+func (Other) load() {}
+func p() (Other, Item, Other) { return Other{}, Item{}, Other{} }
+func a() { _, x, _ := p(); x.load() }
+func c() { _, _, x := p(); x.load() }
+func d(m map[Other]Item) { for _, x := range m { x.load() } }
+"#,
+        )],
+        &[("Item::load", "a d", ""), ("Other::load", "c", "")],
+    );
+    check(
+        &[(
+            "a.dart",
+            r#"class Item { int load() => 1; }
+class Other { int load() => 2; }
+(Other, Item, Other) p() => throw 1;
+void run(void Function(Other, Item) f) {}
+void a() { var (_, x, _) = p(); x.load(); }
+void b() { run((_, x) => x.load()); }
+void c() { var (_, _, x) = p(); x.load(); }
+"#,
+        )],
+        &[("Item::load", "a b", ""), ("Other::load", "c", "")],
+    );
+    check(
+        &[(
+            "a.php",
+            r#"<?php class Item { function load() {} } class Other { function load() {} }
+/** @return array{Other, Item, Other} */ function p() {}
+function a() { [, $x] = p(); $x->load(); }
+function c() { [, , $x] = p(); $x->load(); }
+function e() { list(, $x) = p(); $x->load(); }
+"#,
+        )],
+        &[("Item::load", "a e", ""), ("Other::load", "c", "")],
+    );
+    check(
+        &[(
+            "a.cs",
+            r#"using System;
+class Item { public int Load() => 1; }
+class Other { public int Load() => 2; }
+class S { (Other, Item, Other) P() => default; void Run(Action<Other, Item> f) {}
+void A() { var (_, x, _) = P(); x.Load(); }
+void B() { Run((_, x) => x.Load()); }
+void C() { var (_, _, x) = P(); x.Load(); } }
+"#,
+        )],
+        &[("Item::Load", "A B", ""), ("Other::Load", "C", "")],
     );
 }

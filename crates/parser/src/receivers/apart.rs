@@ -233,16 +233,15 @@ impl<'t> Pass<'t, '_> {
         // After `*rest` nobody counts, and `['n' => $n]` has names.
         let is_open =
             |part: &Node<'_>| part.kind().contains("splat") || part.kind().contains("rest");
-        let before = &self.source[around.start_byte()..part.start_byte()];
-        let commas = before.iter().filter(|byte| **byte == b',').count();
+        let commas = commas_before(around, part);
         let is_counted = parts[index].kind() == "tuple_pattern" || commas >= index;
         if parts[..=index].iter().any(is_open) || !is_counted || self.has_names(around) {
             return None;
         }
-        let index = if self.lang == Lang::Php {
-            commas
-        } else {
-            index
+        // `[, $box] = $pair`
+        let index = match self.lang {
+            Lang::Php => commas,
+            _ => index,
         };
         Some((around, scope, From::Item(index)))
     }
@@ -654,4 +653,12 @@ impl<'t> Pass<'t, '_> {
         }
         Some(((*self.parameters_of(*function).get(index)?)?, *scope))
     }
+}
+
+/// How many parts of `list` stand before `part`, with those that are left out.
+pub(super) fn commas_before(list: Node<'_>, part: Node<'_>) -> usize {
+    let mut cursor = list.walk();
+    let before = list.children(&mut cursor);
+    let before = before.take_while(|other| other.start_byte() < part.start_byte());
+    before.filter(|other| other.kind() == ",").count()
 }

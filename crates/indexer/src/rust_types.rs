@@ -249,6 +249,26 @@ fn parts(text: &str) -> Vec<&str> {
     found
 }
 
+const MAX_ALIASES: usize = 8;
+
+thread_local! {
+    /// How many `type A = B;` have led here.
+    static ALIASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What an alias stands for, by `look`, and nothing once too many have led to
+/// each other: `type A = B; type B = A;`.
+pub(super) fn behind_alias<T>(look: impl FnOnce() -> Option<T>) -> Option<T> {
+    let depth = ALIASES.get();
+    if depth >= MAX_ALIASES {
+        return None;
+    }
+    ALIASES.set(depth + 1);
+    let found = look();
+    ALIASES.set(depth);
+    found
+}
+
 /// How far up a trait asks for others.
 const MAX_SUPERTRAITS: usize = 8;
 
@@ -418,6 +438,8 @@ impl GraphIndex {
         }
         let owner = match self.rust_type_at(src_id, &edge.file_path, &way) {
             Of::Own { name, file } => Some((name, file)),
+            // A trait may give all functions a method.
+            Of::Foreign { name, .. } if name == "Fn" => None,
             Of::Foreign { name, .. } => Some((format!("std::{name}"), edge.file_path.clone())),
             Of::Unknown => None,
         };
@@ -442,6 +464,11 @@ impl GraphIndex {
             self.rust_constant(path, file)
         } else if let Some(path) = start.strip_prefix("variant ") {
             self.rust_variant(path, file)
+        } else if let Some((at, path)) = start
+            .strip_prefix("takes ")
+            .and_then(|takes| takes.split_once(' '))
+        {
+            self.rust_taken_by_path(src_id, file, path, at)
         } else if let Some(path) = start.strip_suffix("()").filter(|path| !path.is_empty()) {
             self.rust_result(src_id, file, path)
         } else {
@@ -540,6 +567,9 @@ impl GraphIndex {
             let element = inside.split(';').next().unwrap_or(inside);
             return foreign("[]", vec![self.rust_type(element, file, own)]);
         }
+        if let Some(function) = self.rust_function_type(text, file, own) {
+            return function;
+        }
         let head = text.find(['<', '(', ' ', '+']).unwrap_or(text.len());
         let (path, rest) = text.split_at(head);
         let path = path.trim_end_matches(':');
@@ -587,6 +617,75 @@ impl GraphIndex {
             return Of::Unknown;
         }
         self.rust_named_type(path, args, file)
+    }
+
+    /// `Fn(&Item, usize) -> Row`: what it gets, and then what it gives.
+    fn rust_function_type(&self, text: &str, file: &str, own: Option<&Of>) -> Option<Of> {
+        let text = match text.strip_prefix("for<") {
+            Some(text) => text.split_once('>')?.1.trim_start(),
+            None => text,
+        };
+        let (name, rest) = text.split_once('(')?;
+        if !matches!(name.trim(), "Fn" | "FnMut" | "FnOnce" | "fn") {
+            return None;
+        }
+        let mut depth = 1;
+        let (end, _) = rest.char_indices().find(|(_, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        let of = |part: &str| {
+            // `fn(item: &Item)`
+            let part = match part.split_once(": ") {
+                Some((name, ty)) if name.chars().all(|c| c.is_alphanumeric() || c == '_') => ty,
+                _ => part,
+            };
+            self.rust_type(part, file, own)
+        };
+        let mut all: Vec<Of> = parts(&rest[..end]).into_iter().map(of).collect();
+        let gives = rest[end + 1..].trim_start().strip_prefix("->");
+        all.push(gives.map_or_else(plain, |gives| self.rust_type(gives, file, own)));
+        Some(foreign("Fn", all))
+    }
+
+    /// The type of the function that `id` takes at the place `at`.
+    fn rust_taken(&self, id: Option<i64>, at: &str, own: Option<&Of>) -> Of {
+        let taken = || {
+            let id = id?;
+            let takes: serde_json::Value = serde_json::from_str(self.rust_takes.get(&id)?).ok()?;
+            let ty = takes.get(at)?.as_str()?;
+            Some(self.rust_type(ty, self.file_of(id)?, own))
+        };
+        taken().unwrap_or(Of::Unknown)
+    }
+
+    /// What the parameter of a function gets that is given to a method:
+    /// `*map(#1|0)`.
+    fn rust_given(&self, of: Of, method: &str, place: &str, caller: &str) -> Of {
+        let (is_asked, method) = match method.strip_prefix('*') {
+            Some(method) => (true, method),
+            None => (false, method),
+        };
+        let id = match &of {
+            Of::Own { name, file } => self
+                .resolve_receiver_method(file, name, method)
+                .or_else(|| self.rust_default(caller, file, name, method)),
+            Of::Foreign { name, .. } => self.rust_extension_method(name, method),
+            Of::Unknown => None,
+        };
+        if id.is_none() && is_asked {
+            return self.rust_step(of, "*", caller);
+        }
+        let place = place.trim_end_matches(')');
+        let Some((at, parameter)) = place.split_once('|') else {
+            return self.rust_taken(id, place, Some(&of));
+        };
+        let taken = self.rust_taken(id, at, Some(&of));
+        self.rust_step(taken, &format!("|{parameter}"), caller)
     }
 
     fn rust_named_type(&self, path: &str, args: Vec<Of>, file: &str) -> Of {
@@ -649,6 +748,7 @@ impl GraphIndex {
         }
         let is_known = is_primitive(name)
             || matches!(name, "Iterator" | "IntoIterator" | "DoubleEndedIterator")
+            || matches!(name, "Into" | "AsRef" | "AsMut" | "Borrow")
             || self.rust_std_type(file, name);
         if is_known {
             return outside(args);
@@ -658,9 +758,16 @@ impl GraphIndex {
 
     /// What `type Shared = Arc<Table>` stands for.
     fn rust_aliased_type(&self, id: i64, args: Vec<Of>) -> Of {
+        let node = self.by_id.get(&id);
+        if let Some((text, file)) =
+            node.and_then(|node| Some((node.declared_type.as_ref()?, &node.file_path)))
+        {
+            let of = behind_alias(|| Some(self.rust_type(text, file, None)));
+            return of.unwrap_or(Of::Unknown);
+        }
         let bases = self.type_facts.get(&id).map(|facts| &facts.bases);
         let same = bases.and_then(|bases| bases.first());
-        let (Some(same), Some(node)) = (same, self.by_id.get(&id)) else {
+        let (Some(same), Some(node)) = (same, node) else {
             return Of::Unknown;
         };
         // `type Result<T> = std::result::Result<T, Error>`
@@ -673,7 +780,8 @@ impl GraphIndex {
             .and_then(|qname| qname.rsplit("::").next());
         match own == Some(simple) {
             true => Of::Unknown,
-            false => self.rust_named_type(same, args, &node.file_path),
+            false => behind_alias(|| Some(self.rust_named_type(same, args, &node.file_path)))
+                .unwrap_or(Of::Unknown),
         }
     }
 
@@ -782,6 +890,23 @@ impl GraphIndex {
         Of::Unknown
     }
 
+    /// The type of the function that `run`, `shop::run` or `Shop::new` takes.
+    fn rust_taken_by_path(&self, src_id: i64, file: &str, path: &str, at: &str) -> Of {
+        let (owner, name) = path.rsplit_once("::").unwrap_or(("", path));
+        let is_type = owner.rsplit("::").next().unwrap_or("");
+        if is_type.starts_with(|c: char| c.is_ascii_uppercase()) {
+            let of = self.rust_type(owner, file, None);
+            let id = match &of {
+                Of::Own { name: owner, file } => self.resolve_receiver_method(file, owner, name),
+                _ => None,
+            };
+            return self.rust_taken(id, at, Some(&of));
+        }
+        let found = self.resolve_rust_local_alias_path(src_id, path);
+        let found = found.or_else(|| self.rust_function_of_crate(path, file));
+        self.rust_taken(found, at, None)
+    }
+
     /// `greppy_parser::language_for_path` and `crate::spec::extract`, wherever
     /// in that crate it is.
     fn rust_function_of_crate(&self, path: &str, file: &str) -> Option<i64> {
@@ -833,7 +958,23 @@ impl GraphIndex {
         if let Some(around) = step.strip_prefix('+') {
             return foreign(around, vec![of]);
         }
+        if let Some((method, place)) = step.split_once("(#") {
+            return self.rust_given(of, method, place, caller);
+        }
         match of {
+            Of::Foreign { name, mut args } if name == "Fn" => match step.strip_prefix('|') {
+                Some(at) if args.len() > 1 => {
+                    args.pop();
+                    let at = at.parse().ok().filter(|at| *at < args.len());
+                    at.map_or(Of::Unknown, |at: usize| args.swap_remove(at))
+                }
+                None if step == "()" => args.pop().unwrap_or(Of::Unknown),
+                None if matches!(step, "clone()" | "as_ref()" | "as_mut()") => {
+                    Of::Foreign { name, args }
+                }
+                _ => Of::Unknown,
+            },
+            _ if step.starts_with('|') || step == "()" => Of::Unknown,
             Of::Own { .. } => self.rust_step_in_project(of, step),
             Of::Foreign { ref name, ref args } => {
                 let outside = self.rust_step_outside(name.clone(), args.clone(), step, caller);
@@ -948,6 +1089,13 @@ impl GraphIndex {
         if let Some(id) = self.rust_extension_method(&name, method) {
             let own = Of::Foreign { name, args };
             return self.rust_return_type(id, Some(&own));
+        }
+        let gives_first = matches!(
+            (name.as_str(), method),
+            ("AsRef", "as_ref") | ("AsMut", "as_mut") | ("Borrow", "borrow") | ("Into", "into")
+        );
+        if gives_first {
+            return first();
         }
         if !is_container(&name) {
             return rest(tail.starts_with('|'), method);

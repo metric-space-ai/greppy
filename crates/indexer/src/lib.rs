@@ -3925,6 +3925,8 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             WHEN label = 'Field' AND json_extract(properties, '$.generic_payload') = 1 THEN NULL
             WHEN label = 'Field' OR (label IN ('Variable', 'EnumVariant') AND file_path LIKE '%.rs')
                 THEN json_extract(properties, '$.return_type')
+            WHEN label = 'Type' AND file_path LIKE '%.rs'
+                THEN json_extract(properties, '$.stands_for')
         END,
         CASE WHEN label = 'Method' AND name = 'as_ref'
             THEN json_extract(properties, '$.params[0].type') END,
@@ -3944,7 +3946,9 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             THEN json_extract(properties, '$.rust_trait_impl') END,
         CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
             THEN json_extract(properties, '$.return_type') END,
-        CASE WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface', 'Module') THEN NULL
+        CASE WHEN file_path LIKE '%.rs' AND label IN ('Method', 'Function')
+                THEN json_extract(properties, '$.takes')
+            WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface', 'Module') THEN NULL
             WHEN label IN ('Method', 'Function', 'Variable')
                 THEN json_extract(properties, '$.returns')
             WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
@@ -5567,6 +5571,9 @@ struct GraphIndex {
     subtypes: Map<String, Vec<i64>>,
     /// Declared return types of Rust functions and methods, by node id.
     rust_return_types: Map<i64, String>,
+    /// The types of the functions that a Rust function takes, by their places,
+    /// as JSON.
+    rust_takes: Map<i64, String>,
     /// Rust fields by name, and by (owner type, name).
     rust_fields_by_name: Map<String, Vec<i64>>,
     rust_fields_by_owner: Map<(String, String), Vec<i64>>,
@@ -6790,6 +6797,7 @@ impl GraphIndex {
         let mut rust_trait_impl_methods = Map::default();
         let mut rust_impls: Map<String, Vec<(String, String)>> = Map::default();
         let mut rust_return_types = Map::default();
+        let mut rust_takes = Map::default();
         let mut type_facts = Map::default();
         let mut imports = Map::default();
         let mut seen = Map::default();
@@ -6909,7 +6917,10 @@ impl GraphIndex {
                     }
                 } else if matches!(label.as_str(), "Method" | "Function" | "Variable") {
                     if let Some(result) = result_or_bases {
-                        result_types.insert(id, result);
+                        match file_path.ends_with(".rs") {
+                            true => rust_takes.insert(id, result),
+                            false => result_types.insert(id, result),
+                        };
                     }
                     if label == "Variable" {
                         if extended_or_members.is_some() {
@@ -7237,6 +7248,7 @@ impl GraphIndex {
             extensions,
             subtypes,
             rust_return_types,
+            rust_takes,
             rust_fields_by_name,
             rust_fields_by_owner,
             std_imported_names_by_file: Map::default(),
@@ -8358,7 +8370,9 @@ impl GraphIndex {
                 == Some(true)
             {
                 if let Some((there, same)) = self.rust_type_alias(&edge.file_path, owner) {
-                    return self.resolve_receiver_method(there, same, name);
+                    return rust_types::behind_alias(|| {
+                        self.resolve_receiver_method(there, same, name)
+                    });
                 }
                 if let Some(id) = self.rust_trait_item(&edge.file_path, owner, name) {
                     return Some(id);
@@ -11110,7 +11124,9 @@ impl GraphIndex {
         match matches.as_slice() {
             [] => {
                 let (there, same) = self.rust_type_alias(file_path, owner)?;
-                return self.resolve_receiver_method(there, same, name);
+                return rust_types::behind_alias(|| {
+                    self.resolve_receiver_method(there, same, name)
+                });
             }
             [(id, _)] => return Some(*id),
             _ => {}
