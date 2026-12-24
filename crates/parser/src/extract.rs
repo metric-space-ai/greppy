@@ -106,6 +106,10 @@ pub fn extract(
             &mut result,
         );
     }
+    if language == Language::Cpp {
+        let tree = crate::parse_once(language, source)?;
+        cpp_objects_made(source, tree.root_node(), file_path, &mut result);
+    }
     // In C a type may have the name of what it defines, so there it is one:
     // `typedef struct Point Point`.
     let own_names = matches!(language, Language::Registered(_) | Language::R);
@@ -9264,6 +9268,62 @@ fn extract_c_cpp(
 
     crate::receivers::annotate(language, source, tree.root_node(), &mut result);
     Ok(result)
+}
+
+/// `new Box(1)`, `Box box(1);`, `Box box{1};` and `Box box;` call a constructor.
+fn cpp_objects_made(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        stack.extend((0..node.named_child_count()).filter_map(|i| node.named_child(i)));
+        let is_new = node.kind() == "new_expression";
+        let declares = || {
+            let mut cursor = node.walk();
+            let mut declarators = node.children_by_field_name("declarator", &mut cursor);
+            declarators.any(|declarator| match declarator.kind() {
+                "identifier" => true,
+                "init_declarator" => declarator
+                    .child_by_field_name("value")
+                    .is_some_and(|it| matches!(it.kind(), "argument_list" | "initializer_list")),
+                _ => false,
+            }) && !(0..node.named_child_count())
+                .filter_map(|i| node.named_child(i))
+                .any(|child| node_text(source, child) == "extern")
+        };
+        if !is_new && (node.kind() != "declaration" || !declares()) {
+            continue;
+        }
+        let Some(name) = node
+            .child_by_field_name("type")
+            .and_then(|ty| cpp_type_name(source, ty))
+        else {
+            continue;
+        };
+        let mut properties = serde_json::json!({ "callee_name": name, "callee_text": name });
+        // A type without a constructor of its own is only used there.
+        properties["makes"] = serde_json::json!(if is_new { "new" } else { "variable" });
+        result.edges.push(ExtractedEdge {
+            edge_type: "CALLS".into(),
+            source_qualified_name: c_cpp_reference_source_qname(source, node, file_path),
+            target_qualified_name: format!("{file_path}::Function::{name}"),
+            file_path: file_path.to_string(),
+            line: node.start_position().row as u32 + 1,
+            properties,
+        });
+    }
+}
+
+/// `Box` of `Box`, `shapes::Box` and `Box<int>`; nothing of `std`.
+fn cpp_type_name<'a>(source: &'a [u8], ty: Node<'_>) -> Option<&'a str> {
+    match ty.kind() {
+        "type_identifier" => Some(node_text(source, ty)),
+        "template_type" => cpp_type_name(source, ty.child_by_field_name("name")?),
+        "qualified_identifier" => {
+            let scope = ty.child_by_field_name("scope");
+            let is_std = scope.is_some_and(|scope| node_text(source, scope) == "std");
+            (!is_std).then(|| cpp_type_name(source, ty.child_by_field_name("name")?))?
+        }
+        _ => None,
+    }
 }
 
 /// Drop the spec path's typedef `Type` and `Namespace` nodes (neither is a

@@ -347,6 +347,28 @@ fn an_import_says_which_of_two_is_meant() {
 }
 
 #[test]
+fn a_constructor_of_cpp_is_called_where_an_object_is_made() {
+    let project = Project::new(
+        [
+            ("box.h", "struct Box { Box(int a = 0); };\nnamespace n { struct Low { Low() {} }; }\nstruct Plain { int a; };\ntypedef int size;\n"),
+            ("box.cpp", "#include \"box.h\"\nBox::Box(int a) {}\n"),
+            ("use.cpp", "#include \"box.h\"\nvoid f(Box* given) {\n  Box* a = new Box(1);\n  Box b(1);\n  Box c{1};\n  Box d;\n  Box* e = given;\n  auto* g = new n::Low();\n  auto* p = new Plain;\n  Plain q;\n  size s;\n}\n"),
+        ]
+        .map(|(file, text)| (file.to_owned(), text.to_owned())),
+    );
+    assert_eq!(
+        places(&project.users("box.cpp::Box::Box")),
+        "use.cpp:3 use.cpp:4 use.cpp:5 use.cpp:6"
+    );
+    assert_eq!(places(&project.users("box.h::n.Low::Low")), "use.cpp:8");
+    assert_eq!(
+        places(&project.users("box.h::Plain")),
+        "use.cpp:9 use.cpp:10"
+    );
+    assert_eq!(places(&project.users("box.h::size")), "use.cpp:11");
+}
+
+#[test]
 fn a_name_from_elsewhere_is_not_the_one_of_the_project() {
     let project = Project::new(
         [

@@ -10,9 +10,19 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   use the same name: a `type Shape` in a test counted as the `Shape` of the
   whole project. In Bash, Lua, PHP and Ruby it is there for all, and so is what
   a function hands on, as in `wrapper.clear = clear`.
+- `who-calls` lists every place in which a caller uses the symbol. In a function
+  that also calls it, the other uses were missing.
+- `new Box(1)`, `Box box(1);`, `Box box{1};` and `Box box;` in C++ call the
+  constructor of `Box`. It had callers only for `Box(1)`.
+- A `.h` file that names something of `std::` is read as C++.
 - `import datetime` and `import { path } from "node:path"` are no uses of a
   `datetime.py` or a function `path` that the project happens to have. In Django
   250 calls of `datetime.date()` and others led to its template filters.
+
+### Index
+
+- The first index after an update to a new version takes a third of the time in
+  a large repository, 15 seconds instead of 46 for Django.
 
 ## [0.4.11] — 2026-12-24
 

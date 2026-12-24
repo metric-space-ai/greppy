@@ -29,7 +29,7 @@ pub(crate) fn as_written(language: Language, path: &Path, source: &[u8]) -> Lang
         if is_objc(line) {
             return language_for_path(Path::new("header.m"));
         }
-        if is_cpp(line) {
+        if is_cpp(line) || uses_std(line) {
             return Language::Cpp;
         }
     }
@@ -37,13 +37,23 @@ pub(crate) fn as_written(language: Language, path: &Path, source: &[u8]) -> Lang
 }
 
 fn contains(line: &[u8], what: &[u8]) -> bool {
-    line.windows(what.len()).any(|part| part == what)
+    place_of(line, what).is_some()
+}
+
+fn place_of(line: &[u8], what: &[u8]) -> Option<usize> {
+    line.windows(what.len()).position(|part| part == what)
 }
 
 fn is_objc(line: &[u8]) -> bool {
     [&b"@interface "[..], b"@protocol ", b"@class ", b"@import "]
         .iter()
         .any(|word| line.starts_with(word))
+}
+
+/// `std::string name;`, but not in a comment.
+fn uses_std(line: &[u8]) -> bool {
+    let std = place_of(line, b"std::");
+    std.is_some_and(|at| !contains(&line[..at], b"//") && !contains(&line[..at], b"/*"))
 }
 
 fn is_cpp(line: &[u8]) -> bool {
@@ -58,7 +68,10 @@ fn is_cpp(line: &[u8]) -> bool {
     // `namespace a::b {`, and `class API Box : public Base` with what follows
     // on the next line. Words of a sentence end otherwise.
     if let Some(rest) = after(b"namespace ") {
-        return rest.first() == Some(&b'{') || rest.ends_with(b"{") || rest.iter().all(is_name);
+        return rest.first() == Some(&b'{')
+            || rest.ends_with(b"{")
+            || rest.ends_with(b"}")
+            || rest.iter().all(is_name);
     }
     if line == b"namespace{" || line == b"namespace" {
         return true;
@@ -101,6 +114,8 @@ mod tests {
             "struct Box {\n public:\n  int area();\n};\n",
             "template <typename T>\nT twice(T v);\n",
             "using Text = std::string;\n",
+            "namespace shop { struct Box { Box(); }; }\n",
+            "struct Box {\n  Box(int a);\n  std::string name;\n};\n",
         ] {
             assert_eq!(of(cpp), "cpp", "{cpp}");
         }
@@ -108,6 +123,7 @@ mod tests {
             "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint area(int x);\n",
             "/*\nclass of service;\nnamespace {\n*/\nint area(int x);\n",
             "// class Box;\nstruct box { int class; };\n",
+            "/* as std::sort */\nint area(int x); // no std::string\n",
             "int private;\nint namespace_of(int x);\n",
         ] {
             assert_eq!(of(c), "c", "{c}");

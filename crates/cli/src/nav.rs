@@ -4055,15 +4055,21 @@ pub(crate) fn dispatch_who_calls(
     let shown = total.min(cap);
     let preferred_site_lines =
         |node_id: i64| sorted_site_lines(call_sites.get(&node_id).or_else(|| sites.get(&node_id)));
-    // Every site of a caller, not only the first: the answer to "where is
-    // this called" is each call, and an agent changing the target must visit
-    // all of them.
+    // Every site of a caller, not only the first, and not only its calls: an
+    // agent changing the target must visit all of them. A file that calls it
+    // outside of every definition uses it besides in its import, which says
+    // nothing more.
+    let files = nodes
+        .iter()
+        .filter(|node| is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name))
+        .map(|node| node.id)
+        .collect::<std::collections::HashSet<_>>();
     let all_site_lines = |node_id: i64| {
-        let mut lines = call_sites
+        let calls = call_sites
             .get(&node_id)
-            .or_else(|| sites.get(&node_id))
-            .cloned()
-            .unwrap_or_default();
+            .filter(|_| files.contains(&node_id));
+        let lines = calls.or_else(|| sites.get(&node_id));
+        let mut lines = lines.cloned().unwrap_or_default();
         lines.sort_unstable();
         lines.dedup();
         lines

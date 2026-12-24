@@ -8123,8 +8123,20 @@ impl GraphIndex {
         if let Some(tgt) = self.by_qname(&edge.target_qualified_name) {
             return Some(tgt.id);
         }
+        let makes = edge.properties.get("makes").and_then(|how| how.as_str());
         if let Some(class) = self.class_without_constructor(name, src_id) {
-            return Some(class);
+            return Some(class).filter(|_| makes != Some("variable"));
+        }
+        if let Some(how) = makes {
+            // No function: `stat stat;`.
+            let its = self.resolve_unique_status_with_imports(&["Method"], name, src_id);
+            return match its {
+                UniqueResolution::Unique(id) => Some(id),
+                UniqueResolution::Unresolved if how == "new" => {
+                    self.resolve_unique_with_imports(&CONSTRUCTABLE_LABELS, name, src_id)
+                }
+                _ => None,
+            };
         }
         match self.resolve_unique_status_with_imports(&CALLABLE_LABELS, name, src_id) {
             UniqueResolution::Unique(id) => Some(id),
