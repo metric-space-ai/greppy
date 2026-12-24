@@ -906,6 +906,17 @@ pub(super) fn lexical_output_path(dest: &Path) -> std::result::Result<PathBuf, E
     Ok(out)
 }
 
+/// Where a file can go that may not be written at `dest`: an agent has no
+/// `/tmp`, but a directory of its own.
+fn instead_of(dest: &Path, temporary: &Path) -> String {
+    match dest.file_name() {
+        Some(name) if !dest.starts_with(temporary) => {
+            format!("; write {} instead", temporary.join(name).display())
+        }
+        _ => String::new(),
+    }
+}
+
 pub(super) fn export_regular_file(
     dest: &Path,
     bytes: &[u8],
@@ -952,8 +963,12 @@ pub(super) fn export_regular_file(
             .custom_flags(libc::O_NOFOLLOW)
             .open(&dest)
             .map_err(|error| {
+                let place = match error.kind() {
+                    io::ErrorKind::PermissionDenied => instead_of(&dest, &std::env::temp_dir()),
+                    _ => String::new(),
+                };
                 invalid(&format!(
-                    "cannot create --output {}: {error}",
+                    "cannot create --output {}: {error}{place}",
                     dest.display()
                 ))
             })?;
@@ -3390,6 +3405,16 @@ mod scope_tests {
             assert_ne!(a, c);
             assert!(a.starts_with("run_ws_"), "{a}");
         });
+    }
+
+    #[test]
+    fn a_file_that_may_not_be_written_has_another_place() {
+        let own = Path::new("/scratch/agent");
+        assert_eq!(
+            instead_of(Path::new("/tmp/page.txt"), own),
+            "; write /scratch/agent/page.txt instead"
+        );
+        assert_eq!(instead_of(Path::new("/scratch/agent/page.txt"), own), "");
     }
 
     #[test]

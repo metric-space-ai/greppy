@@ -162,16 +162,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   condition. They said `FAILED — runtime reported an error`, as for a browser
   that broke. The exit codes stay.
 - The examples in the help of nine browser commands stand on lines of their own.
+- `web wait time:3000` and `web wait timeout=5s` are a pause. They went to the
+  page as a selector and came back as a JavaScript syntax error.
+- `web js "const t = document.title; return t"` gives `t`, and `await` works
+  outside of a function, too. Both were syntax errors.
+- An agent that writes a page to `/tmp`, which it may not, is told the path that
+  it can write instead.
 
 ### Index
 
 - The first index after an update to a new version takes a third of the time in
   a large repository, 15 seconds instead of 46 for Django.
-
-### Web
-
-- `web wait time:3000` and `web wait timeout=5s` are a pause. They went to the
-  page as a selector and came back as a JavaScript syntax error.
 
 ## [0.4.11] — 2026-12-24
 
