@@ -297,6 +297,29 @@ fn stated_condition_held(payload: &Value) -> bool {
     }
 }
 
+/// That a condition does not hold is the answer to `assert` and `wait`, and no
+/// failure of the browser.
+fn unmet_condition(payload: &Value) -> Option<String> {
+    let operation = payload.get("operation")?.as_str()?;
+    let result = payload.get("result")?;
+    if result.get("held") != Some(&Value::Bool(false))
+        || payload.get("error").is_some_and(|error| error.is_object())
+    {
+        return None;
+    }
+    match operation {
+        "web.assert" => Some("NOT MET — the page does not meet the condition now\n".into()),
+        "web.wait" => {
+            let waited = result.get("timeout_ms").and_then(Value::as_u64);
+            let within = waited.map_or_else(String::new, |ms| format!(" within {ms} ms"));
+            Some(format!(
+                "NOT MET — the page did not meet the condition{within}\n"
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn workflow_expectations_held(result: &Value) -> bool {
     if result.get("workflow_version").and_then(Value::as_u64) != Some(1) {
         return false;
@@ -486,6 +509,8 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
                 .map(Value::to_string)
                 .unwrap_or_else(|| "unknown".into())
         )
+    } else if let Some(answer) = unmet_condition(payload) {
+        answer
     } else if payload.get("status").and_then(Value::as_str) == Some("error") {
         "FAILED — runtime reported an error\n".into()
     } else if held && observed.is_some() {
@@ -508,7 +533,9 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
         "returned — task outcome not verified\n".into()
     };
     // The caller knows what it asked for; a failure names it for the report.
-    let failed = error.is_some() || payload.get("status").and_then(Value::as_str) == Some("error");
+    let failed = error.is_some()
+        || payload.get("status").and_then(Value::as_str) == Some("error")
+            && unmet_condition(payload).is_none();
     if failed {
         header.push_str(&format!("operation={}\n", quote(operation)));
     }
@@ -2139,6 +2166,28 @@ mod tests {
         ] {
             assert!(resume(&cursor, Some("session-a"), tmp.path(), false).is_err());
         }
+    }
+    #[test]
+    fn a_condition_that_is_not_met_is_no_failure_of_the_browser() {
+        let tmp = tempfile::tempdir().unwrap();
+        let answer = |operation: &str, more: Value| {
+            let mut result = json!({"held": false, "detail": {"matched": 0}});
+            result["timeout_ms"] = more;
+            let payload = json!({"status": "error", "operation": operation, "result": result});
+            render(&payload, scope(), tmp.path()).unwrap()
+        };
+        let out = answer("web.assert", Value::Null);
+        assert!(
+            out.starts_with("NOT MET — the page does not meet the condition now\n"),
+            "{out}"
+        );
+        let out = answer("web.wait", json!(500));
+        assert!(
+            out.starts_with("NOT MET — the page did not meet the condition within 500 ms\n"),
+            "{out}"
+        );
+        assert!(!out.contains("FAILED"), "{out}");
+        assert!(answer("web.click", Value::Null).starts_with("FAILED"));
     }
     #[test]
     fn future_fields_and_source_truncation_remain_visible() {

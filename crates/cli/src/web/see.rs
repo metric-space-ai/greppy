@@ -33,6 +33,7 @@ pub enum SeeCommand {
     ///   greppy web find 'css=#btn'
     ///   greppy web find 'role=button'
     ///   greppy web find 'text~/save|apply/i'
+    #[command(verbatim_doc_comment)]
     Find {
         /// Node query: css=, xpath=, text=, text~/re/, role=, id=, tag=.
         /// A bare argument is read as a CSS selector.
@@ -51,6 +52,7 @@ pub enum SeeCommand {
     /// Pull values out of matching nodes.
     ///
     ///   greppy web extract 'css=a.lnk' --fields text,href
+    #[command(verbatim_doc_comment)]
     Extract {
         /// Node query, same grammar as `find`; select output with --fields, not `=>`.
         query: String,

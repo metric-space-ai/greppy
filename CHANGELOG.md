@@ -19,6 +19,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `datetime.py` or a function `path` that the project happens to have. In Django
   250 calls of `datetime.date()` and others led to its template filters.
 
+### Browser
+
+- `web assert` and `web wait` answer `NOT MET` when the page does not meet the
+  condition. They said `FAILED — runtime reported an error`, as for a browser
+  that broke. The exit codes stay.
+- The examples in the help of nine browser commands stand on lines of their own.
+
 ### Index
 
 - The first index after an update to a new version takes a third of the time in

@@ -376,6 +376,7 @@ pub enum ExpectCommand {
     ///   greppy web wait --url '~/\/dashboard/' --timeout 10000
     ///   greppy web wait networkidle             until the page stops loading
     ///   greppy web wait 2s                      just pause
+    #[command(verbatim_doc_comment)]
     Wait {
         #[command(flatten)]
         condition: Condition,
@@ -394,6 +395,7 @@ pub enum ExpectCommand {
     ///
     ///   greppy web assert 'text~/welcome/i'
     ///   greppy web assert 'css=.error' --absent
+    #[command(verbatim_doc_comment)]
     Assert {
         #[command(flatten)]
         condition: Condition,
