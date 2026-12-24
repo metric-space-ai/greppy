@@ -79,16 +79,16 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
         .map(|node| (node.start_line, node.end_line, &*node.qualified_name))
         .collect();
     definitions.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
-    let mut places: HashMap<(u32, &str), Vec<(&Option<Value>, usize)>> = HashMap::new();
+    let mut places: HashMap<(u32, &str), Vec<&Read>> = HashMap::new();
     for read in &reads {
         let all = places.entry((read.line, &*read.name)).or_default();
-        all.push((&read.member, read.start));
+        all.push(read);
     }
     let places_of = |read: &Read| {
         let all = &places[&(read.line, &*read.name)];
-        let same = all.iter().filter(|(member, _)| **member == read.member);
+        let same = all.iter().filter(|other| other.member == read.member);
         is_one_of_several(source, read.start, &read.name).then(|| {
-            let places = same.map(|(_, start)| json!([read.line, start]));
+            let places = same.map(|other| json!([read.line, other.start]));
             Value::Array(places.collect())
         })
     };

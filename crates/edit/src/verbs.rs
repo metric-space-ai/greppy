@@ -1270,6 +1270,10 @@ fn is_defined_here(node: greppy_parser::SyntaxNode) -> bool {
         return false;
     }
     let kind = parent.kind();
+    // `{ area() { .. } }` gives the object a member of its type.
+    if kind == "method_definition" && parent.parent().is_some_and(|of| of.kind() == "object") {
+        return false;
+    }
     match kind {
         "import_specifier"
         | "export_specifier"

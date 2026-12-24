@@ -278,9 +278,13 @@ pub(crate) fn plan_free(
         .collect::<HashSet<_>>();
     // What a subclass sets anew is the same field.
     let mut is_inherited = false;
-    if let Some(owner) = full_owner_of(first).filter(|_| first.label == "Field") {
-        let fields = definitions.iter().filter(|node| node.label == "Field");
-        let fields: Vec<_> = fields.cloned().collect();
+    let owner = full_owner_of(first);
+    if let Some(owner) = owner.filter(|_| is_of_type(store, first).unwrap_or(false)) {
+        let fields = definitions
+            .iter()
+            .filter(|node| matches!(&*node.label, "Field" | "Variable"));
+        let mut fields: Vec<_> = fields.cloned().collect();
+        fields.retain(|field| is_of_type(store, field).unwrap_or(false));
         let ids = family(store, &first.project, selected, owner, &fields)?;
         for id in ids.unwrap_or_default() {
             is_inherited |= same.insert(id);
@@ -355,6 +359,21 @@ pub(crate) fn plan_free(
     }
     plan.note(name, "not proven to be this one", &possible);
     Ok(Some(Ok(plan)))
+}
+
+/// Whether `node` is a value that a type declares. In Swift that is a
+/// `Variable`, as is one that stands in no type.
+fn is_of_type(store: &Store, node: &Node) -> Result<bool> {
+    let Some(owner) = full_owner_of(node).filter(|_| node.label == "Variable") else {
+        return Ok(node.label == "Field");
+    };
+    let around = store.list_nodes_by_name(&node.project, simple(owner), LIMIT)?;
+    Ok(around.iter().any(|ty| {
+        ty.file_path == node.file_path
+            && TYPES.contains(&&*ty.label)
+            && ty.start_line <= node.start_line
+            && node.end_line <= ty.end_line
+    }))
 }
 
 /// Add the places that name the field `field` with no value before it: `size` in

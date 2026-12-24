@@ -693,3 +693,19 @@ fn a_property_of_a_component() {
     );
     assert!(said.contains("card.tsx:3 page.tsx:2"), "{said}");
 }
+
+/// What an interface only declares is a definition like that of who fulfils it.
+#[test]
+fn a_member_that_is_only_declared() {
+    for (symbol, file, text) in [
+        ("Shape.area", "a.swift", "protocol Shape {\n  func ‹area›() -> Int\n  var size: Int { get }\n}\nstruct Sq: Shape {\n  let size: Int\n  func ‹area›() -> Int { return size }\n}\nfunc f(s: Shape, q: Sq, o: Other) -> Int {\n  return s.‹area›() + q.‹area›() + o.area() + s.size + q.size\n}\n"),
+        ("Shape.size", "a.swift", "protocol Shape {\n  func area() -> Int\n  var ‹size›: Int { get }\n}\nstruct Sq: Shape {\n  let ‹size›: Int\n  func area() -> Int { return ‹size› }\n}\nfunc f(s: Shape, q: Sq, o: Other) -> Int {\n  if !q.ok && s.‹size› > q.‹size› { }\n  return s.area() + q.‹size› * o.size - s.‹size›\n}\n"),
+        ("Shape.size", "a.kt", "interface Shape { fun area(): Int; val ‹size›: Int }\nclass Sq(override val ‹size›: Int) : Shape {\n  override fun area() = ‹size›\n}\nfun f(s: Shape, q: Sq, o: Other) = s.‹size› + q.‹size› + o.size\n"),
+        ("Mug.rim", "a.swift", "let rim = 1\nstruct Mug { let ‹rim›: Int; func top() -> Int { return self.‹rim› } }\nstruct Cup { let rim: Int; func top() -> Int { return self.rim } }\nfunc f(m: Mug, c: Cup) -> Int { return m.‹rim› + c.rim }\n"),
+        ("Shape.area", "a.cpp", "struct Shape { virtual int ‹area›() const = 0; int size = 0; };\nstruct Sq : Shape { int ‹area›() const override { return size; } };\nint f(Shape &s, Sq *q, Other *o) { return s.‹area›() + q->‹area›() + o->area(); }\n"),
+        ("Shape.area", "a.ts", "export interface Shape { ‹area›(): number }\nexport class Sq implements Shape { ‹area›() { return 1; } }\nexport const lit: Shape = { ‹area›: () => 2 };\nexport const lit2: Shape = { ‹area›() { return 2; } };\nexport const lit3 = { area() { return 2; } };\nexport function f(s: Shape, q: Sq, l: Shape[]) { return s.‹area›() + q.‹area›() + l.map((x) => x.‹area›())[0]; }\n"),
+        ("Shape.area", "a.py", "class Shape(Protocol):\n    def ‹area›(self) -> int: ...\n\n\nclass Sq(Shape):\n    def ‹area›(self):\n        return 1\n\n\ndef f(s: Shape, q: Sq, l: list[Shape], o):\n    [o.area() for o in o]\n    return s.‹area›() + q.‹area›() + sum(x.‹area›() for x in l)\n"),
+    ] {
+        rename(symbol, &[(file, text)]);
+    }
+}

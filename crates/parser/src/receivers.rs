@@ -481,6 +481,7 @@ impl<'t> Pass<'t, '_> {
                     .filter_map(|part| match part.kind() {
                         "shorthand_property_identifier"
                         | "shorthand_property_identifier_pattern" => Some(part),
+                        "method_definition" => part.child_by_field_name("name"),
                         "pair" | "pair_pattern" => part
                             .child_by_field_name("key")
                             .filter(|key| key.kind() == "property_identifier"),
@@ -796,6 +797,14 @@ impl<'t> Pass<'t, '_> {
             | "getter"
             | "setter" => self.open(Some(outer), Kind::Function, None),
             "block" if self.lang == Lang::Ruby => self.open(Some(outer), Kind::Function, None),
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+                if self.lang == Lang::Python =>
+            {
+                self.open(Some(outer), Kind::Block, None)
+            }
             "block"
             | "statement_block"
             | "compound_statement"
@@ -1459,6 +1468,21 @@ impl<'t> Pass<'t, '_> {
         let value = |node: Option<Node<'t>>| node.map(|node| (node, inner, From::Value));
         match node.kind() {
             // ---- type parameters
+            // `list[Box]` has one too, which is no name of its own.
+            "type_parameter" if self.lang == Lang::Python => {
+                let defines = |up: Node<'t>| up.child_by_field_name("type_parameters");
+                if node.up().and_then(defines) != Some(node) {
+                    return;
+                }
+                for part in named(node) {
+                    let part = part.named_child(0).unwrap_or(part);
+                    let is_bound = part.kind() == "constrained_type";
+                    let name = part.named_child(0).filter(|_| is_bound).unwrap_or(part);
+                    let bound = part.named_child(1).filter(|_| is_bound);
+                    let name = text(self, name);
+                    self.scopes[outer].generics.insert(name, bound);
+                }
+            }
             "type_parameter" | "type_parameter_declaration" | "class_type_parameter" => {
                 if let Some(name) = field("name").or_else(|| node.named_child(0)) {
                     let name = text(self, name);
@@ -1863,6 +1887,7 @@ impl<'t> Pass<'t, '_> {
             | "foreach_statement"
             | "for_range_loop"
             | "for_expression"
+            | "for_in_clause"
             | "enumerator"
             | "for" => self.bind_loop(node, inner),
             "if_statement" | "guard_statement" | "while_statement" if self.lang == Lang::Swift => {
@@ -2246,6 +2271,31 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// `q` for the value before the last `.` of `!q.ok` and `s.size + q.size`,
+    /// which the Swift grammar reads as `(s.size + q).size`.
+    fn last_operand(&self, object: Node<'t>) -> Node<'t> {
+        let mut last = object;
+        if self.lang != Lang::Swift {
+            return last;
+        }
+        loop {
+            let inner = match last.kind() {
+                "additive_expression" | "multiplicative_expression" => {
+                    last.child_by_field_name("rhs")
+                }
+                // `.zero.size` starts with a member of a type that is not written.
+                "prefix_expression" if !self.text(last).starts_with('.') => {
+                    last.child_by_field_name("target")
+                }
+                _ => None,
+            };
+            match inner {
+                Some(inner) => last = inner,
+                None => return last,
+            }
+        }
+    }
+
     /// Object and member of a member access.
     fn access(&self, node: Node<'t>) -> Option<(Receiver<'t>, Node<'t>)> {
         let field = |name: &str| node.child_by_field_name(name);
@@ -2268,7 +2318,10 @@ impl<'t> Pass<'t, '_> {
                 field("field")?,
             ),
             "navigation_expression" => match field("suffix") {
-                Some(suffix) => (field("target"), suffix.child_by_field_name("suffix")?),
+                Some(suffix) => {
+                    let object = field("target").map(|object| self.last_operand(object));
+                    (object, suffix.child_by_field_name("suffix")?)
+                }
                 None => {
                     let children = named(node);
                     let name = *children.last().filter(|_| children.len() > 1)?;

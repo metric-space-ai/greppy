@@ -72,6 +72,16 @@ impl Types {
     fn outer(&self, line: u32) -> Option<&str> {
         self.around(line, false)
     }
+
+    /// The type that stands on this line alone, with all it has.
+    fn on(&self, line: u32) -> Option<&str> {
+        let mut on = self
+            .spans
+            .iter()
+            .filter(|(start, end, _, is_type)| *is_type && (*start, *end) == (line, line));
+        let one = on.next().filter(|_| on.next().is_none())?;
+        Some(&one.2)
+    }
 }
 
 /// Whether the object type is what `type Box = Lid & { size: number }` defines.
@@ -140,6 +150,33 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
             field(if is_enum { "Variable" } else { "Field" }, name)
         }
         ("kotlin", "enum_entry") => field("Variable", node.named_child(0)),
+        // `func area() -> Int` in a protocol
+        ("swift", "protocol_function_declaration") => {
+            field("Method", node.child_by_field_name("name"))
+        }
+        // `var size: Int { get }`
+        ("swift", "protocol_property_declaration") => {
+            let pattern = node.child_by_field_name("name");
+            let name = pattern.and_then(|pattern| pattern.child_by_field_name("bound_identifier"));
+            field("Variable", name)
+        }
+        // `virtual int area() const = 0;`, of which there is no other definition.
+        ("cpp" | "cuda", "field_declaration") => {
+            let declarator = node.child_by_field_name("declarator");
+            let mut function = declarator;
+            while let Some(inner) = function.filter(|part| part.kind() != "function_declarator") {
+                function = inner.child_by_field_name("declarator").or_else(|| {
+                    inner
+                        .named_child(0)
+                        .filter(|_| inner.kind() == "reference_declarator")
+                });
+            }
+            let is_open = node
+                .child_by_field_name("default_value")
+                .is_some_and(|value| node_text(source, value) == "0");
+            let name = function.and_then(|function| function.child_by_field_name("declarator"));
+            field("Method", name.filter(|_| is_open))
+        }
         ("swift", "enum_entry") => node
             .children_by_field_name("name", &mut node.walk())
             .filter(|name| name.kind() == "simple_identifier")
@@ -225,6 +262,31 @@ fn is_constant(name: &str) -> bool {
     name.chars().any(char::is_uppercase) && !name.chars().any(char::is_lowercase)
 }
 
+/// Whether a type has the value `name` that is declared on `line`:
+/// `struct Mug { let rim = 1; func f() { } }`.
+fn is_in_body(source: &[u8], root: Node<'_>, name: &str, line: u32) -> bool {
+    let mut found = false;
+    each(root, &mut |node| {
+        let is_value = matches!(
+            node.kind(),
+            "property_declaration"
+                | "val_definition"
+                | "var_definition"
+                | "val_declaration"
+                | "var_declaration"
+        );
+        if is_value
+            && node.start_position().row as u32 + 1 == line
+            && node.up().is_some_and(|body| body.kind().ends_with("_body"))
+        {
+            let before = node_text(source, node).split('=').next().unwrap_or("");
+            let mut words = before.split(|c: char| !c.is_alphanumeric() && c != '_');
+            found |= words.any(|word| word == name);
+        }
+    });
+    found
+}
+
 /// Add the members, and name what other passes entered without its type after
 /// it.
 pub(crate) fn define(
@@ -237,8 +299,11 @@ pub(crate) fn define(
     let renames = matches!(language, "kotlin" | "ruby" | "scala" | "swift");
     let has_records =
         matches!(language, "java" | "csharp") && source.windows(7).any(|word| word == b"record ");
+    let has_open =
+        matches!(language, "cpp" | "cuda") && source.windows(8).any(|word| word == b"virtual ");
     let adds = renames
         || has_records
+        || has_open
         || matches!(
             language,
             "dart" | "go" | "javascript" | "php" | "python" | "tsx" | "typescript"
@@ -257,7 +322,11 @@ pub(crate) fn define(
             if node.label != "Variable" || node.qualified_name != plain {
                 continue;
             }
-            if let Some(path) = types.directly(node.start_line) {
+            let on_line = || {
+                let path = types.on(node.start_line)?;
+                is_in_body(source, root, &node.name, node.start_line).then_some(path)
+            };
+            if let Some(path) = types.directly(node.start_line).or_else(on_line) {
                 node.qualified_name = format!("{}{path}::{}", types.file, node.name);
                 let place = (node.start_line, node.end_line, node.qualified_name.clone());
                 new.entry(plain).or_default().push(place);
@@ -280,7 +349,7 @@ pub(crate) fn define(
         .map(|node| (&*node.name, node.start_line))
         .collect();
     // `record Row(int cell) { public int cell() { .. } }`
-    let own: HashSet<&str> = match has_records {
+    let own: HashSet<&str> = match has_records || has_open {
         true => {
             let methods = result.nodes.iter().filter(|node| node.label != "Field");
             methods.map(|node| &*node.qualified_name).collect()

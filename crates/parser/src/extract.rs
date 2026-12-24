@@ -26542,17 +26542,23 @@ class Printer: Greeter {
         assert!(by("Class", "Badge").is_some(), "struct is a Class");
         assert!(by("Class", "Mode").is_some(), "enum is a Class");
         assert!(by("Class", "Printer").is_some(), "class is a Class");
-        // Protocol requirements emit no Method / Function / Variable.
-        assert_eq!(count("Method", "makeGreeting"), 1, "one real impl only");
+        // What the protocol asks for is a definition of its own, beside the one
+        // of the class.
+        let requires = |label: &str, name: &str| {
+            let full = format!("kit.swift::Greeter::{name}");
+            let named = |n: &&crate::ExtractedNode| n.label == label && n.qualified_name == full;
+            r.nodes.iter().filter(named).count()
+        };
+        assert_eq!(requires("Method", "makeGreeting"), 1);
+        assert_eq!(count("Method", "makeGreeting"), 2);
 
-        // Variables: top-level + every type-body property (protocol requirement
-        // `greeting` on the protocol contributes none; the class's does).
+        // Variables: top-level + every type-body property.
         assert!(by("Variable", "topLevelFlag").is_some());
         for v in ["title", "count", "prefix"] {
             assert!(by("Variable", v).is_some(), "missing Variable {v}");
         }
-        // `greeting` appears once — the class property (not the protocol req).
-        assert_eq!(count("Variable", "greeting"), 1);
+        assert_eq!(requires("Variable", "greeting"), 1);
+        assert_eq!(count("Variable", "greeting"), 2);
 
         // An enum method is a Method and no free function.
         assert_eq!(count("Method", "labelOfMode"), 1, "enum method as Method");

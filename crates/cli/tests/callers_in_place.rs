@@ -2012,3 +2012,18 @@ fn members_of_records_and_of_type_aliases() {
         assert_eq!(places(&project.users(name)), uses, "{name}");
     }
 }
+
+/// `list[Box]` names a type, and `def f[T]` a name of its own. What a
+/// comprehension runs over has a type too.
+#[test]
+fn a_type_in_brackets_in_python() {
+    let project = Project::new([(
+        "a.py".into(),
+        "class Box:\n    def area(self):\n        return 1\n\n\nclass Pen:\n    def area(self):\n        return 2\n\n\ndef f(b: Box, l: list[Box], d: dict[str, Pen]):\n    b.area()\n    sum(x.area() for x in l)\n    [y.area() for y in l if y]\n    {z.area() for z in l}\n    {w.area(): 1 for w in l}\n    d[0].area()\n\n\ndef g[T: Box](b: T):\n    b.area()\n".into(),
+    )]);
+    assert_eq!(
+        places(&project.users("Box.area")),
+        "a.py:12 a.py:13 a.py:14 a.py:15 a.py:16 a.py:21"
+    );
+    assert_eq!(places(&project.users("Pen.area")), "a.py:17");
+}

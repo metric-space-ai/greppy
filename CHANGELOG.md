@@ -94,6 +94,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `Shape & { rad: number }`, `Shape | null` and `Readonly<Shape>` are known.
 - `{ size: 1 }` is a use of `Box.size` where the TypeScript code says that it is
   a `Box`: `const b: Box = …`, `… as Box`, a parameter or a returned value.
+- In a Python function that has a `list[Box]` among its parameters, a `b: Box` is
+  a `Box` again, and so is the `x` of `x.area() for x in boxes`. Calls on both
+  were "possible callers", or went to a function of that name.
+- What a Swift protocol or a pure virtual C++ method declares is a symbol.
+  `rename Shape.area` found the one of a subtype and changed only that. A
+  property of a Swift protocol or a Kotlin interface goes with those that
+  fulfil it.
+- `struct Mug { let rim: Int; func top() .. }` on one line has a `Mug.rim`.
+- In Swift the `q` of `s.size + q.size` and of `!q.ok` has its type.
 - `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
   their signature, too. Of a method alone it says which interface asks for it.
 - `({ title }) => ..` is a use of `Props.title` in
