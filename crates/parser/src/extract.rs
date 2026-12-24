@@ -10124,9 +10124,9 @@ fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
     // `struct Box { .. } box;` defines it. A `typedef` before it leads from its
     // own name to the struct.
     let defines = c_defines_type(node)
-        && !current
+        && current
             .and_then(|of| of.up())
-            .is_some_and(|around| around.kind() == "type_definition");
+            .is_none_or(|around| around.kind() != "type_definition");
     if defines {
         return false;
     }
