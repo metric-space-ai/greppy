@@ -185,7 +185,7 @@ fn declares(language: &str, source: &[u8], node: Node<'_>) -> Option<String> {
         ("cpp", "namespace_definition") => field("name")?,
         ("typescript", "internal_module" | "module") => field("name")?,
         ("javascript" | "typescript", "variable_declarator") => {
-            (field("value")?.kind() == "object").then_some(())?;
+            is_object(source, field("value")?).then_some(())?;
             field("name")?
         }
         ("julia", "module_definition") => field("name")?,
@@ -206,6 +206,29 @@ fn declares(language: &str, source: &[u8], node: Node<'_>) -> Option<String> {
         _ => return None,
     };
     Some(text(name)?.trim().replace("::", "."))
+}
+
+/// `{ … }` of JavaScript, also in `{ … } as const` and `Object.freeze({ … })`.
+pub(crate) fn is_object(source: &[u8], mut value: Node<'_>) -> bool {
+    loop {
+        let inner = match value.kind() {
+            "object" => return true,
+            "as_expression" | "satisfies_expression" | "parenthesized_expression" => {
+                value.named_child(0)
+            }
+            "call_expression" => {
+                let called = value.child_by_field_name("function");
+                let called = called.and_then(|called| source.get(called.byte_range()));
+                let arguments = value.child_by_field_name("arguments");
+                arguments
+                    .filter(|_| called == Some(b"Object.freeze"))
+                    .and_then(|arguments| arguments.named_child(0))
+            }
+            _ => None,
+        };
+        let Some(inner) = inner else { return false };
+        value = inner;
+    }
 }
 
 /// `Box` for `lib/box.ml`.

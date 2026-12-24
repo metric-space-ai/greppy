@@ -197,10 +197,13 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
         ("python" | "ruby" | "rust" | "php", _) => false,
         (_, "type_identifier") => {
             // `typedef int Low, *Pointer;`
-            let named = around == "type_definition" && !is_field("type");
+            let named = around == "type_definition" && !is_field("type")
+                || crate::extract::c_defines_type(node);
             !named && !around.ends_with("declarator") && !around.contains("type_parameter")
         }
         ("cpp" | "cuda", "namespace_identifier") => is_field("scope"),
+        // `@Mark`, `@shop.Mark`, `[Mark]`
+        ("java" | "groovy" | "csharp", "identifier") if is_in_annotation(node) => true,
         ("csharp", "identifier") => {
             is_field("type")
                 || is_field("returns")
@@ -248,6 +251,8 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
             let target = target.map_or("", |target| node_text(source, target));
             !matches!(target, "defmodule" | "alias" | "import" | "require" | "use")
         }
+        // A constant as well: `const plain = Mark(0);`
+        ("dart", "identifier") => is_in_annotation(node),
         ("erlang", "atom") => around == "record_name",
         ("erlang", "var") => around == "macro_call_expr",
         ("protobuf", "identifier") => {
@@ -271,6 +276,30 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
     of_name.then_some(Use::Name)
 }
 
+/// Whether `node` is the name of an annotation, and not what comes before it.
+fn is_in_annotation(node: Node<'_>) -> bool {
+    let mut name = node;
+    let mut around = node.up();
+    while let Some(path) = around.filter(|around| {
+        matches!(
+            around.kind(),
+            "scoped_identifier" | "qualified_name" | "qualified"
+        )
+    }) {
+        let count = path.named_child_count();
+        if path.named_child(count.saturating_sub(1)) != Some(name) {
+            return false;
+        }
+        (name, around) = (path, path.up());
+    }
+    around.is_some_and(|around| {
+        matches!(
+            around.kind(),
+            "annotation" | "marker_annotation" | "attribute"
+        ) && around.child_by_field_name("name") == Some(name)
+    })
+}
+
 enum Use {
     Type,
     Name,
@@ -285,11 +314,18 @@ pub(crate) fn add_uses(
     result: &mut ExtractionResult,
 ) {
     let known: HashSet<&str> = result.nodes.iter().map(|node| &*node.name).collect();
-    let mut seen: HashSet<(u32, &str)> = result
+    // `const Box: Make<Box> = ..`: the second one is the `interface Box`.
+    let has_values = matches!(language, "typescript" | "tsx");
+    let is_value = |node: &&ExtractedNode| has_values && node.label == "Variable";
+    let place = |node: &'_ ExtractedNode| (node.start_line, node.name.clone());
+    let values: HashSet<(u32, String)> = result.nodes.iter().filter(is_value).map(place).collect();
+    let named: HashSet<(u32, &str)> = result
         .nodes
         .iter()
+        .filter(|node| !is_value(node))
         .map(|node| (node.start_line, &*node.name))
         .collect();
+    let mut seen: HashSet<(u32, &str)> = HashSet::new();
     for edge in &result.edges {
         for key in ["type_name", "ref_name", "callee_name"] {
             if let Some(name) = edge.properties.get(key).and_then(|name| name.as_str()) {
@@ -316,19 +352,22 @@ pub(crate) fn add_uses(
         if node.is_named() && node.named_child_count() == 0 {
             let name = node_text(source, node);
             let line = node.start_position().row as u32 + 1;
-            if let Some(used) = use_of(language, source, node, &known) {
+            let used = use_of(language, source, node, &known);
+            let is_itself = |used: &Use| {
+                matches!(used, Use::Name) && has_values && values.contains(&(line, name.into()))
+            };
+            if let Some(used) = used.filter(|used| !is_itself(used)) {
                 let (first, rest) = name.split_once('.').unwrap_or((name, ""));
                 let full = modules.get(first).map(|module| match rest {
                     "" => module.clone(),
                     rest => format!("{module}.{rest}"),
                 });
-                if !name.is_empty() && seen.insert((line, name)) {
-                    let name = full.as_deref().unwrap_or(name);
-                    let after = definitions.partition_point(|(start, ..)| *start <= line);
-                    let around = definitions[..after]
-                        .iter()
-                        .rev()
-                        .find(|(_, end, _)| *end >= line);
+                let after = definitions.partition_point(|(start, ..)| *start <= line);
+                let around = definitions[..after]
+                    .iter()
+                    .rev()
+                    .find(|(_, end, _)| *end >= line);
+                let mut add = |name: &str| {
                     let (edge_type, key) = match used {
                         Use::Type => ("TYPE_REF", "type_name"),
                         Use::Name => ("USAGE", "ref_name"),
@@ -348,6 +387,16 @@ pub(crate) fn add_uses(
                         line,
                         properties,
                     });
+                };
+                let is_definition = named.contains(&(line, name))
+                    && !(matches!(used, Use::Type)
+                        && crate::values::is_after_name(language, source, &node.byte_range()));
+                if !name.is_empty() && !is_definition && seen.insert((line, name)) {
+                    add(full.as_deref().unwrap_or(name));
+                }
+                // `[Mark]` is short for `[MarkAttribute]`.
+                if language == "csharp" && !name.ends_with("Attribute") && is_in_annotation(node) {
+                    add(&format!("{name}Attribute"));
                 }
             }
         }

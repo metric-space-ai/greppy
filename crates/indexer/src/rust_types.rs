@@ -249,6 +249,9 @@ fn parts(text: &str) -> Vec<&str> {
     found
 }
 
+/// How far up a trait asks for others.
+const MAX_SUPERTRAITS: usize = 8;
+
 impl GraphIndex {
     /// The method that a call means whose receiver has a `receiver_chain`.
     pub(super) fn rust_chain_method(
@@ -258,10 +261,117 @@ impl GraphIndex {
         name: &str,
     ) -> Option<i64> {
         let (owner, file) = self.rust_chain_owner(src_id, edge)?;
-        let method = self.resolve_receiver_method(&file, &owner, name)?;
+        let Some(method) = self.resolve_receiver_method(&file, &owner, name) else {
+            return self.rust_default(&edge.file_path, &file, &owner, name);
+        };
         let of_trait = self.rust_trait_impl_methods.get(&method);
         let is_usable = of_trait.is_none_or(|of| self.sees_rust_trait(&edge.file_path, of));
         is_usable.then_some(method)
+    }
+
+    /// `host.greet()` with `impl Greets for Host {}`: what the trait does for all
+    /// its types. `owner` is the type as `there` names it.
+    pub(super) fn rust_default(
+        &self,
+        file: &str,
+        there: &str,
+        owner: &str,
+        name: &str,
+    ) -> Option<i64> {
+        if !there.ends_with(".rs") {
+            return None;
+        }
+        let ty = self.resolve_rust_type_path(there, owner)?;
+        let own = self.qname_for_id(ty)?.rsplit("::").next()?;
+        let mut found = None;
+        for (of_trait, by) in self.rust_impls.get(own)? {
+            if !self.sees_rust_trait(file, of_trait)
+                || self.resolve_rust_type_path(by, own) != Some(ty)
+            {
+                continue;
+            }
+            let item = self.rust_trait_item(by, of_trait, name);
+            if found.is_some() && item.is_some() && item != found {
+                return None;
+            }
+            found = found.or(item);
+        }
+        found
+    }
+
+    /// What one of the traits declares that the type parameter before the name
+    /// is bound to: `t.paint()` and `T::paint(&t)` with `T: Draw`.
+    pub(super) fn of_rust_bounds(&self, edge: &ExtractedEdge) -> Option<i64> {
+        let name = edge.properties.get("callee_name");
+        let name = name.or_else(|| edge.properties.get("ref_name"))?.as_str()?;
+        self.named_in_rust_bounds(edge, name)
+    }
+
+    fn named_in_rust_bounds(&self, edge: &ExtractedEdge, name: &str) -> Option<i64> {
+        let bounds = edge.properties.get("receiver_bounds")?.as_array()?;
+        let mut bounds = bounds.iter().filter_map(|of| of.as_str());
+        bounds.find_map(|of| self.rust_trait_item(&edge.file_path, of, name))
+    }
+
+    /// `T::make(1).paint()`, where `make` returns `Self`.
+    pub(super) fn made_by_rust_bounds(&self, edge: &ExtractedEdge) -> Option<i64> {
+        let made = edge.properties.get("receiver_return_of")?.as_str()?;
+        let (_, made) = made.strip_suffix("()")?.rsplit_once("::")?;
+        let made = self
+            .rust_return_types
+            .get(&self.named_in_rust_bounds(edge, made)?)?;
+        let is_self = super::rust_return_payload(made) == Some("Self");
+        is_self.then(|| self.of_rust_bounds(edge)).flatten()
+    }
+
+    /// What `Make::EDGE`, `<Dot as Make>::EDGE` or, in a method of it,
+    /// `Self::EDGE` names, if a trait declares it.
+    pub(super) fn of_rust_trait_path(&self, src_id: i64, path: &str) -> Option<i64> {
+        let (owner, name) = path.rsplit_once("::")?;
+        let file = self.file_of(src_id)?;
+        if owner == "Self" {
+            let around = self.qname_for_id(src_id)?.rsplit("::").nth(1);
+            let of_trait = self.rust_trait_impl_methods.get(&src_id);
+            let mut owners = of_trait.map(String::as_str).into_iter().chain(around);
+            return owners.find_map(|of| self.rust_trait_item(file, of, name));
+        }
+        let named = owner.strip_prefix('<').and_then(|of| of.strip_suffix('>'));
+        let owner = named.map_or(owner, |of| of.rsplit(" as ").next().unwrap_or(of));
+        let owner = owner.split('<').next()?.trim();
+        self.rust_trait_item(file, owner, name)
+            .or_else(|| self.rust_default(file, file, owner, name))
+    }
+
+    /// What the trait `owner`, as `file` names it, or one that it asks for
+    /// declares as `name`.
+    pub(super) fn rust_trait_item(&self, file: &str, owner: &str, name: &str) -> Option<i64> {
+        self.rust_item_of_trait(file, owner, name, 0)
+    }
+
+    fn rust_item_of_trait(&self, file: &str, owner: &str, name: &str, depth: usize) -> Option<i64> {
+        if owner.contains("::") || depth > MAX_SUPERTRAITS || !self.sees_rust_trait(file, owner) {
+            return None;
+        }
+        let imported = || {
+            let ids = self.import_aliases_by_file.get(file)?.get(owner)?;
+            let mut traits = ids.iter().filter_map(|id| self.by_id.get(id));
+            traits.find(|node| node.label == "Interface")
+        };
+        let only = || {
+            let mut all = self.defs_named(&["Interface"], owner);
+            all.retain(|node| node.file_path.ends_with(".rs"));
+            let only = all.pop().filter(|_| all.is_empty())?;
+            self.by_id.get(&only.id)
+        };
+        let there = self.by_qname(&format!("{file}::Interface::{owner}"));
+        let there = there.or_else(imported).or_else(only)?;
+        let there_file = &*there.file_path;
+        if let Some(item) = self.by_qname(&format!("{there_file}::{owner}::{name}")) {
+            let is_item = matches!(&*item.label, "Method" | "AssocConst" | "AssocType");
+            return is_item.then_some(item.id);
+        }
+        let mut bases = self.type_facts.get(&there.id)?.bases.iter();
+        bases.find_map(|base| self.rust_item_of_trait(there_file, base, name, depth + 1))
     }
 
     /// Whether a trait in sight has an `as_ref(self)`, which comes before the

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use greppy_parser::imports::{Imports, Row};
-use greppy_parser::Language;
+use greppy_parser::{ExtractedEdge, Language};
 
 use super::{navigation_label_rank, GraphIndex, Map, NodeLite};
 
@@ -38,6 +38,8 @@ pub(super) struct Modules {
     packages: Map<String, Package>,
     /// What `module_file` answered, by importer and module.
     found: std::sync::Mutex<Found>,
+    /// What `named_in` answered, by module and name.
+    named: std::sync::Mutex<Map<String, Map<String, Option<i64>>>>,
 }
 
 /// A `package.json`: its folder, and the files it gives for `"."` and others.
@@ -270,10 +272,7 @@ impl Modules {
         let mut best: Option<(usize, &str)> = None;
         let mut tie = false;
         for (module, file) in self.by_name.get(last)? {
-            let ends = module
-                .strip_suffix(path)
-                .is_some_and(|start| start.is_empty() || start.ends_with('/'));
-            if !ends || !accept(&module[..module.len() - path.len()]) {
+            if !is_end_of(path, module, &accept) {
                 continue;
             }
             let near = shared(file);
@@ -395,6 +394,13 @@ impl GraphIndex {
             .flatten()
     }
 
+    /// Python looks in the folders it starts from. Those are no packages.
+    fn is_start_of_python(&self, folder: &str) -> bool {
+        !["__init__.py", "__init__.pyi"]
+            .iter()
+            .any(|init| self.known_files.contains(&join(folder, init)))
+    }
+
     fn python_module(&self, importer: &str, module: &str) -> Option<String> {
         let name = module.trim_start_matches('.');
         let path = name.replace('.', "/");
@@ -417,12 +423,7 @@ impl GraphIndex {
             }
             return known(from);
         }
-        // Python looks in the folders it starts from. Those are no packages.
-        let starts = |folder: &str| {
-            !["__init__.py", "__init__.pyi"]
-                .iter()
-                .any(|init| self.known_files.contains(&join(folder, init)))
-        };
+        let starts = |folder: &str| self.is_start_of_python(folder);
         loop {
             if starts(from) {
                 if let Some(file) = known(from) {
@@ -458,7 +459,7 @@ impl GraphIndex {
         let own = self
             .defs_named(labels, name)
             .into_iter()
-            .filter(|node| node.file_path == file)
+            .filter(|node| node.file_path == file && !node.is_local)
             .min_by_key(|node| {
                 let rank = navigation_label_rank(&node.label);
                 (is_inner(node), rank, self.place(node))
@@ -505,7 +506,14 @@ impl GraphIndex {
                 }
                 let Some(from) = self.module_file(file, module) else {
                     let first = module.split('.').next().unwrap_or("");
-                    if python && !first.is_empty() && !self.modules.python_names.contains(first) {
+                    let is_foreign = match python {
+                        // Although it has a `datetime.py`, `datetime` is none of its own.
+                        true if first.is_empty() => false,
+                        true if !self.modules.python_names.contains(first) => true,
+                        true => self.is_foreign_module(file, local),
+                        false => self.is_foreign_js(module),
+                    };
+                    if is_foreign {
                         foreign.push((file.clone(), local.clone()));
                     }
                     continue;
@@ -639,16 +647,143 @@ impl GraphIndex {
 
     /// What `name` is in the module that `file` calls `local`.
     pub(super) fn member_of_module(&self, file: &str, local: &str, name: &str) -> Option<i64> {
+        self.named_in(&self.module_called(file, local)?, name)
+    }
+
+    /// The file of the module that `file` calls `local`.
+    fn module_called(&self, file: &str, local: &str) -> Option<String> {
         let [_, module, there] = self.modules.row(file, local)?;
-        let from = match (family(file)?, there.as_str()) {
-            (_, "") | (Family::Js, "default") => self.module_file(file, module)?,
+        match (family(file)?, there.as_str()) {
+            (_, "") | (Family::Js, "default") => self.module_file(file, module),
             (Family::Python, there) => {
                 let dot = if module.ends_with('.') { "" } else { "." };
-                self.module_file(file, &format!("{module}{dot}{there}"))?
+                self.module_file(file, &format!("{module}{dot}{there}"))
             }
-            (Family::Js, there) => self.module_exported(&self.module_file(file, module)?, there)?,
+            (Family::Js, there) => self.module_exported(&self.module_file(file, module)?, there),
+        }
+    }
+
+    /// What those who import the module `file` find there as `name`.
+    pub(super) fn named_in(&self, file: &str, name: &str) -> Option<i64> {
+        let known = self.modules.named.lock().ok();
+        let known = known.and_then(|named| named.get(file)?.get(name).copied());
+        if let Some(known) = known {
+            return known;
+        }
+        let found = self.exported(file, name, &LABELS, 0, &mut HashSet::new());
+        if let Ok(mut named) = self.modules.named.lock() {
+            let names = named.entry(file.to_string()).or_default();
+            names.insert(name.to_string(), found);
+        }
+        found
+    }
+
+    /// What the Python `"shop.cart.Cart.total"` in a string of `file` names. `path`
+    /// is what stands before `name`, nothing for a name of the file itself.
+    pub(super) fn named_by_path(&self, file: &str, path: &str, name: &str) -> Option<i64> {
+        if path.is_empty() {
+            return self.named_in(file, name);
+        }
+        // `"models.Cart"` after `import shop.models as models`
+        if let Some(found) = self.member_of_module(file, path, name) {
+            return Some(found);
+        }
+        if let Some(module) = self.python_module(file, path) {
+            return self.named_in(&module, name);
+        }
+        let (module, class) = path.rsplit_once('.')?;
+        let id = self.named_in(&self.python_module(file, module)?, class)?;
+        let class = self.by_id.get(&id)?;
+        let real = self.qname_for_id(id)?.rsplit("::").next()?;
+        super::TYPE_LABELS
+            .contains(&&*class.label)
+            .then(|| self.method_of(real, name, &class.file_path))?
+    }
+
+    /// What `file` finds as `name` in `module`.
+    pub(super) fn exported_there(&self, file: &str, module: &str, name: &str) -> Option<i64> {
+        self.named_in(&self.module_file(file, module)?, name)
+    }
+
+    /// Whether `local` of the JavaScript `file` is a module of the project, whose
+    /// exports say all that it has. What a module exports by default is none, and
+    /// `module.exports` may be anything.
+    pub(super) fn is_module_here(&self, file: &str, local: &str) -> bool {
+        let row = self.modules.row(file, local).filter(|_| is_js(file));
+        row.is_some_and(|[_, _, there]| there != "default")
+            && self
+                .module_called(file, local)
+                .and_then(|module| self.modules.by_file.get(&module))
+                .is_some_and(|module| module.package == "module")
+    }
+
+    /// The files that define `name` for the modules that `file` imports whole.
+    pub(super) fn files_in_modules(&self, file: &str, name: &str) -> HashSet<String> {
+        let imports = self.modules.by_file.get(file);
+        let whole = imports.into_iter().flat_map(|own| &own.imports);
+        let whole = whole.filter(|row| row[2].is_empty() || family(file) == Some(Family::Python));
+        whole
+            .filter_map(|row| self.named_in(&self.module_called(file, &row[0])?, name))
+            .filter_map(|id| Some(self.by_id.get(&id)?.file_path.clone()))
+            .collect()
+    }
+
+    /// The type `name` of what `file` calls `module`, or nothing if that is no
+    /// module or not known.
+    pub(super) fn types_of_module(
+        &self,
+        file: &str,
+        module: &str,
+        name: &str,
+    ) -> Option<Vec<&NodeLite>> {
+        let first = module.split('.').next().unwrap_or(module);
+        let steps: Vec<&str> = module.split('.').skip(1).collect();
+        let from = self.module_called(file, module).or_else(|| {
+            let (from, used) = self.module_below(file, first, &steps)?;
+            (used == steps.len()).then_some(from)
+        });
+        let Some(from) = from else {
+            let foreign = self.import_alias_sources_by_file.get(file);
+            let is_foreign = foreign.is_some_and(|names| names.contains_key(first));
+            return (is_foreign && self.imported(file, first).is_none()).then(Vec::new);
         };
-        self.exported(&from, name, &LABELS, 0, &mut HashSet::new())
+        let id = self.named_in(&from, name)?;
+        let found = self.by_id.get(&id)?;
+        // It may have another name there.
+        let real = self.qname_for_id(id)?.rsplit("::").next()?;
+        let mut types = self.defs_named(&super::TYPE_LABELS, super::simple_type_name(real));
+        types.retain(|node| node.file_path == found.file_path);
+        (!types.is_empty()).then_some(types)
+    }
+
+    /// The module that `models.fields` is for a file with `from db import
+    /// models`, and how many of the `steps` after `models` lead to it.
+    pub(super) fn module_below(
+        &self,
+        file: &str,
+        local: &str,
+        steps: &[&str],
+    ) -> Option<(String, usize)> {
+        let mut module = self.module_called(file, local)?;
+        let mut used = 0;
+        for step in steps {
+            let below = match family(&module)? {
+                // A definition of the package comes before a file beside it.
+                _ if self.named_in(&module, step).is_some() => None,
+                Family::Js => self.module_exported(&module, step),
+                Family::Python => {
+                    let is_package = module.rsplit('/').next() == Some("__init__.py");
+                    let beside = is_package
+                        .then(|| self.python_module(&module, &format!(".{step}")))
+                        .flatten();
+                    beside.or_else(|| self.module_called(&module, step))
+                }
+            };
+            let Some(below) = below else { break };
+            module = below;
+            used += 1;
+        }
+        (used > 0).then_some((module, used))
     }
 }
 
@@ -664,6 +799,35 @@ impl GraphIndex {
         Some(self.exported(&from, there, &["Variable"], 0, &mut HashSet::new()))
     }
 
+    /// Whether the JavaScript `module` is a package of others: it has no path,
+    /// and nothing here is called so.
+    fn is_foreign_js(&self, module: &str) -> bool {
+        let path = module.trim_start_matches("node:");
+        let is_path = path.starts_with(['.', '/', '~', '#', '$']) || path.starts_with("@/");
+        let names = path.split('/').filter(|part| !part.starts_with('@'));
+        let known = |part: &str| self.modules.by_name.contains_key(part);
+        let packages = &self.modules.packages;
+        let is_ours = |name: &String| {
+            let rest = path.strip_prefix(name.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        !is_path && !names.into_iter().any(known) && !packages.keys().any(is_ours)
+    }
+
+    /// Whether a file here could be the Python `module`: one of several of that
+    /// name, or `app/models.py` for `app.models` wherever `app` is.
+    fn is_perhaps_in_project(&self, module: &str) -> bool {
+        let is_known = |path: &str, accept: &dyn Fn(&str) -> bool| {
+            let last = path.rsplit('/').next().unwrap_or(path);
+            let named = self.modules.by_name.get(last);
+            named.is_some_and(|named| named.iter().any(|(one, _)| is_end_of(path, one, accept)))
+        };
+        let path = module.replace('.', "/");
+        let first = path.split('/').next().unwrap_or(&path);
+        let is_start = |start: &str| self.is_start_of_python(start.trim_end_matches('/'));
+        is_known(first, &is_start) || path != first && is_known(&path, &|_| true)
+    }
+
     /// Whether `file` imports `name` from outside of the project.
     pub(super) fn is_foreign_module(&self, file: &str, name: &str) -> bool {
         self.modules
@@ -676,30 +840,66 @@ impl GraphIndex {
                     && [first, module, &whole]
                         .iter()
                         .all(|module| self.module_file(file, module).is_none())
+                    && !self.is_perhaps_in_project(module)
             })
     }
 
     /// The module that `file` exports as `name`: `export * as api from "./api"`,
-    /// or `import * as api from "./api"; export { api }`, also further on.
+    /// or `import * as api from "./api"; export { api }`, also further on, and
+    /// behind `export * from "./index"`.
     fn module_exported(&self, file: &str, name: &str) -> Option<String> {
-        let mut file = file.to_string();
-        let mut name = name.to_string();
-        for _ in 0..MAX_HOPS {
-            let here = self.modules.by_file.get(&file)?;
-            let row = here.exports.iter().find(|row| row[0] == name)?;
-            let local = if row[2].is_empty() { &row[0] } else { &row[2] };
-            let row = match row[1].is_empty() {
-                true => here.imports.iter().find(|row| &row[0] == local)?,
-                false => row,
-            };
-            let from = self.module_file(&file, &row[1])?;
-            if row[2].is_empty() {
-                return Some(from);
-            }
-            (file, name) = (from, row[2].clone());
-        }
-        None
+        self.module_exported_in(file, name, &mut HashSet::new())
     }
+
+    fn module_exported_in(
+        &self,
+        file: &str,
+        name: &str,
+        seen: &mut HashSet<(String, String)>,
+    ) -> Option<String> {
+        if seen.len() > MAX_HOPS * 4 || !seen.insert((file.to_string(), name.to_string())) {
+            return None;
+        }
+        let here = self.modules.by_file.get(file)?;
+        let Some(row) = here.exports.iter().find(|row| row[0] == name) else {
+            let all = here.exports.iter().filter(|row| row[0] == "*");
+            let mut found = all.filter_map(|row| {
+                self.module_exported_in(&self.module_file(file, &row[1])?, name, seen)
+            });
+            let first = found.next()?;
+            return found.all(|other| other == first).then_some(first);
+        };
+        let local = if row[2].is_empty() { &row[0] } else { &row[2] };
+        let row = match row[1].is_empty() {
+            true => here.imports.iter().find(|row| &row[0] == local)?,
+            false => row,
+        };
+        let from = self.module_file(file, &row[1])?;
+        match row[2].is_empty() {
+            true => Some(from),
+            false => self.module_exported_in(&from, &row[2], seen),
+        }
+    }
+
+    /// What the type `api.Box` of a file in TypeScript is, where `api` is a module
+    /// that it imports. `None` if that is not known.
+    pub(super) fn type_of_module(&self, edge: &ExtractedEdge) -> Option<Option<i64>> {
+        let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let (file, local) = (&*edge.file_path, text(greppy_parser::members::MODULE)?);
+        let [_, module, _] = self.modules.row(file, local)?;
+        if let Some(found) = self.member_of_module(file, local, text("type_name")?) {
+            return Some(Some(found));
+        }
+        // `React.Node`
+        let is_foreign = !module.starts_with('.') && self.module_file(file, module).is_none();
+        is_foreign.then_some(None)
+    }
+}
+
+/// Whether `module` ends with `path`, and `accept` what comes before it.
+fn is_end_of(path: &str, module: &str, accept: impl Fn(&str) -> bool) -> bool {
+    let start = module.strip_suffix(path);
+    start.is_some_and(|start| (start.is_empty() || start.ends_with('/')) && accept(start))
 }
 
 fn without_js_extension(path: &str) -> &str {

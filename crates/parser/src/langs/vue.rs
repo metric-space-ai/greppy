@@ -33,16 +33,8 @@
 //! opening-tag nodes only, so an `end_tag`'s `tag_name` (`</div>`) is never
 //! captured and elements are not double-counted.
 //!
-//! Imprecision / honesty:
-//!   * A component reference like `<UserCard>` (a definition-site *usage* of a
-//!     component) is surfaced as an `Element` named `UserCard`; it is NOT linked
-//!     by an edge to any component definition (SFCs live one-per-file and this
-//!     grammar does not resolve the `<script>` `export default { name: … }`).
-//!   * Directive bindings (`@click="greet"`, `:name="userName"`) are NOT
-//!     extracted: they reference `<script>` symbols this grammar leaves as
-//!     opaque `raw_text`, so no CALLS/reference edge could be resolved. The
-//!     CALLS query is empty (the `Capture`/name-field CALLS source resolution
-//!     also cannot apply — Vue nodes carry no `name:` field).
+//! The `<script>` is read as JavaScript or TypeScript, and what the markup uses of
+//! it and of other components is found by `crate::script` and `crate::component`.
 //!
 //! Not claimed as `supported` (no verification corpus).
 

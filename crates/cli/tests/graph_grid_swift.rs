@@ -378,8 +378,15 @@ public func entryPoint() -> Payload {
         "the first response must prove freshness; graph={first}"
     );
     assert_eq!(first["freshness"]["state"], "fresh");
-    assert!(
-        hits(&first).is_empty(),
+    // What is left in the file is its import, in line 1.
+    let left = |graph: &Value| {
+        let rows = hits(graph).iter();
+        rows.map(|hit| (hit["name"].clone(), hit["line"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        left(&first),
+        [("<module>".into(), 1.into())],
         "the old caller->helperFunction edge must never escape after the edit; graph={first}"
     );
 
@@ -394,8 +401,9 @@ public func entryPoint() -> Payload {
         "repair must publish a queryable generation; stderr={second_err}\nstdout={second_out}"
     );
     assert_eq!(second["fresh"], true, "graph={second}");
-    assert!(
-        hits(&second).is_empty(),
+    assert_eq!(
+        left(&second),
+        left(&first),
         "the healed graph must not retain the removed Swift CALLS edge; graph={second}"
     );
 }

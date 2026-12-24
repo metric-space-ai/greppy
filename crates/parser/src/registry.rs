@@ -88,10 +88,29 @@ impl LangDef {
     /// by extension. Case-insensitive. `None` = not a registry language (the
     /// caller then falls back to the legacy enum table).
     pub fn for_path(path: &std::path::Path) -> Option<&'static LangDef> {
+        // This is asked for every edge of the graph.
+        type Names = std::collections::HashMap<String, &'static LangDef>;
+        static KNOWN: std::sync::OnceLock<[Names; 2]> = std::sync::OnceLock::new();
+        let [files, extensions] = KNOWN.get_or_init(|| {
+            let mut known = [Names::new(), Names::new()];
+            for language in Self::all() {
+                for (names, of) in known
+                    .iter_mut()
+                    .zip([language.filenames, language.extensions])
+                {
+                    for name in of {
+                        names.entry(name.to_ascii_lowercase()).or_insert(language);
+                    }
+                }
+            }
+            known
+        });
+        let find = |names: &Names, name: &str| match name.bytes().any(|b| b.is_ascii_uppercase()) {
+            true => names.get(&name.to_ascii_lowercase()).copied(),
+            false => names.get(name).copied(),
+        };
         if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-            if let Some(d) =
-                Self::all().find(|d| d.filenames.iter().any(|f| f.eq_ignore_ascii_case(fname)))
-            {
+            if let Some(d) = find(files, fname) {
                 return Some(d);
             }
             // `Dockerfile.dev`: the part after the dot says what it is for.
@@ -99,8 +118,7 @@ impl LangDef {
                 return Self::all().find(|d| d.name == "dockerfile");
             }
         }
-        let ext = path.extension().and_then(|s| s.to_str())?;
-        Self::all().find(|d| d.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+        find(extensions, path.extension().and_then(|s| s.to_str())?)
     }
 
     /// Compile (once) and return this language's query set. Errors on a

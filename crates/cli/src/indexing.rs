@@ -2018,6 +2018,10 @@ fn dispatch_index_with_progress(
                  reports its progress",
                 store_path.display()
             );
+            // Nobody reads that line of a background job, only its record.
+            background_job.fail(&Error::Lock(
+                "another process is building this index; ask again when it is done".into(),
+            ));
             return Ok(EXIT_TEMPFAIL as i32);
         }
         Err(greppy_freshness::LockError::Io { context, source }) => {
@@ -2655,6 +2659,7 @@ pub(crate) fn index_atomic_snapshot_attempt(
         .conn()
         .execute_batch("PRAGMA wal_autocheckpoint = 65536;")
         .map_err(|error| Error::Store(format!("configure snapshot WAL: {error}")))?;
+    temp_store.drop_redundant_indexes()?;
     greppy_core::profile::step("snapshot: open the seeded store", step);
     let step = std::time::Instant::now();
     let index_result = if let Some(job) = background_job.as_deref_mut() {

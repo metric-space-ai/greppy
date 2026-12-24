@@ -998,7 +998,7 @@ fn renaming_a_method_leaves_the_same_name_of_other_types() {
         .replace("    .area()", "    .surface()")
         .replace("r.area()", "r.surface()");
     assert_eq!(read("use.ts"), expected);
-    // Two types on one line cannot be told apart by line.
+    // Two types on one line.
     let both = "import { Shape, Net } from './shape';\nexport function e(s: Shape, n: Net) { return s.surface() + n.surface(); }\n";
     std::fs::write(root.join("both.ts"), both).unwrap();
     std::fs::write(root.join("shape.ts"), shape.replace("area", "surface")).unwrap();
@@ -1009,11 +1009,502 @@ fn renaming_a_method_leaves_the_same_name_of_other_types() {
         .env("GREPPY_TEST_SKIP_INFERENCE", "1")
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        said.contains("both.ts:2 calls `surface` of several types"),
-        "{said}"
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        read("both.ts"),
+        both.replace("n.surface()", "n.size()"),
+        "{output:?}"
     );
-    assert!(read("shape.ts").contains("class Net {\n  surface()"));
+    assert!(read("shape.ts").contains("class Net {\n  size()"));
+}
+
+/// `isinstance`, `instanceof`, `is` and their like, where they hold.
+#[test]
+fn tests_that_tell_the_type() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Box:
+    def area(self): return 1
+class Cup:
+    def area(self): return 2
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Box, Cup
+def under(x):
+    if isinstance(x, Box):
+        return x.area()
+def below(x):
+    if not isinstance(x, Cup):
+        return 0
+    return x.area()
+def beside(x):
+    return isinstance(x, Box) and x.area()
+def chosen(x):
+    return x.area() if isinstance(x, Cup) else 0
+def listed(xs):
+    return [x.area() for x in xs if isinstance(x, Box)]
+def sure(x):
+    assert isinstance(x, Cup)
+    return x.area()
+def matched(x):
+    match x:
+        case Box():
+            return x.area()
+def either(x):
+    if isinstance(x, (Box, Cup)):
+        return x.area()
+def anew(x, y):
+    if isinstance(x, Box):
+        x = y
+        return x.area()
+def inner(x, all):
+    if isinstance(x, Box):
+        return map(lambda x: x.area(), all)
+"#,
+            ),
+            (
+                "m.ts",
+                r#"export class Tin { area() { return 1; } }
+export class Mug { area() { return 2; } }
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Tin, Mug } from './m';
+export function under(x: unknown) { if (x instanceof Tin) { return x.area(); } }
+export function below(x: unknown) {
+  if (!(x instanceof Mug)) return 0;
+  return x.area();
+}
+export function chosen(x: any) { return x instanceof Tin ? x.area() : 0; }
+export function other(x: any) { return x instanceof Tin ? 0 : x.area(); }
+"#,
+            ),
+            (
+                "a.kt",
+                r#"class Jar { fun area() = 1 }
+class Pot { fun area() = 2 }
+fun under(x: Any): Int { if (x is Jar) return x.area(); return 0 }
+fun below(x: Any): Int {
+  if (x !is Pot) return 0
+  return x.area()
+}
+fun chosen(x: Any) = when (x) {
+  is Jar -> x.area()
+  else -> 0
+}
+"#,
+            ),
+            (
+                "a.go",
+                r#"package a
+type Cap struct{}
+func (c Cap) Area() int { return 1 }
+type Lid struct{}
+func (l Lid) Area() int { return 2 }
+func one(x any) int {
+	switch v := x.(type) {
+	case Cap:
+		return v.Area()
+	}
+	return 0
+}
+func both(x any) int {
+	switch v := x.(type) {
+	case Cap, Lid:
+		return v.Area()
+	}
+	return 0
+}
+"#,
+            ),
+            (
+                "a.php",
+                r#"<?php
+class Urn { function area() { return 1; } }
+class Vat { function area() { return 2; } }
+function under($x) { if ($x instanceof Urn) { $x->area(); } }
+function below($x) {
+  if (!$x instanceof Vat) { return; }
+  $x->area();
+}
+"#,
+            ),
+            (
+                "a.rb",
+                r#"class Keg
+  def area; 1; end
+end
+class Bin
+  def area; 2; end
+end
+def under(x)
+  x.area if x.is_a?(Keg)
+end
+def chosen(x)
+  case x
+  when Bin then x.area
+  end
+end
+"#,
+            ),
+            (
+                "a.dart",
+                r#"class Bag { int area() => 1; }
+class Sac { int area() => 2; }
+int under(Object x) { if (x is Bag) { return x.area(); } return 0; }
+int below(Object x) {
+  if (x is! Sac) return 0;
+  return x.area();
+}
+"#,
+            ),
+            (
+                "A.java",
+                r#"class Pan { int area() { return 1; } }
+class Wok { int area() { return 2; } }
+"#,
+            ),
+            (
+                "U.java",
+                r#"class U {
+  int below(Object x) {
+    if (!(x instanceof Pan p)) return 0;
+    return p.area();
+  }
+  int chosen(Object x) {
+    return switch (x) { case Wok w -> w.area(); default -> 0; };
+  }
+}
+"#,
+            ),
+            (
+                "a.cs",
+                r#"class Cot { public int Area() => 1; }
+class Bed { public int Area() => 2; }
+class V {
+  int Below(object x) { if (x is not Cot c) return 0; return c.Area(); }
+  int Chosen(object x) { return x switch { Bed b => b.Area(), _ => 0 }; }
+}
+"#,
+            ),
+            (
+                "a.cpp",
+                r#"struct Den { int area() { return 1; } };
+struct Hut { int area() { return 2; } };
+int under(Any* x) { if (auto* d = dynamic_cast<Den*>(x)) return d->area(); return 0; }
+"#,
+            ),
+        ],
+        &[
+            Question {
+                method: "m.py::Box::area",
+                callers: "under beside listed matched",
+                possible: "either anew inner",
+                not: "below chosen sure",
+            },
+            Question {
+                method: "m.py::Cup::area",
+                callers: "below chosen sure",
+                possible: "either anew",
+                not: "under beside listed matched",
+            },
+            Question {
+                method: "m.ts::Tin::area",
+                callers: "under chosen",
+                possible: "other",
+                not: "below",
+            },
+            Question {
+                method: "m.ts::Mug::area",
+                callers: "below",
+                possible: "other",
+                not: "under chosen",
+            },
+            Question {
+                method: "a.kt::Jar::area",
+                callers: "under chosen",
+                possible: "",
+                not: "below",
+            },
+            Question {
+                method: "a.kt::Pot::area",
+                callers: "below",
+                possible: "",
+                not: "under chosen",
+            },
+            Question {
+                method: "a.go::Cap::Area",
+                callers: "one",
+                possible: "both",
+                not: "",
+            },
+            Question {
+                method: "a.go::Lid::Area",
+                callers: "",
+                possible: "both",
+                not: "one",
+            },
+            Question {
+                method: "a.php::Urn::area",
+                callers: "under",
+                possible: "",
+                not: "below",
+            },
+            Question {
+                method: "a.php::Vat::area",
+                callers: "below",
+                possible: "",
+                not: "under",
+            },
+            Question {
+                method: "a.rb::Keg::area",
+                callers: "under",
+                possible: "",
+                not: "chosen",
+            },
+            Question {
+                method: "a.rb::Bin::area",
+                callers: "chosen",
+                possible: "",
+                not: "under",
+            },
+            Question {
+                method: "a.dart::Bag::area",
+                callers: "under",
+                possible: "",
+                not: "below",
+            },
+            Question {
+                method: "a.dart::Sac::area",
+                callers: "below",
+                possible: "",
+                not: "under",
+            },
+            Question {
+                method: "A.java::Pan::area",
+                callers: "below",
+                possible: "",
+                not: "chosen",
+            },
+            Question {
+                method: "A.java::Wok::area",
+                callers: "chosen",
+                possible: "",
+                not: "below",
+            },
+            Question {
+                method: "a.cs::Cot::Area",
+                callers: "Below",
+                possible: "",
+                not: "Chosen",
+            },
+            Question {
+                method: "a.cs::Bed::Area",
+                callers: "Chosen",
+                possible: "",
+                not: "Below",
+            },
+            Question {
+                method: "a.cpp::Den::area",
+                callers: "under",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "a.cpp::Hut::area",
+                callers: "",
+                possible: "",
+                not: "under",
+            },
+        ],
+    );
+}
+
+/// Outside of every function, and of a field, too.
+#[test]
+fn what_is_not_told_is_said() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Box:
+    size = 1
+    def area(self): return 1
+class Cup:
+    size = 2
+    def area(self): return 2
+"#,
+            ),
+            (
+                "q.py",
+                r#"import os
+def get():
+    return os.thing()
+"#,
+            ),
+            (
+                "u.py",
+                r#"import q
+x = q.get()
+x.area()
+print(x.size)
+"#,
+            ),
+        ],
+        &[
+            Question {
+                method: "m.py::Box::area",
+                callers: "",
+                possible: "module",
+                not: "",
+            },
+            Question {
+                method: "m.py::Box::size",
+                callers: "",
+                possible: "u",
+                not: "",
+            },
+        ],
+    );
+}
+
+/// `cls()`, `new this()` and `self.class.new`, and an interface in a Go struct.
+#[test]
+fn one_more_of_the_own_class() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Job:
+    @classmethod
+    def of(cls):
+        return cls()
+    @classmethod
+    def two(cls):
+        job = cls()
+        job.run()
+        return job
+    def copy(self):
+        return self.__class__()
+    def twin(self):
+        return type(self)()
+    def run(self): return 1
+class Cup:
+    def run(self): return 2
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Job
+def a(): Job.of().run()
+def b(): Job.two().run()
+def c(j: Job): j.copy().run()
+def d(j: Job): j.twin().run()
+"#,
+            ),
+            (
+                "m.js",
+                r#"export class Tin { static of() { return new this(); } copy() { return new this.constructor(); } run() {} }
+export class Mug { run() {} }
+"#,
+            ),
+            (
+                "u.js",
+                r#"import { Tin } from './m';
+function e() { Tin.of().run(); }
+function f() { new Tin().copy().run(); }
+"#,
+            ),
+            (
+                "m.rb",
+                r#"class Keg
+  def self.of
+    new
+  end
+  def copy
+    self.class.new
+  end
+  def run
+  end
+end
+class Bin
+  def run
+  end
+end
+def g
+  Keg.of.run
+end
+def h
+  Keg.new.copy.run
+end
+"#,
+            ),
+            (
+                "a.go",
+                r#"package shop
+
+type Store interface{ Get(id int) string }
+type Mem struct{}
+func (s Mem) Get(id int) string { return "" }
+type Server struct{ Store }
+func (s *Server) Serve() string { return s.Get(1) }
+"#,
+            ),
+        ],
+        &[
+            Question {
+                method: "m.py::Job::run",
+                callers: "two a b c d",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "m.py::Cup::run",
+                callers: "",
+                possible: "",
+                not: "two a b c d",
+            },
+            Question {
+                method: "m.js::Tin::run",
+                callers: "e f",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "m.js::Mug::run",
+                callers: "",
+                possible: "",
+                not: "e f",
+            },
+            Question {
+                method: "m.rb::Keg::run",
+                callers: "g h",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "m.rb::Bin::run",
+                callers: "",
+                possible: "",
+                not: "g h",
+            },
+            Question {
+                method: "Store::Get",
+                callers: "Serve",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "Mem::Get",
+                callers: "",
+                possible: "Serve",
+                not: "",
+            },
+        ],
+    );
 }

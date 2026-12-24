@@ -18,17 +18,23 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 mod alias;
+mod attributes;
+mod component;
 pub mod extract;
 pub mod grounded_hint;
 mod header;
+pub mod held;
 pub mod imports;
 pub mod langs;
 pub mod language;
+mod local;
 mod lua;
 pub mod members;
+mod packages;
 pub mod provider;
 pub mod qualified;
 pub mod query;
+pub mod reads;
 pub mod receivers;
 pub(crate) mod references;
 pub mod registry;
@@ -36,6 +42,7 @@ mod rust_elements;
 pub mod scopes;
 pub mod script;
 pub mod spec;
+mod told;
 mod types;
 mod up;
 mod values;
@@ -50,6 +57,7 @@ pub use provider::{
 };
 pub use query::{CompiledQuery, QueryKind};
 pub use registry::LangDef;
+pub use values::{locals, Locals, ACCESS};
 
 /// Compatibility of persisted extraction results, independently of source bytes.
 /// Unchanged languages retain the legacy revision and their cached graph work.
@@ -57,18 +65,18 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
-        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v3",
-        Language::C => "greppy-extractor-c-cpp-v5",
-        Language::Cpp => "greppy-extractor-cpp-v6",
-        Language::Rust => "greppy-extractor-rust-v4",
-        _ if receivers::supports(language) => "greppy-extractor-receivers-v1",
+        Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v5",
+        Language::C => "greppy-extractor-c-v6",
+        Language::Cpp => "greppy-extractor-cpp-v8",
+        Language::Rust => "greppy-extractor-rust-v5",
+        _ if receivers::supports(language) => "greppy-extractor-receivers-v3",
         // Calls name the function they stand in, more file names belong to
         // these, and several definitions of a name have names of their own.
         // Keys have none of that.
         Language::Bash | Language::Lua | Language::R | Language::Zig => {
-            "greppy-extractor-registry-v2"
+            "greppy-extractor-registry-v3"
         }
-        Language::Registered(d) if d.name != "json" => "greppy-extractor-registry-v2",
+        Language::Registered(d) if d.name != "json" => "greppy-extractor-registry-v3",
         _ => LEGACY_EXTRACTION_REVISION,
     }
 }

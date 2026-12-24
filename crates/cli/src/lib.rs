@@ -61,6 +61,7 @@ mod capabilities;
 mod cli_surface;
 mod delivery;
 mod desktop;
+mod go_interfaces;
 mod help;
 mod json_schema;
 mod mcp;
@@ -81,6 +82,7 @@ mod isolate;
 mod query_progress;
 mod sibling_seed;
 mod source_text;
+mod spellings;
 use freshness::*;
 mod emit;
 use emit::*;
@@ -91,6 +93,7 @@ use vcs::*;
 mod edit;
 use edit::*;
 mod member_rename;
+mod open_reads;
 mod overloads;
 mod search;
 use search::*;
@@ -3527,6 +3530,11 @@ fn symbol_candidate_rows(
                 .with_name_contains(format!(".{s}"))
                 .with_limit(10_000),
         )?);
+        // `App.Text` is not meant where there is a `text`.
+        let is_exact = |name: &str| name == s || verbatim_dotted_leaf(name) == Some(s);
+        if rows.iter().any(|row| is_exact(&row.name)) {
+            rows.retain(|row| is_exact(&row.name));
+        }
     }
 
     rows.sort_by_key(|row| row.id);
@@ -5640,10 +5648,7 @@ fn process_is_alive(pid: u32) -> bool {
 }
 
 fn background_job_writer_active(root: &std::path::Path) -> bool {
-    matches!(
-        greppy_freshness::try_acquire(&workspace_locator::store_path(root)),
-        Err(greppy_freshness::LockError::Held { .. })
-    )
+    greppy_freshness::is_held(&workspace_locator::store_path(root))
 }
 
 fn background_job_spawn_active(root: &std::path::Path) -> bool {
@@ -8990,20 +8995,13 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
 /// are all part of the definition. Import anchors of OTHER files stay — they
 /// A definition that only exists to exercise other code. `brief` reports "the
 /// tests that reach it" and `impact` "the tests among it"; both mean the
-/// callable test functions, never the synthetic per-file anchors.
+/// test functions and, where a file has its tests outside of every function,
+/// as `test("adds", () => ..)` in JavaScript, that file.
 fn is_test_node(node: &greppy_store::Node) -> bool {
+    let in_test_tree = greppy_core::workspace::is_test_path(&node.file_path);
     if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
-        return false;
+        return in_test_tree;
     }
-    let path = node.file_path.as_str();
-    let in_test_tree = path.starts_with("tests/")
-        || path.starts_with("test/")
-        || path.contains("/tests/")
-        || path.contains("/test/")
-        || path.contains("_test.")
-        || path.contains("test_")
-        || path.contains(".test.")
-        || path.contains(".spec.");
     let name = node.name.as_str();
     let test_name = name.starts_with("test_")
         || name.starts_with("t_")
@@ -9146,7 +9144,7 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
     let mut resolved: Vec<Vec<i64>> = Vec::with_capacity(req.targets.len());
     let mut missing: Vec<String> = Vec::new();
     for target in req.targets {
-        let ids = resolve_symbol_nodes(&store, Some(target.as_str()))?;
+        let ids = resolve_related_nodes(&store, Some(target.as_str()))?;
         if ids.is_empty() {
             missing.push(target.clone());
         }
@@ -9393,8 +9391,21 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
         let unresolved_page = &unresolved_by_target[index];
         let unresolved_incomplete =
             unresolved_page.total > 0 || unresolved_page.omitted > 0 || unresolved_page.truncated;
+        let open = match req.kind {
+            NavKind::WhoCalls => {
+                crate::nav::open_reads(&store, req.root, &resolved[index], &path_filters)?
+            }
+            NavKind::Callees => Vec::new(),
+        };
+        let field = match open.is_empty() {
+            true => String::new(),
+            false => crate::nav::simple_name(&store, &resolved[index])?,
+        };
         if totals[index] == 0 {
-            if !unresolved_incomplete {
+            if !unresolved_incomplete && !open.is_empty() {
+                println!("no resolved callers");
+                crate::open_reads::print(&open, &field);
+            } else if !unresolved_incomplete {
                 println!("{empty_word}");
                 if matches!(req.kind, NavKind::Callees) {
                     println!("inspect source with: greppy read {symbol}");
@@ -9402,6 +9413,7 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
             } else {
                 println!("no resolved callers");
                 print_multi_unresolved_receivers(unresolved_page, unresolved_starts[index]);
+                crate::open_reads::print(&open, &field);
             }
             continue;
         }
@@ -9449,6 +9461,7 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
         if unresolved_incomplete {
             print_multi_unresolved_receivers(unresolved_page, unresolved_starts[index]);
         }
+        crate::open_reads::print(&open, &field);
     }
     if !req.all
         && cli_result_offset() == 0
@@ -9481,27 +9494,22 @@ fn nav_rows_for_target(
                 std::collections::HashMap::new();
             let mut call_sites: std::collections::HashMap<i64, Vec<u32>> =
                 std::collections::HashMap::new();
-            let mut edges = Vec::new();
-            for id in ids {
-                for edge_type in CALLER_EDGE_TYPES {
-                    for edge in store.incoming_edges(*id, Some(edge_type), 1024)? {
-                        if let Some(line) = edge.properties.get("line").and_then(|v| v.as_u64()) {
-                            sites.entry(edge.source_id).or_default().push(line as u32);
-                            if edge.edge_type == "CALLS" {
-                                call_sites
-                                    .entry(edge.source_id)
-                                    .or_default()
-                                    .push(line as u32);
-                            }
-                        }
-                        if let std::collections::btree_map::Entry::Vacant(slot) =
-                            nodes.entry(edge.source_id)
-                        {
-                            if let Some(node) = store.get_node(edge.source_id)? {
-                                slot.insert(node);
-                            }
-                        }
-                        edges.push(edge);
+            let edges = caller_edges(store, ids)?;
+            for edge in &edges {
+                if let Some(line) = edge.properties.get("line").and_then(|v| v.as_u64()) {
+                    sites.entry(edge.source_id).or_default().push(line as u32);
+                    if edge.edge_type == "CALLS" {
+                        call_sites
+                            .entry(edge.source_id)
+                            .or_default()
+                            .push(line as u32);
+                    }
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    nodes.entry(edge.source_id)
+                {
+                    if let Some(node) = store.get_node(edge.source_id)? {
+                        slot.insert(node);
                     }
                 }
             }
@@ -10484,7 +10492,12 @@ pub(crate) fn edit_impact_lines(
         let mut tests: Vec<String> = Vec::new();
         for step in reached.iter().filter(|step| step.node.id != row.id) {
             match store.get_node(step.node.id) {
-                Ok(Some(node)) if is_test_node(&node) => tests.push(step.node.name.clone()),
+                Ok(Some(node)) if is_test_node(&node) => tests.push(
+                    match is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
+                        true => node.file_path,
+                        false => node.name,
+                    },
+                ),
                 _ => dependents += 1,
             }
         }

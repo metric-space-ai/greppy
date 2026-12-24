@@ -33,6 +33,7 @@ pub enum SeeCommand {
     ///   greppy web find 'css=#btn'
     ///   greppy web find 'role=button'
     ///   greppy web find 'text~/save|apply/i'
+    #[command(verbatim_doc_comment)]
     Find {
         /// Node query: css=, xpath=, text=, text~/re/, role=, id=, tag=.
         /// A bare argument is read as a CSS selector.
@@ -51,6 +52,7 @@ pub enum SeeCommand {
     /// Pull values out of matching nodes.
     ///
     ///   greppy web extract 'css=a.lnk' --fields text,href
+    #[command(verbatim_doc_comment)]
     Extract {
         /// Node query, same grammar as `find`; select output with --fields, not `=>`.
         query: String,
@@ -854,6 +856,20 @@ pub(super) fn containing(words: &str) -> String {
         }
     }
     pattern
+}
+
+/// `text=` compares the whole text of an element: the query that finds these
+/// words as a part of one.
+pub(super) fn part_query(query: &str) -> Option<String> {
+    let query = normalize_node_query(query);
+    let words = containing(query.strip_prefix("text=")?.trim());
+    (!words.is_empty()).then(|| format!("text~/{words}/i"))
+}
+
+/// What to say when `text=` found nothing and [`part_query`] does.
+pub(super) fn part_hint(part: &str) -> String {
+    let part = part.replace('\'', r"'\''");
+    format!("no element's whole text is this, but it is part of one: use '{part}'")
 }
 
 /// Build the expression for a query-based command.

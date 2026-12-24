@@ -272,10 +272,13 @@ fn outer_types<'a>(line: &'a [u8], name: &[u8]) -> Vec<Option<&'a str>> {
 
 fn has_twice(nodes: &[ExtractedNode]) -> bool {
     let mut seen = HashSet::with_capacity(nodes.len());
-    !nodes
-        .iter()
-        .filter(|node| !is_set(&node.label))
-        .all(|node| seen.insert(&*node.qualified_name))
+    let mut code = nodes.iter().filter(|node| !is_set(&node.label));
+    if !code.all(|node| seen.insert(&*node.qualified_name)) {
+        return true;
+    }
+    // Java's field `size` and method `size()`.
+    let mut values = nodes.iter().filter(|node| is_set(&node.label));
+    values.any(|node| seen.contains(&*node.qualified_name))
 }
 
 /// `f(0) -> 1; f(N) -> N` is one function, and so are the signatures before a
@@ -473,7 +476,18 @@ impl Names {
             .collect();
         let mut new: Vec<(String, Option<String>)> = vec![Default::default(); nodes.len()];
         let mut scopes = vec![None; nodes.len()];
-        for at in &order {
+        // A field beside a method of its name comes last, so that the method
+        // keeps the name.
+        let is_beside_code = |at: &usize| {
+            is_set(&nodes[*at].label)
+                && groups[&*nodes[*at].qualified_name]
+                    .iter()
+                    .any(|other| !is_set(&nodes[*other].label))
+        };
+        let (beside, others): (Vec<usize>, Vec<usize>) =
+            order.iter().partition(|at| is_beside_code(at));
+        let mut named_beside: HashMap<String, String> = HashMap::new();
+        for at in others.iter().chain(&beside) {
             let node = &nodes[*at];
             let group = &groups[&*node.qualified_name];
             let mut base = node.qualified_name.clone();
@@ -510,6 +524,16 @@ impl Names {
                 );
             }
             scopes[*at] = scope;
+            if is_beside_code(at) {
+                let name = named_beside.entry(base).or_insert_with_key(|base| {
+                    (2..)
+                        .map(|number| format!("{base}#{number}"))
+                        .find(|name| !taken.contains_key(name))
+                        .expect("an unused number")
+                });
+                new[*at] = (name.clone(), None);
+                continue;
+            }
             if is_set(&node.label) || group.len() == 1 && base == node.qualified_name {
                 new[*at] = (base, None);
                 continue;
@@ -667,6 +691,17 @@ impl Names {
     fn name_types(&self, value: &mut Value, line: u32) {
         match value {
             Value::String(name) => {
+                // `[]{Meta}`: the innermost is what another file asks for.
+                if let (Some(from), Some(to)) = (name.rfind('{'), name.find('}')) {
+                    if from + 1 < to && !name.contains('>') {
+                        let mut inner = json!(name[from + 1..to]);
+                        self.name_types(&mut inner, line);
+                        if let Some(inner) = inner.as_str() {
+                            name.replace_range(from + 1..to, inner);
+                        }
+                    }
+                    return;
+                }
                 let place = self.seen(name, line, true, true);
                 let place = place.or_else(|| self.at_path(name, true));
                 let path = place.and_then(|place| {

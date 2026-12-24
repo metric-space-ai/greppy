@@ -1344,7 +1344,6 @@ fn signal_forwards_to_child_group_and_keeps_expandable_partial_output() {
     // Pass the path as argv, including when TMPDIR contains spaces.
     let script = "set -eu; printf '%s\\n' \"$$\" > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
         i=1; while [ $i -le 100000 ]; do echo line $i; i=$((i + 1)); sleep 0.01; done";
-    let started = Instant::now();
     let greppy = command(&workspace)
         .args(["bash-smart", "--", "sh", "-c", script, "greppy-signal-test"])
         .arg(&child_pid_path)
@@ -1363,6 +1362,9 @@ fn signal_forwards_to_child_group_and_keeps_expandable_partial_output() {
         .parse::<i32>()
         .expect("numeric child pid");
     std::thread::sleep(Duration::from_millis(150));
+    // From the signal on: how long a busy machine takes to start the two
+    // processes says nothing about how fast the signal ends them.
+    let signalled = Instant::now();
     assert_eq!(unsafe { libc::kill(greppy.id() as i32, libc::SIGINT) }, 0);
 
     let output = greppy
@@ -1370,7 +1372,8 @@ fn signal_forwards_to_child_group_and_keeps_expandable_partial_output() {
         .expect("wait for signal bash-smart");
     let stdout = text(&output.stdout);
     let stderr = text(&output.stderr);
-    assert!(started.elapsed() < Duration::from_secs(2), "{stderr}");
+    let took = signalled.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?} {stderr}");
     assert_eq!(output.status.code(), Some(130), "stderr={stderr}");
     assert_eq!(
         stdout.lines().next(),

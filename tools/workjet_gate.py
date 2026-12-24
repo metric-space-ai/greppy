@@ -262,6 +262,25 @@ def codeql(target, language):
     return records
 
 
+def foreign_packages(span):
+    """The packages with a source that differ between the lock files of `span`."""
+    def show(*command):
+        return subprocess.check_output(["git", *command], text=True)
+
+    base, head = show("merge-base", *span.split("...")).strip(), span.split("...")[1]
+    different = []
+    for path in show("diff", "--name-only", base, head, "--", "*Cargo.lock").splitlines():
+        sides = []
+        for side in (base, head):
+            known = show("ls-tree", "--name-only", side, "--", path)
+            blocks = show("show", f"{side}:{path}").split("[[package]]")[1:] if known else []
+            # Name, version, source and checksum; the lists of who needs whom follow from them.
+            sides.append({tuple(re.findall(r'^(?:name|version|source|checksum) = "(.*)"$', block, re.M))
+                          for block in blocks if re.search(r"^source = ", block, re.M)})
+        different += sorted(sides[0] ^ sides[1])
+    return different
+
+
 def dependency_review(commit):
     """What dependency-review-action does with `fail-on-severity: high`.
 
@@ -279,7 +298,13 @@ def dependency_review(commit):
         print(f"  {change['name']} {change['version']} in {change['manifest']}")
     if warnings:
         print("GitHub has no complete dependency graph for this commit")
-    return [{"step": "dependency review", "exit": int(bool(bad or warnings)), "seconds": 0}]
+    # For a commit that it does not know or has not read yet, GitHub answers with
+    # an empty list as well. That is no review if a lock file has another package
+    # of a registry or repository; those of this repository GitHub never lists.
+    unread = not changes and foreign_packages(f"origin/main...{commit}")
+    if unread:
+        print(f"GitHub lists no change, but a Cargo.lock has: it has not read this commit yet: {unread[:5]}")
+    return [{"step": "dependency review", "exit": int(bool(bad or warnings or unread)), "seconds": 0}]
 
 
 def main():

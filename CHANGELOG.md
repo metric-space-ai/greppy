@@ -4,6 +4,319 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.12] — 2026-12-24
+
+### Speed
+
+- Queries take up to half less time: `who-calls` in HarfBuzz 24 instead of 55 ms.
+  Each one read all edges of the project to look for a Rust library, also in a
+  project without Rust.
+- The index has four indexes less that others cover or that nothing asked for.
+  Django's takes 19 MB less than with them, and writing it is faster. An index
+  of an earlier version loses them the next time that it is updated.
+
+### Navigation
+
+- A getter, property or field that is read without `()` has its uses:
+  `who-calls A.size` said `no callers` for `a.size` in JavaScript, TypeScript,
+  Kotlin, Swift, Scala, Dart and C. Greppy goes by the type of the value, so of
+  two classes with a `size` only the one meant is found, and in C++, Java,
+  Python and C# reads no longer lead to another class with that field. Zstandard
+  has 2,300 more uses, HarfBuzz 5,300, Django 2,500.
+- `x.query`, where nothing says what `x` is, is a `possible use` of the only
+  `query` there is. It counted as a use of it, as did `query` alone, in an import
+  or in a type: `from django.utils import timezone` used the `timezone` of a
+  database class, and `errors.Issue` in zod the `errors` of a class 130 times.
+- `this.size = size` and `self.size` are uses of the field `size`, and so is
+  `box..size = 3` in Dart.
+- `import Shape from "./box"` and `const Shape = require("./box")` mean the
+  `class Box` that the file exports, with its methods and in `extends Shape`.
+  `who-calls Box.open` said `no callers`.
+- `export { load as fetch } from "./api"` is a use of `load`.
+- `filepath.Match()` in Go is no call of a method `Match` of the project, and
+  `checks.slug()` in JavaScript none of a `slug` that `./checks` does not have.
+  The name of an imported module is no use of a variable of that name: in zod
+  600 uses of `z` and `schemas` were wrong.
+- `useStore()` is a call of `const useStore = create()`, in the file, where it
+  is imported and, in Go, C, Kotlin and Swift, in the files that see it.
+  `who-calls` listed the import only; in Django 670 calls of `gettext_lazy`,
+  `path` and others were missing.
+- `const { load } = require("./api")` is one more name of `load`, not a second
+  definition that makes `who-calls load` ask which one is meant.
+- What `const make: () => Box` gives is a `Box`.
+- `[Box]` counts as a use in a file that has `<Box/>`, too.
+- `interface Box` and `const Box` of one TypeScript file are one answer.
+  `who-calls` asked which one is meant, and `new Box()` was not listed.
+- `import p.Outer.Inner;` is a use of `Outer`, too, in Java, Kotlin, Scala and
+  C#, and `import static p.Kind.ONE;` one of `ONE`.
+- `Box.a` is the member `a` of `Box` and not the file `a.py`.
+- An attribute that only an assignment defines is a symbol: `self.size = 1` in
+  Python, `this.size = 1` in JavaScript, `@size = 1` in Ruby. `who-calls
+  Box.size` said `no symbol`; in Django 10,000 more uses are known, among them
+  those of `HttpRequest.META`. The index grows by 2 %.
+- Fields are symbols in Go, TypeScript, PHP, Dart and Python, and in the constructors of
+  Kotlin, Scala and TypeScript, as are `attr_reader` in Ruby, `b` of `int a, b;`
+  and fields that hold a function in C. `who-calls` said `no symbol`.
+- A Java or PHP method that has the name of a field of its class is in the
+  index. It was missing: Gson's `GsonBuilder.serializeNulls()` had no callers.
+- `@Mark` in Java and Groovy, `[Mark]` for `MarkAttribute` in C# and `@mark` for
+  a constant in Dart use what they name. `@interface` and nested classes in
+  Groovy are symbols.
+- `Shapes::Box.new` in Ruby is a `Box`.
+- An imported Java type is meant although a class of the file has an inner class
+  of that name.
+- Calls through several modules, `models.base.build()` in Python and
+  `a.base.build()` in JavaScript, have a target. They were missing.
+- Of several classes with one name the one of the module is meant:
+  `smtp.EmailBackend()`, `new z.ZodError()`, and `super().clean()` in a
+  `class Low(forms.Field)`, which led to another `Field` in Django 38 times.
+- Which class a subclass extends is known by its file and not only by its name.
+  Methods of `class Q(tree.Node)` are no longer possible targets of calls on
+  another `Node`, and all subclasses of a class are found, not one of each name.
+- `Config{Name: "x"}` in Go uses the field `Name`.
+- `text` in `app.text.Box`, `os.path.sep` or `package text` is no use of a
+  method `text`. The names of modules made up one of ten references in Django.
+- `System.err` and `string.Empty` are no uses of what a project calls so.
+- `who-calls text` no longer asks which one is meant if there is a `Text`.
+- What a function defines in its body is not used by other files because they
+  use the same name: a `type Shape` in a test counted as the `Shape` of the
+  whole project. In Bash, Lua, PHP and Ruby it is there for all, and so is what
+  a function hands on, as in `wrapper.clear = clear`.
+- `who-calls` lists every place in which a caller uses the symbol. In a function
+  that also calls it, the other uses were missing.
+- `new Box(1)`, `Box box(1);`, `Box box{1};` and `Box box;` in C++ call the
+  constructor of `Box`. It had callers only for `Box(1)`.
+- A `.h` file that names something of `std::` is read as C++.
+- `import datetime` and `import { path } from "node:path"` are no uses of a
+  `datetime.py` or a function `path` that the project happens to have. In Django
+  250 calls of `datetime.date()` and others led to its template filters.
+- The components of Java and C# records are symbols: `who-calls Row.cell`,
+  `rename Row.cell size`.
+- The members of `type Shape = { side: number }` have their uses in the file that
+  defines the type, such as the `Props` of a component. Those of
+  `Shape & { rad: number }`, `Shape | null` and `Readonly<Shape>` are known.
+- `{ size: 1 }` is a use of `Box.size` where the TypeScript code says that it is
+  a `Box`: `const b: Box = …`, `… as Box`, a parameter or a returned value.
+- In a Python function that has a `list[Box]` among its parameters, a `b: Box` is
+  a `Box` again, and so is the `x` of `x.area() for x in boxes`. Calls on both
+  were "possible callers", or went to a function of that name.
+- What a Swift protocol or a pure virtual C++ method declares is a symbol.
+  `rename Shape.area` found the one of a subtype and changed only that. A
+  property of a Swift protocol or a Kotlin interface goes with those that
+  fulfil it.
+- `struct Mug { let rim: Int; func top() .. }` on one line has a `Mug.rim`.
+- In Swift the `q` of `s.size + q.size` and of `!q.ok` has its type.
+- Rust: `t.paint()` and `T::paint(&t)` with `T: Draw`, `Draw::paint(&t)`,
+  `<Dot as Draw>::paint(&t)`, what a trait has of another one, and receivers like
+  `Dot { hue: 1 }` and `Can` in macros are calls of the method they mean.
+- `z.Card` in TypeScript is the type of the module `z`, also where another module
+  has a type `Card`, and also where `z` reaches the file through
+  `export * from "./index"`. These uses were missing, or went to the other type.
+- `who-calls` lists the uses outside of every function of a file that also calls
+  the definition there: `let a: Card;` beside `new Card()`.
+- A test tells the type of a value where it holds: `isinstance(x, Box)`,
+  `x instanceof Box`, `x is Box`, `x.is_a?(Box)`, `case Box:` of a `switch` on the
+  type in Go, and the variables that a pattern in Java, C# and C++ names. Under
+  it, right of an `and`, and below `if not .. return`, `x.area()` is a call of
+  `Box.area`.
+- `who-calls` lists possible callers outside of every function, too. It said
+  `no callers` where a script or a test file calls a method of a value whose type
+  is not known.
+- `impact` names the files that use the symbol outside of every function, with the
+  line: `a.test.js:4  <module>  test`. It said `nothing reached` for what only a
+  test in JavaScript calls, as `test("adds", () => { add() })` is in no function.
+  `brief` counts these tests, too, and names such files.
+- `impact Mem.get` goes on from `store.get()` with `store: Store`, a base class or
+  interface of `Mem`, as it did in Rust. It said that nothing depends on it.
+- `cls()`, `type(self)()`, `new this()` and `self.class.new` give one more of the own
+  class, so that `Job.of().run()` is a call of `Job.run`.
+- A Go struct with an interface in it, `type Server struct { Store }`, hands calls
+  on to the types that fulfil it.
+- `<Card/>` is a call of `Card` for `callees`, `path`, `trace` and `brief`, which
+  did not know it.
+- `Card.vue` and `Card.svelte` are the component `Card`: `who-calls Card` lists every
+  `<Card/>`, also as `<shop-card/>` in Vue and where nothing imports it, and what
+  JavaScript does with it. It said `is a module, not a function`. `impact` goes from
+  a function through the components that need it to the pages, `{{ total() }}` in
+  the markup is a call, and `rename Card` says that it is a file to be moved.
+- `() => import("./Card.vue")` and `lazy(() => import("./card"))` are uses of what
+  the file exports by default.
+- `latest_run.py` is no test, and `src/__tests__/a.js`, `spec/a.rb` and
+  `ShopTest.java` are.
+- `who-calls` on a field says how many lines read a field of that name of a value
+  whose type is not known, and lists them if they are few.
+- `shop::Box` in C++ is the class where a source file has its constructor, too:
+  `namespace shop { Box::Box() {} }`. These uses were missing.
+- `self.inner.flush()` in a method `flush` hands on to another object. If no other
+  definition had the name, `who-calls` and `impact` took it for a call of itself.
+  It is now listed as a possible use.
+- `load` in `const api = { load() { return load(); } }` is a member of the object
+  in JavaScript and TypeScript. Greppy took it for the function that `load()`
+  calls, so that `who-calls` had no callers of the `load` that the file imports,
+  and `rename` changed the import but not the calls. `api.load()` is now known to
+  mean the member, in other files, too.
+- A parameter that `mock.patch` or `parametrize` fills in is no use of a fixture
+  or function of that name.
+- What stands in a list, a map, a promise or a channel has its type:
+  `shop.items[0].area()`, `for box in shop.all()`, `boxes.map(b => b.area())`,
+  `(await load())[0]`, `by.get("a")?.area()`. That holds for fields and functions
+  of other files, for named containers like `type Rows = Box[]`, and for types of
+  the project with a parameter: `repo.find().area()` with `Repo<Box>` or
+  `class BoxRepo extends Repo<Box>`, in TypeScript, Java, C#, Kotlin, Python, Go
+  and C++. These calls were "possible callers", or went missing. Calls and uses
+  known for certain grow by 2,600 in HarfBuzz and 1,800 in zod.
+- C and C++ functions that return a reference, `Box &make()`, operators, and
+  `int (run)(int a)` are symbols. They were not in the index: HarfBuzz has 330
+  more.
+- `a + b`, `box[0]`, `*box` and `box->area()` in C++ go by the operators that the
+  type has.
+- `user.is_active`, where nothing says what `user` is, is no longer a certain use
+  of the only method of that name if a class has a field `is_active`. All of them
+  are listed as possible.
+- `seen: { box: Box }` in a TypeScript class does not give the class a `box`.
+- `text.trim()` calls the `trim` of a class of the project if `text` is one.
+- `box?.area()` in Kotlin is one call, not a call and a use.
+- `typedef struct box_s { .. } box_t;` in C: `b->size` with `box_t *b` is a use of
+  `box_s.size`. Zstandard has 4,700 more certain uses.
+- `self.size` in a base class, whose subclasses each have a `size`, possibly reads
+  these. A stand-in in the tests with the same attribute no longer counts beside
+  the class that is meant.
+- A class with the name `Field` has fields: `who-calls Field.name` left out the
+  uses in the class and those below it.
+
+### Rename
+
+- A parameter or a variable of a function that is called as the renamed field,
+  function or class stays as it is, in all languages: `this.total = total`
+  becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
+  in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
+  `total` is a parameter of `fr`.
+- Rust: `host.greet()` with `impl Greets for Host {}` is a call of the method that
+  the trait `Greets` does itself, and `crate::greet::Host` no longer keeps `rename`
+  from changing a function `greet`.
+- `class Node { Node left; }` uses itself. `who-calls Node` left these uses out,
+  and where the project had a second `Node`, `rename` left them as they were.
+- `rename` in C and C++ works where another file has the name, too, such as two
+  `static` functions `run`. It ended with `failed its postcondition`. It takes the
+  prototypes of a function along, and says which places it left.
+- `rename` in C finds the name of a definition that stands below its first line,
+  as in `static size_t` and `run(..)` on the next, or at the end of a `typedef`.
+- `rename` of a function in an object, `refine({ when: .. })`, names the field of
+  the type that keeps the name.
+- `rename` says so where it leaves something that only looks like another
+  definition of the name. `shop::Box box;` in C++ was one of these.
+- Constructors and destructors get the new name of their class: `Cog::~Cog` in
+  C++, `factory Cog.of()` in Dart, `~Cog` in C#. With a second class of the name
+  `rename` left them without a word.
+- Types in quotes are uses in Python: `up: "Node | None"`, `cast("Node", x)` and
+  `ForeignKey("Node")`. `rename` left them without a word.
+- `rename a.java::value` of a method that an interface in the file and its class
+  both have changes the two. It ended with `failed its postcondition`.
+- `rename Draw::paint` changes the trait and all types that have it, and also
+  works for its constants and types. Before, it was refused, or changed only
+  the trait or only the type, which does not compile. The name that a trait of
+  another crate asks for, like `fmt`, is refused with that reason.
+- `before_action :load`, `send(:load)`, `private :load` and `map(&:load)` in Ruby
+  are uses of `load`, `use Half;` in PHP and `include Half` make a class one of
+  `Half`, and a field in Dart, Scala, TypeScript, Python or Swift fulfils what
+  asks for a getter or method. `rename` left these places without a word.
+- TypeScript: `title` in `<Card title="a" />` and `wait` in `run({ wait: 2 })` are
+  uses of the field in the props of `Card` and in the parameter of `run`, also in
+  nested objects, for `new`, methods, `forwardRef`, `memo` and `React.FC`.
+  `rename` only listed them.
+- `{ run }` with a function `run` for a field `run` keeps the name that does not
+  change: `{ start: run }` or `{ run: start }`. One of the two was wrong.
+- Python: a path in a string, such as `"shop.cart.total"` in `mock.patch` or a
+  setting, and the names in `__all__` are uses of what they name. In Django that
+  finds 1,260 more, so that middleware and backends no longer seem unused.
+- `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
+  their signature, too. Of a method alone it says which interface asks for it.
+- `({ title }) => ..` is a use of `Props.title` in
+  `const Card: React.FC<Props> = ..`, and listed where the type is not known.
+- All signatures of an overloaded TypeScript method or function are changed.
+  `rename` changed the first one of a method.
+- In `a.size + b.size` only the `size` that is meant is changed, also where the
+  type of `b` is not known, and the line is listed. `rename` changed both, or
+  refused where the other type is in the project too.
+- `"run"` in Python's `__all__` is changed with `run`, `[Tag]` in C# with
+  `TagAttribute`, and `Lid` in Elixir with `App.Lid` where the file has
+  `alias App.Lid`. They kept the old name.
+- `Outer` is changed in `import p.Outer.Inner;`, and `Box` in
+  `const Box: Make<Box>`. Both were left, which broke the file.
+- A field that a subclass sets anew is renamed with that of its base class.
+- `rename Cup.@size` works in Ruby, and says so where `attr_reader :size` ties
+  the attribute to a method.
+- `export { load as fetch } from "./api"` is changed with `load`. It was left as
+  it is, which broke the module.
+- In `let run = run(1)` the call is renamed and the variable stays, and so do the
+  variables of loops, `catch` and `if let`, outside of which the name means the
+  renamed function or field again.
+- `rename` no longer changes `connection.alias` when the `alias` of another class
+  is meant. It says that it may be meant.
+- `rename` changes fields in Go, TypeScript, Kotlin, Scala, Dart and PHP, and
+  `item.total` in Scala. Of a Java method and a field of one name it changes the
+  one that is asked for.
+
+### Browser
+
+- `web assert` and `web wait` answer `NOT MET` when the page does not meet the
+  condition. They said `FAILED — runtime reported an error`, as for a browser
+  that broke. The exit codes stay.
+- The examples in the help of nine browser commands stand on lines of their own.
+- `web wait time:3000` and `web wait timeout:5s` are a pause. They went to the
+  page as a selector and came back as a JavaScript syntax error.
+- `web js "const t = document.title; return t"` gives `t`, and `await` works
+  outside of a function, too. Both were syntax errors.
+- An agent that writes a page to `/tmp`, which it may not, is told the path that
+  it can write instead.
+
+### Index
+
+- The first index after an update to a new version takes a third of the time in
+  a large repository, 15 seconds instead of 46 for Django.
+
+## [0.4.11] — Not published, part of 0.4.12
+
+### Navigation
+
+- Every name of an import is in the graph: `from a import X, Y`, several imports
+  of one Java or PHP package, `import a.{X, Y}` in Scala. Only one name of each
+  was. Django has 6,700 more import edges, Gson 650.
+- In Java, Kotlin, Scala, Groovy, C# and PHP an import means the type of the
+  package it names. `import java.lang.reflect.Type` counted as a use of any
+  `Type` in the project.
+- `who-calls` lists files that import a name without using it otherwise, such as
+  `pub use m::{P, Q};` and `export { X } from './a'`. It said `no callers`.
+  With one name as with several: `who-calls A B`.
+- `new Base()` in Java, C# and C++ leads to the class `Base` of that file also if
+  it declares no constructor. It led to the constructor of another `Base`.
+
+### Index
+
+- The first question in a repository no longer fails now and then with
+  `background index exited before successful publication`. The question looked
+  whether the index was being written, at the moment the writer began.
+- An index of an earlier version keeps the calls from C files to C++ after an
+  update. Calls that an earlier update lost come back with this one.
+
+### Rename
+
+- A name in an `import { … }` that goes over several lines is renamed with the
+  rest, in JavaScript and TypeScript, Scala and PHP. It stayed, and the file did
+  not compile. In Scala and PHP such an import was not understood at all.
+
+### Browser
+
+- `web assert "text=X"` holds where `web wait "text=X"` does, also for a part of
+  a longer text, and says so. `web find` and `web extract` still take the whole
+  text of an element; if they find nothing though the page says it, they name
+  the query that does.
+
+### Update
+
+- `greppy update` replaces `greppy-workspace-provider` as well if it lies beside
+  the program.
+
 ## [0.4.10] — 2026-12-23
 
 ### Browser

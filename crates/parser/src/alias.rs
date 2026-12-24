@@ -21,11 +21,19 @@ pub(crate) fn of<'t>(language: &str, node: Node<'t>) -> Option<(Node<'t>, Node<'
             let ty = field("type")?;
             Some((field("name")?, ty.child_by_field_name("type")?))
         }
-        // `typedef Table Fast;`, not the name of the struct that it holds.
-        ("cpp" | "cuda", "type_definition") => {
-            let name = field("declarator").filter(|name| name.kind() == "type_identifier")?;
-            let ty = field("type").filter(|ty| ty.child_by_field_name("body").is_none())?;
-            Some((name, ty))
+        // `typedef Table Fast;`, `typedef struct table { .. } Table;`
+        ("c" | "cpp" | "cuda", "type_definition") => {
+            let mut name = field("declarator")?;
+            while name.kind() == "pointer_declarator" {
+                name = name.child_by_field_name("declarator")?;
+            }
+            let ty = field("type").filter(|_| name.kind() == "type_identifier")?;
+            let is_record =
+                ty.kind().ends_with("_specifier") && ty.kind() != "sized_type_specifier";
+            match is_record {
+                true => Some((name, ty.child_by_field_name("name")?)),
+                false => Some((name, ty)),
+            }
         }
         ("scala", "type_definition") | ("go", "type_alias") | ("rust", "type_item") => {
             Some((field("name")?, field("type")?))
@@ -61,6 +69,7 @@ pub(crate) fn define(
     result: &mut ExtractionResult,
 ) {
     let words: &[&str] = match language {
+        "c" => &["typedef "],
         "cpp" | "cuda" => &["using ", "typedef "],
         "swift" | "kotlin" => &["typealias "],
         "dart" => &["typedef "],
@@ -98,22 +107,31 @@ pub(crate) fn define(
             continue;
         };
         let name = node_text(source, name);
-        let base = match language {
+        let mut bases: Vec<String> = match language {
             // `type Shared = Arc<Table>` has the methods of a `Table`.
-            "rust" => rust_receiver_type_owner(source, ty, ty),
-            _ => base(node_text(source, ty)).map(str::to_string),
+            "rust" => rust_receiver_type_owner(source, ty, ty)
+                .into_iter()
+                .collect(),
+            "typescript" => joined(source, ty),
+            _ => base(node_text(source, ty))
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
         };
-        let base = base.filter(|base| base != name);
+        bases.retain(|base| base != name);
         let line = node.start_position().row as u32 + 1;
+        let held = result.held.iter();
+        let held = held.filter(|(of, at, _)| of == name && *at == line);
+        bases.extend(held.map(|(_, _, ty)| ty.clone()));
         let known = result
             .nodes
             .iter_mut()
             .find(|known| known.name == name && known.start_line == line);
-        match (known, base) {
-            (Some(known), Some(base)) if known.properties.is_object() => {
-                known.properties["bases"] = json!([base]);
+        match known {
+            Some(known) if known.properties.is_object() && !bases.is_empty() => {
+                known.properties["bases"] = json!(bases);
             }
-            (None, base) if matches!(language, "go" | "swift" | "dart" | "python") => {
+            None if matches!(language, "go" | "swift" | "dart" | "python") => {
                 result.nodes.push(ExtractedNode {
                     label: "Type".into(),
                     name: name.to_string(),
@@ -121,13 +139,48 @@ pub(crate) fn define(
                     file_path: file_path.to_string(),
                     start_line: line,
                     end_line: crate::last_line(node),
-                    properties: match base {
-                        Some(base) => json!({ "bases": [base] }),
-                        None => json!({}),
+                    properties: match bases.is_empty() {
+                        false => json!({ "bases": bases }),
+                        true => json!({}),
                     },
                 });
             }
             _ => {}
+        }
+    }
+}
+
+/// The types whose members a TypeScript type has: `Box` and `Lid` of
+/// `Readonly<Box> & Lid`, and of `Box | Lid | null`.
+fn joined(source: &[u8], ty: Node<'_>) -> Vec<String> {
+    let parts = || {
+        let mut cursor = ty.walk();
+        let parts = ty.named_children(&mut cursor).collect::<Vec<_>>();
+        parts.into_iter()
+    };
+    match ty.kind() {
+        "literal_type" => Vec::new(),
+        "union_type" | "intersection_type" | "parenthesized_type" => {
+            parts().flat_map(|part| joined(source, part)).collect()
+        }
+        "generic_type" => {
+            let name = ty.child_by_field_name("name");
+            let name = name.map_or("", |name| node_text(source, name));
+            let keeps = matches!(
+                name,
+                "Readonly" | "Partial" | "Required" | "NonNullable" | "Omit" | "Pick"
+            );
+            let first = ty
+                .child_by_field_name("type_arguments")
+                .and_then(|arguments| arguments.named_child(0));
+            match first.filter(|_| keeps) {
+                Some(first) => joined(source, first),
+                None => base(name).map(str::to_string).into_iter().collect(),
+            }
+        }
+        _ => {
+            let base = base(node_text(source, ty)).map(str::to_string);
+            base.into_iter().collect()
         }
     }
 }

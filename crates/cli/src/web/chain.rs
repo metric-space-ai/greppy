@@ -30,6 +30,7 @@ pub enum ChainCommand {
     /// One session, one runtime, no teardown between steps. Stops at the
     /// first failing step so a chain cannot walk on through an unknown page
     /// state.
+    #[command(verbatim_doc_comment)]
     Do {
         /// Experimental single-request native workflow. Supports navigation,
         /// actions and wait; requires a matching runtime and stops on failure.

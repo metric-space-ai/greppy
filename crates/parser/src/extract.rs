@@ -57,6 +57,10 @@ pub struct ExtractionResult {
     pub imports: crate::imports::Imports,
     /// The types of the global values, `=Box`, until their nodes are there.
     pub(crate) globals: std::collections::HashMap<String, String>,
+    /// What other names of a type hold, by name and line: `[]{Box}`.
+    pub(crate) held: Vec<(String, u32, String)>,
+    /// Members that are read, for [`crate::reads`].
+    pub(crate) reads: Vec<crate::reads::Read>,
 }
 
 impl ExtractionResult {
@@ -70,6 +74,8 @@ impl ExtractionResult {
         self.imports.imports.extend(other.imports.imports);
         self.imports.exports.extend(other.imports.exports);
         self.globals.extend(other.globals);
+        self.held.extend(other.held);
+        self.reads.extend(other.reads);
     }
 }
 
@@ -106,12 +112,26 @@ pub fn extract(
             &mut result,
         );
     }
+    if !language.holds_script() {
+        let tree = crate::parse_once(language, source)?;
+        crate::packages::leave_out(language.name(), source, tree.root_node(), &mut result);
+    }
+    crate::reads::enter(language.name(), source, file_path, &mut result);
+    crate::attributes::leave_out(language.name(), source, &mut result);
+    if language == Language::Cpp {
+        let tree = crate::parse_once(language, source)?;
+        cpp_objects_made(source, tree.root_node(), file_path, &mut result);
+    }
     // In C a type may have the name of what it defines, so there it is one:
     // `typedef struct Point Point`.
     let own_names = matches!(language, Language::Registered(_) | Language::R);
     name_users(&mut result, language, file_path, own_names);
     type_globals(&mut result);
     crate::scopes::separate(language.name(), source, file_path, &mut result);
+    if !language.holds_script() {
+        let tree = crate::parse_once(language, source)?;
+        crate::local::mark(language.name(), tree.root_node(), source, &mut result);
+    }
     if result.imports.is_empty() {
         result.imports = crate::visible::of(language.name(), source);
     }
@@ -1958,7 +1978,10 @@ fn rust_value_owner(source: &[u8], receiver: Node<'_>, at: Node<'_>) -> Option<S
     if let Some(owner) = rust_option_pattern_owner(source, at, receiver_text) {
         return owner.map(str::to_string);
     }
-    rust_named_value_owner(source, at, receiver_text, 0)
+    rust_named_value_owner(source, at, receiver_text, 0).or_else(|| {
+        // `Can.paint()` with `struct Can;`
+        crate::rust_elements::is_type_name(receiver_text).then(|| receiver_text.to_string())
+    })
 }
 
 /// Smart pointers whose methods a Rust receiver reaches through `Deref`:
@@ -3071,6 +3094,20 @@ fn walk_rust_usages<'t, F: FnMut(Node<'t>, &str, Option<&str>)>(
             return;
         }
     }
+    // `Make<Ink = u8>` names the `Ink` of `Make`.
+    if node.kind() == "type_binding" {
+        let of = node.up().and_then(|list| list.up());
+        let of = of.and_then(|all| all.child_by_field_name("type"));
+        let of = of.map(|of| node_text(source, rust_reference_leaf(of)));
+        let name = node.child_by_field_name("name");
+        let is_std = |of: &&str| {
+            of.ends_with("Iterator") || matches!(*of, "Future" | "Stream" | "Deref" | "Fn")
+        };
+        if let (Some(of), Some(name)) = (of.filter(|of| !is_std(of)), name) {
+            let text = node_text(source, name);
+            emit(name, text, Some(&format!("{of}::{text}")));
+        }
+    }
     // Descend into every child.
     for i in 0..node.child_count() {
         if let Some(child) = node.child(i) {
@@ -3672,6 +3709,49 @@ fn generic_bounds(source: &[u8], func: Node<'_>) -> Vec<GenericBound> {
     out
 }
 
+/// The trait of the `impl` around `item`.
+fn rust_trait_of_impl<'a>(source: &'a [u8], item: Node<'_>) -> Option<&'a str> {
+    let around = item.up().and_then(|list| list.up());
+    let of = around
+        .filter(|around| around.kind() == "impl_item")
+        .and_then(|around| around.child_by_field_name("trait"))?;
+    Some(impl_type_name(source, of)).filter(|name| !name.is_empty())
+}
+
+fn rust_associated(source: &[u8], item: Node<'_>, owner: &str, kind: &str) -> serde_json::Value {
+    let mut properties = serde_json::json!({ "owner": owner, "kind": kind });
+    if let Some(of) = rust_trait_of_impl(source, item) {
+        properties["rust_trait_impl"] = serde_json::json!(of);
+    }
+    properties
+}
+
+/// The traits that the type parameter `name` has where `at` stands.
+fn rust_bounds_of(source: &[u8], at: Node<'_>, name: &str) -> Vec<String> {
+    let mut around = at.up();
+    while let Some(item) = around {
+        if matches!(item.kind(), "function_item" | "impl_item" | "trait_item") {
+            let is_own = |parameters: Node<'_>| {
+                (0..parameters.named_child_count())
+                    .filter_map(|index| parameters.named_child(index))
+                    .filter(|parameter| parameter.kind() == "type_parameter")
+                    .filter_map(|parameter| named_child_of_kinds(parameter, &["type_identifier"]))
+                    .any(|its| node_text(source, its) == name)
+            };
+            if item
+                .child_by_field_name("type_parameters")
+                .is_some_and(is_own)
+            {
+                let mut bounds = generic_bounds(source, item);
+                bounds.retain(|bound| bound.type_param == name);
+                return bounds.into_iter().map(|bound| bound.bound).collect();
+            }
+        }
+        around = item.up();
+    }
+    Vec::new()
+}
+
 /// Push one [`GenericBound`] per concrete trait inside a `trait_bounds` node
 /// (`: A + B + 'a`). Lifetimes and builtin/primitive type names are skipped.
 fn push_trait_bounds(
@@ -3753,6 +3833,7 @@ fn extract_component(
         .map_err(|e| greppy_core::Error::Parse(format!("compile {} queries: {e}", d.name)))?;
     let mut result = crate::spec::spec_extract(language, d.spec, queries, source, file_path)?;
     let Some(script) = crate::script::component_script(source) else {
+        crate::component::enter(source, None, file_path, &mut result);
         return Ok(result);
     };
     crate::forget_tree();
@@ -3783,6 +3864,18 @@ fn extract_component(
         line += between.iter().filter(|byte| **byte == b'\n').count() as u32;
         counted = at;
         if names.contains(name) && seen.insert((line, name)) {
+            // `{{ total() }}`
+            if source[at + name.len()..].starts_with(b"(") {
+                result.edges.push(ExtractedEdge {
+                    edge_type: "CALLS".into(),
+                    source_qualified_name: format!("{file_path}::__file__"),
+                    target_qualified_name: format!("{file_path}::Function::{name}"),
+                    file_path: file_path.to_string(),
+                    line,
+                    properties: serde_json::json!({ "callee_name": name, "callee_text": name }),
+                });
+                continue;
+            }
             result.edges.push(ExtractedEdge {
                 edge_type: "USAGE".into(),
                 source_qualified_name: format!("{file_path}::__file__"),
@@ -3793,6 +3886,7 @@ fn extract_component(
             });
         }
     }
+    crate::component::enter(source, Some(&script), file_path, &mut result);
     Ok(result)
 }
 
@@ -3912,12 +4006,20 @@ impl JsTwins {
         let mut twins = Self::default();
         let mut taken: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(result.nodes.len());
-        if result
-            .nodes
-            .iter()
-            .filter(|node| !node.qualified_name.is_empty())
-            .all(|node| taken.insert(node.qualified_name.clone()))
-        {
+        let mut others = std::collections::HashSet::new();
+        let mut functions = std::collections::HashSet::new();
+        let mut one_each = true;
+        for node in &result.nodes {
+            one_each &= node.qualified_name.is_empty() || taken.insert(node.qualified_name.clone());
+            match node.label.as_str() {
+                "Function" => functions.insert(node.name.clone()),
+                "Variable" | "Class" | "Interface" | "Type" | "Enum" => {
+                    others.insert(node.name.clone())
+                }
+                _ => false,
+            };
+        }
+        if one_each && others.is_disjoint(&functions) {
             return twins;
         }
         taken.extend(result.nodes.iter().map(|node| node.qualified_name.clone()));
@@ -3945,7 +4047,11 @@ impl JsTwins {
                 .iter()
                 .map(|(definition, _)| js_ts_scope(*definition).id())
                 .collect();
-            if scopes.len() < 2 {
+            // `const run = …; const api = { run() {} };`
+            let is_beside = definitions.iter().all(|(definition, name)| {
+                others.contains(name) && js_ts_scope(*definition).kind() == "object"
+            });
+            if scopes.len() < 2 && !is_beside {
                 continue;
             }
             // The graph nodes of this name, matched by their lines. Where the
@@ -4764,6 +4870,25 @@ fn try_emit_js_ts_usage(
     bindings: &mut JsBindings<'_>,
     result: &mut ExtractionResult,
 ) {
+    if let Some(module) = crate::imports::loaded_later(node, source) {
+        let stem = module.rsplit('/').next().unwrap_or(module);
+        let stem = stem.split('.').next().unwrap_or(stem);
+        result.edges.push(ExtractedEdge {
+            edge_type: "USAGE".into(),
+            source_qualified_name: js_ts_enclosing_qname(
+                node,
+                source,
+                file_path,
+                effect_import,
+                twins,
+            ),
+            target_qualified_name: format!("{file_path}::__ref__::{stem}"),
+            file_path: file_path.to_owned(),
+            line: node.start_position().row as u32 + 1,
+            properties: serde_json::json!({ "ref_name": stem, (crate::imports::LOADS): module }),
+        });
+        return;
+    }
     if !matches!(node.kind(), "identifier" | "type_identifier") {
         return;
     }
@@ -5170,6 +5295,7 @@ fn emit_js_ts_declarators(
         let Some(name_node) = vd.child_by_field_name("name") else {
             continue;
         };
+        let before = result.nodes.len();
         match name_node.kind() {
             "object_pattern" | "array_pattern" => {
                 emit_js_ts_destructured(name_node, vd, source, file_path, effect_import, result);
@@ -5183,6 +5309,11 @@ fn emit_js_ts_declarators(
                     effect_import,
                     result,
                 );
+            }
+        }
+        if crate::imports::is_import(vd, source) {
+            for node in &mut result.nodes[before..] {
+                node.properties = serde_json::json!({ "import": true });
             }
         }
     }
@@ -5295,8 +5426,35 @@ fn push_js_ts_variable(
         file_path: file_path.to_string(),
         start_line: decl.start_position().row as u32 + 1,
         end_line: crate::last_line(decl),
-        properties: serde_json::json!({}),
+        properties: if js_ts_plain_value(decl, source, effect_import) {
+            serde_json::json!({ "holds": "value" })
+        } else {
+            serde_json::json!({})
+        },
     });
+}
+
+/// Whether nothing can call what the variable holds.
+fn js_ts_plain_value(decl: Node<'_>, source: &[u8], effect_import: bool) -> bool {
+    let is_name = |name: Node<'_>| name.kind() == "identifier";
+    if !decl.child_by_field_name("name").is_some_and(is_name) {
+        return false;
+    }
+    let Some(value) = decl.child_by_field_name("value") else {
+        return false;
+    };
+    match value.kind() {
+        "number" | "string" | "template_string" | "true" | "false" | "null" | "array"
+        | "object" | "regex" => decl.up().is_some_and(|parent| {
+            let kind = parent.child_by_field_name("kind");
+            kind.is_some_and(|kind| node_text(source, kind) == "const")
+        }),
+        "call_expression" if effect_import => {
+            let function = value.child_by_field_name("function");
+            function.is_some_and(|function| node_text(source, function) == "Effect.gen")
+        }
+        _ => false,
+    }
 }
 
 /// Effect.fn(name)(callback) creates a callable binding; Effect.gen and
@@ -5564,6 +5722,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     emit_python_usages(source, root, file_path, &file_module_qname, &mut result);
 
     crate::receivers::annotate(Language::Python, source, root, &mut result);
+    crate::reads::in_strings(source, root, &mut result);
     Ok(result)
 }
 
@@ -5718,7 +5877,11 @@ fn emit_python_usages(
         && !is_definition_name(node)
     {
         let text = node_text(source, node);
-        if !text.is_empty() && !is_python_usage_keyword(text) {
+        // The name in `box.size` has an edge of its own. Together the two name a
+        // definition only as `Form.Meta` does, a type within a type.
+        let is_of_type = |name: &str| name.starts_with(|first: char| first.is_uppercase());
+        let is_told = node.kind() != "attribute" || text.split('.').all(is_of_type);
+        if is_told && !text.is_empty() && !is_python_usage_keyword(text) {
             let source_qname = python_enclosing_usage_qname(source, node, file_path)
                 .unwrap_or_else(|| file_module_qname.to_string());
             result.edges.push(ExtractedEdge {
@@ -5737,9 +5900,16 @@ fn emit_python_usages(
         }
     }
 
+    // `shop` and `cart` of `from shop.cart import total` are modules.
+    let module = match node.kind() {
+        "import_from_statement" => node.child_by_field_name("module_name"),
+        _ => None,
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        emit_python_usages(source, child, file_path, file_module_qname, result);
+        if Some(child) != module {
+            emit_python_usages(source, child, file_path, file_module_qname, result);
+        }
     }
 }
 
@@ -5759,7 +5929,7 @@ fn emit_python_usages(
 /// rather than the ambiguous `path` property keeps plain `import a.b` /
 /// `import a.c` (distinct modules) correctly separate.
 fn collapse_python_imports(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     // line (1-based) → module name, for every import statement in the file.
     // From-imports key on the `module_name` field; plain imports on the base
@@ -5767,14 +5937,10 @@ fn collapse_python_imports(source: &[u8], root: Node<'_>, result: &mut Extractio
     let mut line_module: HashMap<u32, String> = HashMap::new();
     collect_python_import_modules(source, root, &mut line_module);
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    result.edges.retain(|edge| {
-        if edge.edge_type != "IMPORTS" {
-            return true;
-        }
+    one_import_per_module(result, |edge| {
         // Fall back to the `path` property's module prefix if the line is not
         // mapped (defensive — every IMPORTS edge should sit on a mapped line).
-        let module = line_module.get(&edge.line).cloned().unwrap_or_else(|| {
+        line_module.get(&edge.line).cloned().unwrap_or_else(|| {
             let path = edge
                 .properties
                 .get("path")
@@ -5784,9 +5950,39 @@ fn collapse_python_imports(source: &[u8], root: Node<'_>, result: &mut Extractio
                 Some((prefix, _last)) => prefix.to_string(),
                 None => path.to_string(),
             }
-        });
-        seen.insert((edge.source_qualified_name.clone(), module))
+        })
     });
+}
+
+/// Keep the first import of each `module` in a file. It notes the names of the
+/// others under `also`, each with its line: they are uses as well.
+fn one_import_per_module(result: &mut ExtractionResult, module: impl Fn(&ExtractedEdge) -> String) {
+    let mut first = std::collections::HashMap::<(String, String), usize>::new();
+    let mut others = std::collections::HashMap::<usize, Vec<serde_json::Value>>::new();
+    let mut kept = Vec::with_capacity(result.edges.len());
+    for edge in std::mem::take(&mut result.edges) {
+        if edge.edge_type == "IMPORTS" {
+            let key = (edge.source_qualified_name.clone(), module(&edge));
+            if let Some(first) = first.get(&key) {
+                others.entry(*first).or_default().push(import_noted(&edge));
+                continue;
+            }
+            first.insert(key, kept.len());
+        }
+        kept.push(edge);
+    }
+    for (at, also) in others {
+        kept[at].properties["also"] = also.into();
+    }
+    result.edges = kept;
+}
+
+fn import_noted(edge: &ExtractedEdge) -> serde_json::Value {
+    serde_json::json!({
+        "imported_name": edge.properties.get("imported_name"),
+        "path": edge.properties.get("path"),
+        "line": edge.line,
+    })
 }
 
 /// Walk the tree and record, for each import statement's start line, the
@@ -6296,6 +6492,10 @@ fn rust_macro_token_edges(source: &[u8], root: Node<'_>, file_path: &str) -> Vec
                             "callee_name": text,
                             "rust_macro_tokens": name,
                         });
+                        if crate::reads::is_one_of_several(source, child.start_byte(), text) {
+                            properties[crate::reads::PLACES] =
+                                serde_json::json!([[line, child.start_byte()]]);
+                        }
                         if previous_kind == "." {
                             properties["callee_form"] = serde_json::json!("receiver");
                             let receiver = index.checked_sub(2).map(|i| children[i]);
@@ -6821,17 +7021,22 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     crate::scopes::COLUMN.into(),
                     serde_json::json!(def_node.start_position().column),
                 );
+                // `trait Loud: Draw`
+                if let Some(bounds) = def_node
+                    .child_by_field_name("bounds")
+                    .filter(|_| label == "Interface")
+                {
+                    let mut all = Vec::new();
+                    push_trait_bounds(source, bounds, "", &mut all);
+                    if !all.is_empty() {
+                        let all: Vec<_> = all.into_iter().map(|of| of.bound).collect();
+                        properties.insert("bases".into(), serde_json::json!(all));
+                    }
+                }
                 // A method of `impl Trait for Type` is reached through every
                 // call of the trait's method on a `dyn Trait` / generic value.
                 if label == "Method" {
-                    let trait_impl = def_node
-                        .up()
-                        .and_then(|list| list.up())
-                        .filter(|item| item.kind() == "impl_item")
-                        .and_then(|item| item.child_by_field_name("trait"))
-                        .map(|name| impl_type_name(source, name))
-                        .filter(|name| !name.is_empty());
-                    if let Some(trait_name) = trait_impl {
+                    if let Some(trait_name) = rust_trait_of_impl(source, def_node) {
                         properties.insert(
                             "rust_trait_impl".into(),
                             serde_json::Value::String(trait_name.to_string()),
@@ -7151,6 +7356,11 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             });
                             properties[crate::scopes::COLUMN] =
                                 serde_json::json!(node.start_position().column);
+                            if crate::reads::is_one_of_several(source, node.start_byte(), text) {
+                                let line = node.start_position().row + 1;
+                                properties[crate::reads::PLACES] =
+                                    serde_json::json!([[line, node.start_byte()]]);
+                            }
                             if let Some(owner) = anyhow_factory_owner {
                                 properties["receiver_anyhow_factory_owner"] =
                                     serde_json::json!(owner);
@@ -7173,12 +7383,28 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                     "receiver_owner".into(),
                                     serde_json::Value::String(owner.to_string()),
                                 );
+                                let bounds = rust_bounds_of(source, node, owner);
+                                if !bounds.is_empty() {
+                                    object.insert(
+                                        "receiver_bounds".into(),
+                                        serde_json::json!(bounds),
+                                    );
+                                }
                             }
                             if let (Some(owner), Some(object)) =
                                 (receiver_return_of, properties.as_object_mut())
                             {
                                 // The receiver is what this call returns:
                                 // the resolver reads its declared return type.
+                                // `T::make(1).paint()`
+                                let of = owner.rsplit_once("::").map_or("", |(of, _)| of);
+                                let bounds = rust_bounds_of(source, node, of);
+                                if !bounds.is_empty() {
+                                    object.insert(
+                                        "receiver_bounds".into(),
+                                        serde_json::json!(bounds),
+                                    );
+                                }
                                 object.insert(
                                     "receiver_return_of".into(),
                                     serde_json::Value::String(owner.to_string()),
@@ -7204,6 +7430,16 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                                         "rust_local_type_owner".into(),
                                         serde_json::json!(true),
                                     );
+                                    // `T::make()`
+                                    let of = path.strip_suffix(text);
+                                    let of = of.and_then(|path| path.strip_suffix("::"));
+                                    let bounds = rust_bounds_of(source, node, of.unwrap_or(""));
+                                    if !bounds.is_empty() {
+                                        object.insert(
+                                            "receiver_bounds".into(),
+                                            serde_json::json!(bounds),
+                                        );
+                                    }
                                 }
                                 object.insert(
                                     "callee_path".into(),
@@ -7286,6 +7522,11 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                 line: node.start_position().row as u32 + 1,
                 properties: {
                     let mut properties = serde_json::json!({ "ref_name": text });
+                    if crate::reads::is_one_of_several(source, node.start_byte(), text) {
+                        let line = node.start_position().row + 1;
+                        properties[crate::reads::PLACES] =
+                            serde_json::json!([[line, node.start_byte()]]);
+                    }
                     if rust_reference_is_type_usage(node) {
                         properties["rust_type_reference"] = serde_json::json!(true);
                         if ref_path.is_none()
@@ -7326,6 +7567,12 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             path.split("::").next().unwrap_or(""),
                         ) {
                             object.insert("ref_local_binding".into(), serde_json::json!(true));
+                            let of = path.strip_suffix(text);
+                            let of = of.and_then(|path| path.strip_suffix("::"));
+                            let bounds = rust_bounds_of(source, node, of.unwrap_or(""));
+                            if !bounds.is_empty() {
+                                object.insert("receiver_bounds".into(), serde_json::json!(bounds));
+                            }
                         }
                         object.insert(
                             "ref_path".into(),
@@ -7446,6 +7693,12 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     let trait_name = impl_type_name(source, trait_cap.node);
                     let impl_type = impl_type_name(source, type_cap.node);
                     if !trait_name.is_empty() && !impl_type.is_empty() {
+                        // Which traits a type has, for those that call what a
+                        // trait does for all of them.
+                        let row = [impl_type, trait_name, ""].map(str::to_string);
+                        if !result.imports.imports.contains(&row) {
+                            result.imports.imports.push(row);
+                        }
                         let line = type_cap.node.start_position().row as u32 + 1;
                         result.edges.push(ExtractedEdge {
                             edge_type: "IMPLEMENTS".into(),
@@ -7539,10 +7792,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             file_path: file_path.to_string(),
                             start_line: item.start_position().row as u32 + 1,
                             end_line: crate::last_line(item),
-                            properties: serde_json::json!({
-                                "owner": owner,
-                                "kind": "associated_const",
-                            }),
+                            properties: rust_associated(source, item, owner, "associated_const"),
                         });
                     }
                 }
@@ -7562,10 +7812,7 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                             file_path: file_path.to_string(),
                             start_line: item.start_position().row as u32 + 1,
                             end_line: crate::last_line(item),
-                            properties: serde_json::json!({
-                                "owner": owner,
-                                "kind": "associated_type",
-                            }),
+                            properties: rust_associated(source, item, owner, "associated_type"),
                         });
                     }
                 }
@@ -8127,7 +8374,120 @@ fn extract_ruby(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
     ruby_emit_references(source, root, file_path, &file_module_qname, &mut result);
 
     crate::receivers::annotate(Language::Ruby, source, root, &mut result);
+    ruby_symbols(source, root, file_path, &mut result);
     Ok(result)
+}
+
+/// `map(&:area)` calls the `area` of what it goes through, and
+/// `before_action :check` or `private :check` name a method of the class.
+fn ruby_symbols(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let methods: std::collections::HashSet<String> = result
+        .nodes
+        .iter()
+        .filter(|node| node.label == "Method")
+        .map(|node| node.qualified_name.clone())
+        .collect();
+    let mut found = Vec::new();
+    crate::up::each(root, &mut |node| {
+        if node.kind() != "simple_symbol" {
+            return;
+        }
+        let name = node_text(source, node).trim_start_matches(':');
+        let Some(around) = node.up() else { return };
+        let member = if around.kind() == "block_argument" {
+            serde_json::json!({})
+        } else {
+            // `rescue_from Lost, with: :handle`, `only: [:show]`
+            let part = match around.kind() {
+                "array" => around.up(),
+                _ => Some(around),
+            };
+            let list = match part.map(|part| part.kind()) {
+                Some("pair") => part.and_then(|part| part.up()),
+                _ => part,
+            };
+            let call = list
+                .filter(|list| list.kind() == "argument_list")
+                .and_then(|list| list.up());
+            let Some(call) = call.filter(|call| call.kind() == "call") else {
+                return;
+            };
+            let called = call.child_by_field_name("method");
+            let called = called.map_or("", |called| node_text(source, called));
+            let receiver = call.child_by_field_name("receiver");
+            let is_own = receiver.is_none_or(|of| of.kind() == "self");
+            let class = ruby_class_around(source, node);
+            let Some(class) = class.filter(|_| is_own && !called.starts_with("attr_")) else {
+                return;
+            };
+            if !methods.contains(&format!("{file_path}::{class}::{name}")) {
+                return;
+            }
+            match names_own_method(called) {
+                true => serde_json::json!({ "of": class }),
+                false => serde_json::json!({}),
+            }
+        };
+        let start = node.start_byte() + 1;
+        let line = node.start_position().row as u32 + 1;
+        let mut properties = serde_json::json!({
+            "callee_text": name,
+            "callee_name": name,
+            "member": member,
+        });
+        if crate::reads::is_one_of_several(source, start, name) {
+            properties[crate::reads::PLACES] = serde_json::json!([[line, start]]);
+        }
+        found.push(ExtractedEdge {
+            edge_type: "CALLS".into(),
+            source_qualified_name: ruby_enclosing_qname(source, node, file_path)
+                .unwrap_or_else(|| format!("{file_path}::__file__")),
+            target_qualified_name: format!("{file_path}::Function::{name}"),
+            file_path: file_path.to_string(),
+            line,
+            properties,
+        });
+    });
+    result.edges.extend(found);
+}
+
+fn ruby_class_around<'a>(source: &'a [u8], node: Node<'_>) -> Option<&'a str> {
+    let mut around = node.up();
+    while let Some(at) = around {
+        if matches!(at.kind(), "class" | "module") {
+            return Some(node_text(source, at.child_by_field_name("name")?));
+        }
+        around = at.up();
+    }
+    None
+}
+
+/// Whether the symbols that `call` is given name methods of the class.
+fn names_own_method(call: &str) -> bool {
+    let is_hook = [
+        "before_", "after_", "around_", "skip_", "prepend_", "append_",
+    ]
+    .iter()
+    .any(|start| call.starts_with(start));
+    is_hook
+        || matches!(
+            call,
+            "validate"
+                | "helper_method"
+                | "private"
+                | "public"
+                | "protected"
+                | "private_class_method"
+                | "module_function"
+                | "method"
+                | "instance_method"
+                | "send"
+                | "__send__"
+                | "public_send"
+                | "respond_to?"
+                | "alias_method"
+                | "rescue_from"
+        )
 }
 
 /// Mark Ruby calls whose receiver is a statically named constant as receiver
@@ -8696,6 +9056,19 @@ fn java_collapse_imports_per_package(result: &mut ExtractionResult) {
         }
     }
 
+    let mut also = std::collections::HashMap::<usize, Vec<serde_json::Value>>::new();
+    for at in &drop {
+        let edge = &result.edges[*at];
+        let path = edge.properties.get("path").and_then(|path| path.as_str());
+        let package = java_import_package(path.unwrap_or(""));
+        if let Some(kept) = kept.get(&(edge.source_qualified_name.clone(), package)) {
+            also.entry(*kept).or_default().push(import_noted(edge));
+        }
+    }
+    for (at, mut also) in also {
+        also.sort_by_key(|import| (import["line"].as_u64(), import["path"].to_string()));
+        result.edges[at].properties["also"] = also.into();
+    }
     let mut idx = 0;
     result.edges.retain(|_| {
         let keep = !drop.contains(&idx);
@@ -9223,6 +9596,62 @@ fn extract_c_cpp(
     Ok(result)
 }
 
+/// `new Box(1)`, `Box box(1);`, `Box box{1};` and `Box box;` call a constructor.
+fn cpp_objects_made(source: &[u8], root: Node<'_>, file_path: &str, result: &mut ExtractionResult) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        stack.extend((0..node.named_child_count()).filter_map(|i| node.named_child(i)));
+        let is_new = node.kind() == "new_expression";
+        let declares = || {
+            let mut cursor = node.walk();
+            let mut declarators = node.children_by_field_name("declarator", &mut cursor);
+            declarators.any(|declarator| match declarator.kind() {
+                "identifier" => true,
+                "init_declarator" => declarator
+                    .child_by_field_name("value")
+                    .is_some_and(|it| matches!(it.kind(), "argument_list" | "initializer_list")),
+                _ => false,
+            }) && !(0..node.named_child_count())
+                .filter_map(|i| node.named_child(i))
+                .any(|child| node_text(source, child) == "extern")
+        };
+        if !is_new && (node.kind() != "declaration" || !declares()) {
+            continue;
+        }
+        let Some(name) = node
+            .child_by_field_name("type")
+            .and_then(|ty| cpp_type_name(source, ty))
+        else {
+            continue;
+        };
+        let mut properties = serde_json::json!({ "callee_name": name, "callee_text": name });
+        // A type without a constructor of its own is only used there.
+        properties["makes"] = serde_json::json!(if is_new { "new" } else { "variable" });
+        result.edges.push(ExtractedEdge {
+            edge_type: "CALLS".into(),
+            source_qualified_name: c_cpp_reference_source_qname(source, node, file_path),
+            target_qualified_name: format!("{file_path}::Function::{name}"),
+            file_path: file_path.to_string(),
+            line: node.start_position().row as u32 + 1,
+            properties,
+        });
+    }
+}
+
+/// `Box` of `Box`, `shapes::Box` and `Box<int>`; nothing of `std`.
+fn cpp_type_name<'a>(source: &'a [u8], ty: Node<'_>) -> Option<&'a str> {
+    match ty.kind() {
+        "type_identifier" => Some(node_text(source, ty)),
+        "template_type" => cpp_type_name(source, ty.child_by_field_name("name")?),
+        "qualified_identifier" => {
+            let scope = ty.child_by_field_name("scope");
+            let is_std = scope.is_some_and(|scope| node_text(source, scope) == "std");
+            (!is_std).then(|| cpp_type_name(source, ty.child_by_field_name("name")?))?
+        }
+        _ => None,
+    }
+}
+
 /// Drop the spec path's typedef `Type` and `Namespace` nodes (neither is a
 /// graph node here), then relabel `Struct` / `Union` → `Class`
 /// (rewriting the `::{label}::` qname segment). Every C / C++ `struct` /
@@ -9430,21 +9859,8 @@ fn c_cpp_named_type_members(
         };
         match child.kind() {
             // Struct / class / union body field → a Field node
-            // (qname `{class}.{name}`). Function-pointer fields are skipped.
-            "field_declaration" => {
-                if label != "Class" {
-                    continue;
-                }
-                if c_cpp_is_func_ptr_field(child) {
-                    continue;
-                }
-                let Some(name_node) = c_cpp_field_name_node(child) else {
-                    continue;
-                };
-                let fname = node_text(source, name_node);
-                if fname.is_empty() {
-                    continue;
-                }
+            // (qname `{class}.{name}`), one for each name of `int a, *b;`.
+            "field_declaration" if label == "Class" => {
                 let mut props = serde_json::Map::new();
                 if let Some(ty) = child.child_by_field_name("type") {
                     props.insert(
@@ -9452,15 +9868,18 @@ fn c_cpp_named_type_members(
                         serde_json::Value::String(node_text(source, ty).to_string()),
                     );
                 }
-                result.nodes.push(ExtractedNode {
-                    label: "Field".into(),
-                    name: fname.to_string(),
-                    qualified_name: format!("{owner_prefix}::{fname}"),
-                    file_path: file_path.to_string(),
-                    start_line: child.start_position().row as u32 + 1,
-                    end_line: crate::last_line(child),
-                    properties: serde_json::Value::Object(props),
-                });
+                for name in c_cpp_field_names(child) {
+                    let name = node_text(source, name);
+                    result.nodes.push(ExtractedNode {
+                        label: "Field".into(),
+                        name: name.to_string(),
+                        qualified_name: format!("{owner_prefix}::{name}"),
+                        file_path: file_path.to_string(),
+                        start_line: child.start_position().row as u32 + 1,
+                        end_line: crate::last_line(child),
+                        properties: serde_json::Value::Object(props.clone()),
+                    });
+                }
             }
             // Enum body member → a Variable node (qname `{enum}.{name}`).
             "enumerator" => {
@@ -9492,38 +9911,36 @@ fn c_cpp_named_type_members(
     }
 }
 
-/// The identifier node naming a C / C++ `field_declaration`: the `declarator`
-/// field, unwrapping a single `pointer_declarator` / `array_declarator` layer
-/// to its inner declarator. Returns `None` when the field has no plain
-/// declarator (e.g. an anonymous struct member).
-fn c_cpp_field_name_node(field: Node<'_>) -> Option<Node<'_>> {
-    let name_node = field
-        .child_by_field_name("declarator")
-        .or_else(|| field.child_by_field_name("name"))?;
-    match name_node.kind() {
-        "pointer_declarator" | "array_declarator" => name_node.child_by_field_name("declarator"),
-        _ => Some(name_node),
-    }
+/// The names that a C / C++ `field_declaration` declares: `a`, `b` and `run` of
+/// `int a, *b, (*run)(int);`. A method that is only declared is none.
+fn c_cpp_field_names(field: Node<'_>) -> Vec<Node<'_>> {
+    field
+        .children_by_field_name("declarator", &mut field.walk())
+        .filter_map(c_cpp_declared_field)
+        .collect()
 }
 
-/// Whether a `field_declaration`'s declarator chain is a function pointer
-/// (`void (*fn)(int)`), which is skipped.
-fn c_cpp_is_func_ptr_field(field: Node<'_>) -> bool {
-    let mut decl = field.child_by_field_name("declarator");
-    let mut depth = 0;
-    while let Some(cur) = decl {
-        if depth >= 8 {
-            break;
+fn c_cpp_declared_field(mut node: Node<'_>) -> Option<Node<'_>> {
+    let mut is_pointer = false;
+    let mut is_function = false;
+    while node.kind() != "field_identifier" {
+        match node.kind() {
+            // The pointer of `*make()` belongs to what it gives.
+            "function_declarator" => (is_function, is_pointer) = (true, false),
+            "pointer_declarator" | "reference_declarator" => is_pointer = true,
+            _ => {}
         }
-        if cur.kind() == "function_declarator" {
-            return true;
-        }
-        decl = cur
-            .child_by_field_name("declarator")
-            .or_else(|| (0..cur.named_child_count()).find_map(|k| cur.named_child(k)));
-        depth += 1;
+        let inner = node.child_by_field_name("declarator");
+        node = inner.or_else(|| {
+            let is_name = |part: &Node<'_>| {
+                part.kind().ends_with("declarator") || part.kind() == "field_identifier"
+            };
+            (0..node.named_child_count())
+                .filter_map(|at| node.named_child(at))
+                .find(is_name)
+        })?;
     }
-    false
+    (!is_function || is_pointer).then_some(node)
 }
 
 /// First named child of `node` whose kind is `kind`.
@@ -9740,6 +10157,15 @@ fn c_cpp_try_emit_usage(
 /// the `name:` of a type declaration.
 fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
     let mut current = node.up();
+    // `struct Box { .. } box;` defines it. A `typedef` before it leads from its
+    // own name to the struct.
+    let defines = c_defines_type(node)
+        && current
+            .and_then(|of| of.up())
+            .is_none_or(|around| around.kind() != "type_definition");
+    if defines {
+        return false;
+    }
     let mut depth = 0;
     while let Some(parent) = current {
         if depth >= 10 {
@@ -9760,6 +10186,15 @@ fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
         depth += 1;
     }
     false
+}
+
+/// Whether `node` is the name in `struct Box { .. }`, and not in `struct Box *b`.
+pub(crate) fn c_defines_type(node: Node<'_>) -> bool {
+    node.up().is_some_and(|of| {
+        of.kind().ends_with("_specifier")
+            && of.child_by_field_name("body").is_some()
+            && of.child_by_field_name("name") == Some(node)
+    })
 }
 
 /// Reconstruct the qname of the C/C++ function containing a reference. Free
@@ -9785,7 +10220,7 @@ fn c_cpp_function_name<'a>(
     source: &'a [u8],
     function: Node<'_>,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    let declarator = function.child_by_field_name("declarator")?;
+    let declarator = crate::spec::function_declarator(function)?;
     let (name, qualifier) = c_cpp_declarator_name(source, declarator)?;
     let owner = qualifier.or_else(|| c_cpp_enclosing_class_name(source, function));
     Some((name, owner))
@@ -9808,7 +10243,7 @@ fn c_cpp_declarator_name<'a>(
             let (leaf, _) = c_cpp_declarator_name(source, name)?;
             Some((leaf, owner))
         }
-        _ => c_cpp_declarator_name(source, declarator.child_by_field_name("declarator")?),
+        _ => c_cpp_declarator_name(source, crate::spec::inner_declarator(declarator)?),
     }
 }
 
@@ -10634,22 +11069,17 @@ fn emit_php_type_members(
 /// namespace prefix is the `use` path with its final (class/function) segment
 /// dropped. Single-clause imports are unaffected.
 fn collapse_php_imports(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     // line (1-based) → namespace prefix, for every `use` clause in the file.
     let mut line_namespace: HashMap<u32, String> = HashMap::new();
     collect_php_use_namespaces(source, root, &mut line_namespace);
 
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    result.edges.retain(|edge| {
-        if edge.edge_type != "IMPORTS" {
-            return true;
-        }
+    one_import_per_module(result, |edge| {
         // Derive the namespace from the edge's `path` property (the full dotted
         // `App\Core\X`), falling back through the AST line map. Dropping the last
         // `\`-segment yields the namespace `App\Core`.
-        let namespace = edge
-            .properties
+        edge.properties
             .get("path")
             .and_then(|v| v.as_str())
             .map(|p| match p.rsplit_once('\\') {
@@ -10657,8 +11087,7 @@ fn collapse_php_imports(source: &[u8], root: Node<'_>, result: &mut ExtractionRe
                 None => p.to_string(),
             })
             .or_else(|| line_namespace.get(&edge.line).cloned())
-            .unwrap_or_default();
-        seen.insert((edge.source_qualified_name.clone(), namespace))
+            .unwrap_or_default()
     });
 }
 
@@ -11516,6 +11945,16 @@ fn kotlin_is_usage_reference(node: Node<'_>) -> bool {
             "navigation_expression" if !kotlin_is_navigation_receiver(parent, node) => {
                 return false;
             }
+            // `make()?.area()` calls `area`, whatever stands before it.
+            "navigation_expression"
+                if parent.named_child(parent.named_child_count().saturating_sub(1))
+                    == Some(node)
+                    && parent.up().is_some_and(|call| {
+                        call.kind() == "call_expression" && call.named_child(0) == Some(parent)
+                    }) =>
+            {
+                return false;
+            }
             _ => {}
         }
         child = parent;
@@ -11734,7 +12173,11 @@ fn is_kotlin_builtin_type(name: &str) -> bool {
 
 /// Java-grammar class-like declaration kinds. `interface_declaration` is folded
 /// into "Class" (there is no distinct interface node kind for Groovy).
-const GROOVY_CLASS_KINDS: [&str; 2] = ["class_declaration", "interface_declaration"];
+const GROOVY_CLASS_KINDS: [&str; 3] = [
+    "class_declaration",
+    "interface_declaration",
+    "annotation_type_declaration",
+];
 
 fn extract_groovy(
     d: &'static crate::registry::LangDef,
@@ -11770,7 +12213,7 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "class_declaration" | "interface_declaration" => {
+            kind if GROOVY_CLASS_KINDS.contains(&kind) => {
                 let Some(name) = node
                     .child_by_field_name("name")
                     .map(|n| node_text(source, n).to_string())
@@ -11800,10 +12243,13 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                         groovy_class_members(source, body, &name, file_path, result);
                     }
                 }
-                // Do NOT descend past the class into its bodies via the generic
-                // stack: `groovy_class_members` already handled direct members,
-                // and C does not re-walk method bodies for further defs. But a
-                // nested class inside the body is rare and out of scope here.
+                // `groovy_class_members` already handled the direct members, so
+                // of the body only the types within it are left.
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut c = body.walk();
+                    let types = body.named_children(&mut c);
+                    stack.extend(types.filter(|of| GROOVY_CLASS_KINDS.contains(&of.kind())));
+                }
             }
             // Top-level (script) function → a "Function". The Java grammar
             // parses a `def f(){}` as `function_definition` and a *typed*
@@ -26397,17 +26843,23 @@ class Printer: Greeter {
         assert!(by("Class", "Badge").is_some(), "struct is a Class");
         assert!(by("Class", "Mode").is_some(), "enum is a Class");
         assert!(by("Class", "Printer").is_some(), "class is a Class");
-        // Protocol requirements emit no Method / Function / Variable.
-        assert_eq!(count("Method", "makeGreeting"), 1, "one real impl only");
+        // What the protocol asks for is a definition of its own, beside the one
+        // of the class.
+        let requires = |label: &str, name: &str| {
+            let full = format!("kit.swift::Greeter::{name}");
+            let named = |n: &&crate::ExtractedNode| n.label == label && n.qualified_name == full;
+            r.nodes.iter().filter(named).count()
+        };
+        assert_eq!(requires("Method", "makeGreeting"), 1);
+        assert_eq!(count("Method", "makeGreeting"), 2);
 
-        // Variables: top-level + every type-body property (protocol requirement
-        // `greeting` on the protocol contributes none; the class's does).
+        // Variables: top-level + every type-body property.
         assert!(by("Variable", "topLevelFlag").is_some());
         for v in ["title", "count", "prefix"] {
             assert!(by("Variable", v).is_some(), "missing Variable {v}");
         }
-        // `greeting` appears once — the class property (not the protocol req).
-        assert_eq!(count("Variable", "greeting"), 1);
+        assert_eq!(requires("Variable", "greeting"), 1);
+        assert_eq!(count("Variable", "greeting"), 2);
 
         // An enum method is a Method and no free function.
         assert_eq!(count("Method", "labelOfMode"), 1, "enum method as Method");

@@ -14,6 +14,7 @@ pub enum DiagnoseCommand {
     ///
     ///   greppy web console
     ///   greppy web console --errors
+    #[command(verbatim_doc_comment)]
     Console {
         /// Only entries of type `error`.
         #[arg(long)]
@@ -29,6 +30,7 @@ pub enum DiagnoseCommand {
     ///   greppy web network api/search           addresses with these words
     ///   greppy web network 'status>=400'
     ///   greppy web network --failed
+    #[command(verbatim_doc_comment)]
     Network {
         /// Record query, using the same predicate grammar as `web match`.
         query: Option<String>,

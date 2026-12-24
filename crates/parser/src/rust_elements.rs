@@ -124,6 +124,15 @@ fn way_of_tokens(
                 steps.push(text.to_string());
                 at -= 1;
             }
+            // `Dot { hue: 1 }.paint()`
+            "token_tree" if text.starts_with('{') && is_type_name(before) => {
+                steps.push(pass.with_self(token, before));
+                break;
+            }
+            "identifier" if before != "::" && is_type_name(text) => {
+                steps.push(pass.with_self(token, text));
+                break;
+            }
             "identifier" | "self" if before != "::" => {
                 let start = match pass.closure_in_tokens(token, text, depth) {
                     Some(start) => start?,
@@ -137,6 +146,11 @@ fn way_of_tokens(
     }
     steps.reverse();
     way(Ty::Way(steps))
+}
+
+/// `Can`, and no `CAN` or `can`.
+pub(crate) fn is_type_name(name: &str) -> bool {
+    name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase)
 }
 
 fn around<'t>(node: Node<'t>) -> Vec<Node<'t>> {

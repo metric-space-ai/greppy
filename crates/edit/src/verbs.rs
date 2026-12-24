@@ -1203,8 +1203,23 @@ fn identifier_sites(
             && node.child_count() == 0
             && is_name(node)
             && &content[node.start_byte()..node.end_byte()] == name
+            && !is_of_html(node, content)
         {
             out.push((node.start_byte(), node.end_byte()));
+        }
+        // Ruby's `map(&:area)` and `private :area`
+        if node.kind() == "simple_symbol"
+            && node.start_byte() + 1 >= def_range.0
+            && node.end_byte() <= def_range.1
+            && content[node.start_byte()..node.end_byte()].strip_prefix(b":") == Some(name)
+            && node.parent().is_some_and(|around| {
+                matches!(
+                    around.kind(),
+                    "argument_list" | "block_argument" | "pair" | "array"
+                )
+            })
+        {
+            out.push((node.start_byte() + 1, node.end_byte()));
         }
         if node.end_byte() >= def_range.0
             && node.start_byte() <= def_range.1
@@ -1244,7 +1259,7 @@ fn identifier_sites(
 fn is_name(node: greppy_parser::SyntaxNode) -> bool {
     match node.kind() {
         // Ruby, PHP, Elixir and Haskell.
-        "constant" | "alias" | "variable" | "constructor" => node.is_named(),
+        "constant" | "alias" | "variable" | "constructor" | "instance_variable" => node.is_named(),
         "name" => {
             let parent = node.parent();
             node.is_named()
@@ -1259,6 +1274,16 @@ fn is_name(node: greppy_parser::SyntaxNode) -> bool {
     }
 }
 
+/// `title` in `<div title="a">`.
+fn is_of_html(name: greppy_parser::SyntaxNode, content: &[u8]) -> bool {
+    let attribute = name.parent().filter(|up| up.kind() == "jsx_attribute");
+    attribute
+        .filter(|attribute| attribute.named_child(0) == Some(name))
+        .and_then(|attribute| attribute.parent()?.child_by_field_name("name"))
+        .filter(|tag| tag.kind() == "identifier")
+        .is_some_and(|tag| content[tag.start_byte()].is_ascii_lowercase())
+}
+
 /// Whether the name is the one that its parent defines. An import, a call, a
 /// path, `<Card/>`, `Box<string>`, `Item { .. }` and `@Mark` have a name too,
 /// but of something that is defined elsewhere.
@@ -1270,7 +1295,28 @@ fn is_defined_here(node: greppy_parser::SyntaxNode) -> bool {
         return false;
     }
     let kind = parent.kind();
+    // `{ area() { .. } }` gives the object a member of its type.
+    if kind == "method_definition" && parent.parent().is_some_and(|of| of.kind() == "object") {
+        return false;
+    }
     match kind {
+        // `struct box *next`
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+            parent.child_by_field_name("body").is_some()
+        }
+        // `int shop::total(int v) { .. }` in C++, but not `shop::Box box;`
+        "qualified_identifier" => {
+            let mut path = parent;
+            while let Some(around) = path.parent() {
+                if around.kind() != "qualified_identifier" {
+                    break;
+                }
+                path = around;
+            }
+            path.parent().is_some_and(|around| {
+                around.kind() == "function_declarator" || is_defined_here(path)
+            })
+        }
         "import_specifier"
         | "export_specifier"
         | "aliased_import"
@@ -1292,6 +1338,7 @@ fn is_defined_here(node: greppy_parser::SyntaxNode) -> bool {
         | "keyword_argument"
         | "value_argument"
         | "argument_name_spec"
+        | "type_binding"
         | "type_arguments" => false,
         // `class A::B` defines, `A::B.new` does not.
         "scope_resolution" => is_defined_here(parent),
@@ -1411,6 +1458,278 @@ pub fn rename_identifier_sites(
     Some(sites)
 }
 
+/// The names of the other TypeScript signatures of the function or method whose
+/// name is at `site`: `area(): number; area(of: string): number;`. Of a field in
+/// `{ kind: "a" } | { kind: "b" }` those in the other parts.
+pub fn overload_sites(path: &Path, content: &[u8], site: (usize, usize)) -> Vec<(usize, usize)> {
+    let language = greppy_parser::language_of(path, content);
+    let Some((language, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return Vec::new();
+    };
+    if !matches!(language, Language::TypeScript { .. }) {
+        return Vec::new();
+    }
+    let is_signed = |node: &greppy_parser::SyntaxNode<'_>| {
+        matches!(
+            node.kind(),
+            "method_signature"
+                | "abstract_method_signature"
+                | "method_definition"
+                | "function_signature"
+                | "function_declaration"
+        )
+    };
+    let root = tree.root_node();
+    let name = root.descendant_for_byte_range(site.0, site.1);
+    let own = name.and_then(|name| name.parent());
+    if let Some(field) = own.filter(|own| own.kind() == "property_signature") {
+        return same_fields(content, field, site);
+    }
+    let Some(own) = own.filter(is_signed) else {
+        return Vec::new();
+    };
+    let exported = |node: greppy_parser::SyntaxNode<'_>| {
+        node.parent()
+            .is_some_and(|around| around.kind() == "export_statement")
+    };
+    let Some(body) = (match exported(own) {
+        true => own.parent().and_then(|export| export.parent()),
+        false => own.parent(),
+    }) else {
+        return Vec::new();
+    };
+    let mut cursor = body.walk();
+    let all = body.named_children(&mut cursor).filter_map(|node| {
+        let node = match node.kind() {
+            "export_statement" => node.child_by_field_name("declaration")?,
+            _ => node,
+        };
+        let name = node.child_by_field_name("name")?;
+        let is_same = is_signed(&node) && content[name.byte_range()] == content[site.0..site.1];
+        is_same.then(|| (name.start_byte(), name.end_byte()))
+    });
+    all.collect()
+}
+
+/// Where C and C++ declare the function `name` without its code, and in which
+/// namespace: `namespace shop { int total(int); }`.
+pub fn prototype_sites(path: &Path, content: &[u8], name: &str) -> Vec<((usize, usize), String)> {
+    let mut found = Vec::new();
+    each_c_node(path, content, &mut |node| {
+        if node.kind() != "function_declarator" {
+            return;
+        }
+        let Some(named) = node.child_by_field_name("declarator") else {
+            return;
+        };
+        if named.kind() != "identifier" || &content[named.byte_range()] != name.as_bytes() {
+            return;
+        }
+        // `int *total(int);`
+        let mut around = node.parent();
+        while let Some(of) = around.filter(|of| of.kind().ends_with("_declarator")) {
+            around = of.parent();
+        }
+        if around.is_none_or(|of| of.kind() != "declaration") {
+            return;
+        }
+        let mut spaces = Vec::new();
+        while let Some(of) = around {
+            if matches!(of.kind(), "compound_statement" | "field_declaration_list") {
+                return;
+            }
+            if of.kind() == "namespace_definition" {
+                let space = of.child_by_field_name("name");
+                let space = space.map_or(&b""[..], |space| &content[space.byte_range()]);
+                spaces.push(String::from_utf8_lossy(space).replace("::", "."));
+            }
+            around = of.parent();
+        }
+        spaces.reverse();
+        found.push(((named.start_byte(), named.end_byte()), spaces.join(".")));
+    });
+    found.sort_unstable();
+    found
+}
+
+/// Whether the function of C or C++ in `range` is `static`: nobody outside of its
+/// file knows it.
+pub fn is_static_function(path: &Path, content: &[u8], range: (usize, usize)) -> bool {
+    let mut is_static = false;
+    each_c_node(path, content, &mut |node| {
+        if node.kind() != "function_definition"
+            || node.start_byte() < range.0
+            || node.end_byte() > range.1
+        {
+            return;
+        }
+        let mut cursor = node.walk();
+        is_static |= node.children(&mut cursor).any(|part| {
+            part.kind() == "storage_class_specifier" && &content[part.byte_range()] == b"static"
+        });
+    });
+    is_static
+}
+
+/// `Cog::Cog` and `Cog::~Cog` outside of the class: where each names the class,
+/// and where the constructor or destructor.
+pub fn outside_constructors(
+    path: &Path,
+    content: &[u8],
+    name: &str,
+) -> Vec<((usize, usize), (usize, usize))> {
+    let mut found = Vec::new();
+    each_c_node(path, content, &mut |node| {
+        if node.kind() != "qualified_identifier" {
+            return;
+        }
+        let scope = node.child_by_field_name("scope");
+        let named = node
+            .child_by_field_name("name")
+            .and_then(|named| match named.kind() {
+                "destructor_name" => named.named_child(0),
+                _ => Some(named),
+            });
+        let Some((scope, named)) = scope.zip(named) else {
+            return;
+        };
+        if [scope, named]
+            .iter()
+            .all(|part| &content[part.byte_range()] == name.as_bytes())
+        {
+            found.push((
+                (scope.start_byte(), scope.end_byte()),
+                (named.start_byte(), named.end_byte()),
+            ));
+        }
+    });
+    found.sort_unstable();
+    found
+}
+
+/// Visit the syntax of a file in C or C++, if it is one.
+fn each_c_node(path: &Path, content: &[u8], visit: &mut dyn FnMut(greppy_parser::SyntaxNode<'_>)) {
+    let language = greppy_parser::language_of(path, content);
+    if !matches!(language, Language::C | Language::Cpp) {
+        return;
+    }
+    let Some((_, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return;
+    };
+    let mut open = vec![tree.root_node()];
+    while let Some(node) = open.pop() {
+        visit(node);
+        let mut cursor = node.walk();
+        open.extend(node.named_children(&mut cursor));
+    }
+}
+
+/// The places in `range` that name a constructor or a destructor after its type
+/// `name`: `Cog(int size);`, `~Cog()`, `Cog::Cog(..)`, `factory Cog.of(..)`.
+pub fn constructor_sites(
+    path: &Path,
+    content: &[u8],
+    range: (usize, usize),
+    name: &str,
+) -> Vec<(usize, usize)> {
+    let language = greppy_parser::language_of(path, content);
+    let Some((_, tree)) = greppy_parser::script::code_tree(language, content) else {
+        return Vec::new();
+    };
+    let mut sites = Vec::new();
+    let mut open = vec![tree.root_node()];
+    while let Some(node) = open.pop() {
+        if node.end_byte() < range.0 || node.start_byte() > range.1 {
+            continue;
+        }
+        let mut cursor = node.walk();
+        open.extend(node.named_children(&mut cursor));
+        let kind = node.kind();
+        let found = match kind {
+            "destructor_name" => node.named_child(0),
+            // In the body of a class only a constructor has no type before it.
+            "function_declarator" => {
+                let is_member = node.parent().is_some_and(|around| {
+                    around.child_by_field_name("type").is_none()
+                        && around
+                            .parent()
+                            .is_some_and(|body| body.kind() == "field_declaration_list")
+                });
+                node.child_by_field_name("declarator")
+                    .filter(|name| is_member && name.kind() == "identifier")
+            }
+            // `Cog::Cog`
+            "qualified_identifier" => {
+                let scope = node.child_by_field_name("scope");
+                let named = node.child_by_field_name("name");
+                let is_same = scope.zip(named).is_some_and(|(scope, named)| {
+                    content[scope.byte_range()] == content[named.byte_range()]
+                });
+                named.filter(|_| is_same)
+            }
+            _ if kind.contains("constructor") || kind.contains("destructor") => {
+                node.child_by_field_name("name")
+            }
+            _ => None,
+        };
+        let site = found.map(|found| (found.start_byte(), found.end_byte()));
+        sites.extend(site.filter(|(start, end)| {
+            *start >= range.0 && *end <= range.1 && &content[*start..*end] == name.as_bytes()
+        }));
+    }
+    sites.sort_unstable();
+    sites.dedup();
+    sites
+}
+
+/// The names like that at `site` in all parts of the type that has `field`.
+fn same_fields(
+    content: &[u8],
+    field: greppy_parser::SyntaxNode<'_>,
+    site: (usize, usize),
+) -> Vec<(usize, usize)> {
+    let mut whole = field.parent().filter(|of| of.kind() == "object_type");
+    while let Some(around) = whole.and_then(|part| part.parent()) {
+        if !matches!(
+            around.kind(),
+            "union_type" | "intersection_type" | "parenthesized_type"
+        ) {
+            break;
+        }
+        whole = Some(around);
+    }
+    let mut found = Vec::new();
+    let mut parts: Vec<_> = whole.into_iter().collect();
+    while let Some(part) = parts.pop() {
+        let mut cursor = part.walk();
+        for child in part.named_children(&mut cursor) {
+            if child.kind() == "property_signature" {
+                let name = child.child_by_field_name("name");
+                let name = name.map(|name| (name.start_byte(), name.end_byte()));
+                let is_same = |at: &(usize, usize)| content[at.0..at.1] == content[site.0..site.1];
+                found.extend(name.filter(is_same));
+            } else if part.kind() != "object_type" {
+                parts.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// The places of `name` that mean a variable or a parameter of a function, if it
+/// is not the one that is defined at one of `own`.
+pub fn local_sites(
+    path: &Path,
+    content: &[u8],
+    name: &str,
+    own: &[(usize, usize)],
+) -> greppy_parser::Locals {
+    let language = greppy_parser::language_of(path, content);
+    greppy_parser::script::code_tree(language, content)
+        .map(|(language, tree)| greppy_parser::locals(language, content, &tree, name, own))
+        .unwrap_or_default()
+}
+
 /// Definition-name identifier ranges inside an indexed definition span.
 pub fn rename_definition_sites(
     path: &Path,
@@ -1450,6 +1769,42 @@ pub fn rename_definition_sites(
     sites.sort_unstable();
     sites.dedup();
     Some(sites)
+}
+
+/// Where the definition in the lines `first` to `last` has its name. That may be
+/// below the first line, as in C, where the type of a function stands above it,
+/// and at the end of `typedef struct { .. } Box;`.
+pub fn definition_site(
+    path: &Path,
+    content: &[u8],
+    first: (usize, usize),
+    whole: (usize, usize),
+    name: &str,
+) -> Option<(usize, usize)> {
+    let named = rename_definition_sites(path, content, whole, name)?;
+    if let Some(site) = named.first() {
+        return Some(*site);
+    }
+    let mut declared = Vec::new();
+    each_c_node(path, content, &mut |node| {
+        let around = node.parent().map_or("", |of| of.kind());
+        let is_declared = around.ends_with("declarator") || around == "type_definition";
+        if is_declared
+            && node.child_count() == 0
+            && node.start_byte() >= whole.0
+            && node.end_byte() <= whole.1
+            && &content[node.byte_range()] == name.as_bytes()
+        {
+            declared.push((node.start_byte(), node.end_byte()));
+        }
+    });
+    let any = |range| {
+        rename_identifier_sites(path, content, &[range], name)?
+            .first()
+            .copied()
+    };
+    let declared = declared.into_iter().min();
+    declared.or_else(|| any(first)).or_else(|| any(whole))
 }
 
 /// Compatibility entry point for the pre-M4 parameters-only API. Its inputs
@@ -2166,11 +2521,19 @@ pub fn signature_fingerprint(
 /// Cross-file rename input: per file, the byte spans in which identifier
 /// occurrences of the old name are AST-verified and renamed. Spans of
 /// `(0, usize::MAX)` mean "the whole file" (definition file, import lines).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenameFileScope {
     pub rel_path: String,
     pub spans: Vec<(usize, usize)>,
+    /// Starts of names that are a field and a variable at once, `{ size }`, and
+    /// of which only the field is renamed: `{ length: size }`.
+    pub keys: Vec<usize>,
+    /// Places that name the symbol in another way.
+    pub others: Vec<Replacement>,
 }
+
+/// A range of bytes and its new text.
+pub type Replacement = (usize, usize, String);
 
 struct SemanticFilePlan {
     report: OperationReport,
@@ -2436,10 +2799,17 @@ fn count_rename_scope_residuals(
         for (index, (start, _)) in ordered.into_iter().enumerate() {
             // `{ load }` became `{ load: fetchAll }`.
             keys += usize::from(kept_keys.contains(&(scope.rel_path.as_str(), start)));
-            let mapped_start = start.saturating_add_signed(replacement_delta * index as isize)
+            let before = scope.others.iter().filter(|other| other.0 < start);
+            let others: isize = before
+                .map(|(start, end, text)| text.len() as isize - (end - start) as isize)
+                .sum();
+            let mapped_start = start
+                .saturating_add_signed(replacement_delta * index as isize + others)
                 + keys * (name.len() + ": ".len());
             let mapped_end = mapped_start.saturating_add(name.len());
             projected_spans.push((mapped_start, mapped_end));
+            // `{ size }` became `{ length: size }`.
+            keys += usize::from(scope.keys.contains(&start));
         }
         count +=
             rename_identifier_sites(Path::new(&scope.rel_path), content, &projected_spans, name)
@@ -2559,34 +2929,45 @@ fn rename_symbol_files_with_residual_scope(
         sites.dedup();
         replacement_sites.sort_unstable();
         replacement_sites.dedup();
-        missing_scope |= sites.is_empty();
+        missing_scope |= sites.is_empty() && scope.others.is_empty();
         already_renamed &= sites.is_empty() && !replacement_sites.is_empty();
-        let keys = if keys_follow {
+        let mut keys = if keys_follow {
             Vec::new()
         } else {
             shorthand_keys(language, &snapshot.content, &sites)
         };
+        keys.retain(|start| !scope.keys.contains(start));
         kept_keys.extend(keys.iter().map(|start| (scope.rel_path.as_str(), *start)));
-        let ops: Vec<PlannedOp> = sites
+        let others = scope.others.iter().enumerate();
+        let others = others.map(|(index, (start, end, text))| PlannedOp {
+            id: format!("rename-{}-other-{index}", scope.rel_path),
+            range: (*start, *end),
+            replacement: text.clone().into_bytes(),
+        });
+        let mut ops: Vec<PlannedOp> = sites
             .iter()
             .enumerate()
             .map(|(index, &(start, end))| PlannedOp {
                 id: format!("rename-{}-{index}", scope.rel_path),
                 range: (start, end),
-                replacement: if keys.contains(&start) {
+                replacement: if scope.keys.contains(&start) {
+                    format!("{to}: {from}").into_bytes()
+                } else if keys.contains(&start) {
                     format!("{from}: {to}").into_bytes()
                 } else {
                     to.as_bytes().to_vec()
                 },
             })
+            .chain(others)
             .collect();
+        ops.sort_by_key(|op| op.range);
         let plan = plan_semantic_file(
             &scope.rel_path,
             snapshot,
             ops,
             language,
             &format!("rename-{}", scope.rel_path),
-            scope.spans.len(),
+            scope.spans.len() + scope.others.len(),
             options,
         )?;
         all_valid &= plan.valid;
@@ -4045,6 +4426,7 @@ timeout = 30
         let scopes = vec![RenameFileScope {
             rel_path: "a.rs".into(),
             spans: vec![(0, usize::MAX)],
+            ..Default::default()
         }];
 
         let certificate = rename_symbol_files(
@@ -4099,10 +4481,12 @@ timeout = 30
             RenameFileScope {
                 rel_path: "selected.rs".into(),
                 spans: selected_sites,
+                ..Default::default()
             },
             RenameFileScope {
                 rel_path: "caller.rs".into(),
                 spans: caller_sites,
+                ..Default::default()
             },
         ];
 
@@ -4146,6 +4530,7 @@ timeout = 30
             &[RenameFileScope {
                 rel_path: "selected.rs".into(),
                 spans: sites,
+                ..Default::default()
             }],
             "next",
             "advance",
@@ -4173,6 +4558,7 @@ timeout = 30
         let scopes = vec![RenameFileScope {
             rel_path: "a.rs".into(),
             spans: vec![(0, usize::MAX)],
+            ..Default::default()
         }];
 
         let certificate = rename_symbol_files(
@@ -4214,6 +4600,7 @@ timeout = 30
         let scopes = vec![RenameFileScope {
             rel_path: "a.rs".into(),
             spans: vec![(0, usize::MAX)],
+            ..Default::default()
         }];
 
         let certificate = rename_symbol_files(

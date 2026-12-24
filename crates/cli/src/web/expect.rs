@@ -48,7 +48,20 @@ mod response_tests {
         };
         assert_eq!(pause_of(&["5s"]), Some(Duration::from_secs(5)));
         assert_eq!(pause_of(&["500ms"]), Some(Duration::from_millis(500)));
-        for other in ["css=#late", "5 items", "s", "2024"] {
+        assert_eq!(pause_of(&["time:3000"]), Some(Duration::from_secs(3)));
+        assert_eq!(pause_of(&["timeout:5"]), Some(Duration::from_secs(5)));
+        assert_eq!(pause_of(&["time:250ms"]), Some(Duration::from_millis(250)));
+        // An unknown kind of query, as ever.
+        assert_eq!(pause_of(&["time=250ms"]), None);
+        for other in [
+            "css=#late",
+            "5 items",
+            "s",
+            "2024",
+            "time:",
+            "time:soon",
+            "time",
+        ] {
             assert_eq!(pause_of(&[other]), None, "{other}");
         }
         assert_eq!(pause_of(&["5s", "--absent"]), None);
@@ -311,6 +324,16 @@ mod response_tests {
     }
 
     #[test]
+    fn assert_and_wait_agree_on_a_part_of_a_longer_text() {
+        assert_eq!(verdict(false, false, || true), (true, Some(WITHIN)));
+        assert_eq!(verdict(false, false, || false), (false, None));
+        assert_eq!(verdict(false, true, || unreachable!()), (true, None));
+        assert_eq!(verdict(true, true, || unreachable!()), (false, None));
+        assert_eq!(verdict(true, false, || true), (true, Some(STILL_WITHIN)));
+        assert_eq!(verdict(true, false, || false), (true, None));
+    }
+
+    #[test]
     fn typed_runtime_errors_are_preserved_without_inversion() {
         let request = Request::new("condition-test", "web.evaluate", json!({}));
         let response = Response::error(
@@ -366,6 +389,7 @@ pub enum ExpectCommand {
     ///   greppy web wait --url '~/\/dashboard/' --timeout 10000
     ///   greppy web wait networkidle             until the page stops loading
     ///   greppy web wait 2s                      just pause
+    #[command(verbatim_doc_comment)]
     Wait {
         #[command(flatten)]
         condition: Condition,
@@ -384,6 +408,7 @@ pub enum ExpectCommand {
     ///
     ///   greppy web assert 'text~/welcome/i'
     ///   greppy web assert 'css=.error' --absent
+    #[command(verbatim_doc_comment)]
     Assert {
         #[command(flatten)]
         condition: Condition,
@@ -661,17 +686,8 @@ fn part_match_hint(root: Option<&str>, condition: &Condition) -> Option<String> 
     if condition.absent {
         return None;
     }
-    let query = super::see::normalize_node_query(condition.query.as_deref()?);
-    let text = query.strip_prefix("text=")?.trim().to_owned();
-    if text.is_empty() {
-        return None;
-    }
-    let part = format!("text~/{}/i", regex::escape(&text));
-    query_holds(root, condition, part.clone()).then(|| {
-        format!(
-            "no element's whole text is {text:?}, but it is part of one: `greppy web wait '{part}'` holds now"
-        )
-    })
+    let part = super::see::part_query(condition.query.as_deref()?)?;
+    query_holds(root, condition, part.clone()).then(|| super::see::part_hint(&part))
 }
 
 fn query_holds(root: Option<&str>, condition: &Condition, query: String) -> bool {
@@ -684,6 +700,34 @@ fn query_holds(root: Option<&str>, condition: &Condition, query: String) -> bool
     resolve_session(root, condition.session.clone())
         .and_then(|session| ask_fixed_queries(root, &looser, &session))
         .is_ok_and(|answer| answer.is_some_and(|(holds, _)| holds))
+}
+
+const WITHIN: &str = "the page says this as part of a longer text";
+const STILL_WITHIN: &str =
+    "no element says just this, but the page says it as part of a longer text";
+
+/// Whether the condition holds, for `assert` as for `wait`, and what to say if
+/// the page has the words only within a longer text.
+fn verdict(
+    absent: bool,
+    exact: bool,
+    within: impl FnOnce() -> bool,
+) -> (bool, Option<&'static str>) {
+    match (absent, exact) {
+        (_, true) => (!absent, None),
+        (true, false) => (true, within().then_some(STILL_WITHIN)),
+        (false, false) if within() => (true, Some(WITHIN)),
+        (false, false) => (false, None),
+    }
+}
+
+/// Whether the page has the words of a `text=` condition in a longer text.
+fn says_within(root: Option<&str>, condition: &Condition) -> bool {
+    let present = Condition {
+        absent: false,
+        ..condition.clone()
+    };
+    words_within(&present).is_some_and(|query| query_holds(root, &present, query))
 }
 
 /// The words of a `text=` condition on their own within a longer text, as in
@@ -937,7 +981,22 @@ fn pause(condition: &Condition) -> Option<Duration> {
         return None;
     }
     let query = condition.query.as_deref()?.trim();
-    let (number, unit) = query.split_at(query.find(|c: char| !c.is_ascii_digit())?);
+    // `time:3000`, which is no selector either. `time=3000` asks for a query of
+    // the unknown kind `time`, and is told so.
+    let named = ["timeout:", "time:"]
+        .iter()
+        .find_map(|word| query.strip_prefix(word));
+    let query = named.unwrap_or(query);
+    let digits = query.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = query.split_at(digits.unwrap_or(query.len()));
+    // A bare `2024` is a text on the page. After `time:` it is a duration, and
+    // nobody means `3000` seconds or `5` milliseconds.
+    let unit = match unit {
+        "" if named.is_none() => return None,
+        "" if number.len() < 3 => "s",
+        "" => "ms",
+        unit => unit,
+    };
     let number = number.parse::<u64>().ok()?;
     let pause = match unit {
         "s" => Duration::from_secs(number),
@@ -979,16 +1038,16 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
             Ok((holds, detail)) => {
                 last_detail = detail;
                 if holds != condition.absent {
-                    return ok_envelope(
-                        condition.json,
-                        "web.wait",
-                        json!({
-                            "held": true,
-                            "waited_ms": started.elapsed().as_millis() as u64,
-                            "detail": last_detail,
-                        }),
-                        0,
-                    );
+                    let mut result = json!({
+                        "held": true,
+                        "waited_ms": started.elapsed().as_millis() as u64,
+                        "detail": last_detail,
+                    });
+                    let within = || says_within(root, &condition);
+                    if let (_, Some(note)) = verdict(condition.absent, holds, within) {
+                        result["note"] = json!(note);
+                    }
+                    return ok_envelope(condition.json, "web.wait", result, 0);
                 }
             }
         }
@@ -997,7 +1056,7 @@ fn wait(root: Option<&str>, condition: Condition, timeout: u64, interval: u64) -
                 let result = json!({
                     "held": true,
                     "waited_ms": started.elapsed().as_millis() as u64,
-                    "note": "the page says this as part of a longer text",
+                    "note": WITHIN,
                 });
                 return ok_envelope(condition.json, "web.wait", result, 0);
             }
@@ -1029,17 +1088,23 @@ fn assert_once(root: Option<&str>, condition: Condition) -> Result<i32> {
     match evaluate_condition(root, &condition, &source) {
         Err(error) => emit_error(condition.json, error),
         Ok((holds, detail)) => {
-            let satisfied = holds != condition.absent;
-            ok_envelope(
-                condition.json,
-                "web.assert",
-                json!({
-                    "held": satisfied,
-                    "expected_absent": condition.absent,
-                    "detail": detail,
-                }),
-                if satisfied { 0 } else { EXIT_ASSERT_FAILED },
-            )
+            let within = || says_within(root, &condition);
+            let (satisfied, note) = verdict(condition.absent, holds, within);
+            let mut result = json!({
+                "held": satisfied,
+                "expected_absent": condition.absent,
+                "detail": detail,
+            });
+            if let Some(note) = note {
+                result["note"] = json!(note);
+            }
+            if !satisfied {
+                if let Some(hint) = part_match_hint(root, &condition) {
+                    result["hint"] = json!(hint);
+                }
+            }
+            let code = if satisfied { 0 } else { EXIT_ASSERT_FAILED };
+            ok_envelope(condition.json, "web.assert", result, code)
         }
     }
 }

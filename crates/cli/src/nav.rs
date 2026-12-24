@@ -1151,7 +1151,7 @@ pub(crate) fn dispatch_impact(
     // layer so mixed paths are preserved. Generous internal limit; the PRINTED
     // rows are capped separately so the footer can report the true transitive
     // total.
-    let starts = resolve_symbol_nodes(&store, symbol)?;
+    let starts = resolve_related_nodes(&store, symbol)?;
     let mut starts = if starts.is_empty() {
         vec![start]
     } else {
@@ -1328,6 +1328,7 @@ pub(crate) fn dispatch_impact(
     // to run first, and the tree would claim a route the code does not take.
     let mut frontier: std::collections::VecDeque<(i64, usize)> =
         starts.iter().map(|id| (*id, 0)).collect();
+    let mut sources: std::collections::HashMap<String, Option<Vec<String>>> = Default::default();
     while let Some((id, hops)) = frontier.pop_front() {
         if hops >= depth {
             continue;
@@ -1335,7 +1336,11 @@ pub(crate) fn dispatch_impact(
         for edge_type in &edge_spec.edge_types {
             let steps = match dir {
                 greppy_search::ReachDirection::Incoming => {
-                    store.incoming_edges(id, Some(edge_type), 1024)?
+                    let mut edges = store.incoming_edges(id, Some(edge_type), 1024)?;
+                    if *edge_type == "CALLS" {
+                        edges.extend(greppy_search::calls_through_base_type(&store, id)?);
+                    }
+                    edges
                 }
                 greppy_search::ReachDirection::Outgoing => {
                     store.outgoing_edges(id, Some(edge_type), 1024)?
@@ -1346,12 +1351,47 @@ pub(crate) fn dispatch_impact(
                     greppy_search::ReachDirection::Incoming => edge.source_id,
                     greppy_search::ReachDirection::Outgoing => edge.target_id,
                 };
-                let Some(node) = store.get_node(next)? else {
+                let Some(mut node) = store.get_node(next)? else {
                     continue;
                 };
-                if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
-                    || !path_filters.matches(&node.file_path)
-                {
+                if !path_filters.matches(&node.file_path) {
+                    continue;
+                }
+                if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
+                    // What a file does outside of every definition, such as
+                    // the tests in `test("adds", () => ..)`. Nothing calls it,
+                    // and its imports alone say nothing.
+                    let uses = matches!(dir, greppy_search::ReachDirection::Incoming)
+                        && edge.edge_type != "IMPORTS";
+                    if !uses || starts.contains(&next) {
+                        continue;
+                    }
+                    let source = sources
+                        .entry(node.file_path.clone())
+                        .or_insert_with(|| nav_file_lines(&repo_root, &node.file_path));
+                    let line = crate::member_rename::lines_of(&edge.properties)
+                        .filter(|line| {
+                            let source = source.as_ref();
+                            !source.is_some_and(|source| is_in_import(source, *line))
+                        })
+                        .min();
+                    let Some(line) = line else {
+                        continue;
+                    };
+                    // Each with its own line: one test uses this, one that.
+                    node.start_line = line as i64;
+                    let steps = children.entry(id).or_default();
+                    let known = steps
+                        .iter()
+                        .find(|step| **step < 0 && nodes[*step].file_path == node.file_path);
+                    match known.and_then(|step| nodes.get_mut(step)) {
+                        Some(known) => known.start_line = known.start_line.min(node.start_line),
+                        None => {
+                            let place = -1 - nodes.len() as i64;
+                            steps.push(place);
+                            nodes.insert(place, node);
+                        }
+                    }
                     continue;
                 }
                 // The edge is recorded even when the node was already reached on
@@ -1377,7 +1417,6 @@ pub(crate) fn dispatch_impact(
         .flatten()
         .copied()
         .collect();
-    let mut sources: std::collections::HashMap<String, Option<Vec<String>>> = Default::default();
     // The size law binds impact too: a reachable set of hundreds is an answer
     // that must arrive as a screen plus a true count, never as one 812-line
     // drop. `--all` is the flag that says "yes, really all of it".
@@ -1467,7 +1506,11 @@ pub(crate) fn print_impact_tree(
         }
         *budget -= 1;
         let indent = "  ".repeat(depth);
-        let name = nav_short_name(node);
+        let is_file = is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name);
+        let name = match is_file {
+            true => "<module>".to_string(),
+            false => nav_short_name(node),
+        };
         let address = format!("{}:{}", node.file_path, node.start_line.max(1));
         if !printed.insert(id) {
             println!("{indent}{address}  {name}  (above)");
@@ -1480,6 +1523,8 @@ pub(crate) fn print_impact_tree(
         if nav_is_test(lines.as_ref(), node) {
             // A test's name states what it checks; a sentence would restate it.
             println!("{indent}{address}  {name}  test");
+        } else if is_file {
+            println!("{indent}{address}  {name}");
         } else {
             match impact_node_sentence(repo_root, node) {
                 Some(sentence) => println!("{indent}{address}  {name} — {sentence}"),
@@ -1545,7 +1590,7 @@ pub(crate) fn dispatch_briefs(
         let project = project_for(root)?;
         let mut missing = Vec::new();
         for symbol in symbols {
-            let ids = resolve_symbol_nodes(&store, Some(symbol))?;
+            let ids = resolve_related_nodes(&store, Some(symbol))?;
             if ids.is_empty() {
                 missing.push(symbol.clone());
             } else {
@@ -1599,7 +1644,7 @@ pub(crate) fn dispatch_briefs(
     let mut resolved = Vec::with_capacity(symbols.len());
     let mut missing = Vec::new();
     for symbol in symbols {
-        let ids = resolve_symbol_nodes(&store, Some(symbol))?;
+        let ids = resolve_related_nodes(&store, Some(symbol))?;
         if ids.is_empty() {
             missing.push(symbol.clone());
         }
@@ -2547,9 +2592,6 @@ impl<'a> BriefRender<'a> {
             let Some(caller) = self.store.get_node(edge.source_id)? else {
                 continue;
             };
-            if is_synthetic_file_anchor(&caller.label, &caller.name, &caller.qualified_name) {
-                continue;
-            }
             callers.push(caller);
         }
         if callers.is_empty() {
@@ -2566,6 +2608,9 @@ impl<'a> BriefRender<'a> {
             let is_test = nav_is_test(self.lines(&caller.file_path), caller);
             if is_test {
                 tests += 1;
+            } else if is_synthetic_file_anchor(&caller.label, &caller.name, &caller.qualified_name)
+            {
+                names.push(caller.file_path.clone());
             } else {
                 names.push(nav_short_name(caller));
             }
@@ -3184,10 +3229,13 @@ pub(crate) fn nav_refuse_non_callable(
             &callables[0].name
         });
     }
-    println!(
-        "next: every reference to the {}: greppy who-calls {target}",
-        { nav_kind_word(lines.as_ref(), node) }
-    );
+    // `who-calls` would answer for a file with this same text.
+    if !nodes.is_empty() {
+        println!(
+            "next: every reference to the {}: greppy who-calls {target}",
+            { nav_kind_word(lines.as_ref(), node) }
+        );
+    }
     Ok(Some(1))
 }
 
@@ -3205,6 +3253,7 @@ pub(crate) fn nav_refuse_ambiguous(
     }
     let path_qualified = split_path_qualified(target).is_some();
     let mut sites: Vec<(String, i64, String)> = Vec::new();
+    let mut whole = Vec::new();
     for id in overloads::without_parts(store, ids)? {
         let Some(node) = store.get_node(id)? else {
             continue;
@@ -3217,13 +3266,17 @@ pub(crate) fn nav_refuse_ambiguous(
         // share a file, so who-calls and read disagreed on the number.
         // Overloads are one name, and calls do not tell them apart.
         let start = node.start_line.max(1);
-        let name = overloads::family(&node);
-        if !sites
-            .iter()
-            .any(|(file, line, other)| file == &node.file_path && (*line == start || other == name))
-        {
-            sites.push((node.file_path.clone(), start, name.to_string()));
+        let name = type_and_value(&node).unwrap_or_else(|| overloads::family(&node).to_string());
+        if !sites.iter().any(|(file, line, other)| {
+            file == &node.file_path && (*line == start || *other == name)
+        }) {
+            sites.push((node.file_path.clone(), start, name));
+            whole.push(overloads::family(&node).to_string());
         }
+    }
+    // `a.ts::Variable::box`, which names it alone.
+    for (site, whole) in sites.iter_mut().zip(whole) {
+        site.2 = whole;
     }
     if sites.len() < 2 {
         return Ok(None);
@@ -3244,6 +3297,21 @@ pub(crate) fn nav_refuse_ambiguous(
 }
 
 /// True when the definitions belong to different owners in their files.
+/// `interface Box` and `const Box` of one TypeScript file are one `Box` to who
+/// imports it.
+fn type_and_value(node: &greppy_store::Node) -> Option<String> {
+    let is_typescript = [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|end| node.file_path.ends_with(end));
+    let is_one = matches!(
+        &*node.label,
+        "Interface" | "Type" | "Variable" | "Function" | "Class"
+    );
+    let whole = format!("{}::{}::{}", node.file_path, node.label, node.name);
+    (is_typescript && is_one && node.qualified_name == whole)
+        .then(|| format!("{}::{}", node.file_path, node.name))
+}
+
 pub(crate) fn definitions_have_distinct_owners(sites: &[(String, i64, String)]) -> bool {
     let mut owners = sites
         .iter()
@@ -3442,9 +3510,12 @@ pub(crate) fn unresolved_option_receivers(
             let Some(node) = store.get_node(edge.source_id)? else {
                 continue;
             };
-            if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
-                continue;
-            }
+            // A call outside of every function, as in a script or a test file.
+            let caller =
+                match is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
+                    true => "<module>".to_string(),
+                    false => nav_short_name(&node),
+                };
             let mut site_lines = edge
                 .properties
                 .get("lines")
@@ -3480,7 +3551,7 @@ pub(crate) fn unresolved_option_receivers(
                 lines.push(UnresolvedReceiver {
                     file: node.file_path.clone(),
                     line,
-                    caller: nav_short_name(&node),
+                    caller: caller.clone(),
                     reasons: reasons.clone(),
                 });
             }
@@ -3727,7 +3798,7 @@ pub(crate) fn trait_dispatch_declarations(
 
 /// What `who-calls` answers with. Kotlin and Ruby keep a use of a value and one
 /// of a type apart.
-pub(crate) const CALLER_EDGE_TYPES: [&str; 4] = ["CALLS", "USAGE", "USES", "TYPE_REF"];
+const CALLER_EDGE_TYPES: [&str; 4] = ["CALLS", "USAGE", "USES", "TYPE_REF"];
 
 /// The files that call or use one of `targets` outside of every definition, as
 /// in `route("/", index)`. Without them the answer would be a false `no
@@ -3766,6 +3837,89 @@ pub(crate) fn module_callers(
         }
     }
     Ok(callers)
+}
+
+/// Whether `line` is a part of a statement that imports something or hands it on.
+fn is_in_import(source: &[String], line: usize) -> bool {
+    let starts = |text: &str| {
+        let text = text.trim_start();
+        let words = [
+            "import ", "import{", "from ", "use ", "pub use ", "using ", "#include", "export {",
+            "export{", "export *", "require", "} from ",
+        ];
+        words.iter().any(|word| text.starts_with(word))
+            || text.contains("require(") && !text.contains("require().")
+    };
+    let Some(own) = line.checked_sub(1).and_then(|at| source.get(at)) else {
+        return false;
+    };
+    if starts(own) {
+        return true;
+    }
+    // A name of a list over several lines: `from shop import (` above it.
+    let is_listed = |text: &str| {
+        text.trim().chars().all(|c| {
+            c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '$' | ',' | ')' | '}')
+        })
+    };
+    if !is_listed(own) {
+        return false;
+    }
+    let above = source[..line - 1].iter().rev().take(200);
+    let head = above.skip_while(|text| is_listed(text)).next();
+    head.is_some_and(|head| starts(head) && head.trim_end().ends_with(['(', '{', ',']))
+}
+
+/// All that calls, uses or only imports one of `targets`.
+pub(crate) fn caller_edges(
+    store: &greppy_store::Store,
+    targets: &[i64],
+) -> Result<Vec<greppy_store::Edge>> {
+    let mut edges = Vec::new();
+    for target in targets {
+        for edge_type in CALLER_EDGE_TYPES {
+            edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
+        }
+    }
+    edges.extend(imports_alone(store, targets, &edges)?);
+    Ok(edges)
+}
+
+/// The imports of `targets` in files that have no other use of them, such as
+/// `pub use m::{P, Q};`. In the others the uses say it already.
+fn imports_alone(
+    store: &greppy_store::Store,
+    targets: &[i64],
+    uses: &[greppy_store::Edge],
+) -> Result<Vec<greppy_store::Edge>> {
+    let mut imports = Vec::new();
+    for target in targets {
+        let name = store.get_node(*target)?.map(|node| node.name);
+        // `import * as api` names the module; that `api()` would call what it
+        // exports by default makes it no use of that.
+        let is_named = |edge: &greppy_store::Edge| {
+            let text = |key| edge.properties.get(key).and_then(|value| value.as_str());
+            text("original_name") != Some("") || text("imported_name") == name.as_deref()
+        };
+        let edges = store.incoming_edges(*target, Some("IMPORTS"), 1024)?;
+        imports.extend(edges.into_iter().filter(is_named));
+    }
+    if imports.is_empty() {
+        return Ok(imports);
+    }
+    let mut files = std::collections::HashSet::new();
+    let of_uses = uses.iter().map(|edge| edge.source_id);
+    for id in of_uses.chain(targets.iter().copied()) {
+        files.extend(store.get_node(id)?.map(|node| node.file_path));
+    }
+    let mut alone = Vec::new();
+    for import in imports {
+        let file = store.get_node(import.source_id)?.map(|node| node.file_path);
+        if file.is_some_and(|file| !files.contains(&file)) {
+            alone.push(import);
+        }
+    }
+    Ok(alone)
 }
 
 pub(crate) fn dispatch_who_calls(
@@ -3812,7 +3966,7 @@ pub(crate) fn dispatch_who_calls(
     // Aggregate incoming CALLS and USAGE across ALL nodes sharing the name + a
     // primary label (e.g. a Struct and its Impl), so references are not lost
     // to a name resolving to the wrong single node.
-    let targets = resolve_symbol_nodes(&store, symbol)?;
+    let targets = resolve_related_nodes(&store, symbol)?;
     // Synthetic file anchors are rejected before ambiguity; every real
     // definition can have incoming CALLS or USAGE references.
     if let Some(symbol) = symbol {
@@ -3860,12 +4014,7 @@ pub(crate) fn dispatch_who_calls(
     edge_targets.extend(trait_dispatch_declarations(&store, &project, &targets)?);
     edge_targets.sort_unstable();
     edge_targets.dedup();
-    let mut edges = Vec::new();
-    for target in &edge_targets {
-        for edge_type in CALLER_EDGE_TYPES {
-            edges.extend(store.incoming_edges(*target, Some(edge_type), 1024)?);
-        }
-    }
+    let edges = caller_edges(&store, &edge_targets)?;
     let fetch_limit = unresolved_receiver_fetch_limit(code, all);
     let mut unresolved = unresolved_option_receivers(&store, &edge_targets, fetch_limit)?;
     unresolved.retain(|item| path_filters.matches(&item.file));
@@ -3897,13 +4046,21 @@ pub(crate) fn dispatch_who_calls(
         // Nobody calls it. That is an answer, and it needs no packaging and no
         // textual consolation prize. An unresolved Option receiver is a
         // different answer: the call exists, but its payload was not proven.
+        let open = open_reads(&store, root, &targets, &path_filters)?;
+        let resolved = match open.is_empty() {
+            true => "",
+            false => "resolved ",
+        };
         if !unresolved_report.incomplete() {
             if names_an_operator(query_symbol) {
                 println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
             } else if path_filters.is_empty() {
-                println!("no callers");
+                println!("no {resolved}callers");
             } else {
-                println!("no callers under path filter: {}", path_filters.shown());
+                println!(
+                    "no {resolved}callers under path filter: {}",
+                    path_filters.shown()
+                );
             }
         } else if path_filters.is_empty() {
             println!("no resolved callers");
@@ -3915,6 +4072,8 @@ pub(crate) fn dispatch_who_calls(
             );
             print_unresolved_receivers(&unresolved_page);
         }
+        crate::open_reads::print(&open, simple_name(&store, &targets)?.as_str());
+        print_field_beside(&store, &targets)?;
         return Ok(0);
     }
     // Deterministic, de-duplicated output across the aggregated targets.
@@ -3981,13 +4140,21 @@ pub(crate) fn dispatch_who_calls(
             )?;
             return Ok(0);
         }
+        let open = open_reads(&store, root, &targets, &path_filters)?;
+        let resolved = match open.is_empty() {
+            true => "",
+            false => "resolved ",
+        };
         if !unresolved_report.incomplete() {
             if names_an_operator(query_symbol) {
                 println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
             } else if path_filters.is_empty() {
-                println!("no callers");
+                println!("no {resolved}callers");
             } else {
-                println!("no callers under path filter: {}", path_filters.shown());
+                println!(
+                    "no {resolved}callers under path filter: {}",
+                    path_filters.shown()
+                );
             }
         } else if path_filters.is_empty() {
             println!("no resolved callers");
@@ -3999,6 +4166,8 @@ pub(crate) fn dispatch_who_calls(
             );
             print_unresolved_receivers(&unresolved_page);
         }
+        crate::open_reads::print(&open, simple_name(&store, &targets)?.as_str());
+        print_field_beside(&store, &targets)?;
         return Ok(0);
     }
     let total = nodes.len();
@@ -4008,19 +4177,6 @@ pub(crate) fn dispatch_who_calls(
     let shown = total.min(cap);
     let preferred_site_lines =
         |node_id: i64| sorted_site_lines(call_sites.get(&node_id).or_else(|| sites.get(&node_id)));
-    // Every site of a caller, not only the first: the answer to "where is
-    // this called" is each call, and an agent changing the target must visit
-    // all of them.
-    let all_site_lines = |node_id: i64| {
-        let mut lines = call_sites
-            .get(&node_id)
-            .or_else(|| sites.get(&node_id))
-            .cloned()
-            .unwrap_or_default();
-        lines.sort_unstable();
-        lines.dedup();
-        lines
-    };
     let repo_root = resolve_root(root)?;
     let mut sources: std::collections::HashMap<String, Option<Vec<String>>> = Default::default();
     let mut evidence: std::collections::HashMap<i64, (u32, (u32, u32))> = Default::default();
@@ -4038,6 +4194,29 @@ pub(crate) fn dispatch_who_calls(
         };
         evidence.insert(node.id, (site, span));
     }
+    // Every site of a caller, not only the first, and not only its calls: an
+    // agent changing the target must visit all of them. A file that calls it
+    // outside of every definition names it besides in its import, which says
+    // nothing more.
+    let files = nodes
+        .iter()
+        .filter(|node| is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name))
+        .map(|node| (node.id, node.file_path.as_str()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let all_site_lines = |node_id: i64| {
+        let mut lines = sites.get(&node_id).cloned().unwrap_or_default();
+        lines.sort_unstable();
+        lines.dedup();
+        let calls = call_sites.get(&node_id);
+        if let (Some(calls), Some(file)) = (calls, files.get(&node_id)) {
+            let source = sources.get(*file).and_then(Option::as_ref);
+            lines.retain(|line| {
+                calls.contains(line)
+                    || source.is_some_and(|source| !is_in_import(source, *line as usize))
+            });
+        }
+        lines
+    };
     // The expand pack exists only for the JSON consumer now: in text mode
     // everything the pack could carry is one flag away, so offering it would be
     // a second spelling of `--all` plus a handle to remember.
@@ -4160,8 +4339,37 @@ pub(crate) fn dispatch_who_calls(
     if unresolved_report.incomplete() {
         print_unresolved_receivers(&unresolved_page);
     }
+    let open = open_reads(&store, root, &targets, &path_filters)?;
+    crate::open_reads::print(&open, simple_name(&store, &targets)?.as_str());
+    print_field_beside(&store, &targets)?;
     Ok(0)
 }
+
+pub(crate) fn open_reads(
+    store: &greppy_store::Store,
+    root: Option<&str>,
+    targets: &[i64],
+    filters: &crate::QueryPathFilters,
+) -> Result<Vec<(String, usize)>> {
+    let root = resolve_root(root)?;
+    crate::open_reads::of(store, &root, targets, |path| filters.matches(path))
+}
+
+pub(crate) fn simple_name(store: &greppy_store::Store, targets: &[i64]) -> Result<String> {
+    let first = targets.first().map(|id| store.get_node(*id)).transpose()?;
+    Ok(first.flatten().map(|node| node.name).unwrap_or_default())
+}
+
+fn print_field_beside(store: &greppy_store::Store, targets: &[i64]) -> Result<()> {
+    if let Some(field) = overloads::field_beside(store, targets)? {
+        println!(
+            "{}:{} is a field of that name: greppy who-calls {}",
+            field.file_path, field.start_line, field.qualified_name
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct FactoryReceiverPage {
     pub rows: Vec<serde_json::Value>,
@@ -4388,7 +4596,7 @@ pub(crate) fn dispatch_callees(
     )? {
         return Ok(code);
     }
-    let sources = resolve_symbol_nodes(&store, symbol)?;
+    let sources = resolve_related_nodes(&store, symbol)?;
     if let Some(symbol) = symbol {
         if json {
             ensure_unambiguous_target(&store, symbol, &sources)?;
@@ -4950,7 +5158,7 @@ pub(crate) fn dispatch_path(
     }
 
     let repo_root = resolve_root(root)?;
-    let from_nodes = resolve_symbol_nodes(&store, Some(from))?;
+    let from_nodes = resolve_related_nodes(&store, Some(from))?;
     if let Some(code) = nav_refuse_non_callable(
         &store,
         &repo_root,
@@ -4968,7 +5176,7 @@ pub(crate) fn dispatch_path(
         return Ok(1);
     }
 
-    let to_nodes = resolve_symbol_nodes(&store, Some(to))?;
+    let to_nodes = resolve_related_nodes(&store, Some(to))?;
     if let Some(code) =
         nav_refuse_non_callable(&store, &repo_root, to, &to_nodes, NavDirection::Incoming)?
     {

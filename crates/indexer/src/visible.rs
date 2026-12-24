@@ -53,7 +53,7 @@ impl Visible {
         self.by_file.get(file).map_or(&[], |own| &own.imports)
     }
 
-    fn package(&self, file: &str) -> &str {
+    pub(super) fn package(&self, file: &str) -> &str {
         self.by_file.get(file).map_or("", |own| &own.package)
     }
 
@@ -164,8 +164,9 @@ impl GraphIndex {
         &self,
         file: &str,
         name: &str,
-        candidates: Vec<&'a NodeLite>,
+        mut candidates: Vec<&'a NodeLite>,
     ) -> Vec<&'a NodeLite> {
+        candidates.retain(|node| !node.is_local);
         let language = resolution_language_family(file);
         if candidates.is_empty() || matches!(language, "python" | "javascript" | "rust") {
             return candidates;
@@ -243,6 +244,41 @@ impl GraphIndex {
             return nearest(file, candidates);
         }
         candidates
+    }
+
+    /// Whether `file` says of which package its `name` is.
+    pub(super) fn names_a_package(&self, file: &str, name: &str) -> bool {
+        has_packages(resolution_language_family(file))
+            && self.visible.rows(file).iter().any(|row| row[0] == name)
+    }
+
+    /// The definition that `import a.Item` means: the one of the package `a`,
+    /// or in the type `a.Item` for `import static a.Item.run`.
+    pub(super) fn imported_from_package(&self, file: &str, name: &str) -> Option<i64> {
+        let row = self.visible.rows(file).iter().find(|row| row[0] == name)?;
+        let (module, there) = (&row[1], &row[2]);
+        let language = resolution_language_family(file);
+        let nodes = self.defs_named(&greppy_resolver::IMPORTABLE_LABELS, there);
+        let mut nodes = nodes.into_iter().filter(|node| {
+            node.family == language && self.visible.package(&node.file_path) == module
+        });
+        if let Some(only) = nodes.next() {
+            return nodes.next().is_none().then_some(only.id);
+        }
+        let (package, owner) = module.rsplit_once('.')?;
+        let owners = self.defs_named(&super::TYPE_LABELS, owner).into_iter();
+        let mut members = owners
+            .filter(|node| node.family == language)
+            .filter(|node| self.visible.package(&node.file_path) == package)
+            .filter_map(|node| {
+                let member = self.by_qname(&format!("{}::{owner}::{there}", node.file_path));
+                member.or_else(|| {
+                    let mut nested = self.defs_named(&super::TYPE_LABELS, there).into_iter();
+                    nested.find(|nested| nested.file_path == node.file_path)
+                })
+            });
+        let only = members.next()?;
+        members.next().is_none().then_some(only.id)
     }
 
     fn visible_in_package<'a>(
@@ -331,8 +367,16 @@ impl GraphIndex {
         self.in_module(file, package, package, types)
     }
 
-    /// Whether `owner` is a type of a Go package from outside of the project.
+    /// Whether `owner` is a type of a package or module from outside of the
+    /// project.
     pub(super) fn is_from_outside(&self, file: &str, owner: &str) -> bool {
+        if super::modules::covers(file) {
+            let Some((module, name)) = owner.rsplit_once('.') else {
+                return false;
+            };
+            let types = self.types_of_module(file, module, name);
+            return types.is_some_and(|types| types.is_empty());
+        }
         let Some((package, _)) = owner.split_once('.').filter(|_| file.ends_with(".go")) else {
             return false;
         };
@@ -369,6 +413,31 @@ impl GraphIndex {
                 })
         };
         methods.iter().filter(is_type).map(|node| node.id).collect()
+    }
+
+    /// The Go interface whose method `name` a value of `ty` has: `ty` itself, or
+    /// `Store` in `type Server struct { Store }`.
+    pub(super) fn interface_with<'a>(
+        &'a self,
+        ty: &'a NodeLite,
+        name: &str,
+        depth: usize,
+    ) -> Option<&'a NodeLite> {
+        if ty.label == "Interface" {
+            return self.asked_for(ty).contains(name).then_some(ty);
+        }
+        let owner = self.qname_for_id(ty.id)?.rsplit("::").next()?;
+        let own = self.methods_declared_by(owner, name, &ty.file_path);
+        if depth > 4 || !own.is_empty() {
+            return None;
+        }
+        let bases = &self.type_facts.get(&ty.id)?.bases;
+        bases.iter().find_map(|base| {
+            let [base] = self.types_named(base, &ty.file_path)[..] else {
+                return None;
+            };
+            self.interface_with(base, name, depth + 1)
+        })
     }
 
     /// The methods of a Go interface with those of the interfaces in it.

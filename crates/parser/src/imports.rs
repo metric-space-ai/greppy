@@ -4,6 +4,8 @@
 
 use tree_sitter::Node;
 
+use crate::up::Up;
+
 pub type Row = [String; 3];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -104,7 +106,11 @@ pub fn javascript(root: Node<'_>, source: &[u8]) -> Imports {
                 }
                 continue;
             }
-            "export_statement" => export(node, source, &mut out.exports, &mut local_exports),
+            "export_statement" => {
+                // A file without imports is a module by that, too.
+                out.package = "module".into();
+                export(node, source, &mut out.exports, &mut local_exports);
+            }
             "variable_declarator" => {
                 let module = node
                     .child_by_field_name("value")
@@ -242,6 +248,36 @@ fn loaded_module<'a>(value: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     let module = call.child_by_field_name("arguments")?.named_child(0)?;
     (matches!(text(source, function), "require" | "import") && module.kind() == "string")
         .then(|| string(source, module))
+}
+
+/// Property of a use: the module whose default export it is.
+pub const LOADS: &str = "loads";
+
+/// The module of `() => import("./Card.vue")` and `lazy(() => import("./card"))`:
+/// whoever loads it so means what it exports by default. What `await` and
+/// `.then()` take from it is named there.
+pub(crate) fn loaded_later<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    if node.kind() != "call_expression" || node.child_by_field_name("function")?.kind() != "import"
+    {
+        return None;
+    }
+    let module = loaded_module(node, source)?;
+    let is_whole = !matches!(
+        node.up()?.kind(),
+        "await_expression" | "member_expression" | "variable_declarator" | "expression_statement"
+    );
+    (is_whole && module.starts_with(['.', '@', '~', '#'])).then_some(module)
+}
+
+/// Whether `const { run } = require("./run")` only gives names to what is
+/// defined elsewhere, as an `import` does. `const fs = require("fs")` is all
+/// that the project has of `fs`.
+pub(crate) fn is_import(declarator: Node<'_>, source: &[u8]) -> bool {
+    let field = |name| declarator.child_by_field_name(name);
+    let module = field("value").and_then(|value| loaded_module(value, source));
+    module.is_some_and(|module| {
+        module.starts_with('.') || field("name").is_some_and(|name| name.kind() == "object_pattern")
+    })
 }
 
 fn destructure(name: Node<'_>, source: &[u8], module: &str, out: &mut Vec<Row>) {

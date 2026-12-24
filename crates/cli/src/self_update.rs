@@ -171,7 +171,11 @@ fn nothing_newer(tag: &str, current: &str) -> String {
     format!("greppy {current} is newer than the latest release {tag}; nothing to update.")
 }
 
-/// Put the release `tag` in the place of `exe`.
+/// The file system service, which the archive has beside the program.
+const PROVIDER: &str = "greppy-workspace-provider";
+
+/// Put the release `tag` in the place of `exe`, and of its [`PROVIDER`] if that
+/// was unpacked with it.
 fn replace_file(exe: &Path, tag: &str) -> Result<String, String> {
     let base = format!("{}/{tag}", setting("GREPPY_DOWNLOAD_BASE", DOWNLOADS));
     let sums = greppy_agent::download_text(&format!("{base}/SHA256SUMS"))?;
@@ -198,14 +202,27 @@ fn replace_file(exe: &Path, tag: &str) -> Result<String, String> {
         ));
     }
     archive.seek(SeekFrom::Start(0)).map_err(here)?;
-    let mut program = tempfile::Builder::new()
-        .prefix(".greppy-update-")
-        .tempfile_in(folder)
-        .map_err(here)?;
-    unpack_program(flate2::read::GzDecoder::new(archive), &mut program)
+    let new_file = || {
+        let mut file = tempfile::Builder::new();
+        file.prefix(".greppy-update-").tempfile_in(folder)
+    };
+    let mut program = new_file().map_err(here)?;
+    let mut provider = new_file().map_err(here)?;
+    let beside = folder.join(PROVIDER);
+    let mut wanted: Vec<(&str, &mut dyn Write)> = vec![("greppy", &mut program)];
+    if beside.is_file() {
+        wanted.push((PROVIDER, &mut provider));
+    }
+    let missing = unpack(flate2::read::GzDecoder::new(archive), wanted)
         .map_err(|error| format!("{SINGLE_FILE}: {error}"))?;
+    if missing.contains(&"greppy") {
+        return Err(format!("{SINGLE_FILE}: not a greppy archive"));
+    }
     let rights = std::fs::metadata(exe).map_err(here)?.permissions();
-    program.as_file().set_permissions(rights).map_err(here)?;
+    for file in [&program, &provider] {
+        let file = file.as_file();
+        file.set_permissions(rights.clone()).map_err(here)?;
+    }
     // Closed first: Linux does not start a file that is open for writing.
     let program = program.into_temp_path();
     let version = Command::new(&program)
@@ -215,6 +232,12 @@ fn replace_file(exe: &Path, tag: &str) -> Result<String, String> {
     if !version.status.success() {
         return Err("the new program does not start".into());
     }
+    if beside.is_file() && !missing.contains(&PROVIDER) {
+        let provider = provider.into_temp_path();
+        provider
+            .persist(&beside)
+            .map_err(|error| here(error.error))?;
+    }
     program.persist(exe).map_err(|error| here(error.error))?;
     Ok(format!(
         "{} is now {}",
@@ -223,8 +246,12 @@ fn replace_file(exe: &Path, tag: &str) -> Result<String, String> {
     ))
 }
 
-/// Copy the file called `greppy` out of a tar archive.
-fn unpack_program(mut archive: impl Read, to: &mut impl Write) -> std::io::Result<()> {
+/// Copy the files with these names out of a tar archive, and name those that it
+/// does not have.
+fn unpack<'a>(
+    mut archive: impl Read,
+    mut wanted: Vec<(&'a str, &mut dyn Write)>,
+) -> std::io::Result<Vec<&'a str>> {
     let broken = || std::io::Error::other("not a greppy archive");
     let text = |field: &[u8]| {
         let end = field
@@ -233,25 +260,30 @@ fn unpack_program(mut archive: impl Read, to: &mut impl Write) -> std::io::Resul
             .unwrap_or(field.len());
         String::from_utf8_lossy(&field[..end]).trim().to_owned()
     };
-    loop {
+    while !wanted.is_empty() {
         let mut header = [0u8; 512];
         archive.read_exact(&mut header).map_err(|_| broken())?;
         if header.iter().all(|byte| *byte == 0) {
-            return Err(broken());
+            break;
         }
         let size = u64::from_str_radix(&text(&header[124..136]), 8).map_err(|_| broken())?;
         let name = text(&header[..100]);
+        let name = name.rsplit('/').next().unwrap_or("");
         let regular = matches!(header[156], b'0' | 0);
-        if regular && name.rsplit('/').next() == Some("greppy") {
-            return if std::io::copy(&mut archive.take(size), to)? == size {
-                Ok(())
-            } else {
-                Err(broken())
-            };
+        let place = wanted
+            .iter()
+            .position(|(wanted, _)| regular && *wanted == name);
+        let mut rest = size.div_ceil(512) * 512;
+        if let Some(place) = place {
+            let (_, to) = wanted.swap_remove(place);
+            if std::io::copy(&mut archive.by_ref().take(size), to)? != size {
+                return Err(broken());
+            }
+            rest -= size;
         }
-        let padded = size.div_ceil(512) * 512;
-        std::io::copy(&mut archive.by_ref().take(padded), &mut std::io::sink())?;
+        std::io::copy(&mut archive.by_ref().take(rest), &mut std::io::sink())?;
     }
+    Ok(wanted.into_iter().map(|(name, _)| name).collect())
 }
 
 #[cfg(all(test, unix))]
@@ -299,12 +331,13 @@ mod tests {
         }
         std::fs::write(content.join("LICENSE"), "x".repeat(700)).unwrap();
         std::fs::write(content.join("greppy"), "#!/bin/sh\necho greppy 9.9.9\n").unwrap();
+        std::fs::write(content.join(PROVIDER), "new service").unwrap();
         let packed = Command::new("tar")
             .args(["--format=ustar", "-czf"])
             .arg(release.join(SINGLE_FILE))
             .arg("-C")
             .arg(root.path())
-            .args(["greppy-9.9.9/LICENSE", "greppy-9.9.9/greppy"])
+            .args(["LICENSE", "greppy", PROVIDER].map(|name| format!("greppy-9.9.9/{name}")))
             .status()
             .unwrap();
         assert!(packed.success());
@@ -335,6 +368,11 @@ mod tests {
         list(&sum);
         let done = update("v9.9.9").unwrap();
         assert!(done.ends_with("is now greppy 9.9.9"), "{done}");
+        let provider = root.path().join(PROVIDER);
+        assert!(!provider.exists(), "nobody asked for it");
+        std::fs::write(&provider, "old service").unwrap();
+        update("v9.9.9").unwrap();
+        assert_eq!(std::fs::read(&provider).unwrap(), b"new service");
         let mode = std::fs::metadata(&exe).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
         let left: Vec<_> = std::fs::read_dir(root.path())

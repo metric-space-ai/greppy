@@ -4439,22 +4439,51 @@ fn rename_symbol(
         .with("candidates", serde_json::json!(several))));
     }
     let short_name = def_nodes[0].name.clone();
+    if def_nodes[0].properties.get("component").is_some() {
+        let path = &def_nodes[0].file_path;
+        let (folder, file) = path.split_at(path.rfind('/').map_or(0, |at| at + 1));
+        let to = file.replacen(&short_name, new_name, 1);
+        return Ok(Err(EditRefusal::new(
+            "component_is_a_file",
+            format!(
+                "`{short_name}` is the file {path}, nothing written: move it with `git mv {path} {folder}{to}` and change its imports: greppy search-pattern --fixed '{file}'"
+            ),
+            11,
+        )));
+    }
+    // `greppy rename Cup.@hot warm`
+    let with_sign;
+    let new_name = if short_name.starts_with('@') && !new_name.starts_with('@') {
+        with_sign = format!("@{new_name}");
+        &*with_sign
+    } else {
+        new_name
+    };
+    let in_full = crate::spellings::full_name(&def_nodes[0], new_name);
+    let new_name = in_full.as_deref().unwrap_or(new_name);
+    if let Some(tied) = crate::member_rename::tied_in_ruby(&store, root_path, &def_nodes[0])? {
+        return Ok(Err(tied));
+    }
     use std::collections::BTreeMap;
     let mut scopes: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let rust = crate::member_rename::plan_rust(&store, root_path, &def_nodes, &short_name, symbol)?;
     let rust = match rust {
         Some(Ok(plan)) => Some(plan),
-        Some(Err(places)) => {
-            *open = Some(format!(
-                "`{short_name}` is not proven to be or not to be `{symbol}` at {} — nothing written",
-                crate::member_rename::listed(&places)
-            ));
+        Some(Err(crate::member_rename::Open::Never(refusal))) => return Ok(Err(refusal)),
+        Some(Err(crate::member_rename::Open::At(places))) => {
+            *open = Some(crate::member_rename::unproven(&short_name, symbol, &places));
             None
         }
         None => None,
     };
     let is_known = rust.is_some();
-    let members = match rust {
+    let mut others = crate::spellings::others(&store, root_path, &def_nodes[0], new_name)?;
+    let module = crate::spellings::module_in_elixir(&store, root_path, &def_nodes[0], new_name)?;
+    let module = module.map(|(plan, short)| {
+        others = short;
+        plan
+    });
+    let members = match rust.or(module) {
         Some(plan) => Some(plan),
         None => {
             match crate::member_rename::plan(&store, root_path, &def_nodes, &short_name, symbol)? {
@@ -4496,8 +4525,10 @@ fn rename_symbol(
         .map(|def| def.file_path.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let exact = rust_inventory_eligible || members.is_some();
+    let mut keys: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut notes = members.map_or_else(Vec::new, |plan| {
         scopes = plan.scopes;
+        keys = plan.keys;
         def_nodes.clear();
         plan.notes
     });
@@ -4599,6 +4630,8 @@ fn rename_symbol(
             .push(*definition_scope);
         for edge in store.incoming_edges(def.id, None, 100_000)? {
             let property = match edge.edge_type.as_str() {
+                // `<Card/>` is a call, too.
+                "CALLS" if edge.properties.get("callee_name").is_none() => "ref_name",
                 "CALLS" => "callee_name",
                 "USAGE" | "USES" => "ref_name",
                 "TYPE_REF" => "type_name",
@@ -4768,13 +4801,33 @@ fn rename_symbol(
         expect_residual: Some(0),
         ..Default::default()
     };
-    let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>, exact: bool| {
+    let mut exact = exact;
+    if !exact {
+        let text = crate::member_rename::without_locals(root_path, &scopes, &selected, &short_name);
+        if let Some((sites, shorthand)) = text {
+            (scopes, keys, exact) = (sites, shorthand, true);
+        }
+    }
+    let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>,
+                   keys: BTreeMap<String, Vec<usize>>,
+                   exact: bool| {
+        let mut scopes = scopes;
+        for file in others.keys() {
+            scopes.entry(file.clone()).or_default();
+        }
         let scopes: Vec<greppy_edit::verbs::RenameFileScope> = scopes
             .into_iter()
             .map(|(rel_path, mut spans)| {
                 spans.sort_unstable();
                 spans.dedup();
-                greppy_edit::verbs::RenameFileScope { rel_path, spans }
+                let keys = keys.get(&rel_path).cloned().unwrap_or_default();
+                let others = others.get(&rel_path).cloned().unwrap_or_default();
+                greppy_edit::verbs::RenameFileScope {
+                    rel_path,
+                    spans,
+                    keys,
+                    others,
+                }
             })
             .collect();
         let before: Vec<UndoBefore> = scopes
@@ -4792,7 +4845,7 @@ fn rename_symbol(
         rename(root_path, &scopes, &short_name, new_name, &options)
             .map(|certificate| (before, certificate))
     };
-    let (mut before, mut certificate) = publish(scopes, exact)?;
+    let (mut before, mut certificate) = publish(scopes, keys, exact)?;
     // The old name stays somewhere: change what is proven and report the rest.
     if !exact && certificate.exit_code() != 0 {
         if let Some(Ok(plan)) = crate::member_rename::plan_free(
@@ -4803,7 +4856,7 @@ fn rename_symbol(
             symbol,
             true,
         )? {
-            let (again, proven) = publish(plan.scopes, true)?;
+            let (again, proven) = publish(plan.scopes, plan.keys, true)?;
             if proven.exit_code() == 0 {
                 (before, certificate, notes) = (again, proven, plan.notes);
             }
@@ -5845,6 +5898,7 @@ mod patch_rollback_tests {
             &[greppy_edit::verbs::RenameFileScope {
                 rel_path: "selected.rs".into(),
                 spans: sites,
+                ..Default::default()
             }],
             "get_lit_str",
             "get_str_literal",

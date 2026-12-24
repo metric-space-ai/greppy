@@ -61,17 +61,20 @@ impl GraphIndex {
         let module = edge.properties.get(BEFORE)?.as_str()?;
         let file = &*edge.file_path;
         let is_c = super::resolution_language_family(file) == "c";
+        let usage_labels = super::usage_labels(file);
         let (key, labels) = match &*edge.edge_type {
             // `Box::make` may as well name a class, which is looked up below.
             "CALLS" if is_c => ("callee_name", &["Function"][..]),
             "CALLS" => ("callee_name", &super::CALLABLE_LABELS[..]),
-            _ => ("ref_name", &super::USAGE_LABELS[..]),
+            _ => ("ref_name", &usage_labels[..]),
         };
         let name = edge.properties.get(key)?.as_str()?;
         let mut found = self.defs_named(labels, name);
         if found.is_empty() && !is_c && edge.edge_type == "CALLS" {
             found = self.defs_named(&super::CONSTRUCTABLE_LABELS, name);
         }
+        // `shop::Box` is never the constructor `Box::Box` in `namespace shop`.
+        found.retain(|node| !(is_c && node.label == "Method"));
         let fits = found
             .into_iter()
             .filter(NodeLite::seen_from(file))

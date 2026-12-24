@@ -186,6 +186,20 @@ impl Store {
         Ok(s)
     }
 
+    /// Drop the indexes of earlier versions that another one covers or that no
+    /// query uses. They took a tenth of the file, and each write kept them
+    /// up to date. The schema version stays: every version reads both.
+    pub fn drop_redundant_indexes(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "DROP INDEX IF EXISTS main.idx_edges_source;
+                 DROP INDEX IF EXISTS main.idx_edges_url_path;
+                 DROP INDEX IF EXISTS main.idx_raw_edges_project;
+                 DROP INDEX IF EXISTS main.idx_file_state_project;",
+            )
+            .map_err(|e| Error::Store(format!("drop redundant indexes: {e}")))
+    }
+
     /// Returns the current schema version recorded in `schema_meta`.
     pub fn schema_version(&self) -> Result<u32> {
         let v: Option<String> = self
@@ -752,6 +766,69 @@ impl<'a> Transaction<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redundant_indexes_are_neither_made_nor_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        let made = |store: &Store| {
+            let mut all = store
+                .conn()
+                .prepare("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name")
+                .unwrap();
+            let names = all.query_map([], |row| row.get::<_, String>(0)).unwrap();
+            names.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let fresh = {
+            let store = Store::open(&path).unwrap();
+            let fresh = made(&store);
+            // As earlier versions left it.
+            store
+                .conn()
+                .execute_batch(
+                    "CREATE INDEX idx_edges_source ON edges(source_id, edge_type);
+                     CREATE INDEX idx_edges_url_path ON edges(project, url_path_gen);
+                     CREATE INDEX idx_raw_edges_project ON raw_edges(project);
+                     CREATE INDEX idx_file_state_project ON file_state(project);",
+                )
+                .unwrap();
+            fresh
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(made(&store).len(), fresh.len() + 4);
+        store.drop_redundant_indexes().unwrap();
+        assert_eq!(made(&store), fresh);
+        assert_eq!(store.schema_version().unwrap(), migrate::CURRENT_VERSION);
+        // Each lookup still has an index that begins with what it asks for.
+        for (query, index) in [
+            (
+                "SELECT 1 FROM edges WHERE source_id=1 AND edge_type='CALLS'",
+                "sqlite_autoindex_edges_1",
+            ),
+            (
+                "SELECT 1 FROM edges WHERE target_id=1 AND edge_type='CALLS'",
+                "idx_edges_target",
+            ),
+            (
+                "SELECT 1 FROM edges WHERE project='p' AND source_id=1 AND edge_type='CALLS'",
+                "idx_edges_source_type",
+            ),
+            (
+                "SELECT 1 FROM raw_edges WHERE project='p'",
+                "idx_raw_edges_file",
+            ),
+            (
+                "SELECT 1 FROM file_state WHERE project='p'",
+                "sqlite_autoindex_file_state_1",
+            ),
+        ] {
+            let plan: String = store
+                .conn()
+                .query_row(&format!("EXPLAIN QUERY PLAN {query}"), [], |row| row.get(3))
+                .unwrap();
+            assert!(plan.contains(index), "{query}: {plan}");
+        }
+    }
 
     #[test]
     fn transactions_join_one_and_fail_as_one() {

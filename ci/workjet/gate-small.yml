@@ -1,4 +1,4 @@
-# Every required check of main but linux-check (gate.yml); measured peaks up to 6 GiB.
+# Every required check of main but linux-check (gate.yml) and cow-performance (gate-alone.yml); measured peaks up to 6 GiB.
 # tools/workjet_gate.py reads the commands from the GitHub workflows.
 name: Workjet gate, small
 
