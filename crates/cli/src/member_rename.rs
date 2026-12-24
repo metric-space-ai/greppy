@@ -59,10 +59,20 @@ pub(crate) fn plan(
     let Some(owner) = selected.first().and_then(full_owner_of) else {
         return Ok(None);
     };
-    if !selected.iter().all(|def| {
-        def.label == "Method" && supported(&def.file_path) && full_owner_of(def) == Some(owner)
-    }) {
+    if !selected
+        .iter()
+        .all(|def| def.label == "Method" && supported(&def.file_path))
+    {
         return Ok(None);
+    }
+    // `a.java::value` names it in an interface and in the class that has it.
+    let mut selected = selected;
+    if !selected.iter().all(|def| full_owner_of(def) == Some(owner)) {
+        let related = family(store, &selected[0].project, &selected[..1], owner, selected)?;
+        if !related.is_ok_and(|ids| selected.iter().all(|def| ids.contains(&def.id))) {
+            return Ok(None);
+        }
+        selected = &selected[..1];
     }
     let project = &selected[0].project;
     let mut methods = store.list_nodes_by_name(project, name, LIMIT)?;

@@ -887,3 +887,15 @@ fn a_method_that_a_rust_trait_does_itself() {
         );
     }
 }
+
+/// `a.java::value` is one method, though an interface and its class have it.
+#[test]
+fn a_method_that_a_file_has_for_an_interface_and_its_class() {
+    rename(
+        "a/Shape.java::area",
+        &[
+            ("a/Shape.java", "package a;\npublic interface Shape {\n  int ‹area›();\n  class Sq implements Shape {\n    public int ‹area›() { return 1; }\n  }\n}\n"),
+            ("a/Dot.java", "package a;\nclass Dot {\n  int area() { return 2; }\n  int all(Shape s, Dot d) { return s.‹area›() + d.area(); }\n}\n"),
+        ],
+    );
+}
