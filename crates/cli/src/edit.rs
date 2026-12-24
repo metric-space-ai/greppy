@@ -4439,6 +4439,17 @@ fn rename_symbol(
         .with("candidates", serde_json::json!(several))));
     }
     let short_name = def_nodes[0].name.clone();
+    // `greppy rename Cup.@hot warm`
+    let with_sign;
+    let new_name = if short_name.starts_with('@') && !new_name.starts_with('@') {
+        with_sign = format!("@{new_name}");
+        &*with_sign
+    } else {
+        new_name
+    };
+    if let Some(tied) = crate::member_rename::tied_in_ruby(&store, root_path, &def_nodes[0])? {
+        return Ok(Err(tied));
+    }
     use std::collections::BTreeMap;
     let mut scopes: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
     let rust = crate::member_rename::plan_rust(&store, root_path, &def_nodes, &short_name, symbol)?;

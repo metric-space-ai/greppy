@@ -3220,12 +3220,11 @@ pub(crate) fn nav_refuse_ambiguous(
         // share a file, so who-calls and read disagreed on the number.
         // Overloads are one name, and calls do not tell them apart.
         let start = node.start_line.max(1);
-        let name = overloads::family(&node);
-        if !sites
-            .iter()
-            .any(|(file, line, other)| file == &node.file_path && (*line == start || other == name))
-        {
-            sites.push((node.file_path.clone(), start, name.to_string()));
+        let name = type_and_value(&node).unwrap_or_else(|| overloads::family(&node).to_string());
+        if !sites.iter().any(|(file, line, other)| {
+            file == &node.file_path && (*line == start || *other == name)
+        }) {
+            sites.push((node.file_path.clone(), start, name));
         }
     }
     if sites.len() < 2 {
@@ -3247,6 +3246,21 @@ pub(crate) fn nav_refuse_ambiguous(
 }
 
 /// True when the definitions belong to different owners in their files.
+/// `interface Box` and `const Box` of one TypeScript file are one `Box` to who
+/// imports it.
+fn type_and_value(node: &greppy_store::Node) -> Option<String> {
+    let is_typescript = [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|end| node.file_path.ends_with(end));
+    let is_one = matches!(
+        &*node.label,
+        "Interface" | "Type" | "Variable" | "Function" | "Class"
+    );
+    let whole = format!("{}::{}::{}", node.file_path, node.label, node.name);
+    (is_typescript && is_one && node.qualified_name == whole)
+        .then(|| format!("{}::{}", node.file_path, node.name))
+}
+
 pub(crate) fn definitions_have_distinct_owners(sites: &[(String, i64, String)]) -> bool {
     let mut owners = sites
         .iter()

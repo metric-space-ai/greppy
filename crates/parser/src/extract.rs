@@ -114,6 +114,7 @@ pub fn extract(
         crate::packages::leave_out(language.name(), source, tree.root_node(), &mut result);
     }
     crate::reads::enter(language.name(), source, file_path, &mut result);
+    crate::attributes::leave_out(language.name(), source, &mut result);
     if language == Language::Cpp {
         let tree = crate::parse_once(language, source)?;
         cpp_objects_made(source, tree.root_node(), file_path, &mut result);

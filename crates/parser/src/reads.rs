@@ -52,7 +52,7 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
     // `length + other.length`: which use is which, the line does not tell.
     let is_alone = |line: u32, name: &str| {
         let text = lines.get(line as usize - 1).copied().unwrap_or_default();
-        in_line.get(&(line, name)) >= Some(&mentions(text, name.as_bytes()))
+        in_line.get(&(line, name)) >= Some(&mentions(text, name.as_bytes(), None))
     };
     let mut known: HashMap<(u32, &str), Vec<usize>> = HashMap::new();
     for (at, edge) in result.edges.iter().enumerate() {
@@ -121,16 +121,18 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
     result.edges.extend(added);
 }
 
-/// How often `name` stands in `line` as a word.
-fn mentions(line: &[u8], name: &[u8]) -> usize {
+/// How often `name` stands in `line` as a word, after `sign` if there is one.
+pub(crate) fn mentions(line: &[u8], name: &[u8], sign: Option<u8>) -> usize {
     let is_part = |byte: Option<&u8>| {
         byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80)
     };
     let starts = line.windows(name.len().max(1)).enumerate();
     starts
         .filter(|(at, word)| {
+            let before = at.checked_sub(1).and_then(|before| line.get(before));
             *word == name
-                && !is_part(at.checked_sub(1).and_then(|before| line.get(before)))
+                && !is_part(before)
+                && (sign.is_none() || before == sign.as_ref())
                 && !is_part(line.get(at + name.len()))
         })
         .count()

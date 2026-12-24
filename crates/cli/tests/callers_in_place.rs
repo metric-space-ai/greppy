@@ -1930,3 +1930,46 @@ fn a_call_of_what_a_variable_holds() {
         assert_eq!(found.join(" "), *expected, "{name}");
     }
 }
+
+/// `self.size = 1` is all that Python, JavaScript and Ruby have to say that
+/// there is a `size`.
+#[test]
+fn an_attribute_is_defined_by_its_first_assignment() {
+    let project = Project::new([
+        ("a.py".into(), "class Box:\n    def __init__(self, size, other):\n        self.size = size\n        self.a, self.b = 1, 2\n        self.width = other.width\n\n    def grow(self):\n        self.size += 1\n        self.late = self.a\n        return self.size\n\n\ndef f(box: Box, size):\n    return box.size\n".into()),
+        ("b.py".into(), "from a import Box\n\n\nclass Low(Box):\n    def go(self):\n        self.size = 4\n        self.fresh = 1\n\n\nclass Pen:\n    def __init__(self):\n        self.size = 1\n".into()),
+        ("c.js".into(), "class Jar {\n  constructor(lid) {\n    this.lid = lid;\n  }\n  open() {\n    return this.lid;\n  }\n}\n".into()),
+        ("d.rb".into(), "class Cup\n  def initialize\n    @hot = 1\n  end\n\n  def cool\n    @hot -= 1\n  end\nend\nclass Mug\n  def f\n    @hot\n  end\nend\n".into()),
+    ]);
+    let of = |name: &str| {
+        let answer = places(&project.users(name));
+        let mut all: Vec<_> = answer.split(' ').map(String::from).collect();
+        all.sort_unstable();
+        all.join(" ")
+    };
+    assert_eq!(of("Box.size"), "a.py:10 a.py:14 a.py:8 b.py:6");
+    assert_eq!(of("Box.a"), "a.py:9");
+    assert_eq!(of("Jar.lid"), "c.js:6");
+    assert_eq!(of("Cup.@hot"), "d.rb:7");
+    for name in ["Pen.size", "Box.b", "Box.width", "Box.late"] {
+        assert_eq!(project.users(name).join(" "), "no callers", "{name}");
+    }
+    // `Low` may have it from a class that this file does not show.
+    assert!(project.users("fresh").join(" ").contains("no symbol"));
+}
+
+/// Who imports `Box` gets the interface and the constant, and who asks for it
+/// means both.
+#[test]
+fn a_type_and_a_value_of_one_name_are_one_answer() {
+    let project = Project::new([
+        ("s.ts".into(), "export interface Box {\n  a: number;\n}\nexport const Box: Make<Box> = make();\nexport function box(): Box {\n  return new Box();\n}\n".into()),
+        ("t.ts".into(), "import * as z from \"./s\";\nconst a: z.Box = z.box();\nconst b = new z.Box();\n".into()),
+        ("p/Outer.java".into(), "package p;\npublic class Outer {\n  public static class Inner {}\n}\n".into()),
+        ("q/Use.java".into(), "package q;\nimport p.Outer.Inner;\nclass Use {\n  Inner a;\n}\n".into()),
+    ]);
+    let mut users = project.users("s.ts::Box");
+    users.sort_unstable();
+    assert_eq!(places(&users), "s.ts:5 s.ts:6 t.ts:2 t.ts:3");
+    assert_eq!(places(&project.users("Outer")), "q/Use.java:2");
+}

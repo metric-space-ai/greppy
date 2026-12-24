@@ -53,7 +53,7 @@ impl Visible {
         self.by_file.get(file).map_or(&[], |own| &own.imports)
     }
 
-    fn package(&self, file: &str) -> &str {
+    pub(super) fn package(&self, file: &str) -> &str {
         self.by_file.get(file).map_or("", |own| &own.package)
     }
 

@@ -89,6 +89,38 @@ pub(crate) fn plan(
     Ok(Some(Ok(plan)))
 }
 
+/// `attr_reader :size` is the method `size` and reads `@size`: neither can get
+/// another name alone.
+pub(crate) fn tied_in_ruby(store: &Store, root: &Path, def: &Node) -> Result<Option<EditRefusal>> {
+    if !def.file_path.ends_with(".rb") {
+        return Ok(None);
+    }
+    let method = def.name.trim_start_matches('@');
+    let Some(class) = def.qualified_name.strip_suffix(&*def.name) else {
+        return Ok(None);
+    };
+    let nodes = store.list_nodes_by_name(&def.project, method, LIMIT)?;
+    let of_class = |node: &&Node| node.qualified_name == format!("{class}{method}");
+    let Some(reader) = nodes.iter().find(of_class) else {
+        return Ok(None);
+    };
+    let source = std::fs::read_to_string(root.join(&reader.file_path)).unwrap_or_default();
+    let line = source.lines().nth(reader.start_line.max(1) as usize - 1);
+    let Some(line) = line.map(str::trim).filter(|line| line.starts_with("attr_")) else {
+        return Ok(None);
+    };
+    Ok(Some(EditRefusal::new(
+        "unresolved_reference",
+        format!(
+            "`{line}` at {}:{} makes the method `{method}` of `@{method}`, so both have to change \
+             together — nothing written\nnext: change them in one `greppy patch`; \
+             the places are in `greppy who-calls {method}` and `greppy who-calls @{method}`",
+            reader.file_path, reader.start_line
+        ),
+        12,
+    )))
+}
+
 /// Places in files that stay as they are where a member of the name is used but
 /// the parser saw no call, as with `item.total` in Scala.
 fn unseen_members(
@@ -222,7 +254,7 @@ pub(crate) fn plan_free(
     // One definition can have several nodes: a class and its constructor.
     let scope = |node: &Node| node.qualified_name.rsplit("::").nth(1).map(str::to_owned);
     let place = scope(first);
-    let same = definitions
+    let mut same = definitions
         .iter()
         .filter(|node| {
             &node.file_path == file
@@ -233,7 +265,17 @@ pub(crate) fn plan_free(
         .map(|node| node.id)
         .chain(selected.iter().map(|def| def.id))
         .collect::<HashSet<_>>();
-    if !alone && definitions.iter().all(|node| same.contains(&node.id)) {
+    // What a subclass sets anew is the same field.
+    let mut is_inherited = false;
+    if let Some(owner) = full_owner_of(first).filter(|_| first.label == "Field") {
+        let fields = definitions.iter().filter(|node| node.label == "Field");
+        let fields: Vec<_> = fields.cloned().collect();
+        let ids = family(store, &first.project, selected, owner, &fields)?;
+        for id in ids.unwrap_or_default() {
+            is_inherited |= same.insert(id);
+        }
+    }
+    if !alone && !is_inherited && definitions.iter().all(|node| same.contains(&node.id)) {
         return Ok(None);
     }
     let (mut plan, mut possible) = match places(store, root, &definitions, &same, name, symbol)? {
@@ -277,6 +319,10 @@ pub(crate) fn plan_free(
     }
     let resolved = resolved_lines(store, &definitions)?;
     possible.extend(open.into_iter().filter(|line| !resolved.contains(line)));
+    for other in definitions.iter().filter(|def| !same.contains(&def.id)) {
+        let line = other.start_line.max(1) as usize;
+        possible.remove(&(other.file_path.clone(), line));
+    }
     plan.note(name, "not proven to be this one", &possible);
     Ok(Some(Ok(plan)))
 }

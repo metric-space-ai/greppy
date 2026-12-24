@@ -443,6 +443,29 @@ impl<'t> Pass<'t, '_> {
                     scope: inner,
                 });
             }
+            // `new z.Box()`, where `z` is a module.
+            if self.lang == Lang::Js && node.kind() == "new_expression" {
+                let made = node.child_by_field_name("constructor");
+                let made = made.filter(|made| made.kind() == "member_expression");
+                let part = |name| made.and_then(|made| made.child_by_field_name(name));
+                let module = part("object").filter(|object| {
+                    let name = self.text(*object);
+                    object.kind() == "identifier"
+                        && (name.starts_with(char::is_lowercase) || self.aliases.contains_key(name))
+                });
+                if let (Some(module), Some(name)) = (module, part("property")) {
+                    self.calls.push(Call {
+                        name: self.text(name).to_string(),
+                        at: [name.start_byte(), node.end_byte()],
+                        line: name.start_position().row as u32 + 1,
+                        receiver: Receiver::Value {
+                            node: module,
+                            arrow: false,
+                        },
+                        scope: inner,
+                    });
+                }
+            }
             // `const { size, length: all } = box;`
             if self.lang == Lang::Js && node.kind() == "object_pattern" {
                 let value = node

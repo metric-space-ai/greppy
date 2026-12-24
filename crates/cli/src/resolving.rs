@@ -290,8 +290,12 @@ pub(crate) fn resolve_qualified_ids(
     let Some((owner, member)) = split_qualified(symbol) else {
         return Ok(None);
     };
-    let owned = |primary: bool| -> Result<Vec<i64>> {
-        let labelled = rows.iter().filter(|r| {
+    // `Box.a` is a member of `Box` before it is the file `a.py`.
+    let is_file = |r: &greppy_search::graph::SearchGraphRow| {
+        is_synthetic_file_anchor(&r.label, &r.name, &r.qualified_name)
+    };
+    let owned = |primary: bool, file: bool| -> Result<Vec<i64>> {
+        let labelled = rows.iter().filter(|r| is_file(r) == file).filter(|r| {
             if primary {
                 is_primary_label(&r.label)
             } else {
@@ -309,9 +313,12 @@ pub(crate) fn resolve_qualified_ids(
     };
     // `Foo::name` is the method when `Foo` has both a field and a getter of
     // that name; `SourceState::next_page` is the field when nothing else is.
-    let mut ids = owned(true)?;
+    let mut ids = owned(true, false)?;
     if ids.is_empty() {
-        ids = owned(false)?;
+        ids = owned(false, false)?;
+    }
+    if ids.is_empty() {
+        ids = owned(true, true)?;
     }
     ids.sort_unstable();
     ids.dedup();

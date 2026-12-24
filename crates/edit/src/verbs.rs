@@ -1244,7 +1244,7 @@ fn identifier_sites(
 fn is_name(node: greppy_parser::SyntaxNode) -> bool {
     match node.kind() {
         // Ruby, PHP, Elixir and Haskell.
-        "constant" | "alias" | "variable" | "constructor" => node.is_named(),
+        "constant" | "alias" | "variable" | "constructor" | "instance_variable" => node.is_named(),
         "name" => {
             let parent = node.parent();
             node.is_named()

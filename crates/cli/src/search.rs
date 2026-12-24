@@ -1110,9 +1110,18 @@ fn search_pattern_rows(
             live_nodes.insert(match_line.file.clone(), nodes);
         }
         let nodes = &live_nodes[&match_line.file];
+        let is_around = |node: &&greppy_store::Node| {
+            node.start_line <= match_line.line && match_line.line <= node.end_line
+        };
+        let in_function = greppy_search::graph::assigns_attributes(&match_line.file)
+            && nodes
+                .iter()
+                .filter(is_around)
+                .any(|node| greppy_search::graph::is_function(&node.label));
         let node = nodes
             .iter()
-            .filter(|node| node.start_line <= match_line.line && match_line.line <= node.end_line)
+            .filter(is_around)
+            .filter(|node| !(in_function && node.label == "Field"))
             .min_by(|left, right| {
                 right
                     .start_line

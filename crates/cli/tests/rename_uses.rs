@@ -460,3 +460,62 @@ fn a_variable_that_is_called() {
         ],
     );
 }
+
+/// Attributes without a declaration, and fields that a subclass sets anew.
+#[test]
+fn an_attribute_that_an_assignment_defines() {
+    rename(
+        "Box.size",
+        &[
+            ("a.py", "class Box:\n    def __init__(self, size, other):\n        self.‹size› = size\n        self.width = other.width\n\n    def grow(self):\n        self.‹size› += 1\n\n\ndef f(box: Box, size):\n    print(size)\n    return box.‹size›\n"),
+            ("b.py", "from a import Box\n\n\nclass Low(Box):\n    def __init__(self):\n        self.‹size› = 2\n\n\nclass Pen:\n    def __init__(self):\n        self.size = 3\n\n\ndef g(low: Low, pen: Pen):\n    print(low.‹size›)\n    return pen.size\n"),
+        ],
+    );
+    rename(
+        "Cup.lid",
+        &[("c.js", "class Cup {\n  constructor(lid) {\n    this.‹lid› = lid;\n  }\n  open() {\n    return this.‹lid›;\n  }\n}\n")],
+    );
+    rename(
+        "Cup.lid",
+        &[("c.ts", "export class Cup {\n  ‹lid› = 1;\n}\nexport class Mug extends Cup {\n  ‹lid› = 2;\n  f() {\n    return this.‹lid›;\n  }\n}\nexport function f(a: Cup, b: Mug) {\n  return [a.‹lid›, b.‹lid›];\n}\n")],
+    );
+}
+
+#[test]
+fn a_type_that_an_import_only_passes_through() {
+    rename(
+        "Outer",
+        &[
+            ("p/Outer.java", "package p;\npublic class ‹Outer› {\n  public static class Inner {}\n  public enum Kind { ONE }\n  public static int go() { return 1; }\n}\n"),
+            ("p/q/Use.java", "package p.q;\nimport p.‹Outer›.Inner;\nimport static p.‹Outer›.go;\nimport static p.‹Outer›.Kind.ONE;\nclass Use {\n  Inner a;\n  int x = go();\n}\n"),
+        ],
+    );
+    rename(
+        "ONE",
+        &[
+            ("p/Outer.java", "package p;\npublic class Outer {\n  public enum Kind { ‹ONE› }\n}\n"),
+            ("p/q/Use.java", "package p.q;\nimport static p.Outer.Kind.‹ONE›;\nclass Use {\n  Object a = ‹ONE›;\n}\n"),
+        ],
+    );
+    rename(
+        "Shell",
+        &[
+            ("a.kt", "package k\nclass ‹Shell› {\n  class Nut\n  companion object { fun go() = 1 }\n}\n"),
+            ("b.kt", "package u\nimport k.‹Shell›.Nut\nimport k.‹Shell›.Companion.go\nfun f(a: Nut) = go()\n"),
+        ],
+    );
+}
+
+/// `interface Box` and `const Box` of one file are one `Box`.
+#[test]
+fn a_type_and_a_value_of_one_name() {
+    rename(
+        "s.ts::Box",
+        &[
+            ("s.ts", "export interface ‹Box› {\n  a: number;\n}\nexport const ‹Box›: Make<‹Box›> = make(\"Box\");\nexport function box(): ‹Box› {\n  return new ‹Box›();\n}\n"),
+            ("e.ts", "export * from \"./s.js\";\n"),
+            ("t.ts", "import * as z from \"./e.js\";\nimport { ‹Box› } from \"./e.js\";\nconst a: z.‹Box› = z.box();\nconst b = new z.‹Box›();\ntype T = ‹Box›;\n"),
+            ("v3.ts", "export class Box {}\n"),
+        ],
+    );
+}

@@ -282,9 +282,13 @@ pub(crate) fn define(
         }
     });
     result.nodes.extend(added);
+    if crate::attributes::covers(language) {
+        let path = |line| types.outer(line);
+        crate::attributes::define(language, source, root, file_path, path, result);
+    }
 }
 
-fn each<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
+pub(crate) fn each<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
     let mut cursor = root.walk();
     loop {
         if cursor.node().is_named() {

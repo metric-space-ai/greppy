@@ -925,6 +925,17 @@ pub fn symbols_in_file(
     Ok(rows)
 }
 
+/// Whether `self.size = 1` defines a field in `file`. The place of such a line
+/// is the method that it stands in.
+pub fn assigns_attributes(file: &str) -> bool {
+    let ends = [".py", ".pyi", ".rb", ".js", ".jsx", ".mjs", ".cjs"];
+    ends.iter().any(|end| file.ends_with(end))
+}
+
+pub fn is_function(label: &str) -> bool {
+    matches!(label, "Function" | "Method")
+}
+
 /// The definition of the symbol *at* a `file:line` location: the nearest
 /// enclosing definition whose `[start_line, end_line]` span contains
 /// `line`.
@@ -953,18 +964,23 @@ pub fn definition_at(
     line: i64,
 ) -> Result<Option<SearchGraphRow>> {
     let rows = symbols_in_file(store, project, file, DEFAULT_LIMIT)?;
-    let best = rows
+    let mut around: Vec<_> = rows
         .into_iter()
         .filter(|r| r.start_line <= line && line <= r.end_line)
-        .min_by(|a, b| {
-            // Innermost = largest start_line, then smallest end_line
-            // (tightest span), then a total tie-break.
-            b.start_line
-                .cmp(&a.start_line)
-                .then_with(|| a.end_line.cmp(&b.end_line))
-                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        .collect();
+    let is_function = |r: &SearchGraphRow| is_function(&r.label);
+    if assigns_attributes(file) && around.iter().any(is_function) {
+        around.retain(|r| r.label != "Field");
+    }
+    let best = around.into_iter().min_by(|a, b| {
+        // Innermost = largest start_line, then smallest end_line
+        // (tightest span), then a total tie-break.
+        b.start_line
+            .cmp(&a.start_line)
+            .then_with(|| a.end_line.cmp(&b.end_line))
+            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     Ok(best)
 }
 

@@ -18,6 +18,7 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 mod alias;
+mod attributes;
 pub mod extract;
 pub mod grounded_hint;
 mod header;

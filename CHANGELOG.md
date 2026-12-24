@@ -34,6 +34,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   definition that makes `who-calls load` ask which one is meant.
 - What `const make: () => Box` gives is a `Box`.
 - `[Box]` counts as a use in a file that has `<Box/>`, too.
+- `interface Box` and `const Box` of one TypeScript file are one answer.
+  `who-calls` asked which one is meant, and `new Box()` was not listed.
+- `import p.Outer.Inner;` is a use of `Outer`, too, in Java, Kotlin, Scala and
+  C#, and `import static p.Kind.ONE;` one of `ONE`.
+- `Box.a` is the member `a` of `Box` and not the file `a.py`.
+- An attribute that only an assignment defines is a symbol: `self.size = 1` in
+  Python, `this.size = 1` in JavaScript, `@size = 1` in Ruby. `who-calls
+  Box.size` said `no symbol`; in Django 10,000 more uses are known, among them
+  those of `HttpRequest.META`. The index grows by 2 %.
 - Fields are symbols in Go, TypeScript, PHP, Dart and Python, and in the constructors of
   Kotlin, Scala and TypeScript, as are `attr_reader` in Ruby, `b` of `int a, b;`
   and fields that hold a function in C. `who-calls` said `no symbol`.
@@ -78,6 +87,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
   in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
   `total` is a parameter of `fr`.
+- `Outer` is changed in `import p.Outer.Inner;`, and `Box` in
+  `const Box: Make<Box>`. Both were left, which broke the file.
+- A field that a subclass sets anew is renamed with that of its base class.
+- `rename Cup.@size` works in Ruby, and says so where `attr_reader :size` ties
+  the attribute to a method.
 - `export { load as fetch } from "./api"` is changed with `load`. It was left as
   it is, which broke the module.
 - In `let run = run(1)` the call is renamed and the variable stays, and so do the

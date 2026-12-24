@@ -1938,7 +1938,7 @@ fn resolve_edges_in(
         let src_id = src.id;
         let src_file = src.file_path.clone();
         index.record_import_items(edge, &src_file);
-        if edge.properties.get("also").is_some() {
+        if edge.properties.get("also").is_some() || names_type_in_path(edge) {
             naming_more.push(edge.clone());
         }
         let target_id = index.import_target(&src_file, edge);
@@ -5211,6 +5211,18 @@ fn member_path(ty: &NodeLite, qualified_name: &str) -> Option<String> {
     Some(path.unwrap_or(rest).replace("::", "."))
 }
 
+/// Whether `edge` is an import as `shop.Cart.Item`, where `Cart` is a type.
+fn names_type_in_path(edge: &ExtractedEdge) -> bool {
+    let path = edge.properties.get("path").and_then(|path| path.as_str());
+    let Some((before, _)) = path.and_then(|path| path.rsplit_once('.')) else {
+        return false;
+    };
+    let last = before.rsplit('.').next().unwrap_or(before);
+    let is_glob = edge.properties.get("glob").and_then(|glob| glob.as_bool()) == Some(true);
+    (is_glob || last.starts_with(char::is_uppercase))
+        && greppy_parser::visible::has_packages(resolution_language_family(&edge.file_path))
+}
+
 /// Whether the only method of this name in a project is most likely the one
 /// that a call means: `remap_extensions`, but not `add` or `toString`.
 fn is_telling_name(name: &str) -> bool {
@@ -7370,6 +7382,10 @@ impl GraphIndex {
                 other.line = line.and_then(|line| line.try_into().ok()).unwrap_or(0);
                 out.push(new_edge(project, src.id, target, &other));
             }
+            let first = std::iter::once(&edge.properties);
+            for item in first.chain(also.into_iter().flatten()) {
+                self.push_types_in_path(project, src, item, edge, out);
+            }
             return;
         }
         let items = edge.properties.get("imported_items");
@@ -7400,6 +7416,86 @@ impl GraphIndex {
                 .into_iter()
                 .map(|target| new_edge(project, src.id, target, edge)),
         );
+    }
+
+    /// `import shop.Cart.Item` names the type `Cart` as well.
+    fn push_types_in_path(
+        &self,
+        project: &str,
+        src: &NodeLite,
+        import: &serde_json::Value,
+        edge: &ExtractedEdge,
+        out: &mut Vec<NewEdge>,
+    ) {
+        let family = src.family;
+        if !greppy_parser::visible::has_packages(family) {
+            return;
+        }
+        let text = |key: &str| import.get(key).and_then(|value| value.as_str());
+        let Some(path) = text("path") else {
+            return;
+        };
+        let parts: Vec<&str> = path.split('.').collect();
+        let of_types = |name: &str| {
+            let named = self.defs_named(&TYPE_LABELS, name).into_iter();
+            named.filter(|ty| ty.family == family && !ty.is_local)
+        };
+        let is_glob = import.get("glob").and_then(|glob| glob.as_bool()) == Some(true);
+        let mut package = String::new();
+        let mut owner: Option<&NodeLite> = None;
+        for (at, part) in parts.iter().enumerate() {
+            let is_last = at + 1 == parts.len();
+            if is_last && !is_glob {
+                break;
+            }
+            let found = match owner {
+                Some(owner) => of_types(part).find(|ty| ty.file_path == owner.file_path),
+                None => {
+                    let mut there =
+                        of_types(part).filter(|ty| self.visible.package(&ty.file_path) == package);
+                    there.next().filter(|_| there.next().is_none())
+                }
+            };
+            if owner.is_some() && found.is_none() && *part != "Companion" {
+                return;
+            }
+            if let Some(found) = found.filter(|found| found.id != src.id) {
+                let mut named = edge.clone();
+                named.edge_type = "USAGE".into();
+                named.properties = serde_json::json!({ "ref_name": part });
+                let line = import.get("line").and_then(|line| line.as_u64());
+                let line = line.and_then(|line| line.try_into().ok());
+                named.line = line.unwrap_or(edge.line);
+                out.push(new_edge(project, src.id, found.id, &named));
+                owner = Some(found);
+            }
+            if !package.is_empty() {
+                package.push('.');
+            }
+            package.push_str(part);
+        }
+        // `import static shop.Cart.Kind.ONE`
+        let (Some(owner), Some(name)) = (owner, parts.last().filter(|_| !is_glob)) else {
+            return;
+        };
+        if self.imported(&src.file_path, name).is_some()
+            || self.imported_from_package(&src.file_path, name).is_some()
+        {
+            return;
+        }
+        let whole = self.qname_for_id(owner.id).unwrap_or("");
+        let member = self.by_qname(&format!("{whole}::{name}")).or_else(|| {
+            let path = member_path(owner, whole)?;
+            self.by_qname(&format!("{}::{path}::{name}", owner.file_path))
+        });
+        if let Some(member) = member {
+            let mut named = edge.clone();
+            named.properties = import.clone();
+            let line = import.get("line").and_then(|line| line.as_u64());
+            let line = line.and_then(|line| line.try_into().ok());
+            named.line = line.unwrap_or(edge.line);
+            out.push(new_edge(project, src.id, member.id, &named));
+        }
     }
 
     fn rust_module_export_targets(
@@ -7987,13 +8083,24 @@ impl GraphIndex {
             .filter(|id| !self.plain_values.contains(id))
     }
 
+    /// The `const Box` beside the TypeScript `interface Box`.
+    fn value_beside(&self, type_id: i64, name: &str) -> Option<i64> {
+        let ty = self.by_id.get(&type_id)?;
+        let is_type = matches!(&*ty.label, "Interface" | "Type");
+        let value = format!("{}::Variable::{name}", ty.file_path);
+        let value = self.by_qname(&value).filter(|_| is_type)?;
+        Some(value.id)
+    }
+
     /// The variable or constant `name` that is meant in the definition `src_id`
     /// of `file`.
     fn value_meant(&self, file: &str, src_id: i64, name: &str, near: bool) -> Option<i64> {
         if let Some(there) = self.imported(file, name) {
-            let there = self.by_id.get(&there);
-            let there = there.filter(|there| there.label == "Variable");
-            return there.map(|there| there.id);
+            let there = self.by_id.get(&there)?;
+            if there.label == "Variable" {
+                return Some(there.id);
+            }
+            return self.value_beside(there.id, name);
         }
         let mut values = self.defs_named(&["Variable"], name);
         values.retain(|node| !node.is_local);
@@ -8366,7 +8473,7 @@ impl GraphIndex {
             let local = text("as").unwrap_or(module);
             let member = self.member_of_module(file, local, name);
             if let Some(target) = member.or_else(|| self.member_of_object(file, local, name)) {
-                return MemberCall::method(target);
+                return MemberCall::method(self.value_beside(target, name).unwrap_or(target));
             }
             if file.ends_with(".lua") {
                 let path = module.replace('.', "/");

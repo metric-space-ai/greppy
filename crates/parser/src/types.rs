@@ -313,9 +313,15 @@ pub(crate) fn add_uses(
     result: &mut ExtractionResult,
 ) {
     let known: HashSet<&str> = result.nodes.iter().map(|node| &*node.name).collect();
+    // `const Box: Make<Box> = ..`: the second one is the `interface Box`.
+    let has_values = matches!(language, "typescript" | "tsx");
+    let is_value = |node: &&ExtractedNode| has_values && node.label == "Variable";
+    let place = |node: &'_ ExtractedNode| (node.start_line, node.name.clone());
+    let values: HashSet<(u32, String)> = result.nodes.iter().filter(is_value).map(place).collect();
     let mut seen: HashSet<(u32, &str)> = result
         .nodes
         .iter()
+        .filter(|node| !is_value(node))
         .map(|node| (node.start_line, &*node.name))
         .collect();
     for edge in &result.edges {
@@ -344,7 +350,11 @@ pub(crate) fn add_uses(
         if node.is_named() && node.named_child_count() == 0 {
             let name = node_text(source, node);
             let line = node.start_position().row as u32 + 1;
-            if let Some(used) = use_of(language, source, node, &known) {
+            let used = use_of(language, source, node, &known);
+            let is_itself = |used: &Use| {
+                matches!(used, Use::Name) && has_values && values.contains(&(line, name.into()))
+            };
+            if let Some(used) = used.filter(|used| !is_itself(used)) {
                 let (first, rest) = name.split_once('.').unwrap_or((name, ""));
                 let full = modules.get(first).map(|module| match rest {
                     "" => module.clone(),
