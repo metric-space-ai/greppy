@@ -123,6 +123,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   as in `static size_t` and `run(..)` on the next, or at the end of a `typedef`.
 - `rename` of a function in an object, `refine({ when: .. })`, names the field of
   the type that keeps the name.
+- A test tells the type of a value where it holds: `isinstance(x, Box)`,
+  `x instanceof Box`, `x is Box`, `x.is_a?(Box)`, `case Box:` of a `switch` on the
+  type in Go, and the variables that a pattern in Java, C# and C++ names. Under
+  it, right of an `and`, and below `if not .. return`, `x.area()` is a call of
+  `Box.area`.
+- `who-calls` lists possible callers outside of every function, too. It said
+  `no callers` where a script or a test file calls a method of a value whose type
+  is not known.
+- `who-calls` on a field says how many lines read a field of that name of a value
+  whose type is not known, and lists them if they are few.
 - `rename` says so where it leaves something that only looks like another
   definition of the name. `shop::Box box;` in C++ was one of these.
 - `shop::Box` in C++ is the class where a source file has its constructor, too:

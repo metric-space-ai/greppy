@@ -3465,9 +3465,12 @@ pub(crate) fn unresolved_option_receivers(
             let Some(node) = store.get_node(edge.source_id)? else {
                 continue;
             };
-            if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
-                continue;
-            }
+            // A call outside of every function, as in a script or a test file.
+            let caller =
+                match is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
+                    true => "<module>".to_string(),
+                    false => nav_short_name(&node),
+                };
             let mut site_lines = edge
                 .properties
                 .get("lines")
@@ -3503,7 +3506,7 @@ pub(crate) fn unresolved_option_receivers(
                 lines.push(UnresolvedReceiver {
                     file: node.file_path.clone(),
                     line,
-                    caller: nav_short_name(&node),
+                    caller: caller.clone(),
                     reasons: reasons.clone(),
                 });
             }
@@ -3998,13 +4001,21 @@ pub(crate) fn dispatch_who_calls(
         // Nobody calls it. That is an answer, and it needs no packaging and no
         // textual consolation prize. An unresolved Option receiver is a
         // different answer: the call exists, but its payload was not proven.
+        let open = open_reads(&store, root, &targets, &path_filters)?;
+        let resolved = match open.is_empty() {
+            true => "",
+            false => "resolved ",
+        };
         if !unresolved_report.incomplete() {
             if names_an_operator(query_symbol) {
                 println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
             } else if path_filters.is_empty() {
-                println!("no callers");
+                println!("no {resolved}callers");
             } else {
-                println!("no callers under path filter: {}", path_filters.shown());
+                println!(
+                    "no {resolved}callers under path filter: {}",
+                    path_filters.shown()
+                );
             }
         } else if path_filters.is_empty() {
             println!("no resolved callers");
@@ -4016,6 +4027,7 @@ pub(crate) fn dispatch_who_calls(
             );
             print_unresolved_receivers(&unresolved_page);
         }
+        crate::open_reads::print(&open, simple_name(&store, &targets)?.as_str());
         print_field_beside(&store, &targets)?;
         return Ok(0);
     }
@@ -4083,13 +4095,21 @@ pub(crate) fn dispatch_who_calls(
             )?;
             return Ok(0);
         }
+        let open = open_reads(&store, root, &targets, &path_filters)?;
+        let resolved = match open.is_empty() {
+            true => "",
+            false => "resolved ",
+        };
         if !unresolved_report.incomplete() {
             if names_an_operator(query_symbol) {
                 println!("no callers by name; uses as a sign, such as `a < b`, are not recorded");
             } else if path_filters.is_empty() {
-                println!("no callers");
+                println!("no {resolved}callers");
             } else {
-                println!("no callers under path filter: {}", path_filters.shown());
+                println!(
+                    "no {resolved}callers under path filter: {}",
+                    path_filters.shown()
+                );
             }
         } else if path_filters.is_empty() {
             println!("no resolved callers");
@@ -4101,6 +4121,7 @@ pub(crate) fn dispatch_who_calls(
             );
             print_unresolved_receivers(&unresolved_page);
         }
+        crate::open_reads::print(&open, simple_name(&store, &targets)?.as_str());
         print_field_beside(&store, &targets)?;
         return Ok(0);
     }
@@ -4273,8 +4294,25 @@ pub(crate) fn dispatch_who_calls(
     if unresolved_report.incomplete() {
         print_unresolved_receivers(&unresolved_page);
     }
+    let open = open_reads(&store, root, &targets, &path_filters)?;
+    crate::open_reads::print(&open, simple_name(&store, &targets)?.as_str());
     print_field_beside(&store, &targets)?;
     Ok(0)
+}
+
+fn open_reads(
+    store: &greppy_store::Store,
+    root: Option<&str>,
+    targets: &[i64],
+    filters: &crate::QueryPathFilters,
+) -> Result<Vec<(String, usize)>> {
+    let root = resolve_root(root)?;
+    crate::open_reads::of(store, &root, targets, |path| filters.matches(path))
+}
+
+fn simple_name(store: &greppy_store::Store, targets: &[i64]) -> Result<String> {
+    let first = targets.first().map(|id| store.get_node(*id)).transpose()?;
+    Ok(first.flatten().map(|node| node.name).unwrap_or_default())
 }
 
 fn print_field_beside(store: &greppy_store::Store, targets: &[i64]) -> Result<()> {

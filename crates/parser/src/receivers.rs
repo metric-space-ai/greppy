@@ -27,6 +27,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use crate::told::Told;
 use crate::up::Up;
 use serde_json::{json, Value as Json};
 use tree_sitter::Node;
@@ -334,6 +335,8 @@ struct Pass<'t, 's> {
     extensions: Vec<(String, usize, Node<'t>)>,
     /// `using Fast = Table<int>`: another name of a type, its row and that type.
     same: HashMap<String, Vec<(usize, Node<'t>)>>,
+    /// What tests such as `isinstance(x, Box)` tell of `x`, and their scopes.
+    told: HashMap<String, Vec<(Told<'t>, usize)>>,
 }
 
 /// Write what is known about receivers to the call edges and definitions of
@@ -364,6 +367,7 @@ pub(crate) fn annotate(
         required: HashSet::new(),
         extensions: Vec::new(),
         same: HashMap::new(),
+        told: HashMap::new(),
     };
     // A Zig file with fields is a struct itself.
     let is_struct = lang == Lang::Zig && crate::extract::zig_file_is_struct(root);
@@ -438,6 +442,10 @@ impl<'t> Pass<'t, '_> {
                 }
             }
             self.bind(node, outer, inner);
+            for told in crate::told::by(self.language, self.source, node) {
+                let all = self.told.entry(told.name.clone()).or_default();
+                all.push((told, inner));
+            }
             if let Some((name, receiver)) = self.callee(node) {
                 self.calls.push(Call {
                     name: self.text(name).to_string(),
@@ -980,7 +988,13 @@ impl<'t> Pass<'t, '_> {
             | "switch_section"
             | "switch_entry"
             | "switch_block_statement_group"
+            | "switch_rule"
+            | "switch_expression_arm"
             | "type_switch_statement"
+            | "type_case"
+            | "expression_case"
+            | "communication_case"
+            | "default_case"
                 if self.lang.block_scoped() =>
             {
                 self.open(Some(outer), Kind::Block, None)
@@ -1911,9 +1925,22 @@ impl<'t> Pass<'t, '_> {
             | "property_promotion_parameter"
             | "lambda_parameter"
             | "catch_declaration"
-            | "declaration_expression"
-            | "declaration_pattern"
-            | "type_pattern" => self.bind_parameter(node, outer),
+            | "declaration_expression" => self.bind_parameter(node, outer),
+            // `x is Box box`, `case Box box -> ..`, `case Pair(Box first, ..) -> ..`
+            "declaration_pattern"
+            | "recursive_pattern"
+            | "type_pattern"
+            | "record_pattern_component" => {
+                let parts = named(node);
+                let ty = field("type").or_else(|| parts.first().copied());
+                let name = match self.lang {
+                    Lang::Java => parts.get(1).copied(),
+                    _ => field("name"),
+                };
+                if let (Some(name), Some(ty)) = (name, ty) {
+                    self.bind_tested(node, outer, name, ty);
+                }
+            }
             "parameter_declaration"
             | "optional_parameter_declaration"
             | "variadic_parameter_declaration" => {
@@ -2023,6 +2050,13 @@ impl<'t> Pass<'t, '_> {
             "named_expression" => {
                 if let (Some(name), Some(found)) = (field("name"), field("value")) {
                     self.assign(inner, name, found, None);
+                }
+            }
+            // `switch v := x.(type)`: what `v` is, each `case` tells.
+            "type_switch_statement" => {
+                if let Some(name) = field("alias").and_then(|names| names.named_child(0)) {
+                    let name = text(self, name);
+                    self.declare(inner, &name, None, None);
                 }
             }
             "short_var_declaration" | "assignment_statement" if self.lang == Lang::Go => {
@@ -2209,11 +2243,21 @@ impl<'t> Pass<'t, '_> {
             }
             "instanceof_expression" => {
                 if let (Some(name), Some(ty)) = (field("name"), field("right")) {
-                    let name = text(self, name);
-                    self.declare(outer, &name, Some(ty), None);
+                    self.bind_tested(node, outer, name, ty);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `x instanceof Box box`: `box` is known in the statement, and below it after
+    /// `if (!(x instanceof Box box)) return;`.
+    fn bind_tested(&mut self, test: Node<'t>, scope: usize, name: Node<'t>, ty: Node<'t>) {
+        let name = self.text(name).to_string();
+        self.declare(scope, &name, Some(ty), None);
+        let outer = self.scopes[scope].parent;
+        if let Some(outer) = outer.filter(|_| crate::told::is_below(self.source, test)) {
+            self.declare(outer, &name, Some(ty), None);
         }
     }
 
@@ -2282,7 +2326,10 @@ impl<'t> Pass<'t, '_> {
             .children_by_field_name("declarator", &mut cursor)
             .collect();
         for mut declarator in declarators {
-            let mut found = node.child_by_field_name("default_value");
+            // `if (auto *box = find())` has its value here.
+            let mut found = node
+                .child_by_field_name("default_value")
+                .or_else(|| node.child_by_field_name("value"));
             let mut array = false;
             let name = loop {
                 match declarator.kind() {
@@ -3023,6 +3070,40 @@ impl<'t> Pass<'t, '_> {
         found
     }
 
+    /// The type that a test tells `node` to be of where it stands.
+    fn told_type(&self, node: Node<'t>, scope: usize) -> Option<Ty> {
+        if self.told.is_empty() {
+            return None;
+        }
+        let name = self.text(node);
+        let at = node.start_byte();
+        let all = self.told.get(name)?.iter();
+        let here = all.filter(|(told, _)| (told.from..told.to).contains(&at));
+        let (told, tested) = here.min_by_key(|(told, _)| told.to - told.from)?;
+        // `x` may be that of a function within: `all.map((x) => x.area())`.
+        let bound = |scope| self.lookup(name, scope).map(|binding| binding.scope);
+        if bound(scope) != bound(*tested) {
+            return None;
+        }
+        let ty = self.type_of(told.ty, *tested)?;
+        // `isinstance(x, (Box, Cup))`
+        if told.ty.kind() == "tuple" {
+            return None;
+        }
+        if ty.name.starts_with(char::is_uppercase)
+            || self.types.contains_key(&ty.name)
+            || !matches!(self.lang, Lang::Python | Lang::Js)
+        {
+            return Some(ty);
+        }
+        // What `isinstance(x, cls)` tells, is open.
+        let is_built_in = matches!(
+            &*ty.name,
+            "str" | "bytes" | "int" | "float" | "bool" | "dict" | "list" | "tuple" | "set" | "{}"
+        );
+        is_built_in.then(|| Ty::plain("{}"))
+    }
+
     fn infer(&self, node: Node<'t>, scope: usize, depth: usize) -> Option<Of> {
         if depth > MAX_DEPTH {
             return None;
@@ -3032,6 +3113,9 @@ impl<'t> Pass<'t, '_> {
         }
         if self.is_super(node) {
             return self.super_type(scope);
+        }
+        if let Some(ty) = self.told_type(node, scope) {
+            return Some(Of::ty(ty));
         }
         let field = |name: &str| node.child_by_field_name(name);
         let kind = node.kind();

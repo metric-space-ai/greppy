@@ -42,7 +42,7 @@ pub(crate) struct MemberRename {
     pub notes: Vec<String>,
 }
 
-type Line = (String, usize);
+pub(crate) type Line = (String, usize);
 
 /// The plan for `selected`, or `None` if it is not a method of a language
 /// whose calls the graph resolves by the type of their receiver.
@@ -385,7 +385,7 @@ pub(crate) fn plan_free(
             .collect();
         open.retain(|place| !known.contains(place));
     }
-    let resolved = resolved_lines(store, &definitions)?;
+    let resolved = resolved_lines(store, &definitions, false)?;
     possible.extend(open.into_iter().filter(|line| !resolved.contains(line)));
     for other in definitions.iter().filter(|def| !same.contains(&def.id)) {
         let line = other.start_line.max(1) as usize;
@@ -478,7 +478,7 @@ fn add_in_c(
         return Ok(());
     }
     let others: Vec<Node> = others.iter().map(|def| (*def).clone()).collect();
-    let of_others = resolved_lines(store, &others)?;
+    let of_others = resolved_lines(store, &others, false)?;
     for state in store.list_file_states(&def.project)? {
         let path = state.rel_path;
         if language_family(&path) != language_family(&def.file_path) {
@@ -770,7 +770,7 @@ pub(crate) fn plan_rust(
         .filter(|def| !ids.contains(&def.id))
         .cloned()
         .collect::<Vec<_>>();
-    let others = resolved_lines(store, &others)?;
+    let others = resolved_lines(store, &others, false)?;
     let is_value = matches!(&*first.label, "Function" | "Method" | "AssocConst");
     // From the disk: a file that came after the index has uses, too.
     let Ok(files) = greppy_discover::walk(root) else {
@@ -990,12 +990,17 @@ fn alike(
         && owners.iter().all(|owner| owner == &owners[0]))
 }
 
-/// The lines of all uses that the graph resolved to one of `definitions`.
-fn resolved_lines(store: &Store, definitions: &[Node]) -> Result<HashSet<Line>> {
+/// The lines of all uses that the graph resolved to one of `definitions`, and
+/// with `possible` of those that it takes for possible.
+pub(crate) fn resolved_lines(
+    store: &Store,
+    definitions: &[Node],
+    possible: bool,
+) -> Result<HashSet<Line>> {
     let mut lines = HashSet::new();
     for definition in definitions {
         for edge in store.incoming_edges(definition.id, None, LIMIT)? {
-            if edge.edge_type == "POSSIBLE_CALLS" {
+            if edge.edge_type == "POSSIBLE_CALLS" && !possible {
                 continue;
             }
             if let Some(source) = store.get_node(edge.source_id)? {
@@ -1566,7 +1571,7 @@ fn family(
 }
 
 /// JavaScript and TypeScript call each other; other languages do not.
-fn language_family(path: &str) -> String {
+pub(crate) fn language_family(path: &str) -> String {
     match greppy_parser::language_for_path(Path::new(path)) {
         language if language.is_js_family() => "javascript".into(),
         // A header is of all of them.

@@ -93,6 +93,7 @@ use vcs::*;
 mod edit;
 use edit::*;
 mod member_rename;
+mod open_reads;
 mod overloads;
 mod search;
 use search::*;
