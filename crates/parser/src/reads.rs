@@ -5,8 +5,10 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
+use tree_sitter::Node;
 
 use crate::extract::{ExtractedEdge, ExtractionResult};
+use crate::up::Up;
 
 /// Set where only the member of the type that was found can be meant, for no
 /// other pass has noted the name.
@@ -30,6 +32,76 @@ pub struct Read {
     pub(crate) member: Option<Value>,
     /// It is a field of the class around it, if that has one of the name.
     pub(crate) only_field: bool,
+}
+
+/// Endings of file names, which are no names of a module.
+const FILES: [&str; 14] = [
+    "py", "html", "txt", "json", "css", "js", "md", "xml", "po", "mo", "png", "jpg", "yml", "gz",
+];
+
+/// Python names functions and classes in strings, too: `"shop.cart.total"` for
+/// `mock.patch` or a setting, and `__all__ = ["total"]`.
+pub(crate) fn in_strings(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
+    let mut found = Vec::new();
+    crate::members::each(root, &mut |node| {
+        if node.kind() != "string_content" || node.end_byte() - node.start_byte() > 200 {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&source[node.byte_range()]) else {
+            return;
+        };
+        let is_name = |part: &str| {
+            !part.starts_with(|first: char| first.is_ascii_digit())
+                && !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if !text.split('.').all(is_name) || node.up().is_none_or(|up| up.named_child_count() > 3) {
+            return;
+        }
+        let line = node.start_position().row as u32 + 1;
+        let mut add = |start: usize, name: &str, before: &str| {
+            found.push(Read {
+                line,
+                start: node.start_byte() + start,
+                name: name.to_string(),
+                member: Some(json!({ "dotted": before })),
+                only_field: false,
+            });
+        };
+        let Some((path, last)) = text.rsplit_once('.') else {
+            if is_exported(source, node) {
+                add(0, text, "");
+            }
+            return;
+        };
+        if FILES.contains(&last) {
+            return;
+        }
+        add(path.len() + 1, last, path);
+        // The class of `"shop.cart.Cart.total"`
+        if let Some((module, class)) = path.rsplit_once('.') {
+            if class.starts_with(|first: char| first.is_ascii_uppercase()) {
+                add(module.len() + 1, class, module);
+            }
+        }
+    });
+    result.reads.extend(found);
+}
+
+/// Whether the string stands in `__all__ = [..]` of a file.
+fn is_exported(source: &[u8], string: Node<'_>) -> bool {
+    let mut around = string.up();
+    while let Some(node) = around {
+        match node.kind() {
+            "string" | "list" | "tuple" => around = node.up(),
+            "assignment" | "augmented_assignment" => {
+                let left = node.child_by_field_name("left");
+                return left.is_some_and(|left| &source[left.byte_range()] == b"__all__");
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Write the reads of `result` to its uses, and add those that it has not got.

@@ -5674,6 +5674,7 @@ fn extract_python(source: &[u8], file_path: &str) -> greppy_core::Result<Extract
     emit_python_usages(source, root, file_path, &file_module_qname, &mut result);
 
     crate::receivers::annotate(Language::Python, source, root, &mut result);
+    crate::reads::in_strings(source, root, &mut result);
     Ok(result)
 }
 
@@ -7644,6 +7645,12 @@ fn extract_rust(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
                     let trait_name = impl_type_name(source, trait_cap.node);
                     let impl_type = impl_type_name(source, type_cap.node);
                     if !trait_name.is_empty() && !impl_type.is_empty() {
+                        // Which traits a type has, for those that call what a
+                        // trait does for all of them.
+                        let row = [impl_type, trait_name, ""].map(str::to_string);
+                        if !result.imports.imports.contains(&row) {
+                            result.imports.imports.push(row);
+                        }
                         let line = type_cap.node.start_position().row as u32 + 1;
                         result.edges.push(ExtractedEdge {
                             edge_type: "IMPLEMENTS".into(),

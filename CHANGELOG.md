@@ -106,6 +106,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Rust: `t.paint()` and `T::paint(&t)` with `T: Draw`, `Draw::paint(&t)`,
   `<Dot as Draw>::paint(&t)`, what a trait has of another one, and receivers like
   `Dot { hue: 1 }` and `Can` in macros are calls of the method they mean.
+- Rust: `host.greet()` with `impl Greets for Host {}` is a call of the method that
+  the trait `Greets` does itself, and `crate::greet::Host` no longer keeps `rename`
+  from changing a function `greet`.
 - `rename Draw::paint` changes the trait and all types that have it, and also
   works for its constants and types. Before, it was refused, or changed only
   the trait or only the type, which does not compile. The name that a trait of
@@ -114,6 +117,17 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   are uses of `load`, `use Half;` in PHP and `include Half` make a class one of
   `Half`, and a field in Dart, Scala, TypeScript, Python or Swift fulfils what
   asks for a getter or method. `rename` left these places without a word.
+- TypeScript: `title` in `<Card title="a" />` and `wait` in `run({ wait: 2 })` are
+  uses of the field in the props of `Card` and in the parameter of `run`, also in
+  nested objects, for `new`, methods, `forwardRef`, `memo` and `React.FC`.
+  `rename` only listed them.
+- `{ run }` with a function `run` for a field `run` keeps the name that does not
+  change: `{ start: run }` or `{ run: start }`. One of the two was wrong.
+- Python: a path in a string, such as `"shop.cart.total"` in `mock.patch` or a
+  setting, and the names in `__all__` are uses of what they name. In Django that
+  finds 1,260 more, so that middleware and backends no longer seem unused.
+- A parameter that `mock.patch` or `parametrize` fills in is no use of a fixture
+  or function of that name.
 - `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
   their signature, too. Of a method alone it says which interface asks for it.
 - `({ title }) => ..` is a use of `Props.title` in

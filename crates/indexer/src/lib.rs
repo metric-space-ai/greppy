@@ -3945,7 +3945,7 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             THEN json_extract(properties, '$.rust_trait_impl') END,
         CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
             THEN json_extract(properties, '$.return_type') END,
-        CASE WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface') THEN NULL
+        CASE WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface', 'Module') THEN NULL
             WHEN label IN ('Method', 'Function', 'Variable')
                 THEN json_extract(properties, '$.returns')
             WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
@@ -5490,6 +5490,8 @@ struct GraphIndex {
     plain_values: std::collections::HashSet<i64>,
     /// Rust methods of `impl Trait for Type`, by node id → trait name.
     rust_trait_impl_methods: Map<i64, String>,
+    /// The traits that the Rust types of a name have, and the files that say so.
+    rust_impls: Map<String, Vec<(String, String)>>,
     /// What `greppy_parser::receivers` found out about types, by node id.
     type_facts: Map<i64, TypeFacts>,
     /// Declared result types of functions outside Rust, by node id.
@@ -6734,6 +6736,7 @@ impl GraphIndex {
         let mut open_traits = std::collections::HashSet::new();
         let mut plain_values = std::collections::HashSet::new();
         let mut rust_trait_impl_methods = Map::default();
+        let mut rust_impls: Map<String, Vec<(String, String)>> = Map::default();
         let mut rust_return_types = Map::default();
         let mut type_facts = Map::default();
         let mut imports = Map::default();
@@ -6838,7 +6841,12 @@ impl GraphIndex {
                         exports: rows(extended_or_members),
                         package: visibility_or_package.clone().unwrap_or_default(),
                     };
-                    if !found.is_empty() {
+                    if file_path.ends_with(".rs") {
+                        for [ty, of_trait, _] in found.imports {
+                            let all = rust_impls.entry(ty).or_default();
+                            all.push((of_trait, file_path.clone()));
+                        }
+                    } else if !found.is_empty() {
                         let known = modules::covers(&file_path);
                         let files = if known { &mut imports } else { &mut seen };
                         files.insert(file_path.clone(), found);
@@ -7137,6 +7145,7 @@ impl GraphIndex {
             open_traits,
             plain_values,
             rust_trait_impl_methods,
+            rust_impls,
             type_facts,
             result_types,
             named_modules,
@@ -8206,7 +8215,9 @@ impl GraphIndex {
                     return Some(id);
                 }
                 if let Some((owner, owner_file)) = self.return_owner(src_id, edge) {
-                    return self.resolve_receiver_method(&owner_file, &owner, name);
+                    return self
+                        .resolve_receiver_method(&owner_file, &owner, name)
+                        .or_else(|| self.rust_default(&edge.file_path, &owner_file, &owner, name));
                 }
                 // What an `anyhow` wrapper gives needs the proof below.
                 let wrapper = edge.properties.get("receiver_anyhow_factory_owner");
@@ -8261,7 +8272,10 @@ impl GraphIndex {
             }
             // `self.paint()` in `trait Loud: Draw`
             let own = self.resolve_receiver_method(&edge.file_path, owner, name);
-            return own.or_else(|| self.rust_trait_item(&edge.file_path, owner, name));
+            let file = &edge.file_path;
+            return own
+                .or_else(|| self.rust_trait_item(file, owner, name))
+                .or_else(|| self.rust_default(file, file, owner, name));
         }
         // A module-qualified Rust call names its complete module path. Resolve
         // it against the referrer's namespace and that module's imports before
@@ -8511,6 +8525,10 @@ impl GraphIndex {
         let name = text(if is_read { "ref_name" } else { "callee_name" }).unwrap_or("");
         let file = edge.file_path.as_str();
         let text = |key: &str| member.get(key).and_then(|value| value.as_str());
+        if let Some(path) = text("dotted") {
+            let target = self.named_by_path(file, path, name);
+            return target.map_or(MemberCall::Outside, MemberCall::method);
+        }
         // The receiver's type and the file whose names it is written in, and
         // whether it is certainly nothing of this project.
         let mut start = None;
@@ -8689,7 +8707,13 @@ impl GraphIndex {
                     self.resolve_unique_status_with_imports(&CALLABLE_LABELS, function, src_id)
                         .unique_id()
                 })
-                .and_then(|id| self.result_at(id, index));
+                .and_then(|id| self.result_at(id, index))
+                // `<Card title="a" />` of a class.
+                .or_else(|| {
+                    let is_markup = index == 1 && is_read && module.is_none();
+                    let ty = is_markup.then(|| self.types_named(function, file))?;
+                    self.member_type(function, "props", &ty.first()?.file_path)
+                });
             foreign &= start.is_none();
         } else if let Some(name) = text("fixture") {
             start = self.fixture(file, name).and_then(|id| self.result_of(id));
@@ -8718,6 +8742,15 @@ impl GraphIndex {
                 && !holds_others(ty)
                 && self.types_named(ty, file).is_empty();
             owner = next;
+        }
+        // The key of an object whose taker is not known has only its name.
+        let is_key = is_read && owner.is_none() && modules::is_js(file) && {
+            let steps = member.get("path").and_then(|path| path.as_array());
+            let mut steps = steps.into_iter().flatten().chain(member.get("fn"));
+            steps.any(|step| step.as_str().is_some_and(|step| step.contains('|')))
+        };
+        if is_key {
+            return MemberCall::ByName;
         }
         let mut free = false;
         let mut hands_on = false;

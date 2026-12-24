@@ -187,6 +187,8 @@ struct Returns<'t> {
     made: Vec<(Node<'t>, usize)>,
     /// `const make = Box.create;`: calling this gives it.
     called: Option<Node<'t>>,
+    /// The types of its parameters in JavaScript.
+    takes: Vec<Option<Node<'t>>>,
     scope: usize,
 }
 
@@ -431,6 +433,7 @@ impl<'t> Pass<'t, '_> {
                 self.add_named_lambda(node, inner);
                 if node.kind() == "variable_declarator" {
                     self.add_renamed_function(node, outer);
+                    self.add_wrapped_component(node, outer);
                 }
             }
             self.bind(node, outer, inner);
@@ -475,7 +478,7 @@ impl<'t> Pass<'t, '_> {
                     .filter(|around| is_open && around.kind() == "variable_declarator")
                     .and_then(|around| around.child_by_field_name("value"))
                     // `const box: Box = { size: 1 };`
-                    .or_else(|| self.object_type(node, inner, 0).map(|_| node));
+                    .or_else(|| self.object_of(node, inner, 0).map(|_| node));
                 let names = named(node)
                     .into_iter()
                     .filter_map(|part| match part.kind() {
@@ -494,6 +497,19 @@ impl<'t> Pass<'t, '_> {
                         at: [name.start_byte(), name.end_byte()],
                         line: name.start_position().row as u32 + 1,
                         receiver: self.receiver(value, node),
+                        scope: inner,
+                    });
+                }
+            }
+            // `<Card title="a" />`
+            if node.kind() == "jsx_attribute" && self.attribute_of(node, inner).is_some() {
+                let name = node.named_child(0);
+                if let Some(name) = name.filter(|name| name.kind() == "property_identifier") {
+                    self.reads.push(Call {
+                        name: self.text(name).to_string(),
+                        at: [name.start_byte(), name.end_byte()],
+                        line: name.start_position().row as u32 + 1,
+                        receiver: self.receiver(Some(node), node),
                         scope: inner,
                     });
                 }
@@ -562,7 +578,9 @@ impl<'t> Pass<'t, '_> {
             }
         };
         match around.kind() {
-            "required_parameter" if field("type").is_none() => self.component_type(around, scope),
+            "required_parameter" if field("type").is_none() => {
+                self.type_of(self.component_props(around)?, scope)
+            }
             "variable_declarator"
             | "public_field_definition"
             | "required_parameter"
@@ -590,17 +608,150 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// What the keys of a JavaScript object are members of, where its type is
+    /// not written: that of the parameter which takes it in `run({ wait: 2 })`,
+    /// or of the member of another one in `{ far: { x: 1 } }`.
+    fn object_of(&self, node: Node<'t>, scope: usize, depth: usize) -> Option<Of> {
+        if let Some(ty) = self.object_type(node, scope, 0) {
+            return Some(Of::ty(ty));
+        }
+        let around = node.up().filter(|_| depth < 6)?;
+        match around.kind() {
+            "parenthesized_expression" | "ternary_expression" => {
+                self.object_of(around, scope, depth + 1)
+            }
+            "pair" if around.child_by_field_name("value") == Some(node) => {
+                let key = around.child_by_field_name("key")?;
+                let key = Some(key).filter(|key| key.kind() == "property_identifier")?;
+                let mut of = self.object_of(around.up()?, scope, depth + 1)?;
+                of.path.push(self.text(key).to_string());
+                Some(of)
+            }
+            "arguments" => {
+                let index = named(around).iter().position(|part| *part == node)?;
+                self.parameter_of(around.up()?, index, scope)
+            }
+            // `<Card style={{ far: 1 }} />`
+            "jsx_expression" => {
+                let attribute = around.up().filter(|up| up.kind() == "jsx_attribute")?;
+                let mut of = self.attribute_of(attribute, scope)?;
+                let name = self.text(attribute.named_child(0)?);
+                of.path.push(name.to_string());
+                Some(of)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of the parameter `index` of what `call` calls. A definition says
+    /// it after its result, see `write_definitions`.
+    fn parameter_of(&self, call: Node<'t>, index: usize, scope: usize) -> Option<Of> {
+        if call.kind() == "new_expression" {
+            let made = call.child_by_field_name("constructor")?;
+            let mut of = Of::ty(self.type_of(made, scope)?);
+            of.path.push(format!("constructor|{}()", index + 1));
+            return Some(of);
+        }
+        let (callee, receiver) = self.callee(call)?;
+        let name = self.text(callee);
+        if let Receiver::None = receiver {
+            // `createElement(Card, { title: "a" })`
+            if let ("createElement", 1) = (name, index) {
+                return self.props_of(
+                    call.child_by_field_name("arguments")?.named_child(0)?,
+                    scope,
+                );
+            }
+            return self.function_of_file(name, index, scope);
+        }
+        if let Receiver::Value { node: object, .. } = receiver {
+            if name == "createElement" && index == 1 {
+                return self.props_of(
+                    call.child_by_field_name("arguments")?.named_child(0)?,
+                    scope,
+                );
+            }
+            if let Some(of) = self.function_of_module(object, name, index, scope) {
+                return Some(of);
+            }
+        }
+        let mut of = self.receiver_type(receiver, scope, 0)?;
+        of.path.push(format!("{name}|{}()", index + 1));
+        Some(of)
+    }
+
+    fn function_of_file(&self, name: &str, index: usize, scope: usize) -> Option<Of> {
+        let bound = self.lookup(name, scope);
+        // A parameter or a variable of a function has the name for itself.
+        if bound.is_some_and(|bound| bound.scope != 0) {
+            return None;
+        }
+        Some(Of {
+            start: Start::Function(format!("{}|{}", self.real_name(name), index + 1)),
+            path: Vec::new(),
+            named: false,
+            told: false,
+        })
+    }
+
+    /// `ui.run` of an imported module.
+    fn function_of_module(
+        &self,
+        module: Node<'t>,
+        name: &str,
+        index: usize,
+        scope: usize,
+    ) -> Option<Of> {
+        let text = self.text(module);
+        let is_module = module.kind() == "identifier"
+            && self.lookup(text, scope).is_none()
+            && !text.starts_with(char::is_uppercase)
+            && !self.types.contains_key(text);
+        is_module.then(|| Of {
+            start: Start::Function(format!("{text}.{name}|{}", index + 1)),
+            path: Vec::new(),
+            named: false,
+            told: false,
+        })
+    }
+
+    /// The type of the props of the component that `name` names. `<div>` is none.
+    fn props_of(&self, name: Node<'t>, scope: usize) -> Option<Of> {
+        match name.kind() {
+            "identifier" if self.text(name).starts_with(char::is_uppercase) => {
+                self.function_of_file(self.text(name), 0, scope)
+            }
+            "member_expression" => {
+                let member = self.text(name.child_by_field_name("property")?);
+                self.function_of_module(name.child_by_field_name("object")?, member, 0, scope)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of the props of the element that has `attribute`.
+    fn attribute_of(&self, attribute: Node<'t>, scope: usize) -> Option<Of> {
+        self.props_of(attribute.up()?.child_by_field_name("name")?, scope)
+    }
+
     /// `Props` for the first parameter in
     /// `const Card: React.FC<Props> = ({ title }) => ..`.
-    fn component_type(&self, parameter: Node<'t>, scope: usize) -> Option<Ty> {
+    fn component_props(&self, parameter: Node<'t>) -> Option<Node<'t>> {
         let all = parameter.up()?;
         let function = all.up().filter(|_| all.named_child(0) == Some(parameter))?;
+        // `forwardRef<Element, Props>((props, ref) => ..)`
+        let list = function.up().filter(|up| up.kind() == "arguments");
+        if let Some(call) = list.and_then(|list| list.up()) {
+            return self.wrapped_props(call);
+        }
         let declared = function
             .up()
             .filter(|around| around.kind() == "variable_declarator")?;
-        let ty = self.type_of(declared.child_by_field_name("type")?, scope)?;
-        let name = ty.name.rsplit('.').next()?;
-        matches!(name, "FC" | "FunctionComponent" | "VFC").then(|| ty.arg.map(|arg| *arg))?
+        let ty = declared.child_by_field_name("type")?.named_child(0)?;
+        let name = ty.child_by_field_name("name")?;
+        let name = self.text(name).rsplit('.').next()?;
+        matches!(name, "FC" | "FunctionComponent" | "VFC")
+            .then(|| ty.child_by_field_name("type_arguments")?.named_child(0))?
     }
 
     /// The type of the Go literal `{Size: 2}`, which stands after its type or in
@@ -906,8 +1057,21 @@ impl<'t> Pass<'t, '_> {
                     facts.bases.push(base);
                 }
             }
+            if let Some(props) = self.props_of_class(node) {
+                self.declare(inner, "props", Some(props), None);
+            }
         }
         inner
+    }
+
+    /// `Props` of `class Card extends React.Component<Props>`.
+    fn props_of_class(&self, class: Node<'t>) -> Option<Node<'t>> {
+        let part = |of: Node<'t>, kind| named(of).into_iter().find(|part| part.kind() == kind);
+        let heritage = part(class, "class_heritage").filter(|_| self.lang == Lang::Js)?;
+        let clause = part(heritage, "extends_clause")?;
+        let base = self.text(clause.child_by_field_name("value")?);
+        matches!(base.rsplit('.').next()?, "Component" | "PureComponent")
+            .then(|| part(clause, "type_arguments")?.named_child(0))?
     }
 
     fn bases(&self, node: Node<'t>, scope: usize) -> Vec<String> {
@@ -1165,6 +1329,7 @@ impl<'t> Pass<'t, '_> {
             several: Vec::new(),
             made,
             called: None,
+            takes: self.parameter_types(node),
             scope,
         });
     }
@@ -1241,6 +1406,77 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// The types of the parameters of a JavaScript function, as far as any has
+    /// one. Those of components may stand elsewhere: `const Card: FC<Props>`.
+    fn parameter_types(&self, function: Node<'t>) -> Vec<Option<Node<'t>>> {
+        if self.lang != Lang::Js {
+            return Vec::new();
+        }
+        let parameters = function.child_by_field_name("parameters");
+        let parameters = parameters.map(named).unwrap_or_default().into_iter();
+        let parameters = parameters
+            .filter(|part| matches!(part.kind(), "required_parameter" | "optional_parameter"));
+        let mut takes: Vec<_> = parameters
+            .map(|part| {
+                part.child_by_field_name("type")
+                    .or_else(|| self.component_props(part))
+            })
+            .collect();
+        while takes.last().is_some_and(Option::is_none) {
+            takes.pop();
+        }
+        takes
+    }
+
+    /// Which type argument of `forwardRef<Element, Props>(..)` or
+    /// `memo<Props>(..)` is that of the props.
+    fn wrapper(&self, call: Node<'t>) -> Option<usize> {
+        let called = self.text(call.child_by_field_name("function")?);
+        match called.rsplit('.').next()? {
+            "forwardRef" => Some(1),
+            "memo" | "observer" => Some(0),
+            _ => None,
+        }
+    }
+
+    fn wrapped_props(&self, call: Node<'t>) -> Option<Node<'t>> {
+        let index = self.wrapper(call)?;
+        let types = named(call.child_by_field_name("type_arguments")?);
+        types.get(index).copied()
+    }
+
+    /// `const Card = forwardRef<Element, Props>((props, ref) => ..)` and
+    /// `const Card = memo((props: Props) => ..)`.
+    fn add_wrapped_component(&mut self, node: Node<'t>, scope: usize) {
+        let field = |name: &str| node.child_by_field_name(name);
+        let call = field("value").filter(|value| value.kind() == "call_expression");
+        let (Some(name), Some(call)) = (field("name"), call) else {
+            return;
+        };
+        if self.wrapper(call).is_none() {
+            return;
+        }
+        let inner = call
+            .child_by_field_name("arguments")
+            .and_then(|list| list.named_child(0));
+        let takes = match (self.wrapped_props(call), inner) {
+            (Some(ty), _) => vec![Some(ty)],
+            (None, Some(inner)) => self.parameter_types(inner),
+            _ => return,
+        };
+        self.returns.push(Returns {
+            name: self.text(name).to_string(),
+            owner: None,
+            row: name.start_position().row,
+            ty: None,
+            made: Vec::new(),
+            called: None,
+            takes,
+            several: Vec::new(),
+            scope,
+        });
+    }
+
     /// `const make = Box.create;` of a file is a function, too.
     fn add_renamed_function(&mut self, node: Node<'t>, scope: usize) {
         let field = |name: &str| node.child_by_field_name(name);
@@ -1265,6 +1501,7 @@ impl<'t> Pass<'t, '_> {
             ty: None,
             made: Vec::new(),
             called: Some(value),
+            takes: Vec::new(),
             several: Vec::new(),
             scope,
         });
@@ -1633,13 +1870,14 @@ impl<'t> Pass<'t, '_> {
                     .filter(|list| list.named_child_count() == 1)
                     .and_then(|list| list.up())
                     .filter(|around| around.kind() == "arrow_function");
+                let ty = field("type").or_else(|| self.component_props(node));
                 if let (Some(lambda), "identifier", None, None) =
-                    (lambda, pattern.kind(), field("type"), field("value"))
+                    (lambda, pattern.kind(), ty, field("value"))
                 {
                     self.declare_lambda_parameter(outer, pattern, lambda);
                 } else if pattern.kind() == "identifier" {
                     let name = text(self, pattern);
-                    self.declare(outer, &name, field("type"), value(field("value")));
+                    self.declare(outer, &name, ty, value(field("value")));
                     // `constructor(private shape: Shape)` declares a field.
                     let is_field = {
                         let mut cursor = node.walk();
@@ -2903,9 +3141,8 @@ impl<'t> Pass<'t, '_> {
                 self.type_of(ty, scope).map(Of::ty)
             }
             // The keys of a map are values.
-            "object" | "object_pattern" if self.lang == Lang::Js => {
-                Some(Of::ty(self.object_type(node, scope, 0)?))
-            }
+            "object" | "object_pattern" if self.lang == Lang::Js => self.object_of(node, scope, 0),
+            "jsx_attribute" => self.attribute_of(node, scope),
             "literal_value" => {
                 let ty = self.literal_type(node, scope, 0);
                 ty.filter(|ty| !matches!(&*ty.name, "[]" | "dict"))
@@ -3836,6 +4073,12 @@ impl<'t> Pass<'t, '_> {
                 result.push('|');
                 result.push_str(&ty.and_then(written).unwrap_or_default());
             }
+            // `Box|Opts` for `run(o: Opts): Box`
+            for ty in &found.takes {
+                let ty = ty.and_then(|ty| self.type_of(ty, found.scope)).map(Of::ty);
+                result.push('|');
+                result.push_str(&ty.and_then(written).unwrap_or_default());
+            }
             if result.trim_matches('|').is_empty() {
                 continue;
             }
@@ -4071,7 +4314,7 @@ fn plain_name(node: Node<'_>) -> Node<'_> {
     }
 }
 
-fn named(node: Node<'_>) -> Vec<Node<'_>> {
+pub(crate) fn named(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter(|child| !child.is_extra())

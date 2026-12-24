@@ -261,10 +261,42 @@ impl GraphIndex {
         name: &str,
     ) -> Option<i64> {
         let (owner, file) = self.rust_chain_owner(src_id, edge)?;
-        let method = self.resolve_receiver_method(&file, &owner, name)?;
+        let Some(method) = self.resolve_receiver_method(&file, &owner, name) else {
+            return self.rust_default(&edge.file_path, &file, &owner, name);
+        };
         let of_trait = self.rust_trait_impl_methods.get(&method);
         let is_usable = of_trait.is_none_or(|of| self.sees_rust_trait(&edge.file_path, of));
         is_usable.then_some(method)
+    }
+
+    /// `host.greet()` with `impl Greets for Host {}`: what the trait does for all
+    /// its types. `owner` is the type as `there` names it.
+    pub(super) fn rust_default(
+        &self,
+        file: &str,
+        there: &str,
+        owner: &str,
+        name: &str,
+    ) -> Option<i64> {
+        if !there.ends_with(".rs") {
+            return None;
+        }
+        let ty = self.resolve_rust_type_path(there, owner)?;
+        let own = self.qname_for_id(ty)?.rsplit("::").next()?;
+        let mut found = None;
+        for (of_trait, by) in self.rust_impls.get(own)? {
+            if !self.sees_rust_trait(file, of_trait)
+                || self.resolve_rust_type_path(by, own) != Some(ty)
+            {
+                continue;
+            }
+            let item = self.rust_trait_item(by, of_trait, name);
+            if found.is_some() && item.is_some() && item != found {
+                return None;
+            }
+            found = found.or(item);
+        }
+        found
     }
 
     /// What one of the traits declares that the type parameter before the name
@@ -305,7 +337,9 @@ impl GraphIndex {
         }
         let named = owner.strip_prefix('<').and_then(|of| of.strip_suffix('>'));
         let owner = named.map_or(owner, |of| of.rsplit(" as ").next().unwrap_or(of));
-        self.rust_trait_item(file, owner.split('<').next()?.trim(), name)
+        let owner = owner.split('<').next()?.trim();
+        self.rust_trait_item(file, owner, name)
+            .or_else(|| self.rust_default(file, file, owner, name))
     }
 
     /// What the trait `owner`, as `file` names it, or one that it asks for

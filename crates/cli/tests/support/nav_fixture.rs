@@ -117,8 +117,13 @@ pub fn ask(with: &dyn Service) -> bool {
 
 pub fn route(services: &HashMap<String, Box<dyn Service>>) {
     if let Some(with) = services.get("blobs") {
-        with.answer("me"); // answer-unproven
+        with.answer("me"); // answer-in-map
     }
+}
+
+pub fn route_elsewhere() {
+    let with = chosen!("blobs");
+    with.answer("me"); // answer-unproven
 }
 
 pub struct Calls;

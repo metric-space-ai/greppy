@@ -101,11 +101,18 @@ fn who_calls_reaches_trait_methods_through_trait_objects() {
     let out = who_calls(&repo, &store, "src/blobs.rs::Blobs::admits");
     assert!(out.contains(&row), "missing {row} on the impl; got:\n{out}");
 
+    // The type of a map says what `get` gives.
+    let out = who_calls(&repo, &store, "src/blobs.rs::Blobs::answer");
+    let row = format!(
+        "src/calls.rs:{}  route\n",
+        line_of(CALLS_RS, "answer-in-map")
+    );
+    assert!(out.contains(&row), "missing {row}; got:\n{out}");
+
     // A receiver whose type the source does not spell out is a possible
     // caller, listed rather than silently dropped.
-    let out = who_calls(&repo, &store, "src/blobs.rs::Blobs::answer");
     let site = format!(
-        "src/calls.rs:{} route",
+        "possible caller: src/calls.rs:{} route_elsewhere",
         line_of(CALLS_RS, "answer-unproven")
     );
     assert!(
@@ -113,18 +120,16 @@ fn who_calls_reaches_trait_methods_through_trait_objects() {
         "missing possible caller {site}; got:\n{out}"
     );
     // A type that only inherits the trait's default method, and a generic
-    // bounded by the trait, can only reach the trait's declaration.
+    // bounded by the trait, reach the trait's declaration.
     let out = who_calls(&repo, &store, "src/calls.rs::Greets::greet");
     for (marker, caller) in [
         ("default-method-call", "welcome"),
         ("generic-bound-call", "welcome_any"),
     ] {
-        let site = format!(
-            "possible caller: src/calls.rs:{} {caller}",
-            line_of(CALLS_RS, marker)
-        );
+        let site = format!("src/calls.rs:{}  {caller}\n", line_of(CALLS_RS, marker));
         assert!(out.contains(&site), "missing {site}; got:\n{out}");
     }
+    assert!(!out.contains("possible"), "{out}");
     // `impact` follows proven edges only, and says that more may exist.
     let (code, out, err) = run(&["impact", "src/blobs.rs::Blobs::answer"], &repo, &store);
     assert_eq!(code, 0, "stderr={err}\nstdout={out}");

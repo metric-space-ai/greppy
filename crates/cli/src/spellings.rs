@@ -42,19 +42,50 @@ pub(crate) fn others(store: &Store, root: &Path, def: &Node, new: &str) -> Resul
             });
         }
     }
+    if def.file_path.ends_with(".py") {
+        // `mock.patch("shop.cart.total")`
+        let mut exact: BTreeMap<(String, usize), BTreeSet<usize>> = BTreeMap::new();
+        for edge in store.incoming_edges(def.id, None, LIMIT)? {
+            let places = edge.properties.get(greppy_parser::reads::PLACES);
+            let Some(places) = places.and_then(|places| places.as_array()) else {
+                continue;
+            };
+            if let Some(node) = store.get_node(edge.source_id)? {
+                for pair in places {
+                    let at = |index: usize| pair.get(index)?.as_u64().map(|at| at as usize);
+                    if let (Some(line), Some(start)) = (at(0), at(1)) {
+                        let all = exact.entry((node.file_path.clone(), line)).or_default();
+                        all.insert(start);
+                    }
+                }
+            }
+        }
+        for (file, lines) in used_on(store, def)? {
+            each_leaf(root, &file, &mut |source, leaf| {
+                let line = leaf.start_position().row + 1;
+                if leaf.kind() != "string_content" || !lines.contains(&line) {
+                    return;
+                }
+                let exact = exact.get(&(file.clone(), line));
+                let mut start = leaf.start_byte();
+                let dotted = text(source, leaf);
+                for (index, part) in dotted.split('.').enumerate() {
+                    let is_meant = exact.is_none_or(|exact| exact.contains(&start));
+                    if index > 0 && part == old && is_meant {
+                        let all = found.entry(file.clone()).or_default();
+                        all.push((start, start + part.len(), new.to_string()));
+                    }
+                    start += part.len() + 1;
+                }
+            });
+        }
+    }
     if let (Some(short), true) = (
         old.strip_suffix("Attribute"),
         def.file_path.ends_with(".cs"),
     ) {
         let new = new.strip_suffix("Attribute").unwrap_or(new);
-        let mut lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-        for edge in store.incoming_edges(def.id, None, LIMIT)? {
-            if let Some(node) = store.get_node(edge.source_id)? {
-                let lines = lines.entry(node.file_path).or_default();
-                lines.extend(lines_of(&edge.properties));
-            }
-        }
-        for (file, lines) in lines {
+        for (file, lines) in used_on(store, def)? {
             each_leaf(root, &file, &mut |source, leaf| {
                 let line = leaf.start_position().row + 1;
                 if text(source, leaf) == short && lines.contains(&line) && names_attribute(leaf) {
@@ -65,6 +96,18 @@ pub(crate) fn others(store: &Store, root: &Path, def: &Node, new: &str) -> Resul
         }
     }
     Ok(found)
+}
+
+/// The lines that use `def`, by file.
+fn used_on(store: &Store, def: &Node) -> Result<BTreeMap<String, BTreeSet<usize>>> {
+    let mut lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for edge in store.incoming_edges(def.id, None, LIMIT)? {
+        if let Some(node) = store.get_node(edge.source_id)? {
+            let lines = lines.entry(node.file_path).or_default();
+            lines.extend(lines_of(&edge.properties));
+        }
+    }
+    Ok(lines)
 }
 
 /// The new name of an Elixir module in full: `Cap` is `App.Cap` for `App.Lid`.

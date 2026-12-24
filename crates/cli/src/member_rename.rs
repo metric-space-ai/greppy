@@ -604,6 +604,7 @@ pub(crate) fn plan_rust(
         .cloned()
         .collect::<Vec<_>>();
     let others = resolved_lines(store, &others)?;
+    let is_value = matches!(&*first.label, "Function" | "Method" | "AssocConst");
     // From the disk: a file that came after the index has uses, too.
     let Ok(files) = greppy_discover::walk(root) else {
         return Ok(None);
@@ -636,6 +637,16 @@ pub(crate) fn plan_rust(
         let is_local =
             |site: &(usize, usize)| locals.contains(site) && !in_closure_over(&source, name, *site);
         let tree = greppy_parser::parse(greppy_parser::Language::Rust, &source).ok();
+        let leads_on = |site: &(usize, usize)| {
+            is_value && tree.as_ref().is_some_and(|tree| leads_on(tree, *site))
+        };
+        let (paths, sites): (Vec<_>, Vec<_>) = sites.into_iter().partition(leads_on);
+        for (start, _) in paths {
+            let line = line_at(&source, start);
+            if !sites.iter().any(|site| line_at(&source, site.0) == line) {
+                open.remove(&(path.to_string(), line));
+            }
+        }
         let mut on_line: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
         for site in sites {
             let line = line_at(&source, site.0);
@@ -674,6 +685,22 @@ pub(crate) fn plan_rust(
         ))),
         false => Err(Open::At(open)),
     }))
+}
+
+/// Whether more of a path follows the Rust name at `site`: `greet` in
+/// `crate::greet::Host` is a module, and no function.
+fn leads_on(tree: &greppy_parser::SyntaxTree, site: (usize, usize)) -> bool {
+    let mut node = tree.root_node().descendant_for_byte_range(site.0, site.1);
+    while let Some((name, path)) = node.and_then(|name| Some((name, name.parent()?))) {
+        if !path.kind().starts_with("scoped_") {
+            return false;
+        }
+        if path.child_by_field_name("path") == Some(name) {
+            return true;
+        }
+        node = Some(path);
+    }
+    false
 }
 
 /// Whether the Rust name at `site` stands in a closure that has a parameter of
@@ -952,6 +979,12 @@ fn places(
     let is_free = !methods
         .iter()
         .any(|def| family.contains(&def.id) && def.label == "Method");
+    // `{ run }` has the member as its key, and as its value what else has the
+    // name here.
+    let mut is_owned = !is_free;
+    for def in methods.iter().filter(|def| family.contains(&def.id)) {
+        is_owned |= is_of_type(store, def)?;
+    }
     let mut plan = MemberRename::default();
     let mut contents: HashMap<String, Vec<u8>> = HashMap::new();
     let mut content = |path: &str| -> Option<Vec<u8>> {
@@ -1024,7 +1057,10 @@ fn places(
             let label = |(at, called): &(_, String)| at == site && locals.takers.contains(called);
             !own.contains(site) && (locals.sites.contains(site) || locals.labels.iter().any(label))
         };
-        let is_key = |site: &&(usize, usize)| of_data && locals.shorthand.contains(&site.0);
+        let is_key = |site: &&(usize, usize)| {
+            (of_data || is_owned) && locals.shorthand.contains(&site.0)
+                || is_owned && locals.open_shorthand.contains(&site.0)
+        };
         let swapped: Vec<_> = sites.iter().filter(is_key).copied().collect();
         if sites.iter().any(|site| !is_other(site)) || !swapped.is_empty() {
             sites.retain(|site| !is_other(site) || swapped.contains(site));
@@ -1052,8 +1088,10 @@ fn places(
                 (other.contains(&here), &others_at),
                 (possible.contains(&here), &possible_at),
             ] {
+                let is_both =
+                    |site: &(usize, usize)| !is_owned && locals.open_shorthand.contains(&site.0);
                 match places.on(&here) {
-                    Some(at) => sites.retain(|site| !at.contains(&site.0)),
+                    Some(at) => sites.retain(|site| !at.contains(&site.0) || is_both(site)),
                     None => is_open |= lines,
                 }
             }

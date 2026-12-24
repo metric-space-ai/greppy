@@ -258,6 +258,9 @@ pub struct Locals {
     pub sites: Vec<(usize, usize)>,
     /// Those of `sites` that are also the name of a member: `{ size }`.
     pub shorthand: Vec<usize>,
+    /// The starts of those that name what a file or a module has: `{ run }` with
+    /// a function `run` in JavaScript.
+    pub open_shorthand: Vec<usize>,
     /// What is called with a parameter of that name: functions, and types by
     /// their constructor.
     pub takers: Vec<String>,
@@ -366,6 +369,14 @@ pub fn locals(
     };
     let shorthand = found.sites.iter().filter(|site| is_shorthand(site));
     found.shorthand = shorthand.map(|(start, _)| *start).collect();
+    crate::members::each(root, &mut |node| {
+        if node.kind() == "shorthand_property_identifier"
+            && is_name(&node.byte_range())
+            && !found.shorthand.contains(&node.start_byte())
+        {
+            found.open_shorthand.push(node.start_byte());
+        }
+    });
     let labels = apart.labels.into_iter().filter(|(range, _)| is_name(range));
     found.labels = labels
         .map(|(range, called)| (place(&range), called))
@@ -883,12 +894,30 @@ impl Pass<'_> {
             return false;
         };
         let name = function.child_by_field_name("name");
-        let decorated = function
+        let around = function
             .up()
-            .filter(|around| around.kind() == "decorated_definition")
-            .and_then(|around| around.named_child(0));
-        name.is_some_and(|name| self.text(name).starts_with("test_"))
-            || decorated.is_some_and(|decorator| self.text(decorator).contains("fixture"))
+            .filter(|around| around.kind() == "decorated_definition");
+        let mut decorators = around.map(crate::receivers::named).unwrap_or_default();
+        decorators.retain(|part| part.kind() == "decorator");
+        let decorators: Vec<_> = decorators.iter().map(|part| self.text(*part)).collect();
+        let is_test = name.is_some_and(|name| self.text(name).starts_with("test_"));
+        if !is_test && !decorators.iter().any(|text| text.contains("fixture")) {
+            return false;
+        }
+        // `@mock.patch("shop.total")` fills in the first ones, and
+        // `parametrize("total, size", ..)` those that it names.
+        let word = self.text(parameter);
+        let is_named = |text: &&str| {
+            let names = text.split(['"', '\'']).nth(1).unwrap_or("");
+            text.contains("parametrize(") && names.split(',').any(|name| name.trim() == word)
+        };
+        let mocks = decorators.iter().filter(|text| {
+            (text.contains("patch(") || text.contains("patch.object(")) && !text.contains("new=")
+        });
+        let before = list.map(crate::receivers::named).unwrap_or_default();
+        let before = before.iter().take_while(|other| **other != parameter);
+        let before = before.filter(|other| self.text(**other) != "self").count();
+        before >= mocks.count() && !decorators.iter().any(is_named)
     }
 
     fn role(&self, node: Node<'_>, own: &Frame) -> Role {

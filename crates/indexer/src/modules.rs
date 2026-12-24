@@ -666,6 +666,24 @@ impl GraphIndex {
         self.exported(file, name, &LABELS, 0, &mut HashSet::new())
     }
 
+    /// What the Python `"shop.cart.Cart.total"` in a string of `file` names. `path`
+    /// is what stands before `name`, nothing for a name of the file itself.
+    pub(super) fn named_by_path(&self, file: &str, path: &str, name: &str) -> Option<i64> {
+        if path.is_empty() {
+            return self.named_in(file, name);
+        }
+        if let Some(module) = self.python_module(file, path) {
+            return self.named_in(&module, name);
+        }
+        let (module, class) = path.rsplit_once('.')?;
+        let id = self.named_in(&self.python_module(file, module)?, class)?;
+        let class = self.by_id.get(&id)?;
+        let real = self.qname_for_id(id)?.rsplit("::").next()?;
+        super::TYPE_LABELS
+            .contains(&&*class.label)
+            .then(|| self.method_of(real, name, &class.file_path))?
+    }
+
     /// What `file` finds as `name` in `module`.
     pub(super) fn exported_there(&self, file: &str, module: &str, name: &str) -> Option<i64> {
         self.named_in(&self.module_file(file, module)?, name)

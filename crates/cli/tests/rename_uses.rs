@@ -19,7 +19,24 @@ fn greppy(root: &Path, store: &Path, args: &[&str]) -> (bool, String) {
     )
 }
 
-/// Renames `symbol`. In `files` the places that must change stand in `‹›`.
+/// What `text` is before and after the renaming.
+fn marked(text: &str) -> (String, String) {
+    let (mut before, mut after) = (String::new(), String::new());
+    for (index, part) in text.split(['‹', '›']).enumerate() {
+        let is_place = index % 2 == 1;
+        let (old, new) = match part.split_once('|').filter(|_| is_place) {
+            Some(pair) => pair,
+            None if is_place => (part, "Renamed"),
+            None => (part, part),
+        };
+        before.push_str(old);
+        after.push_str(new);
+    }
+    (before, after)
+}
+
+/// Renames `symbol`. In `files` the places that must change stand in `‹›`, with
+/// what they become after a `|` if that is not the new name alone.
 /// Returns what the command says.
 fn rename(symbol: &str, files: &[(&str, &str)]) -> String {
     let dir = tempfile::tempdir().unwrap();
@@ -27,7 +44,7 @@ fn rename(symbol: &str, files: &[(&str, &str)]) -> String {
     for (path, text) in files {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text.replace(['‹', '›'], "")).unwrap();
+        std::fs::write(path, marked(text).0).unwrap();
     }
     std::fs::create_dir_all(&store).unwrap();
     let init = Command::new("git").args(["init", "-q"]).arg(&root).status();
@@ -35,10 +52,7 @@ fn rename(symbol: &str, files: &[(&str, &str)]) -> String {
     greppy(&root, &store, &["index", "."]);
     let (_, said) = greppy(&root, &store, &["rename", symbol, "Renamed"]);
     for (path, text) in files {
-        let mut expected = String::new();
-        for (index, part) in text.split(['‹', '›']).enumerate() {
-            expected.push_str(if index % 2 == 1 { "Renamed" } else { part });
-        }
+        let expected = marked(text).1;
         let found = std::fs::read_to_string(root.join(path)).unwrap();
         assert_eq!(found, expected, "{path} after {symbol}: {said}");
     }
@@ -688,10 +702,10 @@ fn a_property_of_a_component() {
         "CardProps.title",
         &[
             ("card.tsx", "export interface CardProps { ‹title›: string; }\nexport const Card: React.FC<CardProps> = ({ ‹title›: label }) => <b>{label}</b>;\nexport const Other = ({ title }) => <b>{title}</b>;\n"),
-            ("page.tsx", "import { Card } from './card';\nexport function Page() { return <Card title=\"a\" />; }\n"),
+            ("page.tsx", "import { Card } from './card';\nexport function Page() { return <Card ‹title›=\"a\" />; }\n"),
         ],
     );
-    assert!(said.contains("card.tsx:3 page.tsx:2"), "{said}");
+    assert!(said.contains("card.tsx:3"), "{said}");
 }
 
 /// What an interface only declares is a definition like that of who fulfils it.
@@ -779,4 +793,97 @@ fn a_method_that_a_ruby_symbol_names() {
         said.contains("still `load`, receiver type not proven: a.rb:7 a.rb:23"),
         "{said}"
     );
+}
+
+/// The keys of an object belong to the parameter that takes it, and the
+/// attributes of an element to the props of its component.
+#[test]
+fn keys_of_an_argument_and_attributes_in_markup() {
+    let ui = "import React, { forwardRef, memo } from 'react';\nexport interface Props { ‹title›: string; style: Style }\nexport interface Style { far: number }\nexport interface Other { title: string }\nexport const Button = forwardRef<HTMLElement, Props>((props, ref) => <b ref={ref}>{props.‹title›}</b>);\nexport const Mem = memo((p: Props) => <i>{p.‹title›}</i>);\nexport const Fc: React.FC<Props> = (props) => <u>{props.‹title›}</u>;\nexport class Cls extends React.Component<Props> { render() { return <b>{this.props.‹title›}</b>; } }\nexport function Def(props: Props) { return <b>{props.‹title›}</b>; }\nexport const Oth = (o: Other) => <b>{o.title}</b>;\nexport class Box { constructor(private o: Props) {} open(id: number, how: Props) {} }\nexport const go = (id: number, o: Props) => o.‹title›;\n";
+    let user = "import React from 'react';\nimport { Def, Button, Mem, Fc, Cls, Oth as Odd, Box, go } from './ui';\nimport * as ui from './ui';\nexport function All({ title }: { title: string }) {\n  const box = new Box({ ‹title›: 'a', style: { far: 1 } });\n  box.open(1, { ‹title›: title, style: { far: 1 } });\n  go(1, { ‹title›: 'z', style: { far: 1 } });\n  ui.go(1, { ‹title›: 'z', style: { far: 1 } });\n  fetch('x', { title: 'no' });\n  React.createElement(Fc, { ‹title›: 'a', style: { far: 1 } });\n  return <div title='no'>\n    <Button ‹title›='a' style={{ far: 1 }} />\n    <Mem ‹title›='b' style={{ far: 1 }} /><Fc ‹title›='c' style={{ far: 1 }}></Fc>\n    <Cls ‹title›='d' style={{ far: 1 }} /><Odd title='no' />\n    <Def ‹title›={title} style={{ far: 1 }} />\n    <ui.Button ‹title›='e' style={{ far: 1 }} />\n  </div>;\n}\n";
+    let said = rename("Props.title", &[("ui.tsx", ui), ("use.tsx", user)]);
+    let open = "still `title`, not proven to be this one: use.tsx:4 use.tsx:9";
+    assert!(said.contains(open), "{said}");
+    let plain = |text: &str| text.replace(['‹', '›'], "");
+    let far = |text: &str| plain(text).replace("far:", "‹far›:");
+    rename(
+        "Style.far",
+        &[("ui.tsx", &far(ui)), ("use.tsx", &far(user))],
+    );
+}
+
+/// `{ run }` has the field `run` as its key and the function `run` as its value.
+#[test]
+fn a_key_with_the_name_of_its_value() {
+    rename(
+        "Hooks.run",
+        &[("a.ts", "export interface Hooks { ‹run›: () => void; stop: () => void }\nexport function run() {}\nexport function stop() {}\nexport const a: Hooks = { ‹run|Renamed: run›, stop };\nexport function take(h: Hooks) { h.‹run›(); }\nexport function b() { take({ ‹run|Renamed: run›, stop }); fetch({ run }); }\n")],
+    );
+    rename(
+        "a.ts::Function::run",
+        &[("a.ts", "export interface Hooks { run: () => void }\nexport function ‹run›() {}\nexport const a: Hooks = { ‹run|run: Renamed› };\nexport function take(h: Hooks) { h.run(); }\nexport function b() { take({ ‹run|run: Renamed› }); fetch({ ‹run|run: Renamed› }); }\n")],
+    );
+    rename(
+        "Ops.open",
+        &[("a.ts", "export interface Ops { ‹open›(): void; shut(): void }\nexport function use(o: Ops) { o.‹open›(); }\nexport function d(open: () => void) { use({ ‹open|Renamed: open›, shut() {} }); return { open }; }\n")],
+    );
+}
+
+/// `mock.patch` and settings name functions and classes in strings.
+#[test]
+fn a_path_in_a_python_string() {
+    let init = ("shop/__init__.py", "from .cart import Cart, total\n");
+    rename(
+        "shop/cart.py::Function::total",
+        &[
+            ("shop/__init__.py", "from .cart import Cart, ‹total›\n"),
+            ("shop/cart.py", "class Cart:\n    def total(self):\n        return 1\n\n\ndef ‹total›(c):\n    return 2\n"),
+            ("settings.py", "NAMES = [\n    'shop.cart.‹total›',\n    'shop.‹total›',\n    'other.total',\n    'total.html',\n]\n"),
+            ("tests/test_cart.py", "from unittest import mock\n\n\n@mock.patch('shop.cart.‹total›')\ndef test_a(total):\n    with mock.patch('shop.cart.Cart.total') as m, mock.patch('shop.cart.‹total›'):\n        total(m)\n"),
+        ],
+    );
+    rename(
+        "Cart.total",
+        &[
+            init,
+            ("shop/cart.py", "class Cart:\n    def ‹total›(self):\n        return 1\n\n\ndef total(c):\n    return 2\n"),
+            ("tests/test_cart.py", "from unittest import mock\n\n\ndef test_a():\n    with mock.patch('shop.cart.Cart.‹total›') as m, mock.patch('shop.cart.total'):\n        m()\n"),
+        ],
+    );
+}
+
+/// A test gets a fixture by the name of its parameter, unless a decorator
+/// gives it one.
+#[test]
+fn a_fixture_and_the_parameters_that_take_it() {
+    rename(
+        "tests/conftest.py::db",
+        &[
+            ("tests/conftest.py", "import pytest\n\n\n@pytest.fixture\ndef ‹db›():\n    return 1\n\n\n@pytest.fixture\ndef user(‹db›):\n    return ‹db› + 1\n"),
+            ("tests/test_db.py", "import pytest\n\n\ndef test_one(‹db›, user):\n    assert ‹db› == user\n\n\n@pytest.mark.parametrize('db, n', [(1, 2)])\ndef test_two(db, n, user):\n    assert db < n < user\n"),
+        ],
+    );
+}
+
+/// `host.greet()` with `impl Greets for Host {}` calls what the trait does for
+/// all its types, and the module `greet` is not that method.
+#[test]
+fn a_method_that_a_rust_trait_does_itself() {
+    let greet = "pub trait Greets {\n    fn name(&self) -> String;\n    fn ‹greet›(&self) -> String {\n        self.name()\n    }\n}\n";
+    let host = "use crate::greet::Greets;\npub struct Host;\npub struct Guest(pub Host);\nimpl Greets for Host {\n    fn name(&self) -> String {\n        String::new()\n    }\n}\nimpl Greets for Guest {\n    fn name(&self) -> String {\n        self.0.name()\n    }\n    fn ‹greet›(&self) -> String {\n        self.0.‹greet›()\n    }\n}\npub fn make() -> Host {\n    Host\n}\n";
+    let user = "pub mod greet;\npub mod host;\nuse greet::Greets;\nuse host::{make, Guest, Host};\npub struct Other;\nimpl Other {\n    pub fn greet(&self) -> u8 {\n        1\n    }\n}\npub fn all(h: &Host, g: Guest, o: &Other) -> String {\n    let n = o.greet();\n    let list = vec![Host];\n    let s: Vec<String> = list.iter().map(|x| x.‹greet›()).collect();\n    let f = Host::‹greet›;\n    format!(\"{}{}{}{}{}{}\", h.‹greet›(), g.‹greet›(), make().‹greet›(), s.len(), n, f(h))\n}\n";
+    for symbol in ["Greets.greet", "Guest.greet"] {
+        rename(
+            symbol,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/greet.rs", greet),
+                ("src/host.rs", host),
+                ("src/lib.rs", user),
+            ],
+        );
+    }
 }

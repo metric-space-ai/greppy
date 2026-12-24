@@ -1203,6 +1203,7 @@ fn identifier_sites(
             && node.child_count() == 0
             && is_name(node)
             && &content[node.start_byte()..node.end_byte()] == name
+            && !is_of_html(node, content)
         {
             out.push((node.start_byte(), node.end_byte()));
         }
@@ -1271,6 +1272,16 @@ fn is_name(node: greppy_parser::SyntaxNode) -> bool {
         }
         kind => kind.contains("identifier"),
     }
+}
+
+/// `title` in `<div title="a">`.
+fn is_of_html(name: greppy_parser::SyntaxNode, content: &[u8]) -> bool {
+    let attribute = name.parent().filter(|up| up.kind() == "jsx_attribute");
+    attribute
+        .filter(|attribute| attribute.named_child(0) == Some(name))
+        .and_then(|attribute| attribute.parent()?.child_by_field_name("name"))
+        .filter(|tag| tag.kind() == "identifier")
+        .is_some_and(|tag| content[tag.start_byte()].is_ascii_lowercase())
 }
 
 /// Whether the name is the one that its parent defines. An import, a call, a
