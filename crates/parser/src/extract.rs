@@ -10121,6 +10121,15 @@ fn c_cpp_try_emit_usage(
 /// the `name:` of a type declaration.
 fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
     let mut current = node.up();
+    // `struct Box { .. } box;` defines it. A `typedef` before it leads from its
+    // own name to the struct.
+    let defines = c_defines_type(node)
+        && !current
+            .and_then(|of| of.up())
+            .is_some_and(|around| around.kind() == "type_definition");
+    if defines {
+        return false;
+    }
     let mut depth = 0;
     while let Some(parent) = current {
         if depth >= 10 {
@@ -10141,6 +10150,15 @@ fn c_cpp_is_type_reference(node: Node<'_>) -> bool {
         depth += 1;
     }
     false
+}
+
+/// Whether `node` is the name in `struct Box { .. }`, and not in `struct Box *b`.
+pub(crate) fn c_defines_type(node: Node<'_>) -> bool {
+    node.up().is_some_and(|of| {
+        of.kind().ends_with("_specifier")
+            && of.child_by_field_name("body").is_some()
+            && of.child_by_field_name("name") == Some(node)
+    })
 }
 
 /// Reconstruct the qname of the C/C++ function containing a reference. Free

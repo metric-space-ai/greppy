@@ -744,7 +744,7 @@ fn a_header_is_of_the_language_that_is_written_in_it() {
         ("area", "main.cpp:4 shape.cpp:6"),
         ("make", "main.cpp:3"),
         // The constructor in the other file is a part of the class.
-        ("Shape", "main.cpp:3 shape.cpp:4 shape.cpp:5 shape.cpp:6"),
+        ("Shape", "main.cpp:3 shape.h:8 shape.cpp:4 shape.cpp:5 shape.cpp:6"),
     ] {
         let answer = project.users(name);
         assert_eq!(places(&answer), expected, "{name}\n{}", answer.join("\n"));

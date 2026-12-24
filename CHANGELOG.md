@@ -111,6 +111,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   from changing a function `greet`.
 - `class Node { Node left; }` uses itself. `who-calls Node` left these uses out,
   and where the project had a second `Node`, `rename` left them as they were.
+- `rename` in C and C++ works where another file has the name, too, such as two
+  `static` functions `run`. It ended with `failed its postcondition`. It takes the
+  prototypes of a function along, and says which places it left.
+- `rename` says so where it leaves something that only looks like another
+  definition of the name. `shop::Box box;` in C++ was one of these.
+- `shop::Box` in C++ is the class where a source file has its constructor, too:
+  `namespace shop { Box::Box() {} }`. These uses were missing.
+- Constructors and destructors get the new name of their class: `Cog::~Cog` in
+  C++, `factory Cog.of()` in Dart, `~Cog` in C#. With a second class of the name
+  `rename` left them without a word.
 - Types in quotes are uses in Python: `up: "Node | None"`, `cast("Node", x)` and
   `ForeignKey("Node")`. `rename` left them without a word.
 - `self.inner.flush()` in a method `flush` hands on to another object. If no other

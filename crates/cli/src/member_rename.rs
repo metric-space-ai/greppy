@@ -9,7 +9,8 @@ use std::path::Path;
 
 use greppy_core::Result;
 use greppy_edit::verbs::{
-    key_sites, local_sites, overload_sites, own_export_sites, rename_definition_sites,
+    constructor_sites, is_static_function, key_sites, local_sites, outside_constructors,
+    overload_sites, own_export_sites, prototype_sites, rename_definition_sites,
     rename_identifier_sites,
 };
 use greppy_parser::{SyntaxNode, SyntaxTree};
@@ -253,7 +254,7 @@ pub(crate) fn plan_free(
     let exact = |path: &str| {
         !matches!(
             greppy_parser::language_for_path(Path::new(path)),
-            Language::Rust | Language::C | Language::Cpp
+            Language::Rust
         )
     };
     if !exact(file)
@@ -269,7 +270,14 @@ pub(crate) fn plan_free(
         .filter(|node| {
             matches!(
                 node.label.as_str(),
-                "Function" | "Method" | "Variable" | "Field" | "Target" | "Table" | "View"
+                "Function"
+                    | "Method"
+                    | "Variable"
+                    | "Field"
+                    | "Macro"
+                    | "Target"
+                    | "Table"
+                    | "View"
             ) || TYPES.contains(&node.label.as_str())
         })
         .filter(|node| language_family(&node.file_path) == language)
@@ -302,8 +310,15 @@ pub(crate) fn plan_free(
             is_inherited |= same.insert(id);
         }
     }
+    let is_c = matches!(
+        greppy_parser::language_for_path(Path::new(file)),
+        Language::C | Language::Cpp
+    );
+    if is_c && TYPES.contains(&&*first.label) {
+        same.extend(constructors_in_c(store, first, &definitions)?);
+    }
     // `other.size` may be the field of a type that is not in the project.
-    let is_sure = first.label != "Field" && !is_inherited;
+    let is_sure = is_c || first.label != "Field" && !is_inherited;
     if !alone && is_sure && definitions.iter().all(|node| same.contains(&node.id)) {
         return Ok(None);
     }
@@ -319,6 +334,13 @@ pub(crate) fn plan_free(
             possible.remove(&(file.clone(), line_at(&source, site.0)));
             plan.scopes.entry(file.clone()).or_default().push(site);
         }
+    }
+    if is_c {
+        let others: Vec<_> = definitions
+            .iter()
+            .filter(|def| !same.contains(&def.id))
+            .collect();
+        add_in_c(store, root, first, &others, &mut plan, &mut possible)?;
     }
     // A use in another file that the graph could not resolve.
     let mut defined = definitions
@@ -371,6 +393,128 @@ pub(crate) fn plan_free(
     }
     plan.note(name, "not proven to be this one", &possible);
     Ok(Some(Ok(plan)))
+}
+
+/// The namespace of a definition in C++: `shop` for `int shop::total(int v)` and
+/// `shop::Box::Box()`, and for what stands in `namespace shop { .. }`.
+fn space_in_c(def: &Node) -> String {
+    let owner = full_owner_of(def).filter(|owner| *owner != def.label);
+    let owner = match &*def.label {
+        "Method" => owner.and_then(|owner| Some(owner.rsplit_once('.')?.0)),
+        _ => owner,
+    };
+    let module = def.properties.get("module").and_then(|name| name.as_str());
+    module.or(owner).unwrap_or("").to_string()
+}
+
+/// `Box::Box(..) { .. }` of the class `def`, which may stand in another file.
+fn constructors_in_c(store: &Store, def: &Node, all: &[Node]) -> Result<Vec<i64>> {
+    let own = space_in_c(def);
+    let users = |def: &Node| -> Result<HashSet<String>> {
+        let mut files = HashSet::from([def.file_path.clone()]);
+        for edge in store.incoming_edges(def.id, None, LIMIT)? {
+            files.extend(store.get_node(edge.source_id)?.map(|node| node.file_path));
+        }
+        Ok(files)
+    };
+    // Two programs of a project may have a class of the name each.
+    let mut others = HashSet::new();
+    for other in all {
+        if other.id != def.id && TYPES.contains(&&*other.label) && space_in_c(other) == own {
+            others.extend(users(other)?);
+        }
+    }
+    let known = users(def)?;
+    let is_its = |node: &&Node| {
+        node.label == "Method"
+            && owner_of(node) == Some(&def.name)
+            && space_in_c(node) == own
+            && (others.is_empty()
+                || known.contains(&node.file_path) && !others.contains(&node.file_path))
+    };
+    Ok(all.iter().filter(is_its).map(|node| node.id).collect())
+}
+
+/// Add the places in C and C++ that have the name of `def` and no use in the
+/// graph: the prototypes of a function, and the constructors of a class that
+/// stand outside of it.
+fn add_in_c(
+    store: &Store,
+    root: &Path,
+    def: &Node,
+    others: &[&Node],
+    plan: &mut MemberRename,
+    possible: &mut BTreeSet<Line>,
+) -> Result<()> {
+    let name = def.name.as_str();
+    let is_type = TYPES.contains(&&*def.label);
+    let is_static = |def: &Node| {
+        let source = std::fs::read(root.join(&def.file_path)).unwrap_or_default();
+        let (start, end) = (def.start_line.max(1) as usize, def.end_line.max(1) as usize);
+        let span = line_range_to_bytes(&source, start, end);
+        is_static_function(Path::new(&def.file_path), &source, span)
+    };
+    let own = space_in_c(def);
+    // One of its name and namespace that others see is the one of a prototype.
+    let is_one = def.label == "Function"
+        && !is_static(def)
+        && !others.iter().any(|other| {
+            other.label == "Function" && space_in_c(other) == own && !is_static(other)
+        });
+    if !is_one && !is_type {
+        return Ok(());
+    }
+    let others: Vec<Node> = others.iter().map(|def| (*def).clone()).collect();
+    let of_others = resolved_lines(store, &others)?;
+    for state in store.list_file_states(&def.project)? {
+        let path = state.rel_path;
+        if language_family(&path) != language_family(&def.file_path) {
+            continue;
+        }
+        let Ok(source) = std::fs::read(root.join(&path)) else {
+            continue;
+        };
+        let word = |word: &[u8]| word == name.as_bytes();
+        if !source.windows(name.len()).any(word) {
+            continue;
+        }
+        let file = Path::new(&path);
+        let mut found = Vec::new();
+        if is_one {
+            let all = prototype_sites(file, &source, name).into_iter();
+            found.extend(all.filter(|(_, of)| *of == own).map(|(site, _)| site));
+        }
+        if is_type {
+            let known = plan.scopes.get(&path).cloned().unwrap_or_default();
+            let is_alone = !known.is_empty()
+                && !others.iter().any(|other| other.file_path == path)
+                && !of_others.iter().any(|(file, _)| *file == path);
+            for (scope, named) in outside_constructors(file, &source, name) {
+                if is_alone || known.contains(&scope) {
+                    found.extend([scope, named]);
+                }
+            }
+        }
+        if found.is_empty() {
+            continue;
+        }
+        let sites = plan.scopes.entry(path.clone()).or_default();
+        for site in found {
+            if !sites.contains(&site) {
+                sites.push(site);
+            }
+        }
+        // What is left on a line keeps the line open.
+        let all = rename_identifier_sites(file, &source, &[(0, usize::MAX)], name);
+        let left: HashSet<usize> = all
+            .unwrap_or_default()
+            .iter()
+            .filter(|site| !sites.contains(site))
+            .map(|site| line_at(&source, site.0))
+            .collect();
+        possible.retain(|(file, line)| *file != path || left.contains(line));
+    }
+    Ok(())
 }
 
 /// Whether a type has a value or a method of a name, not both, so that one can
@@ -1033,7 +1177,15 @@ fn places(
         };
         let sites = plan.scopes.entry(path.clone()).or_default();
         sites.push(site);
-        for other in overload_sites(file, &source, site) {
+        // A constructor has the name of its type.
+        let builds = match TYPES.contains(&&*method.label) {
+            true => constructor_sites(file, &source, span, name),
+            false => Vec::new(),
+        };
+        for other in overload_sites(file, &source, site)
+            .into_iter()
+            .chain(builds)
+        {
             if !sites.contains(&other) {
                 sites.push(other);
             }
@@ -1144,7 +1296,19 @@ fn places(
         };
         let file = Path::new(path);
         let all = [(0, usize::MAX)];
-        let definitions = rename_definition_sites(file, &source, all[0], name).unwrap_or_default();
+        // Of what the graph knows: what else looks like one is told. In Rust that
+        // is `mod greet;`, and nothing else.
+        let in_file = methods.iter().filter(|def| &def.file_path == path);
+        let first = in_file.filter_map(|def| {
+            let (start, end) = (def.start_line.max(1) as usize, def.end_line.max(1) as usize);
+            let span = line_range_to_bytes(&source, start, end);
+            let sites = rename_definition_sites(file, &source, span, name)?;
+            sites.first().copied()
+        });
+        let definitions: Vec<_> = match path.ends_with(".rs") {
+            true => rename_definition_sites(file, &source, all[0], name).unwrap_or_default(),
+            false => first.collect(),
+        };
         let sites = rename_identifier_sites(file, &source, &all, name).unwrap_or_default();
         let keys = if of_data {
             Vec::new()
@@ -1160,9 +1324,8 @@ fn places(
                 continue;
             }
             let here = (path.clone(), line_at(&source, site.0));
-            let stays = [spans, &definitions, &keys]
-                .iter()
-                .all(|known| !known.contains(&site));
+            let stays =
+                !spans.contains(&site) && !definitions.contains(&site) && !keys.contains(&site);
             let is_other = match others_at.on(&here) {
                 Some(at) => at.contains(&site.0),
                 None => other.contains(&here),
@@ -1405,6 +1568,8 @@ fn family(
 fn language_family(path: &str) -> String {
     match greppy_parser::language_for_path(Path::new(path)) {
         language if language.is_js_family() => "javascript".into(),
+        // A header is of all of them.
+        language if matches!(language.name(), "c" | "cpp" | "objc" | "cuda") => "c".into(),
         language => language.name().to_string(),
     }
 }

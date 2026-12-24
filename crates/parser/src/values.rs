@@ -391,6 +391,13 @@ pub fn locals(
     found
 }
 
+/// Whether `node` is a part of the name of a constructor in Dart, which starts
+/// with the name of its class.
+fn is_constructor_name(node: Node<'_>) -> bool {
+    node.up()
+        .is_some_and(|of| of.kind().ends_with("constructor_signature"))
+}
+
 /// The code in which a variable of a function that is bound at `name` is meant.
 /// `let run = run(1); run + 2`: only the last one.
 fn covers(language: &str, root: Node<'_>, name: &Range<usize>) -> Range<usize> {
@@ -800,6 +807,8 @@ impl Pass<'_> {
         let role = match self.role(node, own) {
             // `total = 2` after `global total`.
             Role::Bound if self.is_outside(node, scope) => Role::Value,
+            // `factory Box.of(int size)` in Dart
+            Role::Bound | Role::Defined if is_constructor_name(node) => Role::None,
             role => role,
         };
         if let (Some(_), Role::Label) = (&self.apart, &role) {

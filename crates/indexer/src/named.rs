@@ -73,6 +73,8 @@ impl GraphIndex {
         if found.is_empty() && !is_c && edge.edge_type == "CALLS" {
             found = self.defs_named(&super::CONSTRUCTABLE_LABELS, name);
         }
+        // `shop::Box` is never the constructor `Box::Box` in `namespace shop`.
+        found.retain(|node| !(is_c && node.label == "Method"));
         let fits = found
             .into_iter()
             .filter(NodeLite::seen_from(file))

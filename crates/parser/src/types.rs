@@ -197,7 +197,8 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
         ("python" | "ruby" | "rust" | "php", _) => false,
         (_, "type_identifier") => {
             // `typedef int Low, *Pointer;`
-            let named = around == "type_definition" && !is_field("type");
+            let named = around == "type_definition" && !is_field("type")
+                || crate::extract::c_defines_type(node);
             !named && !around.ends_with("declarator") && !around.contains("type_parameter")
         }
         ("cpp" | "cuda", "namespace_identifier") => is_field("scope"),

@@ -998,3 +998,74 @@ fn a_global_of_the_page_and_a_member_of_an_unknown_type() {
     );
     assert!(said.contains("a.py:3"), "{said}");
 }
+
+/// Another file has the name, too, which in C is no reason to change nothing.
+#[test]
+fn names_in_c_that_several_files_have() {
+    rename(
+        "a.c::run",
+        &[
+            (
+                "a.c",
+                "static int ‹run›(int a) { return a; }\nint x(void) { return ‹run›(1); }\n",
+            ),
+            (
+                "b.c",
+                "static int run(int b) { return b; }\nint y(void) { return run(2); }\n",
+            ),
+        ],
+    );
+    // The prototype is the one of the function that others can call.
+    rename(
+        "a.c::run",
+        &[
+            ("a.h", "#pragma once\nint ‹run›(int a);\n"),
+            ("a.c", "#include \"a.h\"\nint ‹run›(int a) { return a; }\n"),
+            (
+                "u.c",
+                "#include \"a.h\"\nint x(void) { return ‹run›(1); }\nint (*p)(int) = ‹run›;\n",
+            ),
+            (
+                "b.c",
+                "static int run(int b) { return b; }\nint y(void) { return run(2); }\n",
+            ),
+        ],
+    );
+    rename(
+        "a.h::box",
+        &[
+            ("a.h", "struct ‹box› { struct ‹box› *next; int run; };\ntypedef struct ‹box› box_t;\nint size(struct ‹box› *b);\n"),
+            ("a.c", "#include \"a.h\"\nint size(struct ‹box› *b) { return b->run; }\n"),
+            ("b.c", "struct box { int b; };\nint z(struct box *q) { return q->b; }\n"),
+        ],
+    );
+    rename(
+        "a.c::LIMIT",
+        &[
+            ("a.c", "#define ‹LIMIT› 3\nstatic int count = ‹LIMIT›;\nint x(void) { return count + ‹LIMIT›; }\n"),
+            ("b.c", "#define LIMIT 4\nstatic int count = LIMIT;\n"),
+        ],
+    );
+}
+
+/// A constructor and a destructor have the name of their class.
+#[test]
+fn constructors_that_the_graph_has_no_name_for() {
+    rename(
+        "a/t.h::Cog",
+        &[
+            ("a/t.h", "#pragma once\nnamespace a {\nclass ‹Cog› {\n public:\n  ‹Cog›(‹Cog› *u);\n  ~‹Cog›();\n  static ‹Cog› *of();\n  ‹Cog› *up;\n};\n}\n"),
+            ("a/t.cpp", "#include \"t.h\"\nnamespace a {\n‹Cog›::‹Cog›(‹Cog› *u) { up = u; }\n‹Cog›::~‹Cog›() {}\n‹Cog› *‹Cog›::of() { return new ‹Cog›(nullptr); }\n}\n"),
+            ("b/t.h", "#pragma once\nnamespace b {\nclass Cog { public: Cog(); int n; };\n}\n"),
+            ("b/t.cpp", "#include \"t.h\"\nb::Cog::Cog() { n = 1; }\n"),
+            ("m.cpp", "#include \"a/t.h\"\n#include \"b/t.h\"\nint main() {\n  a::‹Cog› x(nullptr);\n  b::Cog y;\n  a::‹Cog› *z = a::‹Cog›::of();\n  return y.n;\n}\n"),
+        ],
+    );
+    let dart = "class ‹Cog› {\n  ‹Cog›? up;\n  ‹Cog›(this.up);\n  ‹Cog›.of(‹Cog› d) : up = d;\n  factory ‹Cog›.nu() => ‹Cog›(null);\n  static ‹Cog› make() {\n    return ‹Cog›.of(‹Cog›(null));\n  }\n}\n";
+    let other = dart.replace(['‹', '›'], "");
+    rename("a.dart::Cog", &[("a.dart", dart)]);
+    rename("a.dart::Cog", &[("a.dart", dart), ("b.dart", &other)]);
+    let sharp = "class ‹Bead› {\n  ‹Bead›(int a) { }\n  ~‹Bead›() { }\n}\n";
+    let other = sharp.replace(['‹', '›'], "");
+    rename("a.cs::Bead", &[("a.cs", sharp), ("b.cs", &other)]);
+}

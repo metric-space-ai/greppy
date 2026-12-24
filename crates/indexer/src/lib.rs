@@ -4255,12 +4255,12 @@ fn is_of_something(edge: &ExtractedEdge) -> bool {
 /// `x.result` in a function `result`.
 fn can_lead_to_itself(edge: &ExtractedEdge, call: &MemberCall, target: Option<&NodeLite>) -> bool {
     // In C the end of `typedef struct Box {…} Box;` is the name of the
-    // definition, and so is every `struct Box` for a type reference.
-    let is_c = target.is_some_and(|node| node.family == "c");
+    // definition.
     let is_type = || {
         target.is_some_and(|node| {
             TYPE_LABELS.contains(&node.label.as_str())
-                && !(is_c && (node.label == "Type" || node.start_line == i64::from(edge.line)))
+                && !(node.family == "c"
+                    && (node.label == "Type" || node.start_line == i64::from(edge.line)))
         })
     };
     // Java and PHP may have a field beside the method `size()`.
@@ -4273,7 +4273,7 @@ fn can_lead_to_itself(edge: &ExtractedEdge, call: &MemberCall, target: Option<&N
     match edge.edge_type.as_str() {
         "CALLS" => true,
         "USAGE" => is_type() || edge.properties.get("bare").is_some() || of_own_type(),
-        "TYPE_REF" => is_type() && !is_c,
+        "TYPE_REF" => true,
         _ => false,
     }
 }
