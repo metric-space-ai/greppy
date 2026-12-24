@@ -8998,7 +8998,7 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
 /// test functions and, where a file has its tests outside of every function,
 /// as `test("adds", () => ..)` in JavaScript, that file.
 fn is_test_node(node: &greppy_store::Node) -> bool {
-    let in_test_tree = is_test_path(&node.file_path);
+    let in_test_tree = greppy_core::workspace::is_test_path(&node.file_path);
     if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
         return in_test_tree;
     }
@@ -9008,22 +9008,6 @@ fn is_test_node(node: &greppy_store::Node) -> bool {
         || name.starts_with("Test")
         || name.ends_with("_test");
     in_test_tree || test_name
-}
-
-/// `tests/a.py`, `a_test.go`, `a.spec.ts`, `src/__tests__/a.js`, `ShopTest.java`.
-fn is_test_path(path: &str) -> bool {
-    let (folders, file) = path.rsplit_once('/').unwrap_or(("", path));
-    let is_test_folder = |part: &str| matches!(part, "test" | "tests" | "__tests__" | "spec");
-    let stem = file.split('.').next().unwrap_or(file);
-    folders.split('/').any(is_test_folder)
-        || path.split('/').any(|part| part.starts_with("test_"))
-        || path.contains("_test.")
-        || path.contains("_spec.")
-        || path.contains(".test.")
-        || path.contains(".spec.")
-        || ["Test", "Tests", "Spec"]
-            .iter()
-            .any(|end| stem.len() > end.len() && stem.ends_with(end))
 }
 
 /// The raw `--limit`, without the offset `cli_result_limit` folds in: the

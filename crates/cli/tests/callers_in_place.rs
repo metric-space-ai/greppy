@@ -1075,7 +1075,7 @@ fn a_library_is_followed_from_its_package_to_the_chain_on_a_value() {
                 ("other.ts", "export class Other { optional() {} parse() {} email() {} strict() {} }\n"),
                 (".gitignore", "package.json\n"),
             ],
-            "a.ts:2 a.ts:5",
+            "a.ts:2 a.ts:3 a.ts:5",
         ),
         (
             "packages/zod/src/v3/schemas.ts::ZodObject.strict",
@@ -2131,7 +2131,7 @@ fn impact_and_path_know_tests_and_elements() {
         ),
         (
             &["who-calls", "Box::size", "f"],
-            "Box::size\nno resolved callers\npossible use: latest_run.py:4 — receiver type not proven\n\nf\nlatest_run.py:3  <module>\n",
+            "Box::size\nno resolved callers\npossible use: latest_run.py:4 <module> — receiver type not proven\n\nf\nlatest_run.py:3  <module>\n",
         ),
     ] {
         let said = project.ask(question).join("\n") + "\n";

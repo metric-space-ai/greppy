@@ -150,6 +150,8 @@ impl Methods<'_> {
             .and_then(|ty| ty.properties.get("bases"));
         let bases = bases.and_then(|bases| bases.as_array());
         let names = bases.into_iter().flatten().filter_map(|base| base.as_str());
+        // `Store{Item}` is only what the `Store` beside it holds.
+        let names = names.filter(|name| !name.contains('{'));
         names.map(str::to_string).collect()
     }
 

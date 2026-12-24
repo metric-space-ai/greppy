@@ -23,6 +23,7 @@ mod component;
 pub mod extract;
 pub mod grounded_hint;
 mod header;
+pub mod held;
 pub mod imports;
 pub mod langs;
 pub mod language;

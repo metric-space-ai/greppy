@@ -691,6 +691,17 @@ impl Names {
     fn name_types(&self, value: &mut Value, line: u32) {
         match value {
             Value::String(name) => {
+                // `[]{Meta}`: the innermost is what another file asks for.
+                if let (Some(from), Some(to)) = (name.rfind('{'), name.find('}')) {
+                    if from + 1 < to && !name.contains('>') {
+                        let mut inner = json!(name[from + 1..to]);
+                        self.name_types(&mut inner, line);
+                        if let Some(inner) = inner.as_str() {
+                            name.replace_range(from + 1..to, inner);
+                        }
+                    }
+                    return;
+                }
                 let place = self.seen(name, line, true, true);
                 let place = place.or_else(|| self.at_path(name, true));
                 let path = place.and_then(|place| {

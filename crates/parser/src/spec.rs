@@ -1281,18 +1281,36 @@ fn c_declarator_name<'a>(
             let (leaf, _) = c_declarator_name(source, name)?;
             Some((leaf, owner))
         }
-        "function_declarator"
-        | "pointer_declarator"
-        | "parenthesized_declarator"
-        | "reference_declarator" => {
-            let inner = declarator.child_by_field_name("declarator")?;
-            c_declarator_name(source, inner)
-        }
-        _ => {
-            let inner = declarator.child_by_field_name("declarator")?;
-            c_declarator_name(source, inner)
-        }
+        _ => c_declarator_name(source, inner_declarator(declarator)?),
     }
+}
+
+/// The part with the parameters. `API (void)`, where a macro hides the name, has
+/// none.
+pub(crate) fn function_declarator(function: Node<'_>) -> Option<Node<'_>> {
+    let mut declarator = function.child_by_field_name("declarator")?;
+    while !matches!(declarator.kind(), "function_declarator" | "operator_cast") {
+        if declarator.kind() == "qualified_identifier" {
+            // `Box::operator bool()`
+            return Some(declarator);
+        }
+        declarator = inner_declarator(declarator)?;
+    }
+    Some(declarator)
+}
+
+/// `make()` of `&make()` and of `*make()`. The grammar gives the inner one of a
+/// reference and of parentheses no field of its own.
+pub(crate) fn inner_declarator(declarator: Node<'_>) -> Option<Node<'_>> {
+    declarator
+        .child_by_field_name("declarator")
+        .or_else(|| match declarator.kind() {
+            "parenthesized_declarator" | "reference_declarator" => (0..declarator
+                .named_child_count())
+                .rev()
+                .find_map(|at| declarator.named_child(at)),
+            _ => None,
+        })
 }
 
 /// `operator==`, `operator bool` and `~Box`: names that are no identifier. The
@@ -1352,7 +1370,7 @@ pub(crate) fn cpp_special_name<'a>(source: &'a [u8], name: Node<'_>) -> Option<&
 
 /// `(name, owner)` of a C / C++ `function_definition`.
 fn c_function_name<'a>(source: &'a [u8], func: Node<'_>) -> Option<(&'a str, Option<&'a str>)> {
-    let declarator = func.child_by_field_name("declarator")?;
+    let declarator = function_declarator(func)?;
     let (name, qualifier) = c_declarator_name(source, declarator)?;
     let owner = qualifier.or_else(|| cpp_enclosing_class(source, func));
     Some((name, owner))
@@ -1382,8 +1400,7 @@ fn c_typedef_declarator_name<'a>(source: &'a [u8], declarator: Node<'_>) -> Opti
     match declarator.kind() {
         "type_identifier" => Some(node_text(source, declarator)),
         "pointer_declarator" | "parenthesized_declarator" | "function_declarator" => {
-            let inner = declarator.child_by_field_name("declarator")?;
-            c_typedef_declarator_name(source, inner)
+            c_typedef_declarator_name(source, inner_declarator(declarator)?)
         }
         _ => None,
     }

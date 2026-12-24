@@ -1514,6 +1514,10 @@ fn family(
         }
         let own = ty.properties.get("bases").and_then(|b| b.as_array());
         for base in own.into_iter().flatten().filter_map(|base| base.as_str()) {
+            // `[]{Box}` says what it holds, and is no type.
+            if base.contains('{') {
+                continue;
+            }
             let known = declared.contains_key(base);
             let base = if known { base } else { simple(base) }.to_string();
             bases.entry(name.clone()).or_default().push(base.clone());

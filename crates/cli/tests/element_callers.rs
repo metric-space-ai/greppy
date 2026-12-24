@@ -1,0 +1,1056 @@
+//! `who-calls` knows what a list, a map, a promise or a type of the project
+//! with a parameter holds, however the element is taken out: by an index, a
+//! loop, a pattern, a function that is handed on, or a chain of calls. Exactly
+//! the callers and the possible ones are compared.
+
+use std::collections::BTreeSet;
+use std::process::Command;
+
+/// Each question is a method, those that call it, and those that possibly do.
+fn check(files: &[(&str, &str)], questions: &[(&str, &'static str, &'static str)]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, store) = (dir.path().join("repo"), dir.path().join("store"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&store).unwrap();
+    for (path, text) in files {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let init = Command::new("git").args(["init", "-q"]).arg(&root).status();
+    assert!(init.unwrap().success());
+    let mut wrong = Vec::new();
+    for (method, callers, possible) in questions {
+        let output = Command::new(env!("CARGO_BIN_EXE_greppy"))
+            .args(["who-calls", method, "--all"])
+            .current_dir(&root)
+            .env("GREPPY_STORE_DIR", &store)
+            .env("GREPPY_TEST_SKIP_INFERENCE", "1")
+            .output()
+            .unwrap();
+        let answer = String::from_utf8_lossy(&output.stdout);
+        let listed = |is_possible: bool| {
+            let lines = answer.lines().filter_map(|line| {
+                let rest = line
+                    .strip_prefix("possible caller: ")
+                    .or_else(|| line.strip_prefix("possible use: "));
+                let (place, name) = match rest {
+                    Some(rest) if is_possible => rest.split(" — ").next()?.split_once(' ')?,
+                    None if !is_possible => line.split_once("  ")?,
+                    _ => return None,
+                };
+                place.contains(':').then_some(name)
+            });
+            lines
+                .map(|name| name.trim().rsplit("::").next().unwrap())
+                .collect::<BTreeSet<_>>()
+        };
+        let named = |names: &'static str| names.split_whitespace().collect::<BTreeSet<_>>();
+        if listed(false) != named(callers) || listed(true) != named(possible) {
+            wrong.push(format!(
+                "{method}: expected {callers:?} and possibly {possible:?}, but\n{answer}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn typescript_ways_to_an_element() {
+    check(
+        &[
+            (
+                "m.ts",
+                r#"export class Item { constructor(public id: number) {} twice() { return this.id * 2; } }
+export class Other { twice() { return 1; } }
+export const make = (n: number) => new Item(n);
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Item, make } from './m';
+type Rows = Item[];
+interface Shop { items: Item[]; best?: Item; by: Record<string, Item>; run(cb: (i: Item) => void): void }
+export function a(all: Map<string, Item>) { for (const [k, v] of all) v.twice(); }
+export function b(all: Map<string, Item>) { all.forEach(v => v.twice()); }
+export function c() { const [x] = [make(2)]; x.twice(); }
+export function d(o: Record<string, Item>) { Object.values(o).forEach(i => i.twice()); }
+export function e(o: Record<string, Item>) { o.a.twice(); }
+export function f(o: Record<string, Item>) { o['a'].twice(); }
+export function g(items: Item[]) { items.reduce((s, i) => s + i.twice(), 0); }
+export function h(items: Item[]) { [...items][0].twice(); }
+export function i(items: Item[]) { for (const x of [...items]) x.twice(); }
+export function j(o: { [k: string]: Item }) { o.b.twice(); }
+export function k(o: Record<string, Item>) { for (const [n, v] of Object.entries(o)) v.twice(); }
+export function l(rows: Rows) { rows[0].twice(); }
+export function m(s: Shop) { s.items.map(i => i.twice()); s.best?.twice(); }
+export function n(s: Shop) { s.run(i => i.twice()); }
+export function o({ items, best }: Shop) { best!.twice(); }
+export function p(s: Shop) { const { best } = s; best!.twice(); }
+export function q(items: Item[]) { items.slice(1).sort((a, b) => a.twice() - b.twice()); }
+export function r(items: Item[]) { const last = items.at(-1); last!.twice(); }
+export function s(items: Set<Item>) { Array.from(items).map(i => i.twice()); }
+export function t(x: Item | undefined) { const y = x ?? make(1); y.twice(); }
+export function u(x: Item | null) { if (!x) return; x.twice(); }
+export function v(items: readonly Item[]) { items[0].twice(); }
+export function w(items: Array<{ item: Item }>) { items.forEach(({ item }) => item.twice()); }
+export function x(items: Item[]) { const p = items.pop(); p?.twice(); }
+export async function y(items: Promise<Item>[]) { const all = await Promise.all(items); all[0].twice(); }
+export function z(items: Item[]) { items.concat(items).flatMap(i => [i.twice()]); }
+"#,
+            ),
+        ],
+        &[(
+            "Item::twice",
+            "a b c d e f g h i j k l m o p q r s t u v x y z",
+            "n w",
+        )],
+    );
+}
+
+#[test]
+fn swift_ways_to_an_element() {
+    check(
+        &[(
+            "a.swift",
+            r#"class Item { func twice() -> Int { 2 } }
+class Other { func twice() -> Int { 1 } }
+func a(x: Item?) -> Int { guard let x = x else { return 0 }; return x.twice() }
+func b(x: Item?) -> Int { if let x = x { return x.twice() }; return 0 }
+func c(x: Item?) -> Int { if let x { return x.twice() }; return 0 }
+func d(x: Item?) -> Int { guard let x else { return 0 }; return x.twice() }
+func e(x: Item?) -> Int { x?.twice() ?? 0 }
+func f(xs: [Item]) -> Int { xs.first!.twice() }
+func g(xs: [Item]) -> Int { xs.first(where: { $0.twice() > 1 })?.twice() ?? 0 }
+func h(xs: [Item]) -> Int { xs.sorted { $0.twice() < $1.twice() }[0].twice() }
+func i(xs: [Item]) -> Int { for (n, x) in xs.enumerated() { return x.twice() }; return 0 }
+func j(any: Any) -> Int { if let x = any as? Item { return x.twice() }; return 0 }
+func k(any: Any) -> Int { guard case let x as Item = any else { return 0 }; return x.twice() }
+func l(any: Any) -> Int { switch any { case let x as Item: return x.twice(); default: return 0 } }
+func m(xs: [String: [Item]]) -> Int { xs.values.flatMap { $0 }.map { $0.twice() }.count }
+class V { var item: Item?; lazy var it: Item = Item(); func n() { item?.twice(); it.twice(); self.item!.twice() } }
+"#,
+        )],
+        &[("Item::twice", "a b c d e f g h i j m n", "k l")],
+    );
+}
+
+#[test]
+fn java_ways_to_an_element() {
+    check(
+        &[
+            (
+                "Item.java",
+                r#"class Item { int twice() { return 2; } }
+class Other { int twice() { return 1; } }
+"#,
+            ),
+            (
+                "U.java",
+                r#"import java.util.*;
+class U {
+  long a(List<Item> xs) { return xs.stream().filter(i -> i != null).mapToLong(i -> i.twice()).sum(); }
+  long b(List<Item> xs) { return xs.stream().mapToInt(i -> i.twice()).sum(); }
+  void c(List<Item> xs) { xs.stream().sorted(Comparator.comparing(i -> i.twice())).findFirst().get().twice(); }
+  void d(List<Item> xs) { xs.stream().findFirst().ifPresent(i -> i.twice()); }
+  void e(Map<String, List<Item>> m) { m.values().stream().flatMap(l -> l.stream()).forEach(i -> i.twice()); }
+  void f(Map<String, Item> m) { m.forEach((k, v) -> v.twice()); }
+  void g(Map<String, Item> m) { m.computeIfAbsent("a", k -> new Item()).twice(); }
+  void h(Item[] xs) { for (Item x : xs) x.twice(); xs[0].twice(); }
+  void i(Object o) { ((Item) o).twice(); }
+  void j(List<Item> xs) { xs.sort((a, b) -> a.twice() - b.twice()); }
+  void k(Optional<Item> x) { x.orElseThrow().twice(); }
+  void l(Iterator<Item> it) { while (it.hasNext()) it.next().twice(); }
+  void m(Queue<Item> q) { Item x; while ((x = q.poll()) != null) x.twice(); }
+  <T extends Item> void n(T x) { x.twice(); }
+  void o(List<? extends Item> xs) { xs.get(0).twice(); }
+  void p(Deque<Item> q) { q.peek().twice(); }
+  void q(Map.Entry<String, Item> e) { e.getValue().twice(); }
+  void r(java.util.function.Supplier<Item> s) { s.get().twice(); }
+}
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d e f g h i j k l m n o p q r", "")],
+    );
+}
+
+#[test]
+fn typescript_fields_of_other_files() {
+    check(
+        &[
+            (
+                "m.ts",
+                r#"export class Item { twice() { return 2; } }
+export class Other { twice() { return 1; } }
+export interface Shop { items: Item[]; by: Map<string, Item>; list(): Item[]; load(): Promise<Item[]> }
+export function all(): Item[] { return []; }
+export const made = () => [new Item()];
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Shop, all, made } from './m';
+export function a(s: Shop) { s.items.map(i => i.twice()); }
+export function b(s: Shop) { s.items[0].twice(); }
+export function c(s: Shop) { for (const i of s.items) i.twice(); }
+export function d(s: Shop) { s.by.get('a')?.twice(); }
+export function e(s: Shop) { s.list().forEach(i => i.twice()); }
+export async function f(s: Shop) { for (const i of await s.load()) i.twice(); }
+export function g() { for (const i of all()) i.twice(); }
+export function h() { made()[0].twice(); }
+export function j() { all().filter(i => i).find(i => i.twice()); }
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d e f g h j", "")],
+    );
+}
+
+#[test]
+fn python_fields_of_other_files() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Item:
+    def twice(self): return 2
+class Other:
+    def twice(self): return 1
+class Shop:
+    items: list[Item]
+    def __init__(self):
+        self.by: dict[str, Item] = {}
+    def all(self) -> list[Item]: return self.items
+def every() -> list[Item]: return []
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Shop, every
+def a(s: Shop):
+    for i in s.items: i.twice()
+def b(s: Shop): s.items[0].twice()
+def c(s: Shop): return [i.twice() for i in s.items]
+def d(s: Shop): s.by["a"].twice()
+def e(s: Shop):
+    for k, v in s.by.items(): v.twice()
+def f(s: Shop):
+    for i in s.all(): i.twice()
+def g():
+    for i in every(): i.twice()
+def h(s: Shop): return sum(i.twice() for i in s.items)
+def i(s: Shop): return sorted(s.items, key=lambda i: i.twice())
+def j(s: Shop): return max(s.items, key=lambda i: i.twice()).twice()
+def k(s: Shop): return next(i for i in s.items).twice()
+def l(s: Shop):
+    for n, i in enumerate(s.items): i.twice()
+def m(s: Shop):
+    for i, o in zip(s.items, s.items): i.twice(); o.twice()
+def n(s: Shop): s.by.get("a").twice()
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d e f g h i j k l m n", "")],
+    );
+}
+
+#[test]
+fn go_fields_of_other_files() {
+    check(
+        &[
+            (
+                "m.go",
+                r#"package shop
+type Item struct{}
+func (i *Item) Twice() int { return 2 }
+type Other struct{}
+func (o *Other) Twice() int { return 1 }
+type Shop struct { Items []*Item; By map[string]*Item }
+func (s *Shop) All() []*Item { return s.Items }
+"#,
+            ),
+            (
+                "u.go",
+                r#"package shop
+func a(s *Shop) { for _, i := range s.Items { i.Twice() } }
+func b(s *Shop) { s.Items[0].Twice() }
+func c(s *Shop) { s.By["a"].Twice() }
+func d(s *Shop) { for _, i := range s.All() { i.Twice() } }
+func e(s *Shop) { if i, ok := s.By["a"]; ok { i.Twice() } }
+func f(s *Shop) { x := s.Items[1:]; x[0].Twice() }
+"#,
+            ),
+        ],
+        &[("Item::Twice", "a b c d e f", "")],
+    );
+}
+
+#[test]
+fn java_fields_of_other_files() {
+    check(
+        &[
+            (
+                "Item.java",
+                r#"class Item { int twice() { return 2; } }
+class Other { int twice() { return 1; } }
+"#,
+            ),
+            (
+                "Shop.java",
+                r#"import java.util.*;
+class Shop { List<Item> items; Map<String, Item> by; List<Item> all() { return items; } }
+"#,
+            ),
+            (
+                "U.java",
+                r#"class U {
+  void a(Shop s) { for (Item i : s.items) i.twice(); }
+  void b(Shop s) { for (var i : s.items) i.twice(); }
+  void c(Shop s) { s.items.get(0).twice(); }
+  void d(Shop s) { s.by.get("a").twice(); }
+  void e(Shop s) { s.all().forEach(i -> i.twice()); }
+  void f(Shop s) { s.all().stream().map(i -> i.twice()); }
+}
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d e f", "")],
+    );
+}
+
+#[test]
+fn csharp_fields_of_other_files() {
+    check(
+        &[
+            (
+                "m.cs",
+                r#"using System;
+public class Shop { public List<Item> Items; public Dictionary<string, Item> By; public List<Item> All() => Items; }
+public class Item { public int Twice() => 2; }
+public class Other { public int Twice() => 1; }
+"#,
+            ),
+            (
+                "u.cs",
+                r#"public class U {
+  void A(Shop s) { foreach (var i in s.Items) i.Twice(); }
+  void B(Shop s) { s.Items[0].Twice(); }
+  void C(Shop s) { s.By["a"].Twice(); }
+  void D(Shop s) { s.All().Select(i => i.Twice()); }
+  void E(Shop s) { s.Items.First().Twice(); }
+}
+"#,
+            ),
+        ],
+        &[("Item::Twice", "A B C D E", "")],
+    );
+}
+
+#[test]
+fn kotlin_fields_of_other_files() {
+    check(
+        &[
+            (
+                "m.kt",
+                r#"class Item { fun twice() = 2 }
+class Other { fun twice() = 1 }
+class Shop(val items: List<Item>, val by: Map<String, Item>) { fun all(): List<Item> = items }
+"#,
+            ),
+            (
+                "u.kt",
+                r#"fun a(s: Shop) { for (i in s.items) i.twice() }
+fun b(s: Shop) { s.items[0].twice() }
+fun c(s: Shop) { s.items.forEach { it.twice() } }
+fun d(s: Shop) { s.by["a"]?.twice() }
+fun e(s: Shop) { s.all().map { x -> x.twice() } }
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d e", "")],
+    );
+}
+
+#[test]
+fn typescript_named_containers() {
+    check(
+        &[
+            (
+                "m.ts",
+                r#"export class Item { twice() { return 2; } own() { return new Item(); } }
+export type Rows = Item[];
+export class Bag extends Array<Item> {}
+export class Shelf { *[Symbol.iterator](): Iterator<Item> {} }
+export async function load(): Promise<Item[]> { return []; }
+export async function one(): Promise<Item> { return new Item(); }
+export interface Reply { rows: Rows; best: Promise<Item>; nested: Record<string, Item[]> }
+export class Repo { items = new Map<string, Item>(); private all: Item[] = []; list() { return this.all; } get(k: string) { return this.items.get(k); } first() { return this.all[0]; } pick() { return this.all.filter(i => i); } }
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Rows, Bag, load, one, Reply, Repo } from './m';
+import { useState } from 'react';
+export function a(r: Rows) { r[0].twice(); }
+export function b(r: Reply) { r.rows.map(i => i.twice()); }
+export function c(b: Bag) { b.forEach(i => i.twice()); }
+export async function d() { (await load())[0].twice(); }
+export async function e() { (await one()).twice(); }
+export function f() { one().then(i => i.twice()); load().then(all => all.map(i => i.twice())); }
+export async function g(r: Reply) { (await r.best).twice(); }
+export function h(r: Reply) { Object.values(r.nested).flat(); r.nested.a[0].twice(); r.nested['a'].map(i => i.twice()); }
+export function i(r: Repo) { r.list().map(i => i.twice()); }
+export function j(r: Repo) { r.get('a')!.twice(); }
+export function k(r: Repo) { r.first().twice(); }
+export function l(r: Repo) { for (const i of r.pick()) i.twice(); }
+export async function m() { const [x, y] = await Promise.all([one(), one()]); x.twice(); y.twice(); }
+export function n(r: Repo) { for (const [k, v] of r.items) v.twice(); for (const v of r.items.values()) v.twice(); }
+export function o(r: Repo) { const { items } = r; items.get('a')?.twice(); }
+export function p() { const [item, setItem] = useState<Rows[0] | null>(null); }
+export function q(r: Repo) { const all = r.list(); const last = all[all.length - 1]; last.twice(); }
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d e f g h i j k l m n o q", "")],
+    );
+}
+
+#[test]
+fn go_named_containers() {
+    check(
+        &[
+            (
+                "m.go",
+                r#"package shop
+type Item struct{}
+func (i *Item) Twice() int { return 2 }
+type Other struct{}
+func (o *Other) Twice() int { return 1 }
+type Rows []*Item
+func (r Rows) Len() int { return len(r) }
+type Table map[string][]*Item
+type Shop struct { Rows Rows; Table Table; ch chan *Item }
+func Load() (Rows, error) { return nil, nil }
+"#,
+            ),
+            (
+                "u.go",
+                r#"package shop
+func a(r Rows) { for _, i := range r { i.Twice() } }
+func b(s *Shop) { for _, i := range s.Rows { i.Twice() } }
+func c(s *Shop) { for _, all := range s.Table { for _, i := range all { i.Twice() } } }
+func d(s *Shop) { s.Table["a"][0].Twice() }
+func e() { rows, _ := Load(); rows[0].Twice() }
+func f(s *Shop) { for i := range s.ch { i.Twice() } }
+func g(s *Shop) { i := <-s.ch; i.Twice() }
+func h(s *Shop) { rows := append(s.Rows, nil); rows[0].Twice() }
+"#,
+            ),
+        ],
+        &[("Item::Twice", "a b c d e f g h", "")],
+    );
+}
+
+#[test]
+fn python_named_containers() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Item:
+    def twice(self): return 2
+class Other:
+    def twice(self): return 1
+Rows = list[Item]
+class Bag(list[Item]): pass
+class Shelf:
+    def __iter__(self):
+        return iter(self.items)
+    def __init__(self):
+        self.items = [Item()]
+    def __getitem__(self, k) -> Item: return self.items[k]
+class Pool:
+    def __init__(self, items: Rows): self.items = items; self.more = {i: Item() for i in range(3)}
+def gen():
+    yield Item()
+async def load() -> list[Item]: return []
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Rows, Bag, Shelf, Pool, gen, load
+def a(r: Rows):
+    for i in r: i.twice()
+def b(b: Bag):
+    for i in b: i.twice()
+def c(s: Shelf):
+    for i in s: i.twice()
+def d(s: Shelf): s[0].twice()
+def e(p: Pool):
+    for i in p.items: i.twice()
+def f(p: Pool): p.more[1].twice()
+def g():
+    for i in gen(): i.twice()
+async def h():
+    for i in await load(): i.twice()
+def i():
+    s = Shelf(); s.items[0].twice()
+def j(s: Shelf):
+    first = s.items[0] if s.items else None
+    first.twice()
+def k(s: Shelf):
+    [x.twice() for x in s.items if x]
+    {x.twice() for x in s.items}
+    any(x.twice() for x in s.items)
+def l(s: Shelf): list(map(lambda x: x.twice(), s.items))
+def m(s: Shelf):
+    ys = [x for x in s.items]
+    ys[0].twice()
+"#,
+            ),
+        ],
+        &[("Item::twice", "b c d f g h i j k l m", "a e")],
+    );
+}
+
+#[test]
+fn a_map_of_the_project_is_no_list() {
+    check(
+        &[
+            (
+                "m.ts",
+                r#"export class Item { twice() { return 2; } }
+export class Box { map(f: (n: number) => void) {} then(f: any) {} }
+export class Num { twice() { return 1; } }
+export function box(): Box { return new Box(); }
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Item, box } from './m';
+export function a() { box().map(x => x.twice()); }
+export function b(names: string[]) { names.map(n => n.twice()); }
+export function c(x: Map<Item, string>) { for (const [k, v] of x) v.twice(); }
+export function d(x: Map<string, Item>) { for (const [k, v] of x) k.twice(); }
+"#,
+            ),
+        ],
+        &[("Item::twice", "", "a d"), ("Num::twice", "", "a d")],
+    );
+}
+
+#[test]
+fn typescript_type_parameters() {
+    check(
+        &[
+            (
+                "m.ts",
+                r#"export class Item { twice() { return 2; } }
+export class Other { twice() { return 1; } }
+export interface Page<T> { items: T[]; first: T; total: number }
+export interface Reply<T> { data: T; page?: Page<T> }
+export class Repo<T> { constructor(private all: T[]) {} find(): T { return this.all[0]; } list() { return this.all; } later(): Promise<T> { return null as any; } same(): this { return this; } where(): Repo<T> { return this; } }
+export class ItemRepo extends Repo<Item> {}
+export class Base { twice() { return 3; } }
+export class Held<T extends Base> { one: T; run() { this.one.twice(); } }
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Page, Reply, Repo, ItemRepo, Item, Held, Other } from './m';
+export function a(p: Page<Item>) { p.items.map(i => i.twice()); p.first.twice(); }
+export function b(r: Reply<Page<Item>>) { r.data.items[0].twice(); }
+export function c(r: Repo<Item>) { r.find().twice(); }
+export function d(r: ItemRepo) { r.find().twice(); r.list()[0].twice(); }
+export async function e(r: ItemRepo) { (await r.later()).twice(); }
+export function f() { new Repo<Item>([]).find().twice(); }
+export function g(r: Repo<Item>) { r.where().same().find().twice(); }
+export function h(r: Repo<Other>) { r.find().twice(); }
+export function i(r: Repo<number>) { r.find().twice(); }
+export function j(h: Held<any>) { h.one.twice(); }
+"#,
+            ),
+        ],
+        &[
+            ("Item::twice", "a b c d e f g", ""),
+            ("Other::twice", "h", ""),
+            ("Base::twice", "run j", ""),
+        ],
+    );
+}
+
+#[test]
+fn java_type_parameters() {
+    check(
+        &[
+            (
+                "Item.java",
+                r#"class Item { int twice() { return 2; } }
+class Other { int twice() { return 1; } }
+"#,
+            ),
+            (
+                "ItemRepo.java",
+                r#"class ItemRepo extends Repo<Item, Long> {}
+"#,
+            ),
+            (
+                "Repo.java",
+                r#"import java.util.*;
+public abstract class Repo<T, K> { List<T> all; T find(K key) { return null; } List<T> findAll() { return all; } Optional<T> maybe() { return null; } }
+"#,
+            ),
+            (
+                "U.java",
+                r#"class U {
+  void a(Repo<Item, Long> r) { r.find(1L).twice(); }
+  void b(ItemRepo r) { r.findAll().forEach(i -> i.twice()); }
+  void c(ItemRepo r) { r.maybe().ifPresent(i -> i.twice()); r.maybe().map(i -> i.twice()); }
+  void d(ItemRepo r) { r.maybe().orElseThrow().twice(); for (Item i : r.all) i.twice(); for (var i : r.all) i.twice(); }
+  void e(Repo<Other, Long> r) { r.find(1L).twice(); }
+}
+"#,
+            ),
+        ],
+        &[("Item::twice", "a b c d", ""), ("Other::twice", "e", "")],
+    );
+}
+
+#[test]
+fn csharp_and_kotlin_type_parameters() {
+    check(
+        &[
+            (
+                "m.cs",
+                r#"public class Repo<T> { public T Find() => default; public List<T> All; }
+public class ItemRepo : Repo<Item> {}
+public class Item { public int Twice() => 2; }
+public class Other { public int Twice() => 1; }
+"#,
+            ),
+            (
+                "m.kt",
+                r#"open class KRepo<T> { fun find(): T? = null
+ val all: List<T> = listOf() }
+class KItemRepo : KRepo<KItem>()
+class KItem { fun twice() = 2 }
+class KOther { fun twice() = 1 }
+"#,
+            ),
+            (
+                "u.cs",
+                r#"public class U {
+  void A(Repo<Item> r) { r.Find().Twice(); }
+  void B(ItemRepo r) { r.All.Select(i => i.Twice()); }
+  void C(Repo<Other> r) { r.Find().Twice(); }
+}
+"#,
+            ),
+            (
+                "u.kt",
+                r#"fun a(r: KRepo<KItem>) { r.find()?.twice() }
+fun b(r: KItemRepo) { r.all.forEach { it.twice() } }
+fun c() { KRepo<KItem>().find()?.twice() }
+fun d(r: KRepo<KOther>) { r.find()?.twice() }
+"#,
+            ),
+        ],
+        &[
+            ("Item::Twice", "A B", ""),
+            ("Other::Twice", "C", ""),
+            ("KItem::twice", "a b c", ""),
+            ("KOther::twice", "d", ""),
+        ],
+    );
+}
+
+#[test]
+fn python_and_go_type_parameters() {
+    check(
+        &[
+            (
+                "m.go",
+                r#"package shop
+type Item struct{}
+func (i *Item) Twice() int { return 2 }
+type Other struct{}
+func (o *Other) Twice() int { return 1 }
+type Repo[T any] struct { items []T; one T }
+func (r *Repo[T]) Find() T { return r.one }
+func (r *Repo[T]) All() []T { return r.items }
+"#,
+            ),
+            (
+                "m.py",
+                r#"from typing import Generic, TypeVar
+T = TypeVar('T')
+class Item:
+    def twice(self): return 2
+class Other:
+    def twice(self): return 1
+class Repo(Generic[T]):
+    items: list[T]
+    def find(self) -> T: ...
+class New[T]:
+    def find(self) -> T: ...
+class ItemRepo(Repo[Item]): pass
+def gen():
+    yield Item()
+"#,
+            ),
+            (
+                "u.go",
+                r#"package shop
+func a(r *Repo[*Item]) { r.Find().Twice() }
+func b(r Repo[Item]) { r.All()[0].Twice() }
+func c(r Repo[Item]) { r.one.Twice() }
+func d(r Repo[Other]) { r.one.Twice() }
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Repo, ItemRepo, Item, New, gen
+def a(r: Repo[Item]): r.find().twice()
+def b(r: ItemRepo): r.find().twice()
+def c(r: New[Item]): r.find().twice()
+def d(r: ItemRepo):
+    for i, o in zip(r.items, r.items): i.twice(); o.twice()
+def e():
+    for i in gen(): i.twice()
+def f(r: ItemRepo): next(i for i in r.items).twice()
+"#,
+            ),
+        ],
+        &[
+            ("m.py::Item::twice", "a b c d e f", ""),
+            ("m.go::Item::Twice", "a b c", ""),
+            ("m.go::Other::Twice", "d", ""),
+        ],
+    );
+}
+
+#[test]
+fn typescript_this_and_bounds() {
+    check(
+        &[
+            (
+                "m.ts",
+                r#"export class Item { twice() { return 2; } trim() { return this; } }
+export class Other { twice() { return 1; } }
+export class Base { one() { return 1; } }
+export class Sub extends Base { more() { return 1; } }
+export class Caught<T> { unwrap(): T { return null as any; } }
+export class Node1 { caught(): Caught<this> { return null as any; } same(): this { return this; } }
+export class Leaf extends Node1 { twice() { return 3; } }
+export class Held<T extends Base> { one: T; run() { this.one.one(); } }
+export class Repo<T> { all: T[]; find(): T { return this.all[0]; } }
+export class Shelf<U> extends Repo<U> { }
+export class ItemShelf extends Shelf<Item> { }
+export class Bag<T> extends Array<T> { }
+"#,
+            ),
+            (
+                "u.ts",
+                r#"import { Item, Other, Leaf, Held, Sub, Shelf, ItemShelf, Bag } from './m';
+export function a(l: Leaf) { l.caught().unwrap().twice(); l.same().twice(); }
+export function b(h: Held<Sub>) { h.one.more(); }
+export function c(h: Held<any>) { h.one.more(); h.one.one(); }
+export function d(h: Shelf<Item>) { h.find().twice(); h.all.forEach(i => i.twice()); }
+export function e(h: ItemShelf) { h.find().twice(); }
+export function f(b: Bag<Item>) { b.map(i => i.twice()); for (const i of b) i.twice(); }
+export function g(i: Item, s: string) { i.trim(); }
+export function h(s: string, t: any) { s.trim(); t.trim(); }
+export function i(h: Shelf<Other>) { h.find().twice(); }
+"#,
+            ),
+        ],
+        &[
+            ("Item::twice", "d e f", ""),
+            ("Leaf::twice", "a", ""),
+            ("Sub::more", "b", "c"),
+            ("Base::one", "run c", ""),
+            ("Item::trim", "g", "h"),
+            ("Other::twice", "i", ""),
+        ],
+    );
+}
+
+#[test]
+fn typescript_type_parameters_in_one_file() {
+    check(
+        &[(
+            "one.ts",
+            r#"class Item { twice() { return 2; } }
+class Other { twice() { return 1; } }
+class Repo<T> { all: T[]; find(): T { return this.all[0]; } }
+class Shelf<U> extends Repo<U> { first: U; }
+class ItemShelf extends Shelf<Item> { }
+function a(h: Shelf<Item>) { h.find().twice(); h.all[0].twice(); h.first.twice(); }
+function b(h: ItemShelf) { h.find().twice(); h.first.twice(); }
+function c(h: Shelf<Other>) { h.first.twice(); }
+"#,
+        )],
+        &[("Item::twice", "a b", ""), ("Other::twice", "c", "")],
+    );
+}
+
+#[test]
+fn cpp_templates() {
+    check(
+        &[
+            (
+                "m.hh",
+                r#"struct number_t { int to_int() const { return 1; } };
+struct other_t { int to_int() const { return 2; } };
+template <typename ELEM, int LIMIT> struct stack_t { ELEM &pop() { return e[0]; } ELEM e[LIMIT]; };
+template <typename ARG> struct arg_stack_t : stack_t<ARG, 513> { int pop_int() { return this->pop().to_int(); } template <typename U> U as() { return U(); } };
+struct set_t { void add(int); };
+struct ctx_t { set_t output[1]; arg_stack_t<number_t> args; };
+template <typename T, bool S> struct pick { typedef T type; };
+template <typename T> struct vec { typedef typename pick<T, true>::type arr_t; arr_t arr() { return arr_t(); } };
+"#,
+            ),
+            (
+                "u.cc",
+                r#"#include "m.hh"
+void a(ctx_t *c) { c->output->add(1); }
+int b(ctx_t *c) { return c->args.pop().to_int(); }
+int d(vec<number_t> &v) { return v.arr().to_int(); }
+int e(ctx_t *c) { return c->args.as<other_t>().to_int(); }
+"#,
+            ),
+        ],
+        &[
+            ("number_t::to_int", "b", "pop_int d e"),
+            ("other_t::to_int", "", "pop_int d e"),
+        ],
+    );
+}
+
+#[test]
+fn a_python_manager_hands_on() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class BaseManager:
+    @classmethod
+    def from_queryset(cls, qs): return type("x", (cls,), {})
+    def all(self): return 1
+class Manager(BaseManager.from_queryset(object)): pass
+class QuerySet:
+    @classmethod
+    def as_manager(cls):
+        manager = Manager.from_queryset(cls)()
+        return manager
+    def all(self): return 2
+class Q(QuerySet): pass
+class Article:
+    objects = Q.as_manager()
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Article
+def a(): return Article.objects.all()
+"#,
+            ),
+        ],
+        &[("m.py::QuerySet::all", "", "a")],
+    );
+}
+
+#[test]
+fn cpp_operators_and_references() {
+    check(
+        &[
+            (
+                "m.hh",
+                r#"struct Box { int area() const { return 1; } Box &grow() { return *this; } };
+struct Other { int area() const { return 2; } };
+template <typename Type, typename Off> struct OffsetTo {
+  friend const Type& operator + (const void *base, const OffsetTo &o) { return o(base); }
+};
+template <typename Type> using Offset16To = OffsetTo<Type, int>;
+template <typename T> struct ptr_t { T *p; T *operator -> () { return p; } T &operator * () { return *p; } };
+template <typename T> struct vec_t { T *items; unsigned n; T &operator [] (unsigned i) { return items[i]; } T *begin() { return items; } T *end() { return items + n; } };
+struct Table { Offset16To<Box> box; Offset16To<Other> other; Box *raw; vec_t<Box> list; ptr_t<Box> p;
+  int inside() const { return (this+box).area(); }
+};
+Box &make_box(int n);
+Box &make_box(int n) { return *new Box(); }
+auto trail(int n) -> Other & { return *new Other(); }
+"#,
+            ),
+            (
+                "u.cc",
+                r#"#include "m.hh"
+int a(Table *t) { return (t+t->box).area(); }
+int b(Table *t) { return (t+t->other).area(); }
+int c(Table *t) { return t->raw[3].area(); }
+int d(Table *t) { return (t->raw + 3)->area(); }
+int e(Table *t) { return t->list[2].area(); }
+int f(Table *t) { int s = 0; for (auto &b : t->list) s += b.area(); return s; }
+int g(Table *t) { return t->p->area(); }
+int h() { return make_box(1).grow().area(); }
+int i() { return trail(1).area(); }
+int j(Other *o, int n) { return (o + n)->area(); }
+"#,
+            ),
+        ],
+        &[
+            ("Box::area", "inside a c d e f g h", ""),
+            ("Other::area", "b i j", ""),
+            ("make_box", "h", ""),
+        ],
+    );
+}
+
+#[test]
+fn typescript_index_signatures() {
+    check(
+        &[(
+            "s.ts",
+            r#"export class Item { half(): number { return 1; } }
+export class Third { half(): number { return 3; } }
+export type Shape = { [k: string]: Item };
+export interface Bag { [k: string]: Item }
+export type Rec = Record<string, Item>;
+export interface Def<T extends Shape> { shape: () => T }
+export class Holder<T extends Shape> {
+  seen: { shape: Third; keys: string[] } | null = null;
+  bag: Bag; rec: Rec; _def: Def<T>; own: T;
+  get shape() { return this._def.shape(); }
+  a(key: string) { const f = this.shape[key]!; return f.half(); }
+  b(key: string) { return this.bag[key].half(); }
+  c(key: string) { return this.rec[key].half(); }
+  d(key: string) { return this._def.shape()[key].half(); }
+  e(key: string) { return this.own[key].half(); }
+}
+export function f(h: Holder<Shape>) { h.own.first.half(); }
+"#,
+        )],
+        &[("Item::half", "a b c d e f", ""), ("Third::half", "", "")],
+    );
+}
+
+/// A function that returns a reference was no symbol at all.
+#[test]
+fn cpp_functions_with_a_declarator_around_the_name() {
+    check(
+        &[(
+            "m.cc",
+            r#"struct Box { int area () { return 1; } Box &grow () { return *this; } };
+struct Other { int area () { return 2; } };
+Box &make_box () { static Box box; return box; }
+int (plain) (int a) { return a; }
+int a () { return make_box ().area (); }
+int b (Box &box) { return box.grow ().area (); }
+int c () { return plain (1); }
+"#,
+        )],
+        &[
+            ("make_box", "a", ""),
+            ("Box::grow", "b", ""),
+            ("Box::area", "a b", ""),
+            ("Other::area", "", ""),
+            ("plain", "c", ""),
+        ],
+    );
+}
+
+/// `state.mode` may read the field of one class as well as the method of
+/// another. The only member of a telling name is meant.
+#[test]
+fn a_read_of_an_unknown_value() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class State:
+    fetch_mode = 1
+class Query:
+    def fetch_mode(self): return 2
+class Only:
+    def single_mode(self): return 3
+class Frame:
+    def show(self): return self.frame_type
+class Rows(Frame):
+    frame_type = "rows"
+class Range(Frame):
+    frame_type = "range"
+class Link:
+    def __init__(self): self.link_settings = {}
+"#,
+            ),
+            (
+                "u.py",
+                r#"def a(state): return state.fetch_mode
+def b(state): return state.single_mode
+def c(link): return link.link_settings
+"#,
+            ),
+            (
+                "test_link.py",
+                "class Fake:\n    def __init__(self): self.link_settings = {}\n",
+            ),
+        ],
+        &[
+            ("Query::fetch_mode", "", "a"),
+            ("Only::single_mode", "b", ""),
+            ("Rows::frame_type", "", "show"),
+            ("Range::frame_type", "", "show"),
+            ("Link::link_settings", "", "c"),
+        ],
+    );
+}
+
+#[test]
+fn a_class_that_has_the_name_of_a_kind_of_symbol() {
+    check(
+        &[(
+            "f.py",
+            r#"class Field:
+    allowed = True
+    def f(self): return self.allowed
+class Sub(Field):
+    allowed = False
+class Other(Field):
+    def g(self): return self.allowed
+"#,
+        )],
+        &[("Field::allowed", "f g", ""), ("Sub::allowed", "", "")],
+    );
+}
+
+#[test]
+fn c_types_by_the_name_of_their_typedef() {
+    check(
+        &[
+            (
+                "m.h",
+                r#"typedef struct best_s {
+  int size;
+} best_t;
+typedef struct data_s data_t;
+struct data_s { int size; };
+typedef struct last_s { int size; } *last_p;
+typedef best_t good_t;
+"#,
+            ),
+            (
+                "u.c",
+                r#"#include "m.h"
+int a (best_t *b) { int size = b->size; return size; }
+int b (data_t *d) { return d->size; }
+int c (last_p l) { return l->size; }
+int d (good_t g) { return g.size; }
+"#,
+            ),
+        ],
+        &[
+            ("best_s::size", "a d", ""),
+            ("data_s::size", "b", ""),
+            ("last_s::size", "c", ""),
+        ],
+    );
+}

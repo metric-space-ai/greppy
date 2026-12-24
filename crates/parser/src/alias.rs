@@ -21,11 +21,19 @@ pub(crate) fn of<'t>(language: &str, node: Node<'t>) -> Option<(Node<'t>, Node<'
             let ty = field("type")?;
             Some((field("name")?, ty.child_by_field_name("type")?))
         }
-        // `typedef Table Fast;`, not the name of the struct that it holds.
-        ("cpp" | "cuda", "type_definition") => {
-            let name = field("declarator").filter(|name| name.kind() == "type_identifier")?;
-            let ty = field("type").filter(|ty| ty.child_by_field_name("body").is_none())?;
-            Some((name, ty))
+        // `typedef Table Fast;`, `typedef struct table { .. } Table;`
+        ("c" | "cpp" | "cuda", "type_definition") => {
+            let mut name = field("declarator")?;
+            while name.kind() == "pointer_declarator" {
+                name = name.child_by_field_name("declarator")?;
+            }
+            let ty = field("type").filter(|_| name.kind() == "type_identifier")?;
+            let is_record =
+                ty.kind().ends_with("_specifier") && ty.kind() != "sized_type_specifier";
+            match is_record {
+                true => Some((name, ty.child_by_field_name("name")?)),
+                false => Some((name, ty)),
+            }
         }
         ("scala", "type_definition") | ("go", "type_alias") | ("rust", "type_item") => {
             Some((field("name")?, field("type")?))
@@ -61,6 +69,7 @@ pub(crate) fn define(
     result: &mut ExtractionResult,
 ) {
     let words: &[&str] = match language {
+        "c" => &["typedef "],
         "cpp" | "cuda" => &["using ", "typedef "],
         "swift" | "kotlin" => &["typealias "],
         "dart" => &["typedef "],
@@ -111,6 +120,9 @@ pub(crate) fn define(
         };
         bases.retain(|base| base != name);
         let line = node.start_position().row as u32 + 1;
+        let held = result.held.iter();
+        let held = held.filter(|(of, at, _)| of == name && *at == line);
+        bases.extend(held.map(|(_, _, ty)| ty.clone()));
         let known = result
             .nodes
             .iter_mut()

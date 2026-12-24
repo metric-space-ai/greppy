@@ -146,6 +146,32 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   mean the member, in other files, too.
 - A parameter that `mock.patch` or `parametrize` fills in is no use of a fixture
   or function of that name.
+- What stands in a list, a map, a promise or a channel has its type:
+  `shop.items[0].area()`, `for box in shop.all()`, `boxes.map(b => b.area())`,
+  `(await load())[0]`, `by.get("a")?.area()`. That holds for fields and functions
+  of other files, for named containers like `type Rows = Box[]`, and for types of
+  the project with a parameter: `repo.find().area()` with `Repo<Box>` or
+  `class BoxRepo extends Repo<Box>`, in TypeScript, Java, C#, Kotlin, Python, Go
+  and C++. These calls were "possible callers", or went missing. Calls and uses
+  known for certain grow by 2,600 in HarfBuzz and 1,800 in zod.
+- C and C++ functions that return a reference, `Box &make()`, operators, and
+  `int (run)(int a)` are symbols. They were not in the index: HarfBuzz has 330
+  more.
+- `a + b`, `box[0]`, `*box` and `box->area()` in C++ go by the operators that the
+  type has.
+- `user.is_active`, where nothing says what `user` is, is no longer a certain use
+  of the only method of that name if a class has a field `is_active`. All of them
+  are listed as possible.
+- `seen: { box: Box }` in a TypeScript class does not give the class a `box`.
+- `text.trim()` calls the `trim` of a class of the project if `text` is one.
+- `box?.area()` in Kotlin is one call, not a call and a use.
+- `typedef struct box_s { .. } box_t;` in C: `b->size` with `box_t *b` is a use of
+  `box_s.size`. Zstandard has 4,700 more certain uses.
+- `self.size` in a base class, whose subclasses each have a `size`, possibly reads
+  these. A stand-in in the tests with the same attribute no longer counts beside
+  the class that is meant.
+- A class with the name `Field` has fields: `who-calls Field.name` left out the
+  uses in the class and those below it.
 
 ### Rename
 

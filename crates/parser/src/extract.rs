@@ -57,6 +57,8 @@ pub struct ExtractionResult {
     pub imports: crate::imports::Imports,
     /// The types of the global values, `=Box`, until their nodes are there.
     pub(crate) globals: std::collections::HashMap<String, String>,
+    /// What other names of a type hold, by name and line: `[]{Box}`.
+    pub(crate) held: Vec<(String, u32, String)>,
     /// Members that are read, for [`crate::reads`].
     pub(crate) reads: Vec<crate::reads::Read>,
 }
@@ -72,6 +74,7 @@ impl ExtractionResult {
         self.imports.imports.extend(other.imports.imports);
         self.imports.exports.extend(other.imports.exports);
         self.globals.extend(other.globals);
+        self.held.extend(other.held);
         self.reads.extend(other.reads);
     }
 }
@@ -10217,7 +10220,7 @@ fn c_cpp_function_name<'a>(
     source: &'a [u8],
     function: Node<'_>,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    let declarator = function.child_by_field_name("declarator")?;
+    let declarator = crate::spec::function_declarator(function)?;
     let (name, qualifier) = c_cpp_declarator_name(source, declarator)?;
     let owner = qualifier.or_else(|| c_cpp_enclosing_class_name(source, function));
     Some((name, owner))
@@ -10240,7 +10243,7 @@ fn c_cpp_declarator_name<'a>(
             let (leaf, _) = c_cpp_declarator_name(source, name)?;
             Some((leaf, owner))
         }
-        _ => c_cpp_declarator_name(source, declarator.child_by_field_name("declarator")?),
+        _ => c_cpp_declarator_name(source, crate::spec::inner_declarator(declarator)?),
     }
 }
 
@@ -11940,6 +11943,16 @@ fn kotlin_is_usage_reference(node: Node<'_>) -> bool {
             // identifier) is a usage, the MEMBER (after the `.`) is the
             // call/property member and is suppressed.
             "navigation_expression" if !kotlin_is_navigation_receiver(parent, node) => {
+                return false;
+            }
+            // `make()?.area()` calls `area`, whatever stands before it.
+            "navigation_expression"
+                if parent.named_child(parent.named_child_count().saturating_sub(1))
+                    == Some(node)
+                    && parent.up().is_some_and(|call| {
+                        call.kind() == "call_expression" && call.named_child(0) == Some(parent)
+                    }) =>
+            {
                 return false;
             }
             _ => {}
