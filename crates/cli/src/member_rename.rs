@@ -9,9 +9,9 @@ use std::path::Path;
 
 use greppy_core::Result;
 use greppy_edit::verbs::{
-    constructor_sites, is_static_function, key_sites, local_sites, outside_constructors,
-    overload_sites, own_export_sites, prototype_sites, rename_definition_sites,
-    rename_identifier_sites,
+    constructor_sites, definition_site, is_static_function, key_sites, local_sites,
+    outside_constructors, overload_sites, own_export_sites, prototype_sites,
+    rename_definition_sites, rename_identifier_sites,
 };
 use greppy_parser::{SyntaxNode, SyntaxTree};
 use greppy_store::{Node, Store};
@@ -1164,15 +1164,8 @@ fn places(
         };
         let file = Path::new(path);
         let span = line_range_to_bytes(&source, start, method.end_line.max(1) as usize);
-        let site = rename_definition_sites(file, &source, span, name)
-            .and_then(|sites| sites.first().copied())
-            .or_else(|| {
-                let line = line_range_to_bytes(&source, start, start);
-                rename_identifier_sites(file, &source, &[line], name)?
-                    .first()
-                    .copied()
-            });
-        let Some(site) = site else {
+        let line = line_range_to_bytes(&source, start, start);
+        let Some(site) = definition_site(file, &source, line, span, name) else {
             return Ok(Err(unreadable(path)));
         };
         let sites = plan.scopes.entry(path.clone()).or_default();
@@ -1302,8 +1295,8 @@ fn places(
         let first = in_file.filter_map(|def| {
             let (start, end) = (def.start_line.max(1) as usize, def.end_line.max(1) as usize);
             let span = line_range_to_bytes(&source, start, end);
-            let sites = rename_definition_sites(file, &source, span, name)?;
-            sites.first().copied()
+            let line = line_range_to_bytes(&source, start, start);
+            definition_site(file, &source, line, span, name)
         });
         let definitions: Vec<_> = match path.ends_with(".rs") {
             true => rename_definition_sites(file, &source, all[0], name).unwrap_or_default(),
@@ -1375,13 +1368,8 @@ pub(crate) fn without_locals(
             let (start, end) = (def.start_line.max(1) as usize, def.end_line.max(1) as usize);
             let span = line_range_to_bytes(&source, start, end);
             let line = line_range_to_bytes(&source, start, start);
-            let site = rename_definition_sites(file, &source, span, name)
-                .and_then(|sites| sites.first().copied())
-                .or_else(|| {
-                    let sites = rename_identifier_sites(file, &source, &[line], name)?;
-                    sites.first().copied()
-                });
-            own.extend(site);
+            // Without it the definition would stay, and all others change.
+            own.push(definition_site(file, &source, line, span, name)?);
         }
         let locals = local_sites(file, &source, name, &own);
         let sites = rename_identifier_sites(file, &source, &[(0, usize::MAX)], name)?;

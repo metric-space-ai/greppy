@@ -1771,6 +1771,42 @@ pub fn rename_definition_sites(
     Some(sites)
 }
 
+/// Where the definition in the lines `first` to `last` has its name. That may be
+/// below the first line, as in C, where the type of a function stands above it,
+/// and at the end of `typedef struct { .. } Box;`.
+pub fn definition_site(
+    path: &Path,
+    content: &[u8],
+    first: (usize, usize),
+    whole: (usize, usize),
+    name: &str,
+) -> Option<(usize, usize)> {
+    let named = rename_definition_sites(path, content, whole, name)?;
+    if let Some(site) = named.first() {
+        return Some(*site);
+    }
+    let mut declared = Vec::new();
+    each_c_node(path, content, &mut |node| {
+        let around = node.parent().map_or("", |of| of.kind());
+        let is_declared = around.ends_with("declarator") || around == "type_definition";
+        if is_declared
+            && node.child_count() == 0
+            && node.start_byte() >= whole.0
+            && node.end_byte() <= whole.1
+            && &content[node.byte_range()] == name.as_bytes()
+        {
+            declared.push((node.start_byte(), node.end_byte()));
+        }
+    });
+    let any = |range| {
+        rename_identifier_sites(path, content, &[range], name)?
+            .first()
+            .copied()
+    };
+    let declared = declared.into_iter().min();
+    declared.or_else(|| any(first)).or_else(|| any(whole))
+}
+
 /// Compatibility entry point for the pre-M4 parameters-only API. Its inputs
 /// cannot express argument add/remove/reorder, call-site cardinality, or
 /// multi-file CAS, so it now fails closed instead of publishing a partial

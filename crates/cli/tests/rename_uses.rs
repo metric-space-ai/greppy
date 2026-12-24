@@ -1069,3 +1069,17 @@ fn constructors_that_the_graph_has_no_name_for() {
     let other = sharp.replace(['‹', '›'], "");
     rename("a.cs::Bead", &[("a.cs", sharp), ("b.cs", &other)]);
 }
+
+/// In C the name may stand below the type of a function, or at the end of a
+/// `typedef`.
+#[test]
+fn a_definition_in_c_with_its_name_below_the_first_line() {
+    let run = "#define INLINE static inline\nINLINE TARGET unsigned\n‹run_it›(int a,\n       int b)\n{ return a + b; }\nint x(void) { return ‹run_it›(1, 2); }\n";
+    let dec =
+        "typedef struct {\n  int a;\n  int b;\n} ‹dec_t›;\n‹dec_t› *f(‹dec_t› *p) { return p; }\n";
+    let plain = |text: &str| text.replace(['‹', '›'], "");
+    rename("a.c::run_it", &[("a.c", run)]);
+    rename("a.c::run_it", &[("a.c", run), ("b.c", &plain(run))]);
+    rename("a.c::dec_t", &[("a.c", dec)]);
+    rename("a.c::dec_t", &[("a.c", dec), ("b.c", &plain(dec))]);
+}
