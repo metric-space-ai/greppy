@@ -26,22 +26,31 @@ pub(crate) fn dispatch_isolate(places: &[String], json: bool, root: Option<&str>
     let mut isolated = Vec::with_capacity(places.len());
     let mut complete = true;
     for place in places {
-        let (seed, mut gaps) = seed_at(place, root)?;
+        let (mut seed, mut gaps) = seed_at(place, root)?;
         let mut answers = serde_json::Map::new();
-        if let Some(symbol) = seed
-            .get("qualified_name")
-            .and_then(serde_json::Value::as_str)
-        {
+        let symbol = seed.get("qualified_name").and_then(|name| name.as_str());
+        if let Some(symbol) = symbol.map(str::to_string) {
             for (key, _) in ANSWERS {
-                let said = match crate::captured_json(|| ask(key, symbol, root)) {
-                    Ok((0, said)) if said.get("symbol_found") != Some(&false.into()) => said,
+                let said = match crate::captured_json(|| ask(key, &symbol, root)) {
+                    // No answer is not the answer `0`.
+                    Ok((_, said)) if said.get("symbol_found") == Some(&false.into()) => {
+                        gaps.push("no such symbol in the index".into());
+                        seed = serde_json::Value::Null;
+                        break;
+                    }
+                    Ok((0, said)) => said,
                     Ok((_, said)) => {
                         gaps.push(format!("{key}: {}", unanswered(&said)));
-                        said
+                        continue;
+                    }
+                    // A name of several definitions: which one is meant?
+                    Err(error @ greppy_core::Error::Invalid(_)) => {
+                        gaps.push(error.to_string());
+                        break;
                     }
                     Err(error) => {
                         gaps.push(format!("{key}: {error}"));
-                        serde_json::Value::Null
+                        continue;
                     }
                 };
                 answers.insert(
@@ -107,9 +116,6 @@ fn seed_at(place: &str, root: Option<&str>) -> Result<(serde_json::Value, Vec<St
 }
 
 fn unanswered(said: &serde_json::Value) -> String {
-    if said.get("symbol_found") == Some(&false.into()) {
-        return "no such symbol in the index".into();
-    }
     ["warning", "message", "status"]
         .iter()
         .find_map(|key| said.get(*key).and_then(serde_json::Value::as_str))
@@ -146,7 +152,9 @@ fn print_text(isolated: &[serde_json::Value]) {
             None => println!("{place}  (no symbol)"),
         }
         for (key, title) in ANSWERS {
-            let hits = entry[key].as_array().map(Vec::as_slice).unwrap_or_default();
+            let Some(hits) = entry[key].as_array() else {
+                continue;
+            };
             println!("  {title}: {}", hits.len());
             for hit in hits {
                 let file = hit["file"].as_str().or(hit["file_path"].as_str());

@@ -182,5 +182,12 @@ fn an_ambiguous_or_unknown_symbol_is_a_gap_not_an_abort() {
         "{said}"
     );
     assert_eq!(names(&places[2]["callers"]), ["entry"], "{said}");
+    // Where there is no answer the text says no `0`, and why only once.
+    for place in ["leaf", "src/lib.rs::nothing_here", "src/missing.rs:7"] {
+        let (code, out, err) = run(&["isolate", place], &repo, &store, &[]);
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(!out.contains(": 0"), "{out}");
+        assert_eq!(out.matches("gap: ").count(), 1, "{out}");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

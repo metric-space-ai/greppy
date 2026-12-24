@@ -27,6 +27,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   and `for` in Ruby; `Pick<Shop, "boxes">`, `[first, ...rest]` and
   `boxes.map(({ size }) => size)` in TypeScript.
 - `box..open()` in Dart is a call and no use.
+- `isolate` says why there is no answer for a name that is unknown or stands for
+  several definitions. It listed `direct callers and usages: 0` first.
 - `options.setdefault()` with `**options` in Python calls no `setdefault` of the
   project.
 
