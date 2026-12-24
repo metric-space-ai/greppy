@@ -3970,6 +3970,7 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
                 THEN json_extract(properties, '$.members')
             WHEN label = 'Module' THEN json_extract(properties, '$.exports') END,
+        json_extract(properties, '$.local'),
         start_line";
 
 /// The project's **definition fingerprint**: the sorted set of node
@@ -5150,6 +5151,8 @@ struct NodeLite {
     /// See [`resolution_language_family`].
     family: &'static str,
     declared_type: Option<String>,
+    /// It stands in the body of a function, which no other file sees.
+    is_local: bool,
     start_line: i64,
 }
 
@@ -6713,7 +6716,8 @@ impl GraphIndex {
                         r.get::<_, Option<String>>(13)?,
                         r.get::<_, Option<String>>(14)?,
                         r.get::<_, Option<String>>(15)?,
-                        r.get::<_, i64>(16)?,
+                        r.get::<_, Option<bool>>(16)?,
+                        r.get::<_, i64>(17)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
@@ -6735,6 +6739,7 @@ impl GraphIndex {
                     rust_return_type,
                     result_or_bases,
                     extended_or_members,
+                    is_local,
                     start_line,
                 ) = row.map_err(sqlite_err)?;
                 let is_function = matches!(label.as_str(), "Method" | "Function");
@@ -6758,6 +6763,7 @@ impl GraphIndex {
                         family: resolution_language_family(&file_path),
                         file_path: file_path.clone(),
                         declared_type,
+                        is_local: is_local.unwrap_or(false),
                         start_line,
                     };
                     id_to_file.insert(id, file_path);
@@ -6884,6 +6890,7 @@ impl GraphIndex {
                     family: resolution_language_family(&file_path),
                     file_path: file_path.clone(),
                     declared_type,
+                    is_local: is_local.unwrap_or(false),
                     start_line,
                 };
                 // The files with code. A first run has no others here yet, and

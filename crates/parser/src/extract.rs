@@ -112,6 +112,10 @@ pub fn extract(
     name_users(&mut result, language, file_path, own_names);
     type_globals(&mut result);
     crate::scopes::separate(language.name(), source, file_path, &mut result);
+    if !language.holds_script() {
+        let tree = crate::parse_once(language, source)?;
+        crate::local::mark(language.name(), tree.root_node(), &mut result);
+    }
     if result.imports.is_empty() {
         result.imports = crate::visible::of(language.name(), source);
     }

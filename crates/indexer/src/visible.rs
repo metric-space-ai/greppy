@@ -164,8 +164,9 @@ impl GraphIndex {
         &self,
         file: &str,
         name: &str,
-        candidates: Vec<&'a NodeLite>,
+        mut candidates: Vec<&'a NodeLite>,
     ) -> Vec<&'a NodeLite> {
+        candidates.retain(|node| !node.is_local);
         let language = resolution_language_family(file);
         if candidates.is_empty() || matches!(language, "python" | "javascript" | "rust") {
             return candidates;
