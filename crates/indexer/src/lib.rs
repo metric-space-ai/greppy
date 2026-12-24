@@ -1523,15 +1523,16 @@ fn apply_file_nodes(
         // embedding; what else is known about them, the insert below updates.
         // Raw rows below are replaced and the existing resolver regenerates
         // these relations against the new definition set.
-        store
-            .conn()
-            .execute(
-                "DELETE FROM main.edges WHERE project=?1 AND (
-                source_id IN (SELECT id FROM main.nodes WHERE project=?1 AND file_path=?2)
-                OR target_id IN (SELECT id FROM main.nodes WHERE project=?1 AND file_path=?2))",
-                rusqlite::params![project, rel_path],
-            )
-            .map_err(sqlite_err)?;
+        // One statement for both ends reads every edge of the project.
+        for end in ["source_id", "target_id"] {
+            let delete = format!(
+                "DELETE FROM main.edges WHERE {end} IN
+                 (SELECT id FROM main.nodes WHERE project=?1 AND file_path=?2)"
+            );
+            let params = rusqlite::params![project, rel_path];
+            let conn = store.conn();
+            conn.execute(&delete, params).map_err(sqlite_err)?;
+        }
         for old in store.list_nodes_for_file(project, rel_path)? {
             let unchanged = expected
                 .get(old.qualified_name.as_str())
