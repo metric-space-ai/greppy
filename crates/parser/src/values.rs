@@ -209,6 +209,9 @@ fn class(language: &str, kind: &str) -> Class {
     Class::Other
 }
 
+/// The property of a function that is a member of an object of JavaScript.
+pub const KEY: &str = "key";
+
 struct Use {
     name: Range<usize>,
     line: u32,
@@ -245,6 +248,8 @@ pub(crate) fn add(
         others: Vec::new(),
         members: Vec::new(),
         outside: Vec::new(),
+        parameters: HashSet::new(),
+        keys: HashSet::new(),
         apart: None,
     };
     pass.walk(root);
@@ -295,6 +300,8 @@ pub fn locals(
         others: Vec::new(),
         members: Vec::new(),
         outside: Vec::new(),
+        parameters: HashSet::new(),
+        keys: HashSet::new(),
         apart: Some(Apart::default()),
     };
     pass.walk(tree.root_node());
@@ -485,6 +492,36 @@ fn covers(language: &str, root: Node<'_>, name: &Range<usize>) -> Range<usize> {
     0..usize::MAX
 }
 
+/// The name of the function `node` of JavaScript as a member of an object, which
+/// nobody can use without the object, and the line that its definition starts in.
+fn key_of(language: &str, source: &[u8], node: Node<'_>) -> Option<(u32, Range<usize>)> {
+    if !matches!(language, "javascript" | "typescript" | "tsx") {
+        return None;
+    }
+    let around = node.up()?;
+    let (definition, name) = match (node.kind(), around.kind()) {
+        ("method_definition", "object") => (node, node.child_by_field_name("name")?),
+        ("method_definition", _) => return None,
+        (_, "pair") => (around, around.child_by_field_name("key")?),
+        (_, "assignment_expression") => {
+            let member = around.child_by_field_name("left")?;
+            let object = member.child_by_field_name("object")?;
+            // `window.run = function () {}` makes `run()` known everywhere.
+            if [&b"window"[..], b"globalThis", b"global", b"self"]
+                .contains(&&source[object.byte_range()])
+            {
+                return None;
+            }
+            (around, member.child_by_field_name("property")?)
+        }
+        _ => return None,
+    };
+    Some((
+        definition.start_position().row as u32 + 1,
+        name.byte_range(),
+    ))
+}
+
 /// What only [`locals`] asks for.
 #[derive(Default)]
 struct Apart {
@@ -575,6 +612,11 @@ struct Pass<'s> {
     members: Vec<(Range<usize>, u32)>,
     /// `total` in a scope with `global total` or `nonlocal total`.
     outside: Vec<(usize, Range<usize>)>,
+    /// Where the parameters start whose function has the same name.
+    parameters: HashSet<usize>,
+    /// `load` in `{ load() {} }` and `api.load = () => {}` of JavaScript, and
+    /// the line that it starts in.
+    keys: HashSet<(u32, Range<usize>)>,
     apart: Option<Apart>,
 }
 
@@ -622,6 +664,7 @@ impl Pass<'_> {
                 }
                 if descend && cursor.goto_first_child() {
                     if self.has_scope(&frame) {
+                        self.keys.extend(key_of(self.language, self.source, node));
                         self.scopes.push(Vec::new());
                         self.parents.push(scope);
                         scope = self.scopes.len() - 1;
@@ -795,6 +838,9 @@ impl Pass<'_> {
                 let is_parameter = frames
                     .find(|frame| frame.kind.contains("param"))
                     .is_some_and(|frame| !frame.kind.contains("catch"));
+                if is_parameter && self.apart.is_none() {
+                    self.parameters.insert(name.start);
+                }
                 match &mut self.apart {
                     Some(apart) if scope == 0 && is_parameter => apart.loose.push(name),
                     apart => {
@@ -1175,6 +1221,14 @@ impl Pass<'_> {
     fn write(self, file_path: &str, result: &mut ExtractionResult) {
         let text =
             |range: &Range<usize>| std::str::from_utf8(&self.source[range.clone()]).unwrap_or("");
+        for (line, name) in &self.keys {
+            let is_key = |node: &&mut crate::ExtractedNode| {
+                node.label == "Function" && node.start_line == *line && node.name == text(name)
+            };
+            for node in result.nodes.iter_mut().filter(is_key) {
+                node.properties[KEY] = json!(true);
+            }
+        }
         let mut definitions: Vec<_> = result
             .nodes
             .iter()
@@ -1198,7 +1252,8 @@ impl Pass<'_> {
                 let mut first = HashMap::new();
                 for (range, line) in names {
                     let name = text(range);
-                    if !nested.contains(&(*line, name)) {
+                    // `def half(half):` has both in one line.
+                    if !nested.contains(&(*line, name)) || self.parameters.contains(&range.start) {
                         let at = first.entry(name).or_insert(range.start);
                         *at = (*at).min(range.start);
                     }
@@ -1206,7 +1261,12 @@ impl Pass<'_> {
                 first
             })
             .collect();
-        let defined: HashSet<&str> = result.nodes.iter().map(|node| &*node.name).collect();
+        let defined: HashSet<&str> = result
+            .nodes
+            .iter()
+            .filter(|node| node.properties.get(KEY).is_none())
+            .map(|node| &*node.name)
+            .collect();
         let named_here: HashSet<(u32, &str)> = result
             .nodes
             .iter()
@@ -1369,7 +1429,10 @@ impl Pass<'_> {
             if item.owner && self.modules.contains(name) {
                 continue;
             }
-            if !is_name || named_here.contains(&(item.line, name)) {
+            if !is_name
+                || named_here.contains(&(item.line, name))
+                    && !is_after_name(self.language, self.source, &item.name)
+            {
                 continue;
             }
             if !seen.insert((item.line, name)) {
@@ -1406,6 +1469,22 @@ impl Pass<'_> {
         }
         result.edges.extend(edges);
     }
+}
+
+/// Whether the line has the name at `place` before it, too, as in
+/// `class Box(val next: Box)`, where the first one is the definition. Grammars of
+/// C take the last name of a `typedef` for a use.
+pub(crate) fn is_after_name(language: &str, source: &[u8], place: &Range<usize>) -> bool {
+    let line = source[..place.start]
+        .iter()
+        .rposition(|byte| *byte == b'\n');
+    let before = &source[line.map_or(0, |at| at + 1)..place.start];
+    let is_part =
+        |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || *byte >= 0x80;
+    !matches!(language, "c" | "cpp" | "objc")
+        && before
+            .split(|byte| !is_part(byte))
+            .any(|word| word == &source[place.clone()])
 }
 
 /// The names in `line` that stand behind a dot or an arrow.

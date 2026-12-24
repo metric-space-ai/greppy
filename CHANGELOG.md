@@ -109,6 +109,20 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Rust: `host.greet()` with `impl Greets for Host {}` is a call of the method that
   the trait `Greets` does itself, and `crate::greet::Host` no longer keeps `rename`
   from changing a function `greet`.
+- `class Node { Node left; }` uses itself. `who-calls Node` left these uses out,
+  and where the project had a second `Node`, `rename` left them as they were.
+- Types in quotes are uses in Python: `up: "Node | None"`, `cast("Node", x)` and
+  `ForeignKey("Node")`. `rename` left them without a word.
+- `self.inner.flush()` in a method `flush` hands on to another object. If no other
+  definition had the name, `who-calls` and `impact` took it for a call of itself.
+  It is now listed as a possible use.
+- `load` in `const api = { load() { return load(); } }` is a member of the object
+  in JavaScript and TypeScript. Greppy took it for the function that `load()`
+  calls, so that `who-calls` had no callers of the `load` that the file imports,
+  and `rename` changed the import but not the calls. `api.load()` is now known to
+  mean the member, in other files, too.
+- `rename a.java::value` of a method that an interface in the file and its class
+  both have changes the two. It ended with `failed its postcondition`.
 - `rename Draw::paint` changes the trait and all types that have it, and also
   works for its constants and types. Before, it was refused, or changed only
   the trait or only the type, which does not compile. The name that a trait of

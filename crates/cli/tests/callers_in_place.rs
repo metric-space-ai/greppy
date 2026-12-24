@@ -755,7 +755,7 @@ fn a_header_is_of_the_language_that_is_written_in_it() {
     let main = "#import \"Box.h\"\nint main() {\n  Box *b = [Box make];\n  return [b area];\n}\n";
     let files = [("Box.h", header), ("Box.m", source), ("main.m", main)];
     let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
-    assert_eq!(places(&project.users("Box")), "Box.m:4 main.m:3");
+    assert_eq!(places(&project.users("Box")), "Box.h:4 Box.m:4 main.m:3");
     assert_eq!(places(&project.users("area")), "main.m:4");
 }
 

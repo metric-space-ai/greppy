@@ -318,12 +318,13 @@ pub(crate) fn add_uses(
     let is_value = |node: &&ExtractedNode| has_values && node.label == "Variable";
     let place = |node: &'_ ExtractedNode| (node.start_line, node.name.clone());
     let values: HashSet<(u32, String)> = result.nodes.iter().filter(is_value).map(place).collect();
-    let mut seen: HashSet<(u32, &str)> = result
+    let named: HashSet<(u32, &str)> = result
         .nodes
         .iter()
         .filter(|node| !is_value(node))
         .map(|node| (node.start_line, &*node.name))
         .collect();
+    let mut seen: HashSet<(u32, &str)> = HashSet::new();
     for edge in &result.edges {
         for key in ["type_name", "ref_name", "callee_name"] {
             if let Some(name) = edge.properties.get(key).and_then(|name| name.as_str()) {
@@ -386,7 +387,10 @@ pub(crate) fn add_uses(
                         properties,
                     });
                 };
-                if !name.is_empty() && seen.insert((line, name)) {
+                let is_definition = named.contains(&(line, name))
+                    && !(matches!(used, Use::Type)
+                        && crate::values::is_after_name(language, source, &node.byte_range()));
+                if !name.is_empty() && !is_definition && seen.insert((line, name)) {
                     add(full.as_deref().unwrap_or(name));
                 }
                 // `[Mark]` is short for `[MarkAttribute]`.

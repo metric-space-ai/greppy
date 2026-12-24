@@ -40,52 +40,138 @@ const FILES: [&str; 14] = [
 ];
 
 /// Python names functions and classes in strings, too: `"shop.cart.total"` for
-/// `mock.patch` or a setting, and `__all__ = ["total"]`.
+/// `mock.patch` or a setting, `__all__ = ["total"]`, and `up: "Cart | None"`.
 pub(crate) fn in_strings(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
     let mut found = Vec::new();
     crate::members::each(root, &mut |node| {
-        if node.kind() != "string_content" || node.end_byte() - node.start_byte() > 200 {
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(&source[node.byte_range()]) else {
-            return;
-        };
-        let is_name = |part: &str| {
-            !part.starts_with(|first: char| first.is_ascii_digit())
-                && !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        };
-        if !text.split('.').all(is_name) || node.up().is_none_or(|up| up.named_child_count() > 3) {
-            return;
-        }
-        let line = node.start_position().row as u32 + 1;
-        let mut add = |start: usize, name: &str, before: &str| {
+        for (start, name, before) in names_in_string(source, node) {
+            let line = source[node.start_byte()..start].iter();
+            let line = line.filter(|byte| **byte == b'\n').count();
             found.push(Read {
-                line,
-                start: node.start_byte() + start,
+                line: (node.start_position().row + line) as u32 + 1,
+                start,
                 name: name.to_string(),
                 member: Some(json!({ "dotted": before })),
                 only_field: false,
             });
-        };
-        let Some((path, last)) = text.rsplit_once('.') else {
-            if is_exported(source, node) {
-                add(0, text, "");
-            }
-            return;
-        };
-        if FILES.contains(&last) {
-            return;
-        }
-        add(path.len() + 1, last, path);
-        // The class of `"shop.cart.Cart.total"`
-        if let Some((module, class)) = path.rsplit_once('.') {
-            if class.starts_with(|first: char| first.is_ascii_uppercase()) {
-                add(module.len() + 1, class, module);
-            }
         }
     });
     result.reads.extend(found);
+}
+
+/// The names that the Python string with the text `node` has of definitions:
+/// where each starts, and the path before it.
+pub fn names_in_string<'a>(source: &'a [u8], node: Node<'_>) -> Vec<(usize, &'a str, &'a str)> {
+    let mut found = Vec::new();
+    if node.kind() != "string_content" || node.end_byte() - node.start_byte() > 200 {
+        return found;
+    }
+    let Ok(text) = std::str::from_utf8(&source[node.byte_range()]) else {
+        return found;
+    };
+    let from = node.start_byte();
+    if is_annotation(source, node) {
+        let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+        let mut at = 0;
+        // What stands in quotes in it is a value of a `Literal`.
+        for (index, code) in text.split(['"', '\'']).enumerate() {
+            let mut start = at;
+            for path in code.split(|c| !is_part(c)).filter(|_| index % 2 == 0) {
+                let (before, name) = path.rsplit_once('.').unwrap_or(("", path));
+                let is_name = name.starts_with(|c: char| c.is_alphabetic() || c == '_');
+                if is_name && !BUILT_IN.contains(&name) {
+                    found.push((from + start + path.len() - name.len(), name, before));
+                }
+                start += path.len();
+                start += code[start - at..].chars().next().map_or(0, char::len_utf8);
+            }
+            at += code.len() + 1;
+        }
+        return found;
+    }
+    let is_name = |part: &str| {
+        !part.starts_with(|first: char| first.is_ascii_digit())
+            && !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if !text.split('.').all(is_name) || node.up().is_none_or(|up| up.named_child_count() > 3) {
+        return found;
+    }
+    let Some((path, last)) = text.rsplit_once('.') else {
+        if is_exported(source, node) {
+            found.push((from, text, ""));
+        }
+        return found;
+    };
+    if FILES.contains(&last) {
+        return found;
+    }
+    found.push((from + path.len() + 1, last, path));
+    // The class of `"shop.cart.Cart.total"`
+    if let Some((module, class)) = path.rsplit_once('.') {
+        if class.starts_with(|first: char| first.is_ascii_uppercase()) {
+            found.push((from + module.len() + 1, class, module));
+        }
+    }
+    found
+}
+
+/// Types that no project defines.
+const BUILT_IN: [&str; 14] = [
+    "None", "str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "type",
+    "object", "Any", "Optional",
+];
+
+/// Whether the string is read as a type: `up: "Cart"`, `cast("Cart", x)`, or the
+/// class that `ForeignKey("Cart")` of an ORM leads to.
+fn is_annotation(source: &[u8], string: Node<'_>) -> bool {
+    let text = |node: Node<'_>| std::str::from_utf8(&source[node.byte_range()]).unwrap_or("");
+    let last = |node: Node<'_>| text(node).rsplit('.').next().unwrap_or("").to_string();
+    let Some(whole) = string.up().filter(|whole| whole.kind() == "string") else {
+        return false;
+    };
+    let (mut inner, mut around) = (whole, whole.up());
+    while let Some(node) = around {
+        match node.kind() {
+            "type" if node.up().is_some_and(|up| up.kind() != "type_parameter") => return true,
+            "argument_list" if inner == whole && node.named_child(0) == Some(whole) => {
+                let called = node
+                    .up()
+                    .and_then(|call| call.child_by_field_name("function"));
+                return called.is_some_and(|called| {
+                    matches!(
+                        &*last(called),
+                        "cast"
+                            | "ForeignKey"
+                            | "OneToOneField"
+                            | "ManyToManyField"
+                            | "relationship"
+                    )
+                });
+            }
+            "keyword_argument" => {
+                let name = node.child_by_field_name("name");
+                return name.is_some_and(|name| text(name) == "bound");
+            }
+            "generic_type" | "subscript" => {
+                let of = node.named_child(0);
+                if of.is_some_and(|of| matches!(&*last(of), "Literal" | "Annotated")) {
+                    return false;
+                }
+            }
+            "type"
+            | "type_parameter"
+            | "binary_operator"
+            | "union_type"
+            | "list"
+            | "tuple"
+            | "parenthesized_expression"
+            | "expression" => {}
+            _ => return false,
+        }
+        (inner, around) = (node, node.up());
+    }
+    false
 }
 
 /// Whether the string stands in `__all__ = [..]` of a file.

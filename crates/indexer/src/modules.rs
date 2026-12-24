@@ -672,6 +672,10 @@ impl GraphIndex {
         if path.is_empty() {
             return self.named_in(file, name);
         }
+        // `"models.Cart"` after `import shop.models as models`
+        if let Some(found) = self.member_of_module(file, path, name) {
+            return Some(found);
+        }
         if let Some(module) = self.python_module(file, path) {
             return self.named_in(&module, name);
         }

@@ -899,3 +899,102 @@ fn a_method_that_a_file_has_for_an_interface_and_its_class() {
         ],
     );
 }
+
+/// A type that uses itself, where another file has one of the same name.
+#[test]
+fn a_type_that_uses_itself() {
+    for (file, source) in [
+        ("t.java", "class ‹Node› {\n  ‹Node› left;\n  ‹Node›(‹Node› n) { left = n; }\n  ‹Node› next() { return new ‹Node›(left); }\n}\n"),
+        ("t.kt", "class ‹Node›(val up: ‹Node›?) {\n    var next: ‹Node›? = null\n}\n"),
+        ("t.scala", "class ‹Node›(val up: ‹Node›) {\n  val next: ‹Node› = new ‹Node›(null)\n}\n"),
+        ("t.cs", "class ‹Node› {\n  ‹Node› next;\n  ‹Node›(‹Node› n) { next = n; }\n}\n"),
+        ("t.swift", "class ‹Node› {\n  var up: ‹Node›?\n  init(_ up: ‹Node›) { self.up = up }\n}\n"),
+        ("t.go", "package t\n\ntype ‹Node› struct {\n\tnext *‹Node›\n}\n"),
+        ("t.rs", "pub struct ‹Node› {\n    next: Option<Box<‹Node›>>,\n}\n"),
+        ("t.ts", "export class ‹Node› {\n  next: ‹Node› | null = null;\n  all: ‹Node›[] = [];\n}\n"),
+        ("t.py", "class ‹Node›:\n    def __init__(self, up: \"‹Node› | None\" = None):\n        self.up: ‹Node› | None = up\n"),
+        ("t.php", "<?php\nclass ‹Node› {\n  private ?‹Node› $up;\n  function of(): ‹Node› { return new ‹Node›(); }\n}\n"),
+    ] {
+        let other = source.replace(['‹', '›'], "");
+        let (here, there) = (format!("a/{file}"), format!("b/{file}"));
+        rename(
+            &format!("{here}::Node"),
+            &[(here.as_str(), source), (there.as_str(), other.as_str())],
+        );
+    }
+}
+
+/// `load` in `{ load() {} }` is a member of the object. Neither `load()` in the
+/// file nor the `load` that it imports means it.
+#[test]
+fn a_member_of_an_object_and_an_import_of_its_name() {
+    let api = "export function ‹load›(a: number) { return a; }\nexport function save() {}\n";
+    let own = "import { ‹load›, save } from \"./api\";\nexport const api = {\n  load() {\n    return ‹load›(1);\n  },\n  save: () => save(),\n  go() { return wrap(‹load›); },\n};\nexport function other() { return ‹load›(2); }\napi.load();\n";
+    let user = "import { api } from \"./own\";\nexport const all = () => api.load();\n";
+    rename(
+        "api.ts::load",
+        &[("api.ts", api), ("own.ts", own), ("user.ts", user)],
+    );
+    let plain = |text: &str| text.replace(['‹', '›'], "");
+    let own = plain(own)
+        .replace("  load() {", "  ‹load›() {")
+        .replace("api.load()", "api.‹load›()");
+    rename(
+        "own.ts::load",
+        &[
+            ("api.ts", plain(api).as_str()),
+            ("own.ts", own.as_str()),
+            ("user.ts", user.replace("load", "‹load›").as_str()),
+        ],
+    );
+}
+
+/// Python reads a type in quotes like any other.
+#[test]
+fn a_type_in_quotes() {
+    let own = "from typing import Literal, cast\n\nclass ‹Node›:\n    def __init__(self, up: \"‹Node› | None\" = None, all: \"list[‹Node›]\" = ()):\n        self.up: \"‹Node›\" = up\n\n    def kind(self) -> \"dict[str, ‹Node›]\":\n        return cast(\"‹Node›\", {\"Node\": \"Node\"})\n\ndef f(a: Literal[\"Node\"], b: \"Literal['Node']\", c: \"‹Node›\" = \"Node\"):\n    print(\"Node\", ‹Node›(\"Node\"))\n";
+    let user = "import a.own as tree\nfrom a.own import ‹Node›\n\ndef go(n: \"‹Node›\", m: \"tree.‹Node›\"):\n    return n\n";
+    let other = "class Node:\n    up: \"Node\"\n";
+    rename(
+        "a/own.py::Node",
+        &[
+            ("a/__init__.py", ""),
+            ("a/own.py", own),
+            ("b.py", user),
+            ("c.py", other),
+        ],
+    );
+}
+
+/// `window.run = ..` makes a global function, and `self.other.size` of an unknown
+/// type is not the `size` around it.
+#[test]
+fn a_global_of_the_page_and_a_member_of_an_unknown_type() {
+    rename(
+        "a.js::Actions",
+        &[
+            (
+                "a.js",
+                "window.‹Actions› = function (all) { return all; };\nready(function () {\n  ‹Actions›([]);\n});\n",
+            ),
+            ("b.js", "const o = { Actions() {} };\no.Actions();\n"),
+        ],
+    );
+    let said = rename(
+        "a.py::Box.size",
+        &[(
+            "a.py",
+            "class Box:\n    def __init__(self, other):\n        self.other = other\n\n    @property\n    def ‹size›(self):\n        return self.other.size\n",
+        )],
+    );
+    assert!(said.contains("a.py:7"), "{said}");
+    // No other definition has the name, but `inner` is still another object.
+    let said = rename(
+        "a.py::Box.close_all_doors",
+        &[(
+            "a.py",
+            "class Box:\n    def ‹close_all_doors›(self):\n        return self.inner.close_all_doors()\n",
+        )],
+    );
+    assert!(said.contains("a.py:3"), "{said}");
+}

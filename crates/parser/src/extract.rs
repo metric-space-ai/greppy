@@ -3989,12 +3989,20 @@ impl JsTwins {
         let mut twins = Self::default();
         let mut taken: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(result.nodes.len());
-        if result
-            .nodes
-            .iter()
-            .filter(|node| !node.qualified_name.is_empty())
-            .all(|node| taken.insert(node.qualified_name.clone()))
-        {
+        let mut others = std::collections::HashSet::new();
+        let mut functions = std::collections::HashSet::new();
+        let mut one_each = true;
+        for node in &result.nodes {
+            one_each &= node.qualified_name.is_empty() || taken.insert(node.qualified_name.clone());
+            match node.label.as_str() {
+                "Function" => functions.insert(node.name.clone()),
+                "Variable" | "Class" | "Interface" | "Type" | "Enum" => {
+                    others.insert(node.name.clone())
+                }
+                _ => false,
+            };
+        }
+        if one_each && others.is_disjoint(&functions) {
             return twins;
         }
         taken.extend(result.nodes.iter().map(|node| node.qualified_name.clone()));
@@ -4022,7 +4030,11 @@ impl JsTwins {
                 .iter()
                 .map(|(definition, _)| js_ts_scope(*definition).id())
                 .collect();
-            if scopes.len() < 2 {
+            // `const run = …; const api = { run() {} };`
+            let is_beside = definitions.iter().all(|(definition, name)| {
+                others.contains(name) && js_ts_scope(*definition).kind() == "object"
+            });
+            if scopes.len() < 2 && !is_beside {
                 continue;
             }
             // The graph nodes of this name, matched by their lines. Where the

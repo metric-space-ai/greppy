@@ -7,6 +7,7 @@ use std::path::Path;
 
 use greppy_core::Result;
 use greppy_edit::verbs::Replacement;
+use greppy_parser::reads::names_in_string;
 use greppy_parser::SyntaxNode;
 use greppy_store::{Node, Store};
 
@@ -66,16 +67,15 @@ pub(crate) fn others(store: &Store, root: &Path, def: &Node, new: &str) -> Resul
                 if leaf.kind() != "string_content" || !lines.contains(&line) {
                     return;
                 }
+                if is_exported(source, leaf) {
+                    return;
+                }
                 let exact = exact.get(&(file.clone(), line));
-                let mut start = leaf.start_byte();
-                let dotted = text(source, leaf);
-                for (index, part) in dotted.split('.').enumerate() {
-                    let is_meant = exact.is_none_or(|exact| exact.contains(&start));
-                    if index > 0 && part == old && is_meant {
+                for (start, name, _) in names_in_string(source, leaf) {
+                    if name == old && exact.is_none_or(|exact| exact.contains(&start)) {
                         let all = found.entry(file.clone()).or_default();
-                        all.push((start, start + part.len(), new.to_string()));
+                        all.push((start, start + name.len(), new.to_string()));
                     }
-                    start += part.len() + 1;
                 }
             });
         }

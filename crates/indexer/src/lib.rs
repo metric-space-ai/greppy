@@ -1782,7 +1782,7 @@ fn takes_own_fields(file: &str) -> bool {
 /// The resolution *semantics* are byte-for-byte identical to the
 /// `greppy-resolver` path (same-file preference, project-wide
 /// uniqueness, import disambiguation, use-path module disambiguation, the
-/// CALLS-keeps-self-loops rule). The determinism test
+/// CALLS-and-USAGE-keep-self-loops rule). The determinism test
 /// (`parallel_and_sequential_indexers_produce_identical_graph`) and the
 /// cross-file resolution tests enforce that.
 fn resolve_and_persist_edges(
@@ -2091,12 +2091,7 @@ fn resolve_edges_in(
             return Ok(());
         };
 
-        // An edge must connect two DISTINCT nodes; a self-loop here is
-        // almost always a same-file guess qname accidentally matching the
-        // source (e.g. a USES of the enclosing symbol's own name). CALLS
-        // keeps self-loops (direct recursion is legitimate); the others
-        // drop them.
-        if target_id == src_id && edge.edge_type != "CALLS" {
+        if target_id == src_id && !can_lead_to_itself(edge, &member, index.by_id.get(&target_id)) {
             clear_option_field_unresolved();
             return Ok(());
         }
@@ -3959,6 +3954,7 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             WHEN label = 'Variable' THEN json_extract(properties, '$.holds')
             WHEN label = 'Module' THEN json_extract(properties, '$.exports') END,
         json_extract(properties, '$.local'),
+        CASE WHEN label = 'Function' THEN json_extract(properties, '$.key') END,
         start_line";
 
 /// The project's **definition fingerprint**: the sorted set of node
@@ -4227,7 +4223,7 @@ fn resolve_edges_incremental(
             push_unproven_receiver_edges(&index, project, src_id, edge, &member, &mut resolved);
             return Ok(());
         };
-        if target_id == src_id && edge.edge_type != "CALLS" {
+        if target_id == src_id && !can_lead_to_itself(edge, &member, index.by_id.get(&target_id)) {
             clear_option_field_unresolved();
             return Ok(());
         }
@@ -4246,6 +4242,40 @@ fn resolve_edges_incremental(
     // re-inserted (the `ON CONFLICT` upsert means a re-inserted row that
     // happened to survive is not double-counted by the COUNT).
     count_edges(store, project)
+}
+
+/// Whether the name of the call or use stands behind a dot.
+fn is_of_something(edge: &ExtractedEdge) -> bool {
+    let has = |key: &str| edge.properties.get(key).is_some();
+    has("member") || has(greppy_parser::ACCESS)
+}
+
+/// A function calls itself, and `Node left;` in `class Node` uses the class.
+/// Other edges that lead to where they start are the name of the definition, or
+/// `x.result` in a function `result`.
+fn can_lead_to_itself(edge: &ExtractedEdge, call: &MemberCall, target: Option<&NodeLite>) -> bool {
+    // In C the end of `typedef struct Box {…} Box;` is the name of the
+    // definition, and so is every `struct Box` for a type reference.
+    let is_c = target.is_some_and(|node| node.family == "c");
+    let is_type = || {
+        target.is_some_and(|node| {
+            TYPE_LABELS.contains(&node.label.as_str())
+                && !(is_c && (node.label == "Type" || node.start_line == i64::from(edge.line)))
+        })
+    };
+    // Java and PHP may have a field beside the method `size()`.
+    let fields_apart = edge.file_path.ends_with(".java") || edge.file_path.ends_with(".php");
+    let of_own_type = || {
+        let member = edge.properties.get("member").filter(|_| !fields_apart);
+        matches!(call, MemberCall::Method { .. })
+            && member.is_some_and(|m| m.get("of").is_some() && m.get("super").is_none())
+    };
+    match edge.edge_type.as_str() {
+        "CALLS" => true,
+        "USAGE" => is_type() || edge.properties.get("bare").is_some() || of_own_type(),
+        "TYPE_REF" => is_type() && !is_c,
+        _ => false,
+    }
 }
 
 /// The owner file of a raw edge — the file whose extraction produced it.
@@ -5170,6 +5200,8 @@ struct NodeLite {
     declared_type: Option<String>,
     /// It stands in the body of a function, which no other file sees.
     is_local: bool,
+    /// `load` in `{ load() {} }` of JavaScript, which no name alone means.
+    is_key: bool,
     start_line: i64,
 }
 
@@ -6776,7 +6808,8 @@ impl GraphIndex {
                         r.get::<_, Option<String>>(14)?,
                         r.get::<_, Option<String>>(15)?,
                         r.get::<_, Option<bool>>(16)?,
-                        r.get::<_, i64>(17)?,
+                        r.get::<_, Option<bool>>(17)?,
+                        r.get::<_, i64>(18)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
@@ -6799,6 +6832,7 @@ impl GraphIndex {
                     result_or_bases,
                     extended_or_members,
                     is_local,
+                    is_key,
                     start_line,
                 ) = row.map_err(sqlite_err)?;
                 let is_function = matches!(label.as_str(), "Method" | "Function");
@@ -6823,6 +6857,7 @@ impl GraphIndex {
                         file_path: file_path.clone(),
                         declared_type,
                         is_local: is_local.unwrap_or(false),
+                        is_key: is_key.unwrap_or(false),
                         start_line,
                     };
                     id_to_file.insert(id, file_path);
@@ -6966,6 +7001,7 @@ impl GraphIndex {
                     file_path: file_path.clone(),
                     declared_type,
                     is_local: is_local.unwrap_or(false),
+                    is_key: is_key.unwrap_or(false),
                     start_line,
                 };
                 // The files with code. A first run has no others here yet, and
@@ -7657,6 +7693,18 @@ impl GraphIndex {
         name: &str,
         referrer_id: i64,
     ) -> UniqueResolution {
+        self.resolve_unique_status(labels, name, referrer_id, false)
+    }
+
+    /// `of_something`: the name stands behind a dot, so that it may be the
+    /// member of an object.
+    fn resolve_unique_status(
+        &self,
+        labels: &[&str],
+        name: &str,
+        referrer_id: i64,
+        of_something: bool,
+    ) -> UniqueResolution {
         note_edge_resolution_work(1);
         let Some(referrer_file) = self.file_of(referrer_id) else {
             return UniqueResolution::Unresolved;
@@ -7682,11 +7730,16 @@ impl GraphIndex {
         }
         // A local Rust item shadows a glob import. Do not let Base export
         // hydration redirect a same-file reference to an imported namesake.
-        let candidates = self
+        let mut candidates = self
             .defs_named(labels, self.visible.name_there(referrer_file, name))
             .into_iter()
             .filter(|node| node.family == referrer_family)
             .collect::<Vec<_>>();
+        if !of_something && candidates.iter().any(|node| node.is_key) {
+            // `const { load } = require("./api")` gives it a name.
+            let imported = self.imported(referrer_file, name);
+            candidates.retain(|node| !node.is_key || imported == Some(node.id));
+        }
         let local = candidates
             .iter()
             .filter(|node| node.file_path == referrer_file)
@@ -8399,7 +8452,11 @@ impl GraphIndex {
                 }
             }
         }
-        if let Some(tgt) = self.by_qname(&edge.target_qualified_name) {
+        let of_something = is_of_something(edge);
+        if let Some(tgt) = self
+            .by_qname(&edge.target_qualified_name)
+            .filter(|node| of_something || !node.is_key)
+        {
             return Some(tgt.id);
         }
         let makes = edge.properties.get("makes").and_then(|how| how.as_str());
@@ -8417,7 +8474,7 @@ impl GraphIndex {
                 _ => None,
             };
         }
-        match self.resolve_unique_status_with_imports(&CALLABLE_LABELS, name, src_id) {
+        match self.resolve_unique_status(&CALLABLE_LABELS, name, src_id, of_something) {
             UniqueResolution::Unique(id) => Some(id),
             UniqueResolution::Unresolved => self
                 .resolve_unique_with_imports(&CONSTRUCTABLE_LABELS, name, src_id)
@@ -8570,6 +8627,10 @@ impl GraphIndex {
             if start.is_none() && self.is_foreign_module(file, local) {
                 return MemberCall::Outside;
             }
+            // `api.load()` with `const api = { load() {} }`.
+            if let Some(target) = self.member_of_object(file, local, name) {
+                return MemberCall::method(target);
+            }
             // `const Box = require("./box"); Box.make()`
             let class = self.imported(file, local).filter(|_| modules::is_js(file));
             let class = class.and_then(|id| self.by_id.get(&id));
@@ -8618,6 +8679,10 @@ impl GraphIndex {
                 && !self.is_imported_value(file, local)
             {
                 return MemberCall::Outside;
+            }
+        } else if let Some(object) = text("object") {
+            if let Some(target) = self.member_of_object(file, object, name) {
+                return MemberCall::method(target);
             }
         } else if let Some(value) = text("value") {
             let steps = member.get("path").and_then(|path| path.as_array());
@@ -8855,7 +8920,8 @@ impl GraphIndex {
         let telling = here || is_telling_name(name);
         match candidates.as_slice() {
             [] => MemberCall::Outside,
-            [only] if unknown && telling => MemberCall::method(only.id),
+            // `self.inner.close_all()` in `close_all` hands on to another one.
+            [only] if unknown && telling && only.id != src_id => MemberCall::method(only.id),
             // Types of the standard library have methods of that name, too, or
             // the receiver has a type, but none that this project declares.
             [only] if unknown || telling => MemberCall::Possible(vec![only.id]),
@@ -10206,7 +10272,9 @@ impl GraphIndex {
                 return own;
             }
         }
-        let found = self.resolve_unique_with_imports(labels, name, src_id)?;
+        let found = self
+            .resolve_unique_status(labels, name, src_id, is_of_something(edge))
+            .unique_id()?;
         let is_member = |id| {
             self.by_id
                 .get(&id)

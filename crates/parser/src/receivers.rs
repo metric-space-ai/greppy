@@ -12,6 +12,7 @@
 //!   `Holder.shape.copy()`, which another file declares. `"fn"` in place of
 //!   `"of"` starts from what a function returns, `shapes.build` that of the
 //!   module `shapes`.
+//! - `{"object": "api"}`: a member of `const api = { load() {} }`.
 //! - `{}`: a value whose type the source does not tell, with `"this"` the
 //!   `this` of a function that stands in no class.
 //!
@@ -2751,6 +2752,18 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// `api` with `const api = { load() {} }`.
+    fn is_object_named(&self, node: Node<'t>, scope: usize) -> bool {
+        self.lang == Lang::Js
+            && node.kind() == "identifier"
+            && self.lookup(self.text(node), scope).is_some_and(|binding| {
+                match binding.values.as_slice() {
+                    [(value, ..)] => crate::qualified::is_object(self.source, *value),
+                    _ => false,
+                }
+            })
+    }
+
     fn binding_type(&self, binding: &Binding<'t>, depth: usize) -> Option<Of> {
         if depth > MAX_DEPTH {
             return None;
@@ -3936,6 +3949,8 @@ impl<'t> Pass<'t, '_> {
                                 member["in"] = json!(this.name);
                             }
                             member
+                        } else if self.is_object_named(node, call.scope) {
+                            json!({ "object": name })
                         } else {
                             json!({})
                         });
