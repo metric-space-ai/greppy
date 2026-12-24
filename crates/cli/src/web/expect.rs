@@ -48,7 +48,18 @@ mod response_tests {
         };
         assert_eq!(pause_of(&["5s"]), Some(Duration::from_secs(5)));
         assert_eq!(pause_of(&["500ms"]), Some(Duration::from_millis(500)));
-        for other in ["css=#late", "5 items", "s", "2024"] {
+        assert_eq!(pause_of(&["time:3000"]), Some(Duration::from_secs(3)));
+        assert_eq!(pause_of(&["timeout=5"]), Some(Duration::from_secs(5)));
+        assert_eq!(pause_of(&["time=250ms"]), Some(Duration::from_millis(250)));
+        for other in [
+            "css=#late",
+            "5 items",
+            "s",
+            "2024",
+            "time:",
+            "time:soon",
+            "time",
+        ] {
             assert_eq!(pause_of(&[other]), None, "{other}");
         }
         assert_eq!(pause_of(&["5s", "--absent"]), None);
@@ -968,7 +979,21 @@ fn pause(condition: &Condition) -> Option<Duration> {
         return None;
     }
     let query = condition.query.as_deref()?.trim();
-    let (number, unit) = query.split_at(query.find(|c: char| !c.is_ascii_digit())?);
+    // `time:3000` and `timeout=5s`, which are no selectors either.
+    let named = ["timeout", "time"]
+        .iter()
+        .find_map(|word| query.strip_prefix(word)?.strip_prefix([':', '=']));
+    let query = named.unwrap_or(query);
+    let digits = query.find(|c: char| !c.is_ascii_digit());
+    let (number, unit) = query.split_at(digits.unwrap_or(query.len()));
+    // A bare `2024` is a text on the page. After `time:` it is a duration, and
+    // nobody means `3000` seconds or `5` milliseconds.
+    let unit = match unit {
+        "" if named.is_none() => return None,
+        "" if number.len() < 3 => "s",
+        "" => "ms",
+        unit => unit,
+    };
     let number = number.parse::<u64>().ok()?;
     let pause = match unit {
         "s" => Duration::from_secs(number),

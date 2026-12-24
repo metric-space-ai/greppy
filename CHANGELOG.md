@@ -168,6 +168,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - The first index after an update to a new version takes a third of the time in
   a large repository, 15 seconds instead of 46 for Django.
 
+### Web
+
+- `web wait time:3000` and `web wait timeout=5s` are a pause. They went to the
+  page as a selector and came back as a JavaScript syntax error.
+
 ## [0.4.11] — 2026-12-24
 
 ### Navigation
