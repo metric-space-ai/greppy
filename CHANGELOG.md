@@ -4,10 +4,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.12] — 2026-12-24
+
 ### Speed
 
-- Queries take a quarter to a half less time. Each one read all edges of the
-  project to look for a Rust library, also in a project without Rust.
+- Queries take up to half less time: `who-calls` in HarfBuzz 24 instead of 55 ms.
+  Each one read all edges of the project to look for a Rust library, also in a
+  project without Rust.
 - The index has four indexes less that others cover or that nothing asked for.
   Django's takes 19 MB less than with them, and writing it is faster. An index
   of an earlier version loses them the next time that it is updated.
