@@ -72,7 +72,9 @@ fn outer_bodies(root: Node<'_>, found: &mut Vec<(u32, u32)>) {
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
-        let body = body_of(node);
+        // Of two `if (…) {` for one `}`, in the halves of an `#ifdef`, the
+        // function seems to go on to the end of the file.
+        let body = body_of(node).filter(|_| !node.has_error());
         if let Some(body) = body {
             let (start, end) = (body.start_position().row, body.end_position().row);
             // A body without a brace begins with its first statement.
@@ -151,6 +153,7 @@ mod tests {
             ("a.dart", "int out1() {\n  int in1() { return 1; }\n  return in1();\n}\nclass Out2 {\n  int out3() { return 1; }\n}\n"),
             ("b.py", "def deco1(f):\n    def out1():\n        pass\n    def in1():\n        pass\n    f.out1 = out1\n    f.in1 = in1.now\n    return f\n"),
             ("b.js", "(function() {\n  function out1() {}\n  function in1() {}\n  window.out1 = out1;\n})();\n"),
+            ("b.cpp", "void out1() {\n#ifdef A\n  if (a) {\n#else\n  if (b) {\n#endif\n  }\n}\nstruct Out2 {};\nvoid out3() {\n  struct In1 {};\n}\n"),
             // There it is for all.
             ("a.sh", "out1() {\n  out2() {\n    echo\n  }\n}\n"),
             ("a.php", "<?php\nfunction out1() {\n  function out2() {}\n}\n"),
