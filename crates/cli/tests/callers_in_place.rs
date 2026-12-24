@@ -347,6 +347,83 @@ fn an_import_says_which_of_two_is_meant() {
 }
 
 #[test]
+fn a_name_from_elsewhere_is_not_the_one_of_the_project() {
+    let project = Project::new(
+        [
+            ("shop/__init__.py", ""),
+            // Not what `import datetime` gives.
+            ("shop/datetime.py", "def date(x):\n    return x\n"),
+            ("shop/filters.py", "def time(x):\n    return x\ndef total(x):\n    return x\n"),
+            ("shop/app/__init__.py", ""),
+            ("shop/app/models.py", "class Nice:\n    pass\n"),
+            (
+                "use.py",
+                "import datetime\nfrom datetime import time\ndef f():\n    return datetime.date(1), time(2), datetime.total(3)\n",
+            ),
+            (
+                "own.py",
+                "from shop.datetime import date\nfrom shop import filters\nfrom shop.filters import time\ndef g():\n    return date(1), time(2), filters.total(3)\n",
+            ),
+            // `shop` may be on the path of Python.
+            ("shop/other.py", "from app.models import Nice\ndef h():\n    return Nice()\n"),
+        ]
+        .map(|(file, text)| (file.to_owned(), text.to_owned())),
+    );
+    assert_eq!(
+        places(&project.users("shop/datetime.py::date")),
+        "own.py:1 own.py:5"
+    );
+    assert_eq!(
+        places(&project.users("shop/filters.py::time")),
+        "own.py:3 own.py:5"
+    );
+    assert_eq!(places(&project.users("shop/filters.py::total")), "own.py:5");
+    assert_eq!(
+        places(&project.users("shop/app/models.py::Nice")),
+        "shop/other.py:1 shop/other.py:3"
+    );
+}
+
+#[test]
+fn what_a_function_defines_is_not_used_by_other_files() {
+    let files = [
+        (
+            "a.py",
+            "def f():\n    def helper():\n        pass\n    helper()\n",
+        ),
+        (
+            "b.py",
+            "def g(helper=None):\n    return other.helper()\ndef h():\n    helper()\n",
+        ),
+        (
+            "a.ts",
+            "test('x', () => {\n  type Shape = string;\n  const s: Shape = 'a';\n});\n",
+        ),
+        (
+            "b.ts",
+            "import { Shape } from 'shapes';\nexport function g(x: Shape) {}\n",
+        ),
+        (
+            "a.rs",
+            "fn f() {\n    struct Unit;\n    let _u = Unit;\n}\n",
+        ),
+        ("b.rs", "use other::Unit;\nfn g(_: Unit) {}\n"),
+        // In Bash it is there for all.
+        ("a.sh", "setup() {\n  log() {\n    echo\n  }\n}\n"),
+        ("b.sh", "log\n"),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.to_owned(), text.to_owned())));
+    for (name, users) in [
+        ("a.py::helper", "a.py:4"),
+        ("a.ts::Shape", "a.ts:3"),
+        ("a.rs::Unit", "a.rs:3"),
+        ("a.sh::log", "b.sh:1"),
+    ] {
+        assert_eq!(places(&project.users(name)), users, "{name}");
+    }
+}
+
+#[test]
 fn new_means_the_own_class_also_without_a_constructor() {
     let files = [
         ("A.java", "package p;\nclass A {\n  void f() { new Base(); }\n  static class Base { int v; }\n}\n"),

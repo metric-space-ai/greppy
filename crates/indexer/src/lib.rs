@@ -8270,6 +8270,10 @@ impl GraphIndex {
                 }
                 return MemberCall::Outside;
             }
+            // `import datetime`, although some package has a `datetime.py`.
+            if start.is_none() && self.is_foreign_module(file, local) {
+                return MemberCall::Outside;
+            }
             let functions = self
                 .defs_named(&["Function", "Class", "Struct"], name)
                 .into_iter()

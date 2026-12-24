@@ -270,10 +270,7 @@ impl Modules {
         let mut best: Option<(usize, &str)> = None;
         let mut tie = false;
         for (module, file) in self.by_name.get(last)? {
-            let ends = module
-                .strip_suffix(path)
-                .is_some_and(|start| start.is_empty() || start.ends_with('/'));
-            if !ends || !accept(&module[..module.len() - path.len()]) {
+            if !is_end_of(path, module, &accept) {
                 continue;
             }
             let near = shared(file);
@@ -395,6 +392,13 @@ impl GraphIndex {
             .flatten()
     }
 
+    /// Python looks in the folders it starts from. Those are no packages.
+    fn is_start_of_python(&self, folder: &str) -> bool {
+        !["__init__.py", "__init__.pyi"]
+            .iter()
+            .any(|init| self.known_files.contains(&join(folder, init)))
+    }
+
     fn python_module(&self, importer: &str, module: &str) -> Option<String> {
         let name = module.trim_start_matches('.');
         let path = name.replace('.', "/");
@@ -417,12 +421,7 @@ impl GraphIndex {
             }
             return known(from);
         }
-        // Python looks in the folders it starts from. Those are no packages.
-        let starts = |folder: &str| {
-            !["__init__.py", "__init__.pyi"]
-                .iter()
-                .any(|init| self.known_files.contains(&join(folder, init)))
-        };
+        let starts = |folder: &str| self.is_start_of_python(folder);
         loop {
             if starts(from) {
                 if let Some(file) = known(from) {
@@ -505,7 +504,14 @@ impl GraphIndex {
                 }
                 let Some(from) = self.module_file(file, module) else {
                     let first = module.split('.').next().unwrap_or("");
-                    if python && !first.is_empty() && !self.modules.python_names.contains(first) {
+                    let is_foreign = match python {
+                        // Although it has a `datetime.py`, `datetime` is none of its own.
+                        true if first.is_empty() => false,
+                        true if !self.modules.python_names.contains(first) => true,
+                        true => self.is_foreign_module(file, local),
+                        false => self.is_foreign_js(module),
+                    };
+                    if is_foreign {
                         foreign.push((file.clone(), local.clone()));
                     }
                     continue;
@@ -664,6 +670,35 @@ impl GraphIndex {
         Some(self.exported(&from, there, &["Variable"], 0, &mut HashSet::new()))
     }
 
+    /// Whether the JavaScript `module` is a package of others: it has no path,
+    /// and nothing here is called so.
+    fn is_foreign_js(&self, module: &str) -> bool {
+        let path = module.trim_start_matches("node:");
+        let is_path = path.starts_with(['.', '/', '~', '#', '$']) || path.starts_with("@/");
+        let names = path.split('/').filter(|part| !part.starts_with('@'));
+        let known = |part: &str| self.modules.by_name.contains_key(part);
+        let packages = &self.modules.packages;
+        let is_ours = |name: &String| {
+            let rest = path.strip_prefix(name.as_str());
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        !is_path && !names.into_iter().any(known) && !packages.keys().any(is_ours)
+    }
+
+    /// Whether a file here could be the Python `module`: one of several of that
+    /// name, or `app/models.py` for `app.models` wherever `app` is.
+    fn is_perhaps_in_project(&self, module: &str) -> bool {
+        let is_known = |path: &str, accept: &dyn Fn(&str) -> bool| {
+            let last = path.rsplit('/').next().unwrap_or(path);
+            let named = self.modules.by_name.get(last);
+            named.is_some_and(|named| named.iter().any(|(one, _)| is_end_of(path, one, accept)))
+        };
+        let path = module.replace('.', "/");
+        let first = path.split('/').next().unwrap_or(&path);
+        let is_start = |start: &str| self.is_start_of_python(start.trim_end_matches('/'));
+        is_known(first, &is_start) || path != first && is_known(&path, &|_| true)
+    }
+
     /// Whether `file` imports `name` from outside of the project.
     pub(super) fn is_foreign_module(&self, file: &str, name: &str) -> bool {
         self.modules
@@ -676,6 +711,7 @@ impl GraphIndex {
                     && [first, module, &whole]
                         .iter()
                         .all(|module| self.module_file(file, module).is_none())
+                    && !self.is_perhaps_in_project(module)
             })
     }
 
@@ -700,6 +736,12 @@ impl GraphIndex {
         }
         None
     }
+}
+
+/// Whether `module` ends with `path`, and `accept` what comes before it.
+fn is_end_of(path: &str, module: &str, accept: impl Fn(&str) -> bool) -> bool {
+    let start = module.strip_suffix(path);
+    start.is_some_and(|start| (start.is_empty() || start.ends_with('/')) && accept(start))
 }
 
 fn without_js_extension(path: &str) -> &str {
