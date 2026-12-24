@@ -1716,6 +1716,41 @@ const USAGE_LABELS: [&str; 21] = [
     "Macro",
 ];
 
+/// What a name alone may mean in `file`.
+fn usage_labels(file: &str) -> [&'static str; 21] {
+    USAGE_LABELS.map(|label| match label {
+        "Field" if names_owners(file) => "",
+        _ => label,
+    })
+}
+
+/// Whether a language names a field only with what it belongs to.
+fn names_owners(file: &str) -> bool {
+    file.ends_with(".go") || file.ends_with(".php") || modules::is_js(file)
+}
+
+/// Whether a method may name a field of its class alone.
+fn takes_own_fields(file: &str) -> bool {
+    let ending = file.rsplit('.').next().unwrap_or_default();
+    matches!(
+        ending,
+        "java"
+            | "cs"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "swift"
+            | "dart"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "hxx"
+            | "h"
+    )
+}
+
 /// Every name-based resolve obeys the resolver's uniqueness rule: a hit
 /// only when the name maps to exactly one definition project-wide; zero
 /// or ambiguous → skipped (never guessed). An edge whose source qname
@@ -7883,7 +7918,7 @@ impl GraphIndex {
         let file = edge.file_path.as_str();
         if let Some(module) = text(MODULE) {
             let found = self.member_of_module(file, module, name).or_else(|| {
-                let named = self.defs_named(&USAGE_LABELS, name).into_iter();
+                let named = self.defs_named(&usage_labels(file), name).into_iter();
                 let named = named.filter(NodeLite::seen_from(file)).collect();
                 let mut there = self.in_module(file, module, module, named).into_iter();
                 there
@@ -8238,11 +8273,10 @@ impl GraphIndex {
     fn member_call(&self, src_id: i64, edge: &ExtractedEdge) -> MemberCall {
         let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
         let is_read = matches!(&*edge.edge_type, "USAGE" | "USES");
-        let Some(member) = edge
-            .properties
-            .get("member")
-            .filter(|member| edge.edge_type == "CALLS" || is_read && member.is_object())
-        else {
+        let Some(member) = edge.properties.get("member").filter(|member| {
+            let is_told = member.as_object().is_some_and(|member| !member.is_empty());
+            edge.edge_type == "CALLS" || is_read && is_told
+        }) else {
             // `[box half]` in Objective-C is no call of the function `half`.
             let message = [".m", ".mm"]
                 .iter()
@@ -8417,8 +8451,13 @@ impl GraphIndex {
         let mut hands_on = false;
         if let Some((owner, file)) = &owner {
             if is_read {
-                let read = self.method_of(owner, name, file);
-                let read = read.or_else(|| self.field_of(owner, name, file));
+                // Beside the method `size()` Java and PHP may have a field.
+                let fields_apart = file.ends_with(".java") || file.ends_with(".php");
+                let read = fields_apart.then(|| self.field_of(owner, name, file));
+                let read = read
+                    .flatten()
+                    .or_else(|| self.method_of(owner, name, file))
+                    .or_else(|| self.field_of(owner, name, file));
                 return read.map_or(MemberCall::ByName, MemberCall::method);
             }
             if let Some((target, overrides)) = self.method_with_overrides(owner, name, file) {
@@ -8426,6 +8465,10 @@ impl GraphIndex {
             }
             if let Some(ty) = self.nested_type(owner, name, file) {
                 return MemberCall::method(ty.id);
+            }
+            // `ops->open(file)`: a field that holds a function.
+            if let Some(field) = self.field_of(owner, name, file) {
+                return MemberCall::method(field);
             }
             if member.get("implicit").is_some() {
                 return MemberCall::ByName;
@@ -9691,6 +9734,7 @@ impl GraphIndex {
         {
             return self.resolve_rust_field_access(edge, src_id);
         }
+        let usage_labels = usage_labels(&edge.file_path);
         let labels = if edge
             .properties
             .get("rust_type_reference")
@@ -9706,7 +9750,7 @@ impl GraphIndex {
             // A macro is used with its `!` only.
             &USAGE_LABELS[..USAGE_LABELS.len() - 1]
         } else {
-            &USAGE_LABELS[..]
+            &usage_labels
         };
         let name = edge
             .properties
@@ -9756,6 +9800,19 @@ impl GraphIndex {
         }
         if edge.properties.get("bare").is_some() {
             return self.resolve_bare_name(labels, name, src_id);
+        }
+        // `size` in a method of a class that has a `size`.
+        if edge.properties.get("member").is_none() && takes_own_fields(&edge.file_path) {
+            let user = &edge.source_qualified_name;
+            let owner = self
+                .by_id
+                .get(&src_id)
+                .filter(|user| user.label == "Method");
+            let owner = owner.and_then(|_| user.rsplit("::").nth(1));
+            let own = owner.and_then(|owner| self.field_of(owner, name, &edge.file_path));
+            if own.is_some() {
+                return own;
+            }
         }
         self.resolve_unique_with_imports(labels, name, src_id)
     }
@@ -10289,6 +10346,11 @@ impl GraphIndex {
         let src = self.by_qname(&edge.source_qualified_name)?;
         let src_id = src.id;
         match edge.properties.get(name_prop).and_then(|v| v.as_str()) {
+            // An import of `Box` means that one, although a class of this file has
+            // a `Box` within it.
+            Some(name) if self.names_a_package(&edge.file_path, name) => {
+                self.imported_from_package(&edge.file_path, name)
+            }
             Some(name) if !name.is_empty() => {
                 self.resolve_unique_with_imports(labels, name, src_id)
             }

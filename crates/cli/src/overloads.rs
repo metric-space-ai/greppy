@@ -110,6 +110,25 @@ pub(crate) fn with_overloads(store: &Store, ids: Vec<i64>) -> Result<Vec<i64>> {
     Ok(all)
 }
 
+/// The field `size` beside a method `size()` of the same Java or PHP class,
+/// which no one means who asks for the method.
+pub(crate) fn field_beside(store: &Store, ids: &[i64]) -> Result<Option<Node>> {
+    for id in ids {
+        let Some(node) = store.get_node(*id)?.filter(|node| node.label == "Method") else {
+            continue;
+        };
+        for number in 2.. {
+            let name = format!("{}#{number}", family(&node));
+            match store.get_node_by_qname(&node.project, &name)? {
+                Some(other) if other.label == "Field" => return Ok(Some(other)),
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// `over#2` as `over` and `#2`.
 pub(crate) fn split_number(symbol: &str) -> Option<(&str, &str)> {
     let at = symbol.rfind('#')?;

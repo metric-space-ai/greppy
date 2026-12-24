@@ -201,6 +201,8 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
             !named && !around.ends_with("declarator") && !around.contains("type_parameter")
         }
         ("cpp" | "cuda", "namespace_identifier") => is_field("scope"),
+        // `@Mark`, `@shop.Mark`, `[Mark]`
+        ("java" | "groovy" | "csharp", "identifier") if is_in_annotation(node) => true,
         ("csharp", "identifier") => {
             is_field("type")
                 || is_field("returns")
@@ -248,6 +250,8 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
             let target = target.map_or("", |target| node_text(source, target));
             !matches!(target, "defmodule" | "alias" | "import" | "require" | "use")
         }
+        // A constant as well: `const plain = Mark(0);`
+        ("dart", "identifier") => is_in_annotation(node),
         ("erlang", "atom") => around == "record_name",
         ("erlang", "var") => around == "macro_call_expr",
         ("protobuf", "identifier") => {
@@ -269,6 +273,30 @@ fn use_of(language: &str, source: &[u8], node: Node<'_>, known: &HashSet<&str>) 
         _ => false,
     };
     of_name.then_some(Use::Name)
+}
+
+/// Whether `node` is the name of an annotation, and not what comes before it.
+fn is_in_annotation(node: Node<'_>) -> bool {
+    let mut name = node;
+    let mut around = node.up();
+    while let Some(path) = around.filter(|around| {
+        matches!(
+            around.kind(),
+            "scoped_identifier" | "qualified_name" | "qualified"
+        )
+    }) {
+        let count = path.named_child_count();
+        if path.named_child(count.saturating_sub(1)) != Some(name) {
+            return false;
+        }
+        (name, around) = (path, path.up());
+    }
+    around.is_some_and(|around| {
+        matches!(
+            around.kind(),
+            "annotation" | "marker_annotation" | "attribute"
+        ) && around.child_by_field_name("name") == Some(name)
+    })
 }
 
 enum Use {
@@ -322,13 +350,12 @@ pub(crate) fn add_uses(
                     "" => module.clone(),
                     rest => format!("{module}.{rest}"),
                 });
-                if !name.is_empty() && seen.insert((line, name)) {
-                    let name = full.as_deref().unwrap_or(name);
-                    let after = definitions.partition_point(|(start, ..)| *start <= line);
-                    let around = definitions[..after]
-                        .iter()
-                        .rev()
-                        .find(|(_, end, _)| *end >= line);
+                let after = definitions.partition_point(|(start, ..)| *start <= line);
+                let around = definitions[..after]
+                    .iter()
+                    .rev()
+                    .find(|(_, end, _)| *end >= line);
+                let mut add = |name: &str| {
                     let (edge_type, key) = match used {
                         Use::Type => ("TYPE_REF", "type_name"),
                         Use::Name => ("USAGE", "ref_name"),
@@ -348,6 +375,13 @@ pub(crate) fn add_uses(
                         line,
                         properties,
                     });
+                };
+                if !name.is_empty() && seen.insert((line, name)) {
+                    add(full.as_deref().unwrap_or(name));
+                }
+                // `[Mark]` is short for `[MarkAttribute]`.
+                if language == "csharp" && !name.ends_with("Attribute") && is_in_annotation(node) {
+                    add(&format!("{name}Attribute"));
                 }
             }
         }

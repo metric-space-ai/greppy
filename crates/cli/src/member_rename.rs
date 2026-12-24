@@ -690,6 +690,21 @@ fn places(
         }
     }
 
+    // Lines that read a field of the name, which is another one.
+    let mut read: HashSet<Line> = HashSet::new();
+    if let Some(first) = methods.first() {
+        for value in store.list_nodes_by_name(&first.project, name, LIMIT)? {
+            if !matches!(&*value.label, "Field" | "Variable") || family.contains(&value.id) {
+                continue;
+            }
+            for edge in store.incoming_edges(value.id, None, LIMIT)? {
+                if let Some(source) = store.get_node(edge.source_id)? {
+                    let lines = lines_of(&edge.properties);
+                    read.extend(lines.map(|line| (source.file_path.clone(), line)));
+                }
+            }
+        }
+    }
     // What else has the old name in the files that change.
     let mut left = BTreeSet::new();
     for (path, spans) in &plan.scopes {
@@ -710,7 +725,7 @@ fn places(
             let stays = [spans, &definitions, &keys]
                 .iter()
                 .all(|known| !known.contains(&site));
-            if stays && !other.contains(&here) {
+            if stays && !other.contains(&here) && !read.contains(&here) {
                 left.insert(here);
             }
         }

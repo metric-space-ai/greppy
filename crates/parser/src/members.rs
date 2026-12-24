@@ -76,6 +76,12 @@ impl Types {
 
 /// The names that `node` gives to members of the type around it.
 fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static str, Node<'t>)> {
+    let around = |kind: &str| node.up().filter(|around| around.kind() == kind);
+    let first = |kind: &str| {
+        let mut cursor = node.walk();
+        let mut parts = node.named_children(&mut cursor);
+        parts.find(|part| part.kind() == kind)
+    };
     let field =
         |label, name: Option<Node<'t>>| name.map(|name| (label, name)).into_iter().collect();
     let has = |word: &str| {
@@ -83,12 +89,28 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
             .any(|part| node_text(source, part) == word)
     };
     match (language, node.kind()) {
-        ("typescript" | "tsx" | "javascript", "public_field_definition" | "field_definition")
-            if has("static") =>
-        {
+        ("typescript" | "tsx" | "javascript", "public_field_definition" | "field_definition") => {
             let name = node.child_by_field_name("name");
             field("Field", name.or(node.child_by_field_name("property")))
         }
+        ("typescript" | "tsx", "property_signature")
+            if around("interface_body").is_some()
+                || around("object_type")
+                    .and_then(|object| object.up())
+                    .is_some_and(|alias| alias.kind() == "type_alias_declaration") =>
+        {
+            field("Field", node.child_by_field_name("name"))
+        }
+        // `constructor(private size: number)`
+        ("typescript" | "tsx", "required_parameter" | "optional_parameter")
+            if first("accessibility_modifier").is_some() || has("readonly") =>
+        {
+            field("Field", node.child_by_field_name("pattern"))
+        }
+        ("go", "field_declaration") => node
+            .children_by_field_name("name", &mut node.walk())
+            .map(|name| ("Field", name))
+            .collect(),
         ("python", "assignment") => {
             let name = node
                 .child_by_field_name("left")
@@ -113,13 +135,70 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
             .map(|name| ("Variable", name))
             .collect(),
         ("php", "const_element") => field("Field", node.named_child(0)),
+        ("php", "property_element" | "property_promotion_parameter") => {
+            let variable = node.child_by_field_name("name");
+            field(
+                "Field",
+                variable.and_then(|variable| variable.named_child(0)),
+            )
+        }
         ("php", "enum_case") => field("Variable", node.child_by_field_name("name")),
         ("scala", "simple_enum_case" | "full_enum_case") => {
             field("Variable", node.child_by_field_name("name"))
         }
+        ("kotlin", "class_parameter") if has("val") || has("var") => field(
+            "Field",
+            first("identifier").or_else(|| first("simple_identifier")),
+        ),
+        ("scala", "class_parameter") => {
+            let is_case = || {
+                let class = around("class_parameters").and_then(|all| all.up());
+                class.is_some_and(|class| {
+                    let mut cursor = class.walk();
+                    let mut parts = class.children(&mut cursor);
+                    parts.any(|part| part.kind() == "case")
+                })
+            };
+            let is_field = has("val") || has("var") || is_case();
+            field(
+                "Field",
+                node.child_by_field_name("name").filter(|_| is_field),
+            )
+        }
+        // `attr_reader :size` defines the method `size`.
+        ("ruby", "call") if is_attribute(source, node) => {
+            let names = node.child_by_field_name("arguments");
+            names.map_or_else(Vec::new, |names| {
+                let mut cursor = names.walk();
+                let names = names.named_children(&mut cursor);
+                names
+                    .filter(|name| name.kind() == "simple_symbol")
+                    .map(|name| ("Method", name))
+                    .collect()
+            })
+        }
+        ("dart", "initialized_identifier")
+            if around("initialized_identifier_list")
+                .and_then(|list| list.up())
+                .and_then(|declaration| declaration.up())
+                .is_some_and(|member| member.kind() == "class_member") =>
+        {
+            field("Field", node.child_by_field_name("name"))
+        }
         ("dart", "static_final_declaration") => field("Field", node.child_by_field_name("name")),
         _ => Vec::new(),
     }
+}
+
+fn is_attribute(source: &[u8], call: Node<'_>) -> bool {
+    let method = call.child_by_field_name("method");
+    call.child_by_field_name("receiver").is_none()
+        && method.is_some_and(|method| {
+            matches!(
+                node_text(source, method),
+                "attr_reader" | "attr_writer" | "attr_accessor"
+            )
+        })
 }
 
 fn is_constant(name: &str) -> bool {
@@ -139,7 +218,7 @@ pub(crate) fn define(
     let adds = renames
         || matches!(
             language,
-            "dart" | "javascript" | "php" | "python" | "tsx" | "typescript"
+            "dart" | "go" | "javascript" | "php" | "python" | "tsx" | "typescript"
         );
     if !adds {
         return;
@@ -180,8 +259,12 @@ pub(crate) fn define(
     let mut added = Vec::new();
     each(root, &mut |node| {
         for (label, name) in defined(language, source, node) {
-            let name = node_text(source, name);
-            let line = node.start_position().row as u32 + 1;
+            let line = match label {
+                "Method" => name.start_position().row,
+                _ => node.start_position().row,
+            } as u32
+                + 1;
+            let name = node_text(source, name).trim_start_matches(':');
             if name.is_empty() || known.contains(&(name, line)) {
                 continue;
             }

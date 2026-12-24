@@ -1362,3 +1362,178 @@ fn a_value_of_another_file_has_the_methods_of_its_type() {
         assert_eq!(places(&certain), expected, "{users:?}");
     }
 }
+
+/// A getter, a property or a field is read without `()`.
+#[test]
+fn a_member_that_is_read_is_used() {
+    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+        (
+            "A.size",
+            &[
+                ("a.ts", "export class A { get size() { return 1; } }\nexport class Low { get size() { return 2; } }\n"),
+                ("b.ts", "import { A, Low } from './a';\nexport function f(xs: A[], low: Low) {\n  const p = xs[0].size;\n  const { size } = new A();\n  return low.size;\n}\n"),
+            ],
+            "b.ts:3 b.ts:4",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.ts", "export interface A { size: number }\nexport interface Low { size: number }\nexport function size() {}\n"),
+                ("b.ts", "import { A, Low, size } from './a';\nexport function f(a: A, low: Low) {\n  size();\n  return a.size + size.length;\n}\n"),
+            ],
+            "b.ts:4",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.kt", "class A(val size: Int)\nclass Low(val size: Int)\n"),
+                ("b.kt", "fun f(a: A, low: Low): Int {\n  val x = a.size\n  return low.size\n}\n"),
+            ],
+            "b.kt:2",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.swift", "struct A { var size: Int { 1 } }\nstruct Low { var size: Int { 2 } }\n"),
+                ("b.swift", "func f(a: A, low: Low) -> Int {\n  let x = a.size\n  return low.size\n}\n"),
+            ],
+            "b.swift:2",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.dart", "class A { int size = 1; }\nclass Low { int get size => 2; }\n"),
+                ("b.dart", "import 'a.dart';\nint f(A a, Low low) {\n  final x = a.size;\n  return low.size;\n}\n"),
+            ],
+            "b.dart:3",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.scala", "case class A(size: Int)\nclass Low { def size = 2 }\n"),
+                ("b.scala", "object U {\n  def f(a: A) = a.size\n  def g(low: Low) = low.size\n}\n"),
+            ],
+            "b.scala:2",
+        ),
+        (
+            "A.Size",
+            &[
+                ("a.go", "package a\ntype A struct{ Size, Rest int }\ntype Low struct{ Size int }\ntype Size struct{}\n"),
+                ("b.go", "package a\nfunc f(a A, low Low) int {\n\tvar s Size\n\t_ = s\n\t_ = low.Size\n\treturn a.Size\n}\n"),
+            ],
+            "b.go:6",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.php", "<?php\nclass A { public int $size = 1; }\nclass Low { public int $size = 2; }\n"),
+                ("b.php", "<?php\nfunction f(A $a, Low $low) {\n  $x = $a->size;\n  return $low->size;\n}\n"),
+            ],
+            "b.php:3",
+        ),
+        (
+            "A.size",
+            &[
+                ("a.rb", "class A\n  attr_reader :size\nend\nclass Low\n  attr_reader :size\nend\n"),
+                ("b.rb", "def f\n  a = A.new\n  a.size\n  Low.new.size\nend\n"),
+            ],
+            "b.rb:3",
+        ),
+        (
+            "A::size",
+            &[
+                ("a.h", "struct A { int rest, size; int (*run)(int); };\nstruct Low { int size; };\n"),
+                ("b.c", "#include \"a.h\"\nint f(struct A *a, struct Low *low) {\n  int x = a->size;\n  return low->size;\n}\n"),
+            ],
+            "b.c:3",
+        ),
+        // A field that holds a function is called.
+        (
+            "A::run",
+            &[
+                ("a.h", "struct A { int rest, size; int (*run)(int); };\n"),
+                ("b.c", "#include \"a.h\"\nint f(struct A *a) {\n  return a->run(1);\n}\n"),
+            ],
+            "b.c:3",
+        ),
+        // Of two classes with a `size` a method that says `size` means its own.
+        (
+            "Low.size",
+            &[
+                ("a.java", "class A { int size; }\n"),
+                ("b.java", "class Low {\n  int size;\n  int f(A a) {\n    int x = a.size;\n    return size;\n  }\n}\n"),
+            ],
+            "b.java:5",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        assert_eq!(places(&certain(files, name)), *expected, "{name} {files:?}");
+    }
+}
+
+/// A Java class may have a field and a method of one name.
+#[test]
+fn a_field_and_a_method_of_one_name_are_two() {
+    let files: &[(&str, &str)] = &[
+        ("a.java", "class A {\n  boolean lenient;\n  A lenient() {\n    lenient = true;\n    return this;\n  }\n}\n"),
+        ("b.java", "class B {\n  void f(A a) {\n    a.lenient();\n  }\n  boolean g(A a) {\n    return a.lenient;\n  }\n}\n"),
+    ];
+    assert_eq!(places(&certain(files, "a.java::A::lenient")), "b.java:3");
+    assert_eq!(places(&certain(files, "a.java::A::lenient#2")), "b.java:6");
+}
+
+/// `@Mark` in Java and Groovy, `[Mark]` in C#, a constant in Dart.
+#[test]
+fn an_annotation_uses_its_type() {
+    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+        (
+            "a/Mark.java::Mark",
+            &[
+                ("a/Mark.java", "package a;\npublic @interface Mark {}\n"),
+                ("b.java", "import a.Mark;\n@Mark\nclass B {\n  @a.Mark void f() {}\n  static class Low { class Mark {} }\n  @Mark int x;\n}\n"),
+            ],
+            "b.java:2 b.java:4 b.java:6",
+        ),
+        (
+            "Mark",
+            &[
+                ("Mark.groovy", "@interface Mark { String value() }\n"),
+                ("b.groovy", "@Mark('x')\nclass B {\n  @Mark('y') def f() {}\n}\n"),
+            ],
+            "b.groovy:1 b.groovy:3",
+        ),
+        (
+            "MarkAttribute",
+            &[
+                ("a.cs", "class MarkAttribute : System.Attribute {}\n"),
+                ("b.cs", "[Mark]\nclass B {\n  [MarkAttribute] void F() {}\n}\n"),
+            ],
+            "b.cs:1 b.cs:3",
+        ),
+        (
+            "mark",
+            &[
+                ("a.dart", "const mark = 1;\n"),
+                ("b.dart", "import 'a.dart';\nclass B {\n  @mark void f() {}\n}\n"),
+            ],
+            "b.dart:3",
+        ),
+    ];
+    for (name, files, expected) in cases {
+        assert_eq!(places(&certain(files, name)), *expected, "{name} {files:?}");
+    }
+}
+
+/// The uses of `name` in the files `b.*` that are proven.
+fn certain(files: &[(&str, &str)], name: &str) -> Vec<String> {
+    let files = files
+        .iter()
+        .map(|(file, text)| ((*file).into(), (*text).into()));
+    let users = Project::new(files).users(name);
+    let certain = users.split(|line| line.starts_with("possible")).next();
+    let certain = certain.unwrap_or_default().iter();
+    certain
+        .filter(|line| line.starts_with("b."))
+        .cloned()
+        .collect()
+}

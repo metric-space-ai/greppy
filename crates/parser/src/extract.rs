@@ -9541,21 +9541,8 @@ fn c_cpp_named_type_members(
         };
         match child.kind() {
             // Struct / class / union body field → a Field node
-            // (qname `{class}.{name}`). Function-pointer fields are skipped.
-            "field_declaration" => {
-                if label != "Class" {
-                    continue;
-                }
-                if c_cpp_is_func_ptr_field(child) {
-                    continue;
-                }
-                let Some(name_node) = c_cpp_field_name_node(child) else {
-                    continue;
-                };
-                let fname = node_text(source, name_node);
-                if fname.is_empty() {
-                    continue;
-                }
+            // (qname `{class}.{name}`), one for each name of `int a, *b;`.
+            "field_declaration" if label == "Class" => {
                 let mut props = serde_json::Map::new();
                 if let Some(ty) = child.child_by_field_name("type") {
                     props.insert(
@@ -9563,15 +9550,18 @@ fn c_cpp_named_type_members(
                         serde_json::Value::String(node_text(source, ty).to_string()),
                     );
                 }
-                result.nodes.push(ExtractedNode {
-                    label: "Field".into(),
-                    name: fname.to_string(),
-                    qualified_name: format!("{owner_prefix}::{fname}"),
-                    file_path: file_path.to_string(),
-                    start_line: child.start_position().row as u32 + 1,
-                    end_line: crate::last_line(child),
-                    properties: serde_json::Value::Object(props),
-                });
+                for name in c_cpp_field_names(child) {
+                    let name = node_text(source, name);
+                    result.nodes.push(ExtractedNode {
+                        label: "Field".into(),
+                        name: name.to_string(),
+                        qualified_name: format!("{owner_prefix}::{name}"),
+                        file_path: file_path.to_string(),
+                        start_line: child.start_position().row as u32 + 1,
+                        end_line: crate::last_line(child),
+                        properties: serde_json::Value::Object(props.clone()),
+                    });
+                }
             }
             // Enum body member → a Variable node (qname `{enum}.{name}`).
             "enumerator" => {
@@ -9603,38 +9593,36 @@ fn c_cpp_named_type_members(
     }
 }
 
-/// The identifier node naming a C / C++ `field_declaration`: the `declarator`
-/// field, unwrapping a single `pointer_declarator` / `array_declarator` layer
-/// to its inner declarator. Returns `None` when the field has no plain
-/// declarator (e.g. an anonymous struct member).
-fn c_cpp_field_name_node(field: Node<'_>) -> Option<Node<'_>> {
-    let name_node = field
-        .child_by_field_name("declarator")
-        .or_else(|| field.child_by_field_name("name"))?;
-    match name_node.kind() {
-        "pointer_declarator" | "array_declarator" => name_node.child_by_field_name("declarator"),
-        _ => Some(name_node),
-    }
+/// The names that a C / C++ `field_declaration` declares: `a`, `b` and `run` of
+/// `int a, *b, (*run)(int);`. A method that is only declared is none.
+fn c_cpp_field_names(field: Node<'_>) -> Vec<Node<'_>> {
+    field
+        .children_by_field_name("declarator", &mut field.walk())
+        .filter_map(c_cpp_declared_field)
+        .collect()
 }
 
-/// Whether a `field_declaration`'s declarator chain is a function pointer
-/// (`void (*fn)(int)`), which is skipped.
-fn c_cpp_is_func_ptr_field(field: Node<'_>) -> bool {
-    let mut decl = field.child_by_field_name("declarator");
-    let mut depth = 0;
-    while let Some(cur) = decl {
-        if depth >= 8 {
-            break;
+fn c_cpp_declared_field(mut node: Node<'_>) -> Option<Node<'_>> {
+    let mut is_pointer = false;
+    let mut is_function = false;
+    while node.kind() != "field_identifier" {
+        match node.kind() {
+            // The pointer of `*make()` belongs to what it gives.
+            "function_declarator" => (is_function, is_pointer) = (true, false),
+            "pointer_declarator" | "reference_declarator" => is_pointer = true,
+            _ => {}
         }
-        if cur.kind() == "function_declarator" {
-            return true;
-        }
-        decl = cur
-            .child_by_field_name("declarator")
-            .or_else(|| (0..cur.named_child_count()).find_map(|k| cur.named_child(k)));
-        depth += 1;
+        let inner = node.child_by_field_name("declarator");
+        node = inner.or_else(|| {
+            let is_name = |part: &Node<'_>| {
+                part.kind().ends_with("declarator") || part.kind() == "field_identifier"
+            };
+            (0..node.named_child_count())
+                .filter_map(|at| node.named_child(at))
+                .find(is_name)
+        })?;
     }
-    false
+    (!is_function || is_pointer).then_some(node)
 }
 
 /// First named child of `node` whose kind is `kind`.
@@ -11839,7 +11827,11 @@ fn is_kotlin_builtin_type(name: &str) -> bool {
 
 /// Java-grammar class-like declaration kinds. `interface_declaration` is folded
 /// into "Class" (there is no distinct interface node kind for Groovy).
-const GROOVY_CLASS_KINDS: [&str; 2] = ["class_declaration", "interface_declaration"];
+const GROOVY_CLASS_KINDS: [&str; 3] = [
+    "class_declaration",
+    "interface_declaration",
+    "annotation_type_declaration",
+];
 
 fn extract_groovy(
     d: &'static crate::registry::LangDef,
@@ -11875,7 +11867,7 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "class_declaration" | "interface_declaration" => {
+            kind if GROOVY_CLASS_KINDS.contains(&kind) => {
                 let Some(name) = node
                     .child_by_field_name("name")
                     .map(|n| node_text(source, n).to_string())
@@ -11905,10 +11897,13 @@ fn groovy_defs_pass(source: &[u8], root: Node<'_>, file_path: &str, result: &mut
                         groovy_class_members(source, body, &name, file_path, result);
                     }
                 }
-                // Do NOT descend past the class into its bodies via the generic
-                // stack: `groovy_class_members` already handled direct members,
-                // and C does not re-walk method bodies for further defs. But a
-                // nested class inside the body is rare and out of scope here.
+                // `groovy_class_members` already handled the direct members, so
+                // of the body only the types within it are left.
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut c = body.walk();
+                    let types = body.named_children(&mut c);
+                    stack.extend(types.filter(|of| GROOVY_CLASS_KINDS.contains(&of.kind())));
+                }
             }
             // Top-level (script) function → a "Function". The Java grammar
             // parses a `def f(){}` as `function_definition` and a *typed*

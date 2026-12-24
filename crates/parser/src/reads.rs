@@ -17,7 +17,8 @@ pub const READ: &str = "read";
 pub struct Read {
     pub(crate) line: u32,
     pub(crate) name: String,
-    pub(crate) member: Value,
+    /// Nothing, if the file does not tell the type.
+    pub(crate) member: Option<Value>,
 }
 
 /// Write the reads of `result` to its uses, and add those that it has not got.
@@ -52,7 +53,7 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
         .map(|node| (node.start_line, node.end_line, &*node.qualified_name))
         .collect();
     definitions.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
-    let mut seen: HashMap<(u32, &str), Vec<&Value>> = HashMap::new();
+    let mut seen: HashMap<(u32, &str), Vec<&Option<Value>>> = HashMap::new();
     let (mut told, mut added) = (Vec::new(), Vec::new());
     for read in &reads {
         let key = (read.line, &*read.name);
@@ -62,17 +63,20 @@ pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut
         }
         let uses = known.get(&key).filter(|_| is_alone(read.line, &read.name));
         if let Some(at) = uses.and_then(|uses| uses.get(before.len())) {
-            told.push((*at, read.member.clone()));
+            told.push((*at, read.member.clone().unwrap_or_else(|| json!({}))));
             before.push(&read.member);
             continue;
         }
         before.push(&read.member);
+        let Some(member) = &read.member else {
+            continue;
+        };
         let after = definitions.partition_point(|(start, ..)| *start <= read.line);
         let around = definitions[..after]
             .iter()
             .rev()
             .find(|(_, end, _)| *end >= read.line);
-        let mut properties = json!({ "ref_name": read.name, "member": read.member });
+        let mut properties = json!({ "ref_name": read.name, "member": member });
         properties[READ] = json!(true);
         // Kotlin keeps the kinds of its uses apart.
         let edge_type = match language {

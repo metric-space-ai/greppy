@@ -3184,10 +3184,13 @@ pub(crate) fn nav_refuse_non_callable(
             &callables[0].name
         });
     }
-    println!(
-        "next: every reference to the {}: greppy who-calls {target}",
-        { nav_kind_word(lines.as_ref(), node) }
-    );
+    // `who-calls` would answer for a file with this same text.
+    if !nodes.is_empty() {
+        println!(
+            "next: every reference to the {}: greppy who-calls {target}",
+            { nav_kind_word(lines.as_ref(), node) }
+        );
+    }
     Ok(Some(1))
 }
 
@@ -3962,6 +3965,7 @@ pub(crate) fn dispatch_who_calls(
             );
             print_unresolved_receivers(&unresolved_page);
         }
+        print_field_beside(&store, &targets)?;
         return Ok(0);
     }
     // Deterministic, de-duplicated output across the aggregated targets.
@@ -4046,6 +4050,7 @@ pub(crate) fn dispatch_who_calls(
             );
             print_unresolved_receivers(&unresolved_page);
         }
+        print_field_beside(&store, &targets)?;
         return Ok(0);
     }
     let total = nodes.len();
@@ -4213,8 +4218,20 @@ pub(crate) fn dispatch_who_calls(
     if unresolved_report.incomplete() {
         print_unresolved_receivers(&unresolved_page);
     }
+    print_field_beside(&store, &targets)?;
     Ok(0)
 }
+
+fn print_field_beside(store: &greppy_store::Store, targets: &[i64]) -> Result<()> {
+    if let Some(field) = overloads::field_beside(store, targets)? {
+        println!(
+            "{}:{} is a field of that name: greppy who-calls {}",
+            field.file_path, field.start_line, field.qualified_name
+        );
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct FactoryReceiverPage {
     pub rows: Vec<serde_json::Value>,

@@ -6,6 +6,23 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Navigation
 
+- A getter, property or field that is read without `()` has its uses:
+  `who-calls A.size` said `no callers` for `a.size` in JavaScript, TypeScript,
+  Kotlin, Swift, Scala, Dart and C. Greppy goes by the type of the value, so of
+  two classes with a `size` only the one meant is found, and in C++, Java,
+  Python and C# reads no longer lead to another class with that field. Zstandard
+  has 2,300 more uses, HarfBuzz 5,300, Django 2,500.
+- Fields are symbols in Go, TypeScript, PHP, Dart, and in the constructors of
+  Kotlin, Scala and TypeScript, as are `attr_reader` in Ruby, `b` of `int a, b;`
+  and fields that hold a function in C. `who-calls` said `no symbol`.
+- A Java or PHP method that has the name of a field of its class is in the
+  index. It was missing: Gson's `GsonBuilder.serializeNulls()` had no callers.
+- `@Mark` in Java and Groovy, `[Mark]` for `MarkAttribute` in C# and `@mark` for
+  a constant in Dart use what they name. `@interface` and nested classes in
+  Groovy are symbols.
+- `Shapes::Box.new` in Ruby is a `Box`.
+- An imported Java type is meant although a class of the file has an inner class
+  of that name.
 - What a function defines in its body is not used by other files because they
   use the same name: a `type Shape` in a test counted as the `Shape` of the
   whole project. In Bash, Lua, PHP and Ruby it is there for all, and so is what
@@ -18,6 +35,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `import datetime` and `import { path } from "node:path"` are no uses of a
   `datetime.py` or a function `path` that the project happens to have. In Django
   250 calls of `datetime.date()` and others led to its template filters.
+
+### Rename
+
+- `rename` changes fields in Go, TypeScript, Kotlin, Scala, Dart and PHP, and
+  `item.total` in Scala. Of a Java method and a field of one name it changes the
+  one that is asked for.
 
 ### Browser
 

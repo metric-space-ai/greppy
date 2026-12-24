@@ -426,7 +426,34 @@ impl<'t> Pass<'t, '_> {
                     scope: inner,
                 });
             }
-            if let Some((receiver, name)) = self.access(node) {
+            // `const { size, length: all } = box;`
+            if self.lang == Lang::Js && node.kind() == "object_pattern" {
+                let value = node
+                    .up()
+                    .filter(|around| around.kind() == "variable_declarator")
+                    .and_then(|around| around.child_by_field_name("value"));
+                let names = named(node)
+                    .into_iter()
+                    .filter_map(|part| match part.kind() {
+                        "shorthand_property_identifier_pattern" => Some(part),
+                        "pair_pattern" => part.child_by_field_name("key"),
+                        "object_assignment_pattern" => part.child_by_field_name("left"),
+                        _ => None,
+                    });
+                for name in names.filter(|_| value.is_some()) {
+                    self.reads.push(Call {
+                        name: self.text(name).to_string(),
+                        at: [name.start_byte(), name.end_byte()],
+                        line: name.start_position().row as u32 + 1,
+                        receiver: self.receiver(value, node),
+                        scope: inner,
+                    });
+                }
+            }
+            // `Box::area` is taken for a call.
+            let access = self.access(node);
+            let access = access.filter(|_| node.kind() != "method_reference");
+            if let Some((receiver, name)) = access {
                 let is_called = node
                     .up()
                     .and_then(|around| self.callee(around))
@@ -2532,6 +2559,10 @@ impl<'t> Pass<'t, '_> {
                     },
                 })
             }
+            // `Shapes::Box.new`
+            "scope_resolution" if self.lang == Lang::Ruby => {
+                self.infer(field("name")?, scope, depth + 1)
+            }
             "instance_variable" | "class_variable" => {
                 let owner = self.this_scope(scope)?;
                 let name = self.text(node).trim_start_matches('@');
@@ -3439,9 +3470,7 @@ impl<'t> Pass<'t, '_> {
                     continue;
                 }
             }
-            let Some(member) = self.verdict(read) else {
-                continue;
-            };
+            let member = self.verdict(read).unwrap_or_default();
             let text = |key: &str| member.get(key).and_then(Json::as_str);
             let has_path = member.get("path").is_some();
             let is_told = match text("of") {
@@ -3450,11 +3479,13 @@ impl<'t> Pass<'t, '_> {
                     .iter()
                     .any(|key| text(key).is_some()),
             };
-            if is_told {
+            // Of a class that takes its own fields for granted, `other.size` is
+            // no `size`.
+            if is_told || self.lang.implicit_this() {
                 result.reads.push(crate::reads::Read {
                     line: read.line,
                     name: read.name.clone(),
-                    member,
+                    member: is_told.then_some(member),
                 });
             }
         }

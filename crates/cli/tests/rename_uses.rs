@@ -247,11 +247,12 @@ fn a_member_that_the_parser_saw_no_call_of_is_reported() {
             ("B.scala", "package b\nclass Other { def total: Int = 2 }\n"),
             (
                 "U.scala",
-                "package c\nimport a.Item\nobject U {\n  def f(i: Item): Int = {\n    i.total\n  }\n}\n",
+                "package c\nimport a.Item\nobject U {\n  def f(i: Item): Int = {\n    i.‹total›\n  }\n  def g(u: Unknown) = {\n    u.total\n  }\n}\n",
             ),
         ],
     );
-    assert!(said.contains("U.scala:5"), "{said}");
+    assert!(!said.contains("U.scala:5,"), "{said}");
+    assert!(said.contains("proven: U.scala:8"), "{said}");
 }
 
 #[test]
@@ -302,6 +303,33 @@ fn a_name_in_an_import_over_several_lines() {
                 "u.php",
                 "<?php\nnamespace U;\nuse A\\{\n  Two,\n  ‹Item›\n};\nfunction f(‹Item› $x) {}\n",
             ),
+        ],
+    );
+}
+
+/// A field in the languages that name it only with its owner, and a Java method
+/// beside a field of its name.
+#[test]
+fn a_field_is_renamed_where_it_is_read_and_set() {
+    rename(
+        "a.go::S.Size",
+        &[
+            ("a.go", "package a\ntype S struct {\n\t‹Size› int\n}\ntype Low struct {\n\tSize int\n}\n"),
+            ("b.go", "package a\nfunc f(s S, low Low) int {\n\tx := S{‹Size›: 2}\n\ty := low.Size\n\treturn s.‹Size› + x.‹Size› + y\n}\n"),
+        ],
+    );
+    rename(
+        "a.ts::P.size",
+        &[
+            ("a.ts", "export interface P { ‹size›: number }\nexport interface Low { size: number }\n"),
+            ("b.ts", "import { P, Low } from './a';\nexport function f(p: P, low: Low) {\n  const x = low.size;\n  return p.‹size› + x;\n}\n"),
+        ],
+    );
+    rename(
+        "A.java::A::lenient",
+        &[
+            ("A.java", "class A {\n  boolean lenient;\n  A ‹lenient›() {\n    lenient = true;\n    return this;\n  }\n}\n"),
+            ("B.java", "class B {\n  void f(A a) {\n    a.‹lenient›();\n  }\n  boolean g(A a) {\n    return a.lenient;\n  }\n}\n"),
         ],
     );
 }
