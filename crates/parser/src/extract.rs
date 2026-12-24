@@ -114,7 +114,7 @@ pub fn extract(
     crate::scopes::separate(language.name(), source, file_path, &mut result);
     if !language.holds_script() {
         let tree = crate::parse_once(language, source)?;
-        crate::local::mark(language.name(), tree.root_node(), &mut result);
+        crate::local::mark(language.name(), tree.root_node(), source, &mut result);
     }
     if result.imports.is_empty() {
         result.imports = crate::visible::of(language.name(), source);

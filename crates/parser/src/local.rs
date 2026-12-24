@@ -1,6 +1,8 @@
 //! Which definitions stand in the body of a function. No other file can mean
 //! them by their name.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use crate::extract::ExtractionResult;
@@ -27,21 +29,41 @@ fn covers(language: &str) -> bool {
 }
 
 /// Write `local` to the definitions within a function.
-pub(crate) fn mark(language: &str, root: Node<'_>, result: &mut ExtractionResult) {
+pub(crate) fn mark(language: &str, root: Node<'_>, source: &[u8], result: &mut ExtractionResult) {
     if !covers(language) {
         return;
     }
     let mut bodies = Vec::new();
     outer_bodies(root, &mut bodies);
+    let source = String::from_utf8_lossy(source);
+    let given_away = given_away(&source);
     for node in &mut result.nodes {
         let before = bodies.partition_point(|(start, _)| *start < node.start_line);
         let inside = bodies[..before]
             .last()
             .is_some_and(|(_, end)| node.end_line <= *end);
-        if inside && node.properties.is_object() {
+        if inside && node.properties.is_object() && !given_away.contains(node.name.as_str()) {
             node.properties["local"] = serde_json::json!(true);
         }
     }
+}
+
+/// What others find as a member of something: `clear` in `wrapper.clear = clear`,
+/// or `show` in `window.show = show` of the function around a script.
+fn given_away(source: &str) -> HashSet<&str> {
+    let is_name = |letter: char| letter.is_alphanumeric() || matches!(letter, '_' | '$');
+    let mut found = HashSet::new();
+    for (at, sign) in source.match_indices(" = ") {
+        let (before, after) = (&source[..at], &source[at + sign.len()..]);
+        let name = &after[..after.find(|letter| !is_name(letter)).unwrap_or(after.len())];
+        let member = before
+            .strip_suffix(name)
+            .is_some_and(|rest| rest.ends_with('.'));
+        if !name.is_empty() && member && !after[name.len()..].starts_with(['.', '(', '[']) {
+            found.insert(name);
+        }
+    }
+    found
 }
 
 /// The lines of the functions that are in no other one: from the line above the
@@ -127,6 +149,8 @@ mod tests {
             ("a.cpp", "int out1()\n{\n  struct In1 { int in2() { return 1; } };\n  return 1;\n}\nstruct Out2 {\n  void out3() {}\n};\n"),
             ("a.swift", "func out1() {\n  struct In1 {}\n  func in2() {}\n}\nstruct Out2 {\n  func out3() {}\n}\n"),
             ("a.dart", "int out1() {\n  int in1() { return 1; }\n  return in1();\n}\nclass Out2 {\n  int out3() { return 1; }\n}\n"),
+            ("b.py", "def deco1(f):\n    def out1():\n        pass\n    def in1():\n        pass\n    f.out1 = out1\n    f.in1 = in1.now\n    return f\n"),
+            ("b.js", "(function() {\n  function out1() {}\n  function in1() {}\n  window.out1 = out1;\n})();\n"),
             // There it is for all.
             ("a.sh", "out1() {\n  out2() {\n    echo\n  }\n}\n"),
             ("a.php", "<?php\nfunction out1() {\n  function out2() {}\n}\n"),

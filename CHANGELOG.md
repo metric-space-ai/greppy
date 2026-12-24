@@ -4,6 +4,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Navigation
+
+- What a function defines in its body is not used by other files because they
+  use the same name: a `type Shape` in a test counted as the `Shape` of the
+  whole project. In Bash, Lua, PHP and Ruby it is there for all, and so is what
+  a function hands on, as in `wrapper.clear = clear`.
+- `import datetime` and `import { path } from "node:path"` are no uses of a
+  `datetime.py` or a function `path` that the project happens to have. In Django
+  250 calls of `datetime.date()` and others led to its template filters.
+
 ## [0.4.11] — 2026-12-24
 
 ### Navigation
