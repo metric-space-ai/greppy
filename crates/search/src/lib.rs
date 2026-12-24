@@ -20,9 +20,9 @@ pub mod trace;
 pub mod vector;
 
 pub use graph::{
-    co_change_candidates, count_fan_in, count_fan_out, count_references, count_references_to_any,
-    count_search_graph, cycles, definition_at, dependency_cluster, fan_in, fan_out,
-    find_by_label_and_file, find_references, find_references_to_any, impact_radius,
+    calls_through_base_type, co_change_candidates, count_fan_in, count_fan_out, count_references,
+    count_references_to_any, count_search_graph, cycles, definition_at, dependency_cluster, fan_in,
+    fan_out, find_by_label_and_file, find_references, find_references_to_any, impact_radius,
     impact_radius_any_edge_type, most_connected, neighbors, path_query, reachable_within,
     reachable_within_any_edge_type, search_graph, subgraph_around, symbols_in_file, unused_symbols,
     CoChangeCandidate, Cycle, DegreeKind, DegreeRanked, DependencyCluster, GraphOrder, GraphPath,

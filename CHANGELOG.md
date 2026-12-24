@@ -115,6 +115,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   line: `a.test.js:4  <module>  test`. It said `nothing reached` for what only a
   test in JavaScript calls, as `test("adds", () => { add() })` is in no function.
   `brief` counts these tests, too, and names such files.
+- `impact Mem.get` goes on from `store.get()` with `store: Store`, a base class or
+  interface of `Mem`, as it did in Rust. It said that nothing depends on it.
+- `cls()`, `type(self)()`, `new this()` and `self.class.new` give one more of the own
+  class, so that `Job.of().run()` is a call of `Job.run`.
+- A Go struct with an interface in it, `type Server struct { Store }`, hands calls
+  on to the types that fulfil it.
 - `<Card/>` is a call of `Card` for `callees`, `path`, `trace` and `brief`, which
   did not know it.
 - `Card.vue` and `Card.svelte` are the component `Card`: `who-calls Card` lists every

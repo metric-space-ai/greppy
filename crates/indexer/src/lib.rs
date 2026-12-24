@@ -9394,8 +9394,8 @@ impl GraphIndex {
         found.dedup();
         if family == "go" {
             if let [ty] = self.types_named(path, file).as_slice() {
-                if ty.label == "Interface" {
-                    found.extend(self.implementers(ty, name));
+                if let Some(interface) = self.interface_with(ty, name, 0) {
+                    found.extend(self.implementers(interface, name));
                 }
             }
         }

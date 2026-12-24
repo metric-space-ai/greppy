@@ -415,6 +415,31 @@ impl GraphIndex {
         methods.iter().filter(is_type).map(|node| node.id).collect()
     }
 
+    /// The Go interface whose method `name` a value of `ty` has: `ty` itself, or
+    /// `Store` in `type Server struct { Store }`.
+    pub(super) fn interface_with<'a>(
+        &'a self,
+        ty: &'a NodeLite,
+        name: &str,
+        depth: usize,
+    ) -> Option<&'a NodeLite> {
+        if ty.label == "Interface" {
+            return self.asked_for(ty).contains(name).then_some(ty);
+        }
+        let owner = self.qname_for_id(ty.id)?.rsplit("::").next()?;
+        let own = self.methods_declared_by(owner, name, &ty.file_path);
+        if depth > 4 || !own.is_empty() {
+            return None;
+        }
+        let bases = &self.type_facts.get(&ty.id)?.bases;
+        bases.iter().find_map(|base| {
+            let [base] = self.types_named(base, &ty.file_path)[..] else {
+                return None;
+            };
+            self.interface_with(base, name, depth + 1)
+        })
+    }
+
     /// The methods of a Go interface with those of the interfaces in it.
     fn asked_for(&self, interface: &NodeLite) -> HashSet<String> {
         let mut found = HashSet::new();

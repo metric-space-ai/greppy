@@ -411,6 +411,9 @@ pub fn reachable_within_any_edge_type(
             };
             neighbours.append(&mut edges);
         }
+        if direction == ReachDirection::Incoming && edge_types.contains(&"CALLS") {
+            neighbours.extend(calls_through_base_type(store, node_id)?);
+        }
         neighbours.sort_by(|a, b| {
             a.id.cmp(&b.id)
                 .then_with(|| a.edge_type.cmp(&b.edge_type))
@@ -464,6 +467,18 @@ pub fn reachable_within_any_edge_type(
     });
     out.truncate(limit);
     Ok(out)
+}
+
+/// `store.get()` with `store: Store` runs the `get` of whichever class the object
+/// has. Whoever changes that `get` changes what the call does.
+pub fn calls_through_base_type(store: &Store, target: i64) -> Result<Vec<greppy_store::Edge>> {
+    let mut edges = store.incoming_edges(target, Some("POSSIBLE_CALLS"), REACH_FANOUT)?;
+    edges.retain(|edge| {
+        let reasons = edge.properties.get("unresolved_reasons");
+        let mut reasons = reasons.and_then(|all| all.as_array()).into_iter().flatten();
+        reasons.any(|reason| reason.as_str() == Some("receiver_subtype"))
+    });
+    Ok(edges)
 }
 
 /// The direct (1-hop) neighbours of `node_id` over `edge_type` in the

@@ -1372,3 +1372,139 @@ print(x.size)
         ],
     );
 }
+
+/// `cls()`, `new this()` and `self.class.new`, and an interface in a Go struct.
+#[test]
+fn one_more_of_the_own_class() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Job:
+    @classmethod
+    def of(cls):
+        return cls()
+    @classmethod
+    def two(cls):
+        job = cls()
+        job.run()
+        return job
+    def copy(self):
+        return self.__class__()
+    def twin(self):
+        return type(self)()
+    def run(self): return 1
+class Cup:
+    def run(self): return 2
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import Job
+def a(): Job.of().run()
+def b(): Job.two().run()
+def c(j: Job): j.copy().run()
+def d(j: Job): j.twin().run()
+"#,
+            ),
+            (
+                "m.js",
+                r#"export class Tin { static of() { return new this(); } copy() { return new this.constructor(); } run() {} }
+export class Mug { run() {} }
+"#,
+            ),
+            (
+                "u.js",
+                r#"import { Tin } from './m';
+function e() { Tin.of().run(); }
+function f() { new Tin().copy().run(); }
+"#,
+            ),
+            (
+                "m.rb",
+                r#"class Keg
+  def self.of
+    new
+  end
+  def copy
+    self.class.new
+  end
+  def run
+  end
+end
+class Bin
+  def run
+  end
+end
+def g
+  Keg.of.run
+end
+def h
+  Keg.new.copy.run
+end
+"#,
+            ),
+            (
+                "a.go",
+                r#"package shop
+
+type Store interface{ Get(id int) string }
+type Mem struct{}
+func (s Mem) Get(id int) string { return "" }
+type Server struct{ Store }
+func (s *Server) Serve() string { return s.Get(1) }
+"#,
+            ),
+        ],
+        &[
+            Question {
+                method: "m.py::Job::run",
+                callers: "two a b c d",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "m.py::Cup::run",
+                callers: "",
+                possible: "",
+                not: "two a b c d",
+            },
+            Question {
+                method: "m.js::Tin::run",
+                callers: "e f",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "m.js::Mug::run",
+                callers: "",
+                possible: "",
+                not: "e f",
+            },
+            Question {
+                method: "m.rb::Keg::run",
+                callers: "g h",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "m.rb::Bin::run",
+                callers: "",
+                possible: "",
+                not: "g h",
+            },
+            Question {
+                method: "Store::Get",
+                callers: "Serve",
+                possible: "",
+                not: "",
+            },
+            Question {
+                method: "Mem::Get",
+                callers: "",
+                possible: "Serve",
+                not: "",
+            },
+        ],
+    );
+}

@@ -2561,6 +2561,33 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// `cls()`, `new this()` and `self.class.new`: one more of the own class.
+    fn is_one_more(&self, node: Node<'_>) -> bool {
+        let field = |name: &str| node.child_by_field_name(name).map(|part| self.text(part));
+        match (self.lang, node.kind()) {
+            (Lang::Python, "call") => matches!(
+                field("function"),
+                Some(
+                    "cls"
+                        | "self.__class__"
+                        | "type(self)"
+                        | "cls.__new__"
+                        | "super().__new__"
+                        | "object.__new__"
+                )
+            ),
+            (_, "new_expression") => {
+                matches!(field("constructor"), Some("this" | "this.constructor"))
+            }
+            (Lang::Ruby, "call") => {
+                field("method") == Some("new")
+                    && matches!(field("receiver"), None | Some("self.class" | "self"))
+            }
+            (Lang::Ruby, "identifier") => self.text(node) == "new",
+            _ => false,
+        }
+    }
+
     fn is_super(&self, node: Node<'_>) -> bool {
         match node.kind() {
             "super" | "super_expression" | "base" | "base_expression" => true,
@@ -3057,7 +3084,7 @@ impl<'t> Pass<'t, '_> {
                 continue;
             }
             // Functions that call each other end here.
-            let of = match self.is_this(*value) {
+            let of = match self.is_this(*value) || self.is_one_more(*value) {
                 true => Of::ty(Ty::plain("Self")),
                 false => self.infer(*value, *scope, depth + 2)?,
             };
@@ -3108,7 +3135,7 @@ impl<'t> Pass<'t, '_> {
         if depth > MAX_DEPTH {
             return None;
         }
-        if self.is_this(node) {
+        if self.is_this(node) || self.is_one_more(node) {
             return self.this_type(scope);
         }
         if self.is_super(node) {

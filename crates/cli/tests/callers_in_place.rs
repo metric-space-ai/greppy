@@ -2193,3 +2193,23 @@ fn a_component_is_its_file() {
         assert_eq!(project.ask(question).join("\n"), answer, "{question:?}");
     }
 }
+
+/// Whoever changes `Mem.get` changes what `store.get()` with a `Store` does.
+#[test]
+fn impact_goes_through_the_base_type() {
+    let files = [
+        (
+            "m.py",
+            "class Store:\n    def get(self): ...\n\nclass Mem(Store):\n    def get(self):\n        return 1\n",
+        ),
+        (
+            "u.py",
+            "from m import Store\n\ndef read(store: Store):\n    return store.get()\n\ndef test_read():\n    read(None)\n",
+        ),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    assert_eq!(
+        project.ask(&["impact", "Mem::get"]).join("\n"),
+        "u.py:3  read\n  u.py:6  test_read  test"
+    );
+}

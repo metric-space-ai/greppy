@@ -1336,7 +1336,11 @@ pub(crate) fn dispatch_impact(
         for edge_type in &edge_spec.edge_types {
             let steps = match dir {
                 greppy_search::ReachDirection::Incoming => {
-                    store.incoming_edges(id, Some(edge_type), 1024)?
+                    let mut edges = store.incoming_edges(id, Some(edge_type), 1024)?;
+                    if *edge_type == "CALLS" {
+                        edges.extend(greppy_search::calls_through_base_type(&store, id)?);
+                    }
+                    edges
                 }
                 greppy_search::ReachDirection::Outgoing => {
                     store.outgoing_edges(id, Some(edge_type), 1024)?
