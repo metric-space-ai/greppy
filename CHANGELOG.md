@@ -87,6 +87,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
   in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
   `total` is a parameter of `fr`.
+- The components of Java and C# records are symbols: `who-calls Row.cell`,
+  `rename Row.cell size`.
+- The members of `type Shape = { side: number }` have their uses in the file that
+  defines the type, such as the `Props` of a component. Those of
+  `Shape & { rad: number }`, `Shape | null` and `Readonly<Shape>` are known.
 - `{ size: 1 }` is a use of `Box.size` where the TypeScript code says that it is
   a `Box`: `const b: Box = …`, `… as Box`, a parameter or a returned value.
 - All signatures of an overloaded TypeScript method or function are changed.

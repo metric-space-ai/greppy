@@ -634,3 +634,14 @@ fn overloads_in_typescript() {
         ],
     );
 }
+
+#[test]
+fn a_component_of_a_record_and_a_field_of_several_parts() {
+    for (symbol, file, text) in [
+        ("Leg.n", "Leg.java", "record Leg(Row row, int ‹n›) {\n  Leg { if (‹n› < 0) throw new Error(); }\n}\nclass W { int f(Leg leg, Other o) { return leg.‹n›() + o.n(); } }\n"),
+        ("Pan.Rim", "a.cs", "record Pan(int ‹Rim›);\nclass U { int F(Pan p) { return new Pan(‹Rim›: 1).‹Rim› + (p with { ‹Rim› = 2 }).‹Rim›; } }\n"),
+        ("Kind.kind", "a.ts", "export type Kind = { ‹kind›: 'a'; x: number } | { ‹kind›: 'b'; y: number };\nexport function g(k: Kind) { return k.‹kind› === 'a' ? k.x : k.y; }\n"),
+    ] {
+        rename(symbol, &[(file, text)]);
+    }
+}

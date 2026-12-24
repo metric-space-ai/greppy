@@ -3259,7 +3259,8 @@ impl<'t> Pass<'t, '_> {
                 break;
             };
             match self.written_type(*same, 0) {
-                Some(same) if same.name != ty.name => ty = same,
+                // `type Shape = { side: number }` has members of its own.
+                Some(same) if same.name != ty.name && same.name != "{}" => ty = same,
                 _ => break,
             }
         }

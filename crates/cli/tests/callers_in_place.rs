@@ -1984,3 +1984,31 @@ fn a_local_variable_that_is_called_in_a_line_with_its_name() {
     )]);
     assert_eq!(places(&project.users("again")), "a.py:12");
 }
+
+/// Components of records, and members of types that are joined of others.
+#[test]
+fn members_of_records_and_of_type_aliases() {
+    let project = Project::new([
+        ("Leg.java".into(), "record Row(int cell) {\n  int two() { return 2; }\n}\nrecord Leg(Row row, int n) {\n  Leg { if (n < 0) throw new Error(); }\n}\nclass W {\n  int f(Leg leg) {\n    int a = leg.row().cell();\n    return leg.row().two() + leg.n();\n  }\n}\nrecord Own(int cut) {\n  public int cut() { return 1; }\n  static int g(Own o) {\n    return o.cut();\n  }\n}\n".into()),
+        ("d.cs".into(), "record Pan(int Rim);\nrecord Pot(Pan Lid, int N) { public int Two => N * 2; }\nclass W {\n  int F(Pot pot) {\n    return pot.Lid.Rim + pot.N;\n  }\n}\n".into()),
+        ("t.ts".into(), "export type Shape = { side: number; area(): number };\nexport type Round = Shape & { rad: number };\nexport type Maybe = Shape | null;\nexport type Kind = { kind: 'a'; x: number } | { kind: 'b'; y: number };\n".into()),
+        ("u.ts".into(), "import type { Shape, Round, Maybe, Kind } from './t';\nexport function a(s: Shape) { return s.side + s.area(); }\nexport function b(s: Round) { return s.rad + s.side; }\nexport function c(s: Maybe) { return s.side; }\nexport function d(s: Readonly<Shape>) { return s.side; }\nexport function e(k: Kind) { return k.kind === 'a' ? k.x : k.y; }\ntype Own = { side: number };\nexport function f({ side }: Own) { return side; }\nconst o: Own = { side: 1 };\n".into()),
+    ]);
+    for (name, uses) in [
+        ("Row.cell", "Leg.java:9"),
+        ("Row.two", "Leg.java:10"),
+        ("Leg.row", "Leg.java:9 Leg.java:10"),
+        ("Leg.n", "Leg.java:5 Leg.java:10"),
+        ("Own.cut", "Leg.java:16"),
+        ("Pan.Rim", "d.cs:5"),
+        ("Pot.N", "d.cs:2 d.cs:5"),
+        ("Shape.side", "u.ts:2 u.ts:3 u.ts:4 u.ts:5"),
+        ("Shape.area", "u.ts:2"),
+        ("Round.rad", "u.ts:3"),
+        ("Kind.kind", "u.ts:6"),
+        ("Kind.y", "u.ts:6"),
+        ("Own.side", "u.ts:8 u.ts:9"),
+    ] {
+        assert_eq!(places(&project.users(name)), uses, "{name}");
+    }
+}

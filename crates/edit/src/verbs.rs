@@ -1412,7 +1412,8 @@ pub fn rename_identifier_sites(
 }
 
 /// The names of the other TypeScript signatures of the function or method whose
-/// name is at `site`: `area(): number; area(of: string): number;`.
+/// name is at `site`: `area(): number; area(of: string): number;`. Of a field in
+/// `{ kind: "a" } | { kind: "b" }` those in the other parts.
 pub fn overload_sites(path: &Path, content: &[u8], site: (usize, usize)) -> Vec<(usize, usize)> {
     let language = greppy_parser::language_of(path, content);
     let Some((language, tree)) = greppy_parser::script::code_tree(language, content) else {
@@ -1433,8 +1434,11 @@ pub fn overload_sites(path: &Path, content: &[u8], site: (usize, usize)) -> Vec<
     };
     let root = tree.root_node();
     let name = root.descendant_for_byte_range(site.0, site.1);
-    let own = name.and_then(|name| name.parent()).filter(is_signed);
-    let Some(own) = own else {
+    let own = name.and_then(|name| name.parent());
+    if let Some(field) = own.filter(|own| own.kind() == "property_signature") {
+        return same_fields(content, field, site);
+    }
+    let Some(own) = own.filter(is_signed) else {
         return Vec::new();
     };
     let exported = |node: greppy_parser::SyntaxNode<'_>| {
@@ -1458,6 +1462,40 @@ pub fn overload_sites(path: &Path, content: &[u8], site: (usize, usize)) -> Vec<
         is_same.then(|| (name.start_byte(), name.end_byte()))
     });
     all.collect()
+}
+
+/// The names like that at `site` in all parts of the type that has `field`.
+fn same_fields(
+    content: &[u8],
+    field: greppy_parser::SyntaxNode<'_>,
+    site: (usize, usize),
+) -> Vec<(usize, usize)> {
+    let mut whole = field.parent().filter(|of| of.kind() == "object_type");
+    while let Some(around) = whole.and_then(|part| part.parent()) {
+        if !matches!(
+            around.kind(),
+            "union_type" | "intersection_type" | "parenthesized_type"
+        ) {
+            break;
+        }
+        whole = Some(around);
+    }
+    let mut found = Vec::new();
+    let mut parts: Vec<_> = whole.into_iter().collect();
+    while let Some(part) = parts.pop() {
+        let mut cursor = part.walk();
+        for child in part.named_children(&mut cursor) {
+            if child.kind() == "property_signature" {
+                let name = child.child_by_field_name("name");
+                let name = name.map(|name| (name.start_byte(), name.end_byte()));
+                let is_same = |at: &(usize, usize)| content[at.0..at.1] == content[site.0..site.1];
+                found.extend(name.filter(is_same));
+            } else if part.kind() != "object_type" {
+                parts.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// The places of `name` that mean a variable or a parameter of a function, if it

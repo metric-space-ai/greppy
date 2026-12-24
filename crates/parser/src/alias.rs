@@ -98,22 +98,28 @@ pub(crate) fn define(
             continue;
         };
         let name = node_text(source, name);
-        let base = match language {
+        let mut bases: Vec<String> = match language {
             // `type Shared = Arc<Table>` has the methods of a `Table`.
-            "rust" => rust_receiver_type_owner(source, ty, ty),
-            _ => base(node_text(source, ty)).map(str::to_string),
+            "rust" => rust_receiver_type_owner(source, ty, ty)
+                .into_iter()
+                .collect(),
+            "typescript" => joined(source, ty),
+            _ => base(node_text(source, ty))
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
         };
-        let base = base.filter(|base| base != name);
+        bases.retain(|base| base != name);
         let line = node.start_position().row as u32 + 1;
         let known = result
             .nodes
             .iter_mut()
             .find(|known| known.name == name && known.start_line == line);
-        match (known, base) {
-            (Some(known), Some(base)) if known.properties.is_object() => {
-                known.properties["bases"] = json!([base]);
+        match known {
+            Some(known) if known.properties.is_object() && !bases.is_empty() => {
+                known.properties["bases"] = json!(bases);
             }
-            (None, base) if matches!(language, "go" | "swift" | "dart" | "python") => {
+            None if matches!(language, "go" | "swift" | "dart" | "python") => {
                 result.nodes.push(ExtractedNode {
                     label: "Type".into(),
                     name: name.to_string(),
@@ -121,13 +127,48 @@ pub(crate) fn define(
                     file_path: file_path.to_string(),
                     start_line: line,
                     end_line: crate::last_line(node),
-                    properties: match base {
-                        Some(base) => json!({ "bases": [base] }),
-                        None => json!({}),
+                    properties: match bases.is_empty() {
+                        false => json!({ "bases": bases }),
+                        true => json!({}),
                     },
                 });
             }
             _ => {}
+        }
+    }
+}
+
+/// The types whose members a TypeScript type has: `Box` and `Lid` of
+/// `Readonly<Box> & Lid`, and of `Box | Lid | null`.
+fn joined(source: &[u8], ty: Node<'_>) -> Vec<String> {
+    let parts = || {
+        let mut cursor = ty.walk();
+        let parts = ty.named_children(&mut cursor).collect::<Vec<_>>();
+        parts.into_iter()
+    };
+    match ty.kind() {
+        "literal_type" => Vec::new(),
+        "union_type" | "intersection_type" | "parenthesized_type" => {
+            parts().flat_map(|part| joined(source, part)).collect()
+        }
+        "generic_type" => {
+            let name = ty.child_by_field_name("name");
+            let name = name.map_or("", |name| node_text(source, name));
+            let keeps = matches!(
+                name,
+                "Readonly" | "Partial" | "Required" | "NonNullable" | "Omit" | "Pick"
+            );
+            let first = ty
+                .child_by_field_name("type_arguments")
+                .and_then(|arguments| arguments.named_child(0));
+            match first.filter(|_| keeps) {
+                Some(first) => joined(source, first),
+                None => base(name).map(str::to_string).into_iter().collect(),
+            }
+        }
+        _ => {
+            let base = base(node_text(source, ty)).map(str::to_string);
+            base.into_iter().collect()
         }
     }
 }

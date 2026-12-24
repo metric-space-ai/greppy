@@ -9311,7 +9311,12 @@ impl GraphIndex {
         }
         if let Some(method) = step.strip_suffix("()") {
             let (method, index) = numbered(method);
-            let id = self.method_of(owner, method, file)?;
+            let Some(id) = self.method_of(owner, method, file) else {
+                // `row()` of `record Leg(Row row)`
+                return (file.ends_with(".java") && self.field_of(owner, method, file).is_some())
+                    .then(|| self.find_member_type(owner, method, file))
+                    .flatten();
+            };
             let (result, there) = self.result_at(id, index)?;
             return Some(match result == "Self" {
                 true => (owner.to_string(), file.to_string()),

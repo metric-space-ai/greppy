@@ -74,6 +74,19 @@ impl Types {
     }
 }
 
+/// Whether the object type is what `type Box = Lid & { size: number }` defines.
+pub fn is_named_type(object: Node<'_>) -> bool {
+    let mut around = object.up();
+    while let Some(node) = around {
+        match node.kind() {
+            "type_alias_declaration" => return true,
+            "union_type" | "intersection_type" | "parenthesized_type" => around = node.up(),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The names that `node` gives to members of the type around it.
 fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static str, Node<'t>)> {
     let around = |kind: &str| node.up().filter(|around| around.kind() == kind);
@@ -95,9 +108,7 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
         }
         ("typescript" | "tsx", "property_signature")
             if around("interface_body").is_some()
-                || around("object_type")
-                    .and_then(|object| object.up())
-                    .is_some_and(|alias| alias.kind() == "type_alias_declaration") =>
+                || around("object_type").is_some_and(is_named_type) =>
         {
             field("Field", node.child_by_field_name("name"))
         }
@@ -165,6 +176,15 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
                 node.child_by_field_name("name").filter(|_| is_field),
             )
         }
+        // `record Row(int cell)`
+        ("java" | "csharp", "formal_parameter" | "parameter")
+            if node
+                .up()
+                .and_then(|all| all.up())
+                .is_some_and(|record| record.kind() == "record_declaration") =>
+        {
+            field("Field", node.child_by_field_name("name"))
+        }
         // `attr_reader :size` defines the method `size`.
         ("ruby", "call") if is_attribute(source, node) => {
             let names = node.child_by_field_name("arguments");
@@ -215,7 +235,10 @@ pub(crate) fn define(
     result: &mut ExtractionResult,
 ) {
     let renames = matches!(language, "kotlin" | "ruby" | "scala" | "swift");
+    let has_records =
+        matches!(language, "java" | "csharp") && source.windows(7).any(|word| word == b"record ");
     let adds = renames
+        || has_records
         || matches!(
             language,
             "dart" | "go" | "javascript" | "php" | "python" | "tsx" | "typescript"
@@ -256,6 +279,14 @@ pub(crate) fn define(
         .iter()
         .map(|node| (&*node.name, node.start_line))
         .collect();
+    // `record Row(int cell) { public int cell() { .. } }`
+    let own: HashSet<&str> = match has_records {
+        true => {
+            let methods = result.nodes.iter().filter(|node| node.label != "Field");
+            methods.map(|node| &*node.qualified_name).collect()
+        }
+        false => HashSet::new(),
+    };
     let mut added = Vec::new();
     each(root, &mut |node| {
         for (label, name) in defined(language, source, node) {
@@ -269,10 +300,14 @@ pub(crate) fn define(
                 continue;
             }
             if let Some(path) = types.outer(line) {
+                let qualified_name = format!("{}{path}::{name}", types.file);
+                if own.contains(&*qualified_name) {
+                    continue;
+                }
                 added.push(ExtractedNode {
                     label: label.into(),
                     name: name.to_string(),
-                    qualified_name: format!("{}{path}::{name}", types.file),
+                    qualified_name,
                     file_path: file_path.to_string(),
                     start_line: line,
                     end_line: crate::last_line(node),
