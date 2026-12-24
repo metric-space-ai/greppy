@@ -119,6 +119,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `export * from "./index"`. These uses were missing, or went to the other type.
 - `who-calls` lists the uses outside of every function of a file that also calls
   the definition there: `let a: Card;` beside `new Card()`.
+- `rename` in C finds the name of a definition that stands below its first line,
+  as in `static size_t` and `run(..)` on the next, or at the end of a `typedef`.
+- `rename` of a function in an object, `refine({ when: .. })`, names the field of
+  the type that keeps the name.
 - `rename` says so where it leaves something that only looks like another
   definition of the name. `shop::Box box;` in C++ was one of these.
 - `shop::Box` in C++ is the class where a source file has its constructor, too:

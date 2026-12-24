@@ -1083,3 +1083,14 @@ fn a_definition_in_c_with_its_name_below_the_first_line() {
     rename("a.c::dec_t", &[("a.c", dec)]);
     rename("a.c::dec_t", &[("a.c", dec), ("b.c", &plain(dec))]);
 }
+
+/// The key of an object that sets a field of a type. The field keeps its name,
+/// and that is said.
+#[test]
+fn a_function_in_an_object_that_sets_a_field() {
+    let api = "export interface Params { when?: (a: number) => boolean }\nexport function refine(p: Params) { return p.when ? p.when(1) : false; }\n";
+    let uses = "import { refine } from './api';\nrefine({ ‹when›: (a) => a > 1 });\n";
+    let said = rename("t.ts::when", &[("api.ts", api), ("t.ts", uses)]);
+    let note = "still `when`, the field that this one sets: api.ts:1";
+    assert!(said.contains(note), "{said}");
+}

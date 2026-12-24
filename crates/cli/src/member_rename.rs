@@ -392,6 +392,19 @@ pub(crate) fn plan_free(
         possible.remove(&(other.file_path.clone(), line));
     }
     plan.note(name, "not proven to be this one", &possible);
+    let mut set = BTreeSet::new();
+    for def in definitions.iter().filter(|def| same.contains(&def.id)) {
+        // `refine({ when: (a) => a > 1 })` defines what a field has to be.
+        for edge in store.outgoing_edges(def.id, Some("USAGE"), LIMIT)? {
+            let is_here = lines_of(&edge.properties).any(|line| line as i64 == def.start_line);
+            let field = definitions.iter().find(|field| field.id == edge.target_id);
+            let field = field.filter(|field| is_here && !same.contains(&field.id));
+            if let Some(field) = field.filter(|field| field.label == "Field") {
+                set.insert((field.file_path.clone(), field.start_line.max(1) as usize));
+            }
+        }
+    }
+    plan.note(name, "the field that this one sets", &set);
     Ok(Some(Ok(plan)))
 }
 
