@@ -43,7 +43,7 @@ const FILES: [&str; 14] = [
 /// `mock.patch` or a setting, `__all__ = ["total"]`, and `up: "Cart | None"`.
 pub(crate) fn in_strings(source: &[u8], root: Node<'_>, result: &mut ExtractionResult) {
     let mut found = Vec::new();
-    crate::members::each(root, &mut |node| {
+    crate::up::each(root, &mut |node| {
         for (start, name, before) in names_in_string(source, node) {
             let line = source[node.start_byte()..start].iter();
             let line = line.filter(|byte| **byte == b'\n').count();

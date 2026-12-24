@@ -8352,7 +8352,7 @@ fn ruby_symbols(source: &[u8], root: Node<'_>, file_path: &str, result: &mut Ext
         .map(|node| node.qualified_name.clone())
         .collect();
     let mut found = Vec::new();
-    crate::members::each(root, &mut |node| {
+    crate::up::each(root, &mut |node| {
         if node.kind() != "simple_symbol" {
             return;
         }

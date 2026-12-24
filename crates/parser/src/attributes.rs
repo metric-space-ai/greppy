@@ -35,7 +35,7 @@ pub(crate) fn define<'p>(
 ) {
     let mut of_class: Vec<(Node<'_>, Vec<Mention<'_>>)> = Vec::new();
     let mut place: HashMap<usize, usize> = HashMap::new();
-    crate::members::each(root, &mut |node| {
+    crate::up::each(root, &mut |node| {
         if let Some((class, mention)) = mentioned(language, source, node) {
             let at = *place.entry(class.id()).or_insert_with(|| {
                 of_class.push((class, Vec::new()));

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::up::Up;
+use crate::up::{each, Up};
 use serde_json::json;
 use tree_sitter::Node;
 
@@ -389,26 +389,6 @@ pub(crate) fn define(
     if crate::attributes::covers(language) {
         let path = |line| types.outer(line);
         crate::attributes::define(language, source, root, file_path, path, result);
-    }
-}
-
-pub(crate) fn each<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
-    let mut cursor = root.walk();
-    loop {
-        if cursor.node().is_named() {
-            visit(cursor.node());
-        }
-        if cursor.goto_first_child() || cursor.goto_next_sibling() {
-            continue;
-        }
-        loop {
-            if !cursor.goto_parent() {
-                return;
-            }
-            if cursor.goto_next_sibling() {
-                break;
-            }
-        }
     }
 }
 

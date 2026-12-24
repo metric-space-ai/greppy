@@ -1,12 +1,12 @@
 //! Names that are only a part of the path of a package or module: `text` in
 //! `app.text.Box`. They use no definition that happens to be called the same.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use crate::extract::ExtractionResult;
-use crate::up::Up;
+use crate::extract::{ExtractedEdge, ExtractionResult};
+use crate::up::{each, Up};
 
 /// Remove the uses that are such a part.
 pub(crate) fn leave_out(
@@ -22,13 +22,24 @@ pub(crate) fn leave_out(
         return;
     }
     let text = |node: Node<'_>| node.utf8_text(source).unwrap_or("");
+    // Only what an edge names is asked about.
+    let wanted: HashSet<(u32, &str)> = result
+        .edges
+        .iter()
+        .filter_map(|edge| Some((edge.line, edge.properties.get(name_key(edge)?)?.as_str()?)))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
     let mut names = Vec::new();
     let mut bound = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    each(root, &mut |node| {
         if node.named_child_count() == 0 {
-            names.push(node);
-            continue;
+            let place = (node.start_position().row as u32 + 1, text(node));
+            if wanted.contains(&place) {
+                names.push((place, node));
+            }
+            return;
         }
         match (language, node.kind()) {
             // `import Foundation`, `import 'dart:io' as io;`
@@ -49,33 +60,41 @@ pub(crate) fn leave_out(
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    let mut parts: HashMap<(u32, &str), usize> = HashMap::new();
+    });
+    let mut parts: HashSet<(u32, &str)> = HashSet::new();
     let mut others: HashSet<(u32, &str)> = HashSet::new();
-    for name in names {
-        let place = (name.start_position().row as u32 + 1, text(name));
+    for (place, name) in names {
         if is_part(language, source, name, &bound) {
-            *parts.entry(place).or_default() += 1;
+            parts.insert(place);
         } else {
             others.insert(place);
         }
     }
     // Which of two uses in one line is which, an edge does not tell.
-    parts.retain(|place, _| !others.contains(place));
+    parts.retain(|place| !others.contains(place));
     if parts.is_empty() {
         return;
     }
+    let parts: HashSet<(u32, String)> = parts
+        .into_iter()
+        .map(|(line, name)| (line, name.to_string()))
+        .collect();
     result.edges.retain(|edge| {
-        let key = match &*edge.edge_type {
-            "USAGE" | "USES" => "ref_name",
-            "TYPE_REF" => "type_name",
-            _ => return true,
+        let Some(key) = name_key(edge) else {
+            return true;
         };
         let name = edge.properties.get(key).and_then(|name| name.as_str());
-        name.is_none_or(|name| !parts.contains_key(&(edge.line, name)))
+        name.is_none_or(|name| !parts.contains(&(edge.line, name.to_string())))
     });
+}
+
+/// Under which key a use has the name of what it uses.
+fn name_key(edge: &ExtractedEdge) -> Option<&'static str> {
+    match &*edge.edge_type {
+        "USAGE" | "USES" => Some("ref_name"),
+        "TYPE_REF" => Some("type_name"),
+        _ => None,
+    }
 }
 
 fn is_part(language: &str, source: &[u8], name: Node<'_>, bound: &HashSet<&str>) -> bool {

@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use tree_sitter::ffi::TSNode;
 use tree_sitter::{Node, Tree};
@@ -17,9 +18,14 @@ struct Parents {
     of: HashMap<usize, u32, foldhash::fast::RandomState>,
     around: Vec<TSNode>,
     walked: bool,
+    /// See [`each`]. Empty if there are more than `MANY`.
+    named: Rc<Vec<TSNode>>,
     /// See [`by_name`].
     names: Option<HashMap<String, Vec<TSNode>>>,
 }
+
+/// So many nodes need 32 MB. A larger file is walked anew each time.
+const MANY: usize = 1_000_000;
 
 thread_local! {
     static PARENTS: RefCell<Option<Parents>> = const { RefCell::new(None) };
@@ -33,6 +39,7 @@ pub(crate) fn remember(tree: &Tree) {
             of: HashMap::default(),
             around: Vec::new(),
             walked: false,
+            named: Rc::default(),
             names: None,
         });
     });
@@ -87,14 +94,67 @@ pub(crate) fn by_name<'t>(
     })
 }
 
+/// Visits the named nodes from `root` on, each before those within it. Many
+/// passes over a file do so.
+pub(crate) fn each<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
+    let known = PARENTS.with(|parents| {
+        let mut parents = parents.borrow_mut();
+        let known = parents.as_mut()?;
+        let first = |root: Node<'_>| root.child(0).map(|child| child.id());
+        // SAFETY: The tree of `root` lives as long as `root`.
+        let top = unsafe { tree_sitter::ffi::ts_tree_root_node(root.into_raw().tree) };
+        let is_root = top.id as usize == root.id();
+        if !is_root || first(root).is_none() || first(known.tree.root_node()) != first(root) {
+            return None;
+        }
+        if !known.walked {
+            known.walk();
+        }
+        Some(Rc::clone(&known.named)).filter(|named| !named.is_empty())
+    });
+    if let Some(known) = known {
+        if root.is_named() {
+            visit(root);
+        }
+        for node in known.iter() {
+            let mut node = *node;
+            node.tree = root.into_raw().tree;
+            // SAFETY: As in `up`.
+            visit(unsafe { Node::from_raw(node) });
+        }
+        return;
+    }
+    let mut cursor = root.walk();
+    loop {
+        if cursor.node().is_named() {
+            visit(cursor.node());
+        }
+        if cursor.goto_first_child() || cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
 impl Parents {
     fn walk(&mut self) {
+        let mut named = Vec::new();
         let mut cursor = self.tree.walk();
         let mut path: Vec<u32> = Vec::new();
         loop {
             let node = cursor.node();
             if let Some(parent) = path.last().filter(|_| node.is_named()) {
                 self.of.insert(node.id(), *parent);
+                if named.len() <= MANY {
+                    named.push(node.into_raw());
+                }
             }
             if cursor.goto_first_child() {
                 path.push(self.around.len() as u32);
@@ -104,6 +164,9 @@ impl Parents {
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
                     self.walked = true;
+                    if named.len() <= MANY {
+                        self.named = Rc::new(named);
+                    }
                     return;
                 }
                 path.pop();
@@ -179,6 +242,22 @@ mod tests {
                     assert_eq!(up.map(place), parent.map(place));
                     stack.extend(node.children(&mut node.walk()));
                 }
+                // The order is that of the text, with what is around first.
+                let mut listed = Vec::new();
+                each(tree.root_node(), &mut |node| listed.push(node));
+                let mut stack = vec![tree.root_node()];
+                let mut walked = Vec::new();
+                while let Some(node) = stack.pop() {
+                    walked.push(node);
+                    let mut children: Vec<_> = node.named_children(&mut node.walk()).collect();
+                    children.reverse();
+                    stack.extend(children);
+                }
+                assert_eq!(listed, walked);
+                let part = tree.root_node().named_child(0).unwrap();
+                let mut within = Vec::new();
+                each(part, &mut |node| within.push(node));
+                assert_eq!(within[..], listed[1..=within.len()]);
             }
             forget();
         }

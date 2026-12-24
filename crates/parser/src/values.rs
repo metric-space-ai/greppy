@@ -376,7 +376,7 @@ pub fn locals(
     };
     let shorthand = found.sites.iter().filter(|site| is_shorthand(site));
     found.shorthand = shorthand.map(|(start, _)| *start).collect();
-    crate::members::each(root, &mut |node| {
+    crate::up::each(root, &mut |node| {
         if node.kind() == "shorthand_property_identifier"
             && is_name(&node.byte_range())
             && !found.shorthand.contains(&node.start_byte())
