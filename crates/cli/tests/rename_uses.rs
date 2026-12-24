@@ -333,3 +333,48 @@ fn a_field_is_renamed_where_it_is_read_and_set() {
         ],
     );
 }
+
+/// The text that `rename` starts from has `size` for `‹size›` and `{ size }` for
+/// `{ ‹size›: size }`.
+#[test]
+fn a_parameter_or_variable_with_the_name_of_a_field_stays() {
+    let files = [
+        ("a.java", "class A {\n  int ‹size›;\n  A(int size) {\n    this.‹size› = size;\n  }\n  int get() {\n    return ‹size›;\n  }\n  int low() {\n    int size = 3;\n    return size;\n  }\n  void set(int size) {\n    this.‹size› = size;\n  }\n}\n"),
+        ("a.cpp", "struct A {\n  int ‹size›;\n  A(int size) {\n    this->‹size› = size;\n  }\n  int get() {\n    return ‹size›;\n  }\n  int low() {\n    int size = 3;\n    return size;\n  }\n  int out(int size);\n};\nint A::out(int size) {\n  return size;\n}\nint fr(int size) {\n  return size;\n}\n"),
+        ("a.cs", "class A {\n  int ‹size›;\n  A(int size) {\n    this.‹size› = size;\n  }\n  int Get() {\n    return ‹size›;\n  }\n  int Low() {\n    int size = 3;\n    return size;\n  }\n}\n"),
+        ("a.kt", "class A {\n  var ‹size›: Int = 1\n  fun set(size: Int) {\n    this.‹size› = size\n  }\n  fun get(): Int {\n    return ‹size›\n  }\n  fun low(): Int {\n    val size = 3\n    return size\n  }\n}\nfun fr(size: Int): Int {\n  return size\n}\n"),
+        ("a.swift", "class A {\n  var ‹size›: Int\n  init(size: Int) {\n    self.‹size› = size\n  }\n  func get() -> Int {\n    return ‹size›\n  }\n  func low() -> Int {\n    let size = 3\n    return size\n  }\n}\nfunc fr(size: Int) -> Int {\n  return size\n}\n"),
+        ("a.dart", "class A {\n  int ‹size› = 0;\n  void set(int size) {\n    this.‹size› = size;\n  }\n  int get() {\n    return ‹size›;\n  }\n  int low() {\n    int size = 3;\n    return size;\n  }\n}\nint fr(int size) {\n  return size;\n}\n"),
+        ("a.scala", "class A {\n  var ‹size›: Int = 1\n  def set(size: Int) = {\n    this.‹size› = size\n  }\n  def get: Int = {\n    ‹size›\n  }\n  def low: Int = {\n    val size = 3\n    size\n  }\n}\nobject B {\n  def fr(size: Int) =\n    size\n}\n"),
+        ("a.groovy", "class A {\n  int ‹size›\n  void set(int size) {\n    this.‹size› = size\n  }\n  int get() {\n    return ‹size›\n  }\n}\n"),
+        ("a.kt", "class A(val ‹size›: Int)\nfun fr(size: Int): Int {\n  return size\n}\nfun x() {\n  val a = A(‹size› = 1)\n  fr(size = 2)\n  val size = a.‹size›\n  fr(size)\n}\n"),
+        ("a.swift", "class A {\n  var ‹size›: Int\n  init(size: Int) { self.‹size› = size }\n}\nfunc fr(size: Int) -> Int {\n  return size\n}\nfunc x() {\n  let a = A(size: 1)\n  _ = fr(size: 2)\n  _ = a.‹size›\n}\n"),
+        ("a.py", "class A:\n    ‹size›: int = 1\n\ndef fr(size):\n    return size\n\ndef x():\n    a = A(‹size›=1)\n    fr(size=2)\n    size = a.‹size›\n    return size\n"),
+        ("g.py", "‹size› = 1\n\ndef up():\n    global ‹size›\n    ‹size› = 2\n\ndef fr(size):\n    return size\n\ndef x():\n    fr(size=2)\n    return ‹size›\n"),
+        ("a.ts", "interface A {\n  ‹size›: number;\n}\nfunction fr({ ‹size›: size }: A) {\n  return size;\n}\nfunction mk(): A {\n  const size = 3;\n  return { ‹size›: size };\n}\n"),
+        ("a.rs", "struct A {\n    ‹size›: u32,\n}\nfn mk(size: u32) -> A {\n    A { ‹size›: size }\n}\nfn fr(a: &A) -> u32 {\n    let size = a.‹size›;\n    println!(\"{}\", a.‹size›);\n    println!(\"{}\", size);\n    size\n}\nfn pa(a: A) -> u32 {\n    let A { ‹size›: size } = a;\n    size\n}\n"),
+        ("a.go", "package a\n\ntype A struct {\n\t‹size› int\n}\n\nfunc (a *A) Set(size int) {\n\ta.‹size› = size\n}\n\nfunc mk(length int) A {\n\treturn A{‹size›: length}\n}\n"),
+        ("a.c", "struct A {\n  int ‹size›;\n};\nvoid set(struct A *a, int size) {\n  a->‹size› = size;\n}\nint fr(int size) {\n  return size;\n}\n"),
+        ("a.cpp", "struct A {\n  int ‹size›;\n  A(int size) : ‹size›(size) {}\n  int get() const { return ‹size›; }\n};\n"),
+        ("a.cs", "class A {\n  int ‹size›;\n  void Set(int size) { this.‹size› = size; }\n  void X() {\n    Set(size: 3);\n    var a = new A { ‹size› = 1 };\n  }\n}\n"),
+        ("a.dart", "class A {\n  int ‹size›;\n  A({this.‹size› = 0});\n  int fr({int size = 1}) => size;\n  int x() {\n    A(‹size›: 1);\n    return fr(size: 2);\n  }\n}\n"),
+        ("a.php", "<?php\nclass A {\n  public $‹size›;\n  function set($size) {\n    $this->‹size› = $size;\n  }\n  function low() {\n    $size = 3;\n    return $size;\n  }\n}\n"),
+        ("a.ts", "class A {\n  ‹size›: number;\n  constructor(size: number) {\n    this.‹size› = size;\n  }\n  low() {\n    const size = 3;\n    return size;\n  }\n}\n"),
+        ("a.py", "class A:\n    ‹size› = 1\n    def set(self, size):\n        self.‹size› = size\n    def low(self):\n        size = 3\n        return size\n"),
+    ];
+    for (file, text) in files {
+        let short = text.replace("‹size›: size", "size");
+        let short = short.replace(['‹', '›'], "");
+        let expected = text.replace("‹size›", "Renamed");
+        let dir = tempfile::tempdir().unwrap();
+        let (root, store) = (dir.path().join("repo"), dir.path().join("store"));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(root.join(file), &short).unwrap();
+        greppy(&root, &store, &["index", "."]);
+        let symbol = if file == "g.py" { "size" } else { "A.size" };
+        let (_, said) = greppy(&root, &store, &["rename", symbol, "Renamed"]);
+        let found = std::fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(found, expected, "{file}: {said}");
+    }
+}

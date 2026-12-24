@@ -19,11 +19,21 @@ pub struct Read {
     pub(crate) name: String,
     /// Nothing, if the file does not tell the type.
     pub(crate) member: Option<Value>,
+    /// It is a field of the class around it, if that has one of the name.
+    pub(crate) only_field: bool,
 }
 
 /// Write the reads of `result` to its uses, and add those that it has not got.
 pub(crate) fn enter(language: &str, source: &[u8], file_path: &str, result: &mut ExtractionResult) {
-    let reads = std::mem::take(&mut result.reads);
+    let mut reads = std::mem::take(&mut result.reads);
+    if reads.iter().any(|read| read.only_field) {
+        let nodes = result.nodes.iter();
+        let fields: std::collections::HashSet<&str> = nodes
+            .filter(|node| node.label == "Field")
+            .map(|node| &*node.name)
+            .collect();
+        reads.retain(|read| !read.only_field || fields.contains(&*read.name));
+    }
     if reads.is_empty() {
         return;
     }

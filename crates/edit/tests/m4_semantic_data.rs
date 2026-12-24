@@ -29,6 +29,7 @@ fn whole_file_scope(name: &str) -> RenameFileScope {
     RenameFileScope {
         rel_path: name.into(),
         spans: vec![(0, usize::MAX)],
+        ..Default::default()
     }
 }
 

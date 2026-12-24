@@ -9148,7 +9148,7 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
     let mut resolved: Vec<Vec<i64>> = Vec::with_capacity(req.targets.len());
     let mut missing: Vec<String> = Vec::new();
     for target in req.targets {
-        let ids = resolve_symbol_nodes(&store, Some(target.as_str()))?;
+        let ids = resolve_related_nodes(&store, Some(target.as_str()))?;
         if ids.is_empty() {
             missing.push(target.clone());
         }

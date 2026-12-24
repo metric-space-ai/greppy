@@ -4496,8 +4496,10 @@ fn rename_symbol(
         .map(|def| def.file_path.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let exact = rust_inventory_eligible || members.is_some();
+    let mut keys: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut notes = members.map_or_else(Vec::new, |plan| {
         scopes = plan.scopes;
+        keys = plan.keys;
         def_nodes.clear();
         plan.notes
     });
@@ -4768,13 +4770,27 @@ fn rename_symbol(
         expect_residual: Some(0),
         ..Default::default()
     };
-    let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>, exact: bool| {
+    let mut exact = exact;
+    if !exact {
+        let text = crate::member_rename::without_locals(root_path, &scopes, &selected, &short_name);
+        if let Some((sites, shorthand)) = text {
+            (scopes, keys, exact) = (sites, shorthand, true);
+        }
+    }
+    let publish = |scopes: BTreeMap<String, Vec<(usize, usize)>>,
+                   keys: BTreeMap<String, Vec<usize>>,
+                   exact: bool| {
         let scopes: Vec<greppy_edit::verbs::RenameFileScope> = scopes
             .into_iter()
             .map(|(rel_path, mut spans)| {
                 spans.sort_unstable();
                 spans.dedup();
-                greppy_edit::verbs::RenameFileScope { rel_path, spans }
+                let keys = keys.get(&rel_path).cloned().unwrap_or_default();
+                greppy_edit::verbs::RenameFileScope {
+                    rel_path,
+                    spans,
+                    keys,
+                }
             })
             .collect();
         let before: Vec<UndoBefore> = scopes
@@ -4792,7 +4808,7 @@ fn rename_symbol(
         rename(root_path, &scopes, &short_name, new_name, &options)
             .map(|certificate| (before, certificate))
     };
-    let (mut before, mut certificate) = publish(scopes, exact)?;
+    let (mut before, mut certificate) = publish(scopes, keys, exact)?;
     // The old name stays somewhere: change what is proven and report the rest.
     if !exact && certificate.exit_code() != 0 {
         if let Some(Ok(plan)) = crate::member_rename::plan_free(
@@ -4803,7 +4819,7 @@ fn rename_symbol(
             symbol,
             true,
         )? {
-            let (again, proven) = publish(plan.scopes, true)?;
+            let (again, proven) = publish(plan.scopes, plan.keys, true)?;
             if proven.exit_code() == 0 {
                 (before, certificate, notes) = (again, proven, plan.notes);
             }
@@ -5845,6 +5861,7 @@ mod patch_rollback_tests {
             &[greppy_edit::verbs::RenameFileScope {
                 rel_path: "selected.rs".into(),
                 spans: sites,
+                ..Default::default()
             }],
             "get_lit_str",
             "get_str_literal",

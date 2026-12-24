@@ -1151,7 +1151,7 @@ pub(crate) fn dispatch_impact(
     // layer so mixed paths are preserved. Generous internal limit; the PRINTED
     // rows are capped separately so the footer can report the true transitive
     // total.
-    let starts = resolve_symbol_nodes(&store, symbol)?;
+    let starts = resolve_related_nodes(&store, symbol)?;
     let mut starts = if starts.is_empty() {
         vec![start]
     } else {
@@ -1545,7 +1545,7 @@ pub(crate) fn dispatch_briefs(
         let project = project_for(root)?;
         let mut missing = Vec::new();
         for symbol in symbols {
-            let ids = resolve_symbol_nodes(&store, Some(symbol))?;
+            let ids = resolve_related_nodes(&store, Some(symbol))?;
             if ids.is_empty() {
                 missing.push(symbol.clone());
             } else {
@@ -1599,7 +1599,7 @@ pub(crate) fn dispatch_briefs(
     let mut resolved = Vec::with_capacity(symbols.len());
     let mut missing = Vec::new();
     for symbol in symbols {
-        let ids = resolve_symbol_nodes(&store, Some(symbol))?;
+        let ids = resolve_related_nodes(&store, Some(symbol))?;
         if ids.is_empty() {
             missing.push(symbol.clone());
         }
@@ -3867,7 +3867,7 @@ pub(crate) fn dispatch_who_calls(
     // Aggregate incoming CALLS and USAGE across ALL nodes sharing the name + a
     // primary label (e.g. a Struct and its Impl), so references are not lost
     // to a name resolving to the wrong single node.
-    let targets = resolve_symbol_nodes(&store, symbol)?;
+    let targets = resolve_related_nodes(&store, symbol)?;
     // Synthetic file anchors are rejected before ambiguity; every real
     // definition can have incoming CALLS or USAGE references.
     if let Some(symbol) = symbol {
@@ -4458,7 +4458,7 @@ pub(crate) fn dispatch_callees(
     )? {
         return Ok(code);
     }
-    let sources = resolve_symbol_nodes(&store, symbol)?;
+    let sources = resolve_related_nodes(&store, symbol)?;
     if let Some(symbol) = symbol {
         if json {
             ensure_unambiguous_target(&store, symbol, &sources)?;
@@ -5020,7 +5020,7 @@ pub(crate) fn dispatch_path(
     }
 
     let repo_root = resolve_root(root)?;
-    let from_nodes = resolve_symbol_nodes(&store, Some(from))?;
+    let from_nodes = resolve_related_nodes(&store, Some(from))?;
     if let Some(code) = nav_refuse_non_callable(
         &store,
         &repo_root,
@@ -5038,7 +5038,7 @@ pub(crate) fn dispatch_path(
         return Ok(1);
     }
 
-    let to_nodes = resolve_symbol_nodes(&store, Some(to))?;
+    let to_nodes = resolve_related_nodes(&store, Some(to))?;
     if let Some(code) =
         nav_refuse_non_callable(&store, &repo_root, to, &to_nodes, NavDirection::Incoming)?
     {

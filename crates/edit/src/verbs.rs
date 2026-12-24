@@ -1411,6 +1411,20 @@ pub fn rename_identifier_sites(
     Some(sites)
 }
 
+/// The places of `name` that mean a variable or a parameter of a function, if it
+/// is not the one that is defined at one of `own`.
+pub fn local_sites(
+    path: &Path,
+    content: &[u8],
+    name: &str,
+    own: &[(usize, usize)],
+) -> greppy_parser::Locals {
+    let language = greppy_parser::language_of(path, content);
+    greppy_parser::script::code_tree(language, content)
+        .map(|(language, tree)| greppy_parser::locals(language, content, &tree, name, own))
+        .unwrap_or_default()
+}
+
 /// Definition-name identifier ranges inside an indexed definition span.
 pub fn rename_definition_sites(
     path: &Path,
@@ -2166,10 +2180,13 @@ pub fn signature_fingerprint(
 /// Cross-file rename input: per file, the byte spans in which identifier
 /// occurrences of the old name are AST-verified and renamed. Spans of
 /// `(0, usize::MAX)` mean "the whole file" (definition file, import lines).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RenameFileScope {
     pub rel_path: String,
     pub spans: Vec<(usize, usize)>,
+    /// Starts of names that are a field and a variable at once, `{ size }`, and
+    /// of which only the field is renamed: `{ length: size }`.
+    pub keys: Vec<usize>,
 }
 
 struct SemanticFilePlan {
@@ -2440,6 +2457,8 @@ fn count_rename_scope_residuals(
                 + keys * (name.len() + ": ".len());
             let mapped_end = mapped_start.saturating_add(name.len());
             projected_spans.push((mapped_start, mapped_end));
+            // `{ size }` became `{ length: size }`.
+            keys += usize::from(scope.keys.contains(&start));
         }
         count +=
             rename_identifier_sites(Path::new(&scope.rel_path), content, &projected_spans, name)
@@ -2561,11 +2580,12 @@ fn rename_symbol_files_with_residual_scope(
         replacement_sites.dedup();
         missing_scope |= sites.is_empty();
         already_renamed &= sites.is_empty() && !replacement_sites.is_empty();
-        let keys = if keys_follow {
+        let mut keys = if keys_follow {
             Vec::new()
         } else {
             shorthand_keys(language, &snapshot.content, &sites)
         };
+        keys.retain(|start| !scope.keys.contains(start));
         kept_keys.extend(keys.iter().map(|start| (scope.rel_path.as_str(), *start)));
         let ops: Vec<PlannedOp> = sites
             .iter()
@@ -2573,7 +2593,9 @@ fn rename_symbol_files_with_residual_scope(
             .map(|(index, &(start, end))| PlannedOp {
                 id: format!("rename-{}-{index}", scope.rel_path),
                 range: (start, end),
-                replacement: if keys.contains(&start) {
+                replacement: if scope.keys.contains(&start) {
+                    format!("{to}: {from}").into_bytes()
+                } else if keys.contains(&start) {
                     format!("{from}: {to}").into_bytes()
                 } else {
                     to.as_bytes().to_vec()
@@ -4045,6 +4067,7 @@ timeout = 30
         let scopes = vec![RenameFileScope {
             rel_path: "a.rs".into(),
             spans: vec![(0, usize::MAX)],
+            ..Default::default()
         }];
 
         let certificate = rename_symbol_files(
@@ -4099,10 +4122,12 @@ timeout = 30
             RenameFileScope {
                 rel_path: "selected.rs".into(),
                 spans: selected_sites,
+                ..Default::default()
             },
             RenameFileScope {
                 rel_path: "caller.rs".into(),
                 spans: caller_sites,
+                ..Default::default()
             },
         ];
 
@@ -4146,6 +4171,7 @@ timeout = 30
             &[RenameFileScope {
                 rel_path: "selected.rs".into(),
                 spans: sites,
+                ..Default::default()
             }],
             "next",
             "advance",
@@ -4173,6 +4199,7 @@ timeout = 30
         let scopes = vec![RenameFileScope {
             rel_path: "a.rs".into(),
             spans: vec![(0, usize::MAX)],
+            ..Default::default()
         }];
 
         let certificate = rename_symbol_files(
@@ -4214,6 +4241,7 @@ timeout = 30
         let scopes = vec![RenameFileScope {
             rel_path: "a.rs".into(),
             spans: vec![(0, usize::MAX)],
+            ..Default::default()
         }];
 
         let certificate = rename_symbol_files(

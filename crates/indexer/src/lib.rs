@@ -1719,14 +1719,15 @@ const USAGE_LABELS: [&str; 21] = [
 /// What a name alone may mean in `file`.
 fn usage_labels(file: &str) -> [&'static str; 21] {
     USAGE_LABELS.map(|label| match label {
-        "Field" if names_owners(file) => "",
+        "Field" | "Method" if names_owners(file) => "",
         _ => label,
     })
 }
 
 /// Whether a language names a field only with what it belongs to.
 fn names_owners(file: &str) -> bool {
-    file.ends_with(".go") || file.ends_with(".php") || modules::is_js(file)
+    let ending = file.rsplit('.').next().unwrap_or_default();
+    matches!(ending, "go" | "php" | "py" | "pyi" | "c") || modules::is_js(file)
 }
 
 /// Whether a method may name a field of its class alone.
@@ -4452,6 +4453,10 @@ fn push_unproven_receiver_edges(
             index.unproven_receiver_candidates(src_id, edge),
             "receiver_type_unproven",
         ),
+        "USAGE" | "USES" if !edge.file_path.ends_with(".rs") => (
+            index.possible_member(edge, member).into_iter().collect(),
+            "field_owner_unproven",
+        ),
         "USAGE" => (
             index.unproven_field_candidates(src_id, edge),
             "field_owner_unproven",
@@ -4468,6 +4473,9 @@ fn push_unproven_receiver_edges(
             map.remove("member");
             map.remove("own");
             map.remove("within");
+            map.remove(greppy_parser::ACCESS);
+            map.remove(greppy_parser::members::STATIC);
+            map.remove(greppy_parser::members::MODULE);
             map.insert("unresolved_reasons".into(), serde_json::json!([reason]));
             if edge.line > 0 {
                 map.insert("line".into(), serde_json::json!(edge.line));
@@ -4517,6 +4525,7 @@ fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge)
         map.remove(greppy_parser::members::STATIC);
         map.remove(greppy_parser::members::MODULE);
         map.remove(greppy_parser::reads::READ);
+        map.remove(greppy_parser::ACCESS);
         map.remove("own");
         map.remove("within");
     }
@@ -7892,6 +7901,7 @@ impl GraphIndex {
         match member {
             MemberCall::Method { target, .. } if is_read => return Some(*target),
             MemberCall::Outside if is_read => return None,
+            MemberCall::Possible(_) if is_read => return None,
             _ if edge.properties.get(greppy_parser::reads::READ).is_some() => return None,
             _ => {}
         }
@@ -9759,6 +9769,20 @@ impl GraphIndex {
         Some(self.value_beside_type(edge, id).unwrap_or(id))
     }
 
+    /// `half = size // 2` below `size = 4` in a Python class, or
+    /// `size = property(get_size)`.
+    fn own_of_class_body(&self, edge: &ExtractedEdge, src_id: i64) -> Option<i64> {
+        edge.properties.get("bare")?;
+        let class = self.by_id.get(&src_id)?;
+        if class.label != "Class" || !class.file_path.ends_with(".py") {
+            return None;
+        }
+        let name = edge.properties.get("ref_name")?.as_str()?;
+        let path = member_path(class, self.qname_for_id(src_id)?)?;
+        let own = self.by_qname(&format!("{}::{path}::{name}", class.file_path))?;
+        matches!(&*own.label, "Field" | "Method").then_some(own.id)
+    }
+
     /// `const Kind = {…}` where TypeScript has `type Kind` beside it and the
     /// edge reads a value.
     fn value_beside_type(&self, edge: &ExtractedEdge, id: i64) -> Option<i64> {
@@ -9786,6 +9810,9 @@ impl GraphIndex {
         if let Some(own) = self.own_target(edge) {
             return Some(own);
         }
+        if let Some(own) = self.own_of_class_body(edge, src_id) {
+            return Some(own);
+        }
         if edge
             .properties
             .get("ref_local_binding")
@@ -9802,7 +9829,11 @@ impl GraphIndex {
         {
             return self.resolve_rust_field_access(edge, src_id);
         }
-        let usage_labels = usage_labels(&edge.file_path);
+        // `x.half` may be a member, `half` alone only where a class is around.
+        let usage_labels = match edge.properties.get(greppy_parser::ACCESS) {
+            Some(_) => USAGE_LABELS,
+            None => usage_labels(&edge.file_path),
+        };
         let labels = if edge
             .properties
             .get("rust_type_reference")
@@ -9882,7 +9913,47 @@ impl GraphIndex {
                 return own;
             }
         }
-        self.resolve_unique_with_imports(labels, name, src_id)
+        let found = self.resolve_unique_with_imports(labels, name, src_id)?;
+        let is_member = |id| {
+            self.by_id
+                .get(&id)
+                .is_some_and(|node| matches!(&*node.label, "Method" | "Field"))
+        };
+        let unknown = edge.properties.get(greppy_parser::ACCESS).is_some() && is_member(found);
+        (!unknown || is_telling_name(name)).then_some(found)
+    }
+
+    /// The only member of the name of `x.half`, where nothing says what `x` is.
+    fn possible_member(&self, edge: &ExtractedEdge, member: &MemberCall) -> Option<i64> {
+        use greppy_parser::{reads::READ, ACCESS};
+        let has = |key: &str| edge.properties.get(key).is_some();
+        // `regexp.Regexp` and `Map.Entry` say what they mean, `connection.ops`
+        // with a value `connection` of another file does not.
+        let module = edge.properties.get(greppy_parser::members::MODULE);
+        let of_module = module
+            .and_then(|module| module.as_str())
+            .is_some_and(|name| {
+                let value = self.imported(&edge.file_path, name);
+                let value = value.and_then(|id| self.by_id.get(&id));
+                value.is_none_or(|value| value.label != "Variable")
+            });
+        let named = of_module || has(greppy_parser::scopes::WITHIN);
+        if edge.file_path.ends_with(".rs") || has(READ) || named {
+            return None;
+        }
+        if let MemberCall::Possible(targets) = member {
+            return <[i64; 1]>::try_from(targets.as_slice())
+                .ok()
+                .map(|[only]| only);
+        }
+        if !has(ACCESS) || !matches!(member, MemberCall::ByName) {
+            return None;
+        }
+        let name = edge.properties.get("ref_name")?.as_str()?;
+        let members = self.defs_named(&["Method", "Field"], name).into_iter();
+        let mut members = members.filter(NodeLite::seen_from(&edge.file_path));
+        let only = members.next()?;
+        members.next().is_none().then_some(only.id)
     }
 
     /// A name alone, in a language that names a member only with its owner. In

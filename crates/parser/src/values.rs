@@ -15,6 +15,10 @@ use tree_sitter::Node;
 
 use crate::extract::{ExtractedEdge, ExtractionResult};
 
+/// The property of a use of which the source says only that it is a member of
+/// something: `half` in `x.half`.
+pub const ACCESS: &str = "access";
+
 /// What a kind of node means here. Grammars differ in the words they use, not
 /// in what they say with them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +100,9 @@ fn class(language: &str, kind: &str) -> Class {
         | ("fsharp", "fun_expression")
         | ("haskell", "bind") => return Class::Scope,
         ("fsharp", "identifier_pattern") => return Class::Other,
+        // `(value: string) => void` binds `value` for itself.
+        ("typescript" | "tsx", "function_type" | "constructor_type") => return Class::Scope,
+        ("swift", "init_declaration" | "subscript_declaration") => return Class::Scope,
         ("clojure", "list_lit") | ("scheme" | "racket" | "commonlisp", "list") => {
             return Class::List
         }
@@ -237,9 +244,192 @@ pub(crate) fn add(
         calls: Vec::new(),
         others: Vec::new(),
         members: Vec::new(),
+        outside: Vec::new(),
+        apart: None,
     };
     pass.walk(root);
     pass.write(file_path, result);
+}
+
+/// Where a file writes a name and means a variable or a parameter of a
+/// function by it.
+#[derive(Default)]
+pub struct Locals {
+    pub sites: Vec<(usize, usize)>,
+    /// Those of `sites` that are also the name of a member: `{ size }`.
+    pub shorthand: Vec<usize>,
+    /// What is called with a parameter of that name: functions, and types by
+    /// their constructor.
+    pub takers: Vec<String>,
+    /// `size` in `Box(size: 1)`, with what is called.
+    pub labels: Vec<((usize, usize), String)>,
+}
+
+/// The places of `name` in the code of `tree` that mean a local variable, if it
+/// is not the one that is defined at one of `own`.
+pub fn locals(
+    language: crate::Language,
+    source: &[u8],
+    tree: &tree_sitter::Tree,
+    name: &str,
+    own: &[(usize, usize)],
+) -> Locals {
+    let mut found = Locals::default();
+    if WITHOUT.contains(&language.name()) || name.is_empty() {
+        return found;
+    }
+    crate::up::remember(tree);
+    let mut pass = Pass {
+        language: language.name(),
+        source,
+        modules: HashSet::new(),
+        classes: HashMap::new(),
+        frames: Vec::new(),
+        scopes: vec![Vec::new()],
+        parents: vec![0],
+        uses: Vec::new(),
+        calls: Vec::new(),
+        others: Vec::new(),
+        members: Vec::new(),
+        outside: Vec::new(),
+        apart: Some(Apart::default()),
+    };
+    pass.walk(tree.root_node());
+    let is_name = |range: &Range<usize>| source.get(range.clone()) == Some(name.as_bytes());
+    let place = |range: &Range<usize>| (range.start, range.end);
+    // Whether a scope binds the name, and whether that is another one.
+    let bound: Vec<Option<bool>> = pass
+        .scopes
+        .iter()
+        .map(|names| {
+            let mut names = names.iter().filter(|(range, _)| is_name(range)).peekable();
+            names.peek()?;
+            Some(!names.any(|(range, _)| own.contains(&place(range))))
+        })
+        .collect();
+    let is_local = |mut scope: usize| {
+        while scope != 0 {
+            if let Some(another) = bound[scope] {
+                return another;
+            }
+            scope = pass.parents[scope];
+        }
+        false
+    };
+    let apart = pass.apart.take().unwrap_or_default();
+    for (scope, names) in pass.scopes.iter().enumerate().skip(1) {
+        if bound[scope] == Some(true) {
+            let names = names.iter().filter(|(range, _)| is_name(range));
+            found.sites.extend(names.map(|(range, _)| place(range)));
+            found.takers.extend(apart.heads[scope].iter().cloned());
+        }
+    }
+    // In these a method and a variable of one name do not hide each other.
+    let calls = match pass.language {
+        "java" | "php" | "ruby" => &[][..],
+        _ => &pass.calls,
+    };
+    for item in pass.uses.iter().chain(calls) {
+        // `a.size` and `Box { size: 1 }` among the tokens of a macro.
+        let before = source[..item.name.start].trim_ascii_end();
+        let after = source[item.name.end..].trim_ascii_start();
+        let member = before.ends_with(b".") && !before.ends_with(b"..")
+            || pass.language == "rust" && after.starts_with(b":") && !after.starts_with(b"::");
+        if is_name(&item.name) && !item.function && !member && is_local(item.scope) {
+            found.sites.push(place(&item.name));
+        }
+    }
+    let loose = apart.loose.iter().filter(|range| is_name(range));
+    let loose = loose.map(place).filter(|site| !own.contains(site));
+    found.sites.extend(loose);
+    found.sites.sort_unstable();
+    found.sites.dedup();
+    let root = tree.root_node();
+    let is_shorthand = |(start, end): &(usize, usize)| {
+        root.descendant_for_byte_range(*start, *end)
+            .is_some_and(|node| {
+                node.kind().starts_with("shorthand_")
+                    || node
+                        .up()
+                        .is_some_and(|around| around.kind() == "shorthand_field_initializer")
+            })
+    };
+    let shorthand = found.sites.iter().filter(|site| is_shorthand(site));
+    found.shorthand = shorthand.map(|(start, _)| *start).collect();
+    let labels = apart.labels.into_iter().filter(|(range, _)| is_name(range));
+    found.labels = labels
+        .map(|(range, called)| (place(&range), called))
+        .collect();
+    found
+}
+
+/// What only [`locals`] asks for.
+#[derive(Default)]
+struct Apart {
+    /// Parameters of a function without a body.
+    loose: Vec<Range<usize>>,
+    /// What the function of each scope is called by.
+    heads: Vec<Vec<String>>,
+    labels: Vec<(Range<usize>, String)>,
+}
+
+/// The last name in `node` that is not among type arguments: `Box` in
+/// `new shop.Box<Item>`.
+fn last_name(source: &[u8], node: Node<'_>) -> Option<String> {
+    let text = std::str::from_utf8(source.get(node.byte_range())?).ok()?;
+    let text = text.split(['<', '(', '[', '{']).next()?.trim_end();
+    let name = text.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'));
+    name.into_iter()
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// The name that a definition of any language has.
+fn name_of(node: Node<'_>) -> Option<Node<'_>> {
+    let named = node.child_by_field_name("name");
+    let signature = || node.child_by_field_name("signature").and_then(name_of);
+    named.or_else(signature).or_else(|| {
+        let mut cursor = node.walk();
+        let found = node.named_children(&mut cursor).find(|child| {
+            child.kind().ends_with("identifier") || child.kind().ends_with("signature")
+        });
+        match found {
+            Some(child) if child.kind().ends_with("signature") => name_of(child),
+            found => found,
+        }
+    })
+}
+
+/// What the function `node` is called by; a constructor by its type.
+fn called_by(source: &[u8], node: Node<'_>) -> Vec<String> {
+    let mut names: Vec<_> = name_of(node)
+        .and_then(|name| last_name(source, name))
+        .into_iter()
+        .collect();
+    let builds = ["constructor", "init"]
+        .iter()
+        .any(|word| node.kind().contains(word))
+        || names.iter().any(|name| {
+            matches!(
+                &**name,
+                "__init__" | "__new__" | "__construct" | "constructor" | "init" | "initialize"
+            )
+        });
+    if builds {
+        let mut around = node.up();
+        while let Some(ty) = around {
+            let is_type = ["class", "struct", "record", "object", "enum", "actor"]
+                .iter()
+                .any(|word| ty.kind().contains(word));
+            if is_type && !ty.kind().contains("body") {
+                names.extend(name_of(ty).and_then(|name| last_name(source, name)));
+                break;
+            }
+            around = ty.up();
+        }
+    }
+    names
 }
 
 struct Pass<'s> {
@@ -259,6 +449,9 @@ struct Pass<'s> {
     others: Vec<(Range<usize>, u32)>,
     /// `half` in `x.half`: other passes know more of it.
     members: Vec<(Range<usize>, u32)>,
+    /// `total` in a scope with `global total` or `nonlocal total`.
+    outside: Vec<(usize, Range<usize>)>,
+    apart: Option<Apart>,
 }
 
 impl Pass<'_> {
@@ -290,7 +483,17 @@ impl Pass<'_> {
                         self.name(node, &frame, scope);
                     }
                     Class::Binder if node.child_count() == 0 => self.name(node, &frame, scope),
-                    Class::Skip => {}
+                    Class::Skip => {
+                        let kind = node.kind();
+                        if self.language == "python"
+                            && matches!(kind, "global_statement" | "nonlocal_statement")
+                        {
+                            let mut names = node.walk();
+                            let names = node.named_children(&mut names);
+                            let names = names.map(|name| (scope, name.byte_range()));
+                            self.outside.extend(names);
+                        }
+                    }
                     _ => descend = true,
                 }
                 if descend && cursor.goto_first_child() {
@@ -298,6 +501,10 @@ impl Pass<'_> {
                         self.scopes.push(Vec::new());
                         self.parents.push(scope);
                         scope = self.scopes.len() - 1;
+                        if let Some(apart) = &mut self.apart {
+                            apart.heads.resize(scope, Vec::new());
+                            apart.heads.push(called_by(self.source, node));
+                        }
                     }
                     self.frames.push(frame);
                     index.push(0);
@@ -423,11 +630,24 @@ impl Pass<'_> {
             }
             _ => {}
         }
-        match self.role(node, own) {
+        let role = match self.role(node, own) {
+            // `total = 2` after `global total`.
+            Role::Bound if self.is_outside(node, scope) => Role::Value,
+            role => role,
+        };
+        if let (Some(_), Role::Label) = (&self.apart, &role) {
+            let called = self.called_with(node).unwrap_or_default();
+            if let Some(apart) = &mut self.apart {
+                apart.labels.push((name.clone(), called));
+            }
+        }
+        match role {
             // `const { load } = await import("./api")` names what is there.
-            Role::Bound if self.is_the_same(node) => {}
+            Role::Bound if self.apart.is_none() && self.is_the_same(node) => {}
             Role::Bound if self.is_fixture(node) => {
-                self.scopes[scope].push((name.clone(), line));
+                if self.apart.is_none() {
+                    self.scopes[scope].push((name.clone(), line));
+                }
                 self.uses.push(Use {
                     name,
                     line,
@@ -436,6 +656,8 @@ impl Pass<'_> {
                     function: true,
                 });
             }
+            // Dart's `Box({this.size})`.
+            Role::Bound if self.apart.is_some() && self.source[..name.start].ends_with(b".") => {}
             Role::Bound => {
                 self.others.push((name.clone(), line));
                 if self.language == "dart" {
@@ -445,8 +667,15 @@ impl Pass<'_> {
                         self.scopes[self.parents[scope]].push((name.clone(), line));
                     }
                 }
-                self.scopes[scope].push((name, line));
+                let parameter = |frame: &Frame| frame.kind.contains("param");
+                match &mut self.apart {
+                    Some(apart) if scope == 0 && self.frames.iter().any(parameter) => {
+                        apart.loose.push(name);
+                    }
+                    _ => self.scopes[scope].push((name, line)),
+                }
             }
+            Role::Defined if self.apart.is_some() => {}
             // The name of a function belongs to the scope around it.
             Role::Defined => {
                 self.others.push((name.clone(), line));
@@ -470,6 +699,33 @@ impl Pass<'_> {
             Role::Member => self.members.push((name, line)),
             Role::None => {}
         }
+    }
+
+    fn is_outside(&self, node: Node<'_>, scope: usize) -> bool {
+        self.outside.iter().any(|(of, name)| {
+            *of == scope && self.source[name.clone()] == *self.text(node).as_bytes()
+        })
+    }
+
+    /// `Box` for `size` in `Box(size: 1)`.
+    fn called_with(&self, label: Node<'_>) -> Option<String> {
+        let mut around = label.up();
+        for _ in 0..6 {
+            let call = around?;
+            let kind = call.kind();
+            if class(self.language, kind) == Class::Call && !kind.contains("suffix")
+                || kind.contains("creation")
+                || kind.contains("constructor_invocation")
+            {
+                let called = ["function", "constructor", "type", "method", "name"]
+                    .iter()
+                    .find_map(|field| call.child_by_field_name(field))
+                    .or_else(|| call.named_child(0))?;
+                return last_name(self.source, called);
+            }
+            around = call.up();
+        }
+        None
     }
 
     /// Or `const load = api.load`, the same under the same name.
@@ -521,6 +777,9 @@ impl Pass<'_> {
             // An untyped parameter is read as a type.
             let parameter = self.frames.iter().any(|frame| frame.kind.contains("param"));
             return if parameter { Role::Bound } else { Role::None };
+        }
+        if node.kind() == "shorthand_field_identifier" {
+            return Role::Bound;
         }
         let mut child = own;
         // `half.size()`: the name is a value whatever is done with the member.
@@ -878,6 +1137,20 @@ impl Pass<'_> {
             .chain(no_calls.iter().map(|item| (item.line, text(&item.name))))
             .filter(|place| !calls_here.contains(place) && !uses_here.contains(place))
             .collect();
+        // `half` in `x.half` and `x->half`, and in C's `{ .half = 1 }`.
+        let mut owned_names: HashMap<u32, HashSet<String>> = HashMap::new();
+        let written = result.edges.iter();
+        let written = written.filter(|edge| matches!(&*edge.edge_type, "USAGE" | "USES"));
+        let lines_used: HashSet<u32> = written.map(|edge| edge.line).collect();
+        let lines = self.source.split(|byte| *byte == b'\n');
+        for (line, text) in (1..).zip(lines) {
+            if lines_used.contains(&line) {
+                let names = names_with_owner(text);
+                if !names.is_empty() {
+                    owned_names.insert(line, names);
+                }
+            }
+        }
         result.edges.retain_mut(|edge| {
             // Only what was read from the name alone; a receiver, a field
             // access and a path say more.
@@ -903,6 +1176,14 @@ impl Pass<'_> {
             if plain && wrong.contains(&place) {
                 return false;
             }
+            if plain && edge.edge_type != "CALLS" && !names_here.contains(&place) {
+                let owned = owned_names.get(&edge.line);
+                if owned.is_some_and(|names| names.contains(name.unwrap_or(""))) {
+                    edge.properties[ACCESS] = json!(true);
+                }
+            }
+            let name = edge.properties.get(key).and_then(|name| name.as_str());
+            let place = (edge.line, name.unwrap_or(""));
             let alone = names_here.contains(&place) && !members.contains(&place);
             if plain && bare && edge.edge_type == "USAGE" && alone {
                 edge.properties["bare"] = json!(true);
@@ -968,6 +1249,22 @@ impl Pass<'_> {
         }
         result.edges.extend(edges);
     }
+}
+
+/// The names in `line` that stand behind a dot or an arrow.
+fn names_with_owner(line: &[u8]) -> HashSet<String> {
+    let line = String::from_utf8_lossy(line);
+    let mut names = HashSet::new();
+    let signs = [".", "->"].iter();
+    for (at, sign) in signs.flat_map(|sign| line.match_indices(sign)) {
+        let after = line[at + sign.len()..].trim_start();
+        let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let end = after.find(|c| !is_part(c)).unwrap_or(after.len());
+        if end > 0 {
+            names.insert(after[..end].to_string());
+        }
+    }
+    names
 }
 
 /// Whether something follows the part of `node`'s ancestor that is `depth`

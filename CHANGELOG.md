@@ -12,7 +12,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   two classes with a `size` only the one meant is found, and in C++, Java,
   Python and C# reads no longer lead to another class with that field. Zstandard
   has 2,300 more uses, HarfBuzz 5,300, Django 2,500.
-- Fields are symbols in Go, TypeScript, PHP, Dart, and in the constructors of
+- `x.query`, where nothing says what `x` is, is a `possible use` of the only
+  `query` there is. It counted as a use of it, as did `query` alone, in an import
+  or in a type: `from django.utils import timezone` used the `timezone` of a
+  database class, and `errors.Issue` in zod the `errors` of a class 130 times.
+- Fields are symbols in Go, TypeScript, PHP, Dart and Python, and in the constructors of
   Kotlin, Scala and TypeScript, as are `attr_reader` in Ruby, `b` of `int a, b;`
   and fields that hold a function in C. `who-calls` said `no symbol`.
 - A Java or PHP method that has the name of a field of its class is in the
@@ -51,6 +55,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Rename
 
+- A parameter or a variable of a function that is called as the renamed field,
+  function or class stays as it is, in all languages: `this.total = total`
+  becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
+  in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
+  `total` is a parameter of `fr`.
+- `rename` no longer changes `connection.alias` when the `alias` of another class
+  is meant. It says that it may be meant.
 - `rename` changes fields in Go, TypeScript, Kotlin, Scala, Dart and PHP, and
   `item.total` in Scala. Of a Java method and a field of one name it changes the
   one that is asked for.

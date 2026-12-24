@@ -104,7 +104,11 @@ pub fn javascript(root: Node<'_>, source: &[u8]) -> Imports {
                 }
                 continue;
             }
-            "export_statement" => export(node, source, &mut out.exports, &mut local_exports),
+            "export_statement" => {
+                // A file without imports is a module by that, too.
+                out.package = "module".into();
+                export(node, source, &mut out.exports, &mut local_exports);
+            }
             "variable_declarator" => {
                 let module = node
                     .child_by_field_name("value")

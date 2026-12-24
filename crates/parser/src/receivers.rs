@@ -3573,16 +3573,16 @@ impl<'t> Pass<'t, '_> {
     /// with the passes that go by names.
     fn write_reads(&self, result: &mut ExtractionResult) {
         for read in &self.reads {
-            // `this.size` of a class that has no `size` and gets none.
-            if let (Receiver::This, Some(this)) = (read.receiver, self.this_type(read.scope)) {
-                let facts = this.known().and_then(|ty| self.types.get(&ty.name));
-                let is_known = |facts: &TypeFacts| {
-                    facts.bases.is_empty() && !facts.methods.contains(&read.name)
-                };
-                if facts.is_some_and(is_known) {
-                    continue;
+            // `this.size` of a class that has no method `size` and gets none.
+            let only_field = match (read.receiver, self.this_type(read.scope)) {
+                (Receiver::This, Some(this)) => {
+                    let facts = this.known().and_then(|ty| self.types.get(&ty.name));
+                    facts.is_some_and(|facts| {
+                        facts.bases.is_empty() && !facts.methods.contains(&read.name)
+                    })
                 }
-            }
+                _ => false,
+            };
             let member = self.verdict(read).unwrap_or_default();
             let text = |key: &str| member.get(key).and_then(Json::as_str);
             let has_path = member.get("path").is_some();
@@ -3604,6 +3604,7 @@ impl<'t> Pass<'t, '_> {
                     line: read.line,
                     name: read.name.clone(),
                     member: is_told.then_some(member),
+                    only_field,
                 });
             }
         }

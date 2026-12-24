@@ -505,6 +505,32 @@ pub(crate) fn resolve_symbol_nodes(
     overloads::with_overloads(store, resolve_exact_symbol_nodes(store, symbol)?)
 }
 
+/// The nodes whose relations are asked for: `a.ts::half` is the function there
+/// and not also the field `half` of some type. What reads or changes a
+/// definition asks which one is meant.
+pub(crate) fn resolve_related_nodes(
+    store: &greppy_store::Store,
+    symbol: Option<&str>,
+) -> Result<Vec<i64>> {
+    let mut ids = resolve_symbol_nodes(store, symbol)?;
+    let in_file = symbol.and_then(|symbol| split_path_qualified(symbol.trim()));
+    if ids.len() > 1 && in_file.is_some_and(|(_, spec)| !spec.contains(['.', ':'])) {
+        let mut others = Vec::new();
+        for id in &ids {
+            if store
+                .get_node(*id)?
+                .is_some_and(|node| node.label != "Field")
+            {
+                others.push(*id);
+            }
+        }
+        if !others.is_empty() {
+            ids = others;
+        }
+    }
+    Ok(ids)
+}
+
 /// The nodes that `symbol` names: of overloads that are named in full only
 /// that one.
 pub(crate) fn resolve_exact_symbol_nodes(
@@ -621,13 +647,7 @@ pub(crate) fn resolve_exact_symbol_nodes(
                     narrowed
                 }
             }
-            None => {
-                // `a.ts::half` is the function, not the field of some type.
-                if in_path.iter().any(|r| r.label != "Field") {
-                    in_path.retain(|r| r.label != "Field");
-                }
-                in_path.iter().map(|r| r.id).collect()
-            }
+            None => in_path.iter().map(|r| r.id).collect(),
         };
         ids.sort_unstable();
         ids.dedup();

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use greppy_core::Result;
 use greppy_edit::verbs::{
-    key_sites, own_export_sites, rename_definition_sites, rename_identifier_sites,
+    key_sites, local_sites, own_export_sites, rename_definition_sites, rename_identifier_sites,
 };
 use greppy_parser::{SyntaxNode, SyntaxTree};
 use greppy_store::{Node, Store};
@@ -32,6 +32,8 @@ const MAX_LISTED: usize = 12;
 #[derive(Default)]
 pub(crate) struct MemberRename {
     pub scopes: BTreeMap<String, Vec<(usize, usize)>>,
+    /// `{ size }`, where the variable keeps its name and the field does not.
+    pub keys: BTreeMap<String, Vec<usize>>,
     /// Places that may mean the method and keep the old name.
     pub notes: Vec<String>,
 }
@@ -650,6 +652,15 @@ fn places(
         };
         plan.scopes.entry(path.clone()).or_default().push(site);
     }
+    let defined = plan.scopes.clone();
+    let own = |path: &str| defined.get(path).map(Vec::as_slice).unwrap_or(&[]);
+    let mut known: HashMap<String, std::rc::Rc<greppy_parser::Locals>> = HashMap::new();
+    let mut locals = |path: &str, source: &[u8]| {
+        let found = known.entry(path.to_string()).or_insert_with(|| {
+            std::rc::Rc::new(local_sites(Path::new(path), source, name, own(path)))
+        });
+        found.clone()
+    };
     for (path, line) in &meant {
         let Some(source) = content(path) else {
             return Ok(Err(unreadable(path)));
@@ -663,6 +674,19 @@ fn places(
             return Ok(Err(unreadable(path)));
         };
         sites.retain(|site| !definitions.contains(site));
+        // `this.size = size` with a parameter `size`.
+        let (locals, own) = (locals(path, &source), own(path));
+        let is_other = |site: &(usize, usize)| {
+            let label = |(at, called): &(_, String)| at == site && locals.takers.contains(called);
+            !own.contains(site) && (locals.sites.contains(site) || locals.labels.iter().any(label))
+        };
+        let is_key = |site: &&(usize, usize)| of_data && locals.shorthand.contains(&site.0);
+        let swapped: Vec<_> = sites.iter().filter(is_key).copied().collect();
+        if sites.iter().any(|site| !is_other(site)) || !swapped.is_empty() {
+            sites.retain(|site| !is_other(site) || swapped.contains(site));
+            let keys = plan.keys.entry(path.clone()).or_default();
+            keys.extend(swapped.iter().map(|(start, _)| *start));
+        }
         if sites.len() > 1 && !of_data {
             let keys = key_sites(file, &source, &sites);
             if keys.len() < sites.len() {
@@ -720,7 +744,11 @@ fn places(
         } else {
             key_sites(file, &source, &sites)
         };
+        let locals = locals(path, &source);
         for site in sites {
+            if locals.sites.contains(&site) {
+                continue;
+            }
             let here = (path.clone(), line_at(&source, site.0));
             let stays = [spans, &definitions, &keys]
                 .iter()
@@ -733,6 +761,99 @@ fn places(
     possible.retain(|line| !meant.contains(line));
     possible.extend(left);
     Ok(Ok((plan, possible)))
+}
+
+/// The places in `scopes` that mean the definition `selected`, the only one of
+/// its name, and not a parameter or a variable of some function. `None` if no
+/// function has such a variable, or if another file may mean the definition.
+#[allow(clippy::type_complexity)]
+pub(crate) fn without_locals(
+    root: &Path,
+    scopes: &BTreeMap<String, Vec<(usize, usize)>>,
+    selected: &[Node],
+    name: &str,
+) -> Option<(
+    BTreeMap<String, Vec<(usize, usize)>>,
+    BTreeMap<String, Vec<usize>>,
+)> {
+    let first = selected.first()?;
+    let family = language_family(&first.file_path);
+    let of_data = selected
+        .iter()
+        .any(|def| matches!(def.label.as_str(), "Variable" | "Field"));
+    let mut files = Vec::new();
+    for entry in &greppy_discover::walk(root).ok()? {
+        let path = entry.rel_path.as_str();
+        if language_family(path) != family && !scopes.contains_key(path) {
+            continue;
+        }
+        let source = std::fs::read(root.join(path)).ok()?;
+        let has = |word: &[u8]| word == name.as_bytes();
+        if !source.windows(name.len()).any(has) {
+            continue;
+        }
+        let file = Path::new(path);
+        let mut own = Vec::new();
+        for def in selected.iter().filter(|def| def.file_path == path) {
+            let (start, end) = (def.start_line.max(1) as usize, def.end_line.max(1) as usize);
+            let span = line_range_to_bytes(&source, start, end);
+            let line = line_range_to_bytes(&source, start, start);
+            let site = rename_definition_sites(file, &source, span, name)
+                .and_then(|sites| sites.first().copied())
+                .or_else(|| {
+                    let sites = rename_identifier_sites(file, &source, &[line], name)?;
+                    sites.first().copied()
+                });
+            own.extend(site);
+        }
+        let locals = local_sites(file, &source, name, &own);
+        let sites = rename_identifier_sites(file, &source, &[(0, usize::MAX)], name)?;
+        files.push((path.to_string(), sites, locals));
+    }
+    if files.iter().all(|(_, _, locals)| locals.sites.is_empty()) {
+        return None;
+    }
+    let takers: HashSet<&str> = files
+        .iter()
+        .flat_map(|(_, _, locals)| locals.takers.iter().map(String::as_str))
+        .collect();
+    let (mut places, mut keys) = (BTreeMap::new(), BTreeMap::new());
+    for (path, sites, locals) in &files {
+        let is_label = |site: &(usize, usize)| {
+            let label = |(at, called): &((usize, usize), String)| {
+                at == site && (!of_data || takers.contains(called.as_str()))
+            };
+            locals.labels.iter().any(label)
+        };
+        let is_key = |site: &(usize, usize)| of_data && locals.shorthand.contains(&site.0);
+        let meant: Vec<_> = sites
+            .iter()
+            .filter(|site| is_key(site) || !locals.sites.contains(site) && !is_label(site))
+            .copied()
+            .collect();
+        if meant.is_empty() {
+            continue;
+        }
+        let spans = scopes.get(path)?;
+        let covered = |site: &(usize, usize)| {
+            let within = |(start, end): &(usize, usize)| *start <= site.0 && site.1 <= *end;
+            spans.iter().any(within)
+        };
+        if !meant.iter().all(covered) {
+            return None;
+        }
+        let shorthand: Vec<usize> = locals
+            .shorthand
+            .iter()
+            .copied()
+            .filter(|_| of_data)
+            .collect();
+        if !shorthand.is_empty() {
+            keys.insert(path.clone(), shorthand);
+        }
+        places.insert(path.clone(), meant);
+    }
+    Some((places, keys))
 }
 
 pub(crate) fn lines_of(properties: &serde_json::Value) -> impl Iterator<Item = usize> + '_ {

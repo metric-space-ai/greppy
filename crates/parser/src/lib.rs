@@ -53,6 +53,7 @@ pub use provider::{
 };
 pub use query::{CompiledQuery, QueryKind};
 pub use registry::LangDef;
+pub use values::{locals, Locals, ACCESS};
 
 /// Compatibility of persisted extraction results, independently of source bytes.
 /// Unchanged languages retain the legacy revision and their cached graph work.

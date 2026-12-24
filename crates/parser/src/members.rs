@@ -123,9 +123,9 @@ fn defined<'t>(language: &str, source: &[u8], node: Node<'t>) -> Vec<(&'static s
             let is_enum = class
                 .and_then(|class| class.child_by_field_name("superclasses"))
                 .is_some_and(|bases| node_text(source, bases).contains("Enum"));
-            let name = name.filter(|name| {
-                class.is_some() && (is_enum || is_constant(node_text(source, *name)))
-            });
+            // `__slots__` and the like say something of the class and are no fields.
+            let name =
+                name.filter(|name| class.is_some() && !node_text(source, *name).starts_with("__"));
             field(if is_enum { "Variable" } else { "Field" }, name)
         }
         ("kotlin", "enum_entry") => field("Variable", node.named_child(0)),

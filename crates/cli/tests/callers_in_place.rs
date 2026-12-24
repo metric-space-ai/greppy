@@ -1675,3 +1675,52 @@ fn certain(files: &[(&str, &str)], name: &str) -> Vec<String> {
         .cloned()
         .collect()
 }
+
+/// `x.half` with an unknown `x` may be the `half` of some class, `half` alone
+/// is not, in a language that names a member with its owner only.
+#[test]
+fn a_member_of_an_unknown_value_is_a_possible_use() {
+    let files: &[(&str, &str)] = &[
+        (
+            "box.py",
+            "class Box:\n    width = 1\n\n    @property\n    def half(self):\n        return self.width\n",
+        ),
+        (
+            "use.py",
+            "from somewhere import half\n\ndef one(x):\n    return x.half\n\ndef two(x):\n    return x.width\n\ndef three(half):\n    return half\n",
+        ),
+        (
+            "box.ts",
+            "export class Pen {\n  get ink() {\n    return 1;\n  }\n}\nexport type Fn = (ink: string) => void;\n",
+        ),
+        (
+            "use.ts",
+            "import * as ink from './nowhere';\nexport type A = ink.Low;\nexport const one = (ink: number) => ink;\n",
+        ),
+    ];
+    let files = files
+        .iter()
+        .map(|(file, text)| ((*file).into(), (*text).into()));
+    let project = Project::new(files);
+    let half = project.users("Box.half");
+    assert!(
+        half.iter()
+            .any(|row| row.starts_with("possible use: use.py:4 one")),
+        "{half:#?}"
+    );
+    assert!(!half.join(" ").contains("use.py:1"), "{half:#?}");
+    assert!(!half.join(" ").contains("use.py:10"), "{half:#?}");
+    let width = project.users("Box.width");
+    assert!(
+        width.iter().any(|row| row.starts_with("box.py:6")),
+        "{width:#?}"
+    );
+    assert!(
+        width
+            .iter()
+            .any(|row| row.starts_with("possible use: use.py:7 two")),
+        "{width:#?}"
+    );
+    let ink = project.users("Pen.ink");
+    assert_eq!(ink, ["no callers"]);
+}
