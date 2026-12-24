@@ -8403,8 +8403,8 @@ fn extract_ruby(source: &[u8], file_path: &str) -> greppy_core::Result<Extractio
     let file_module_qname = format!("{file_path}::__file__");
     ruby_emit_references(source, root, file_path, &file_module_qname, &mut result);
 
-    crate::receivers::annotate(Language::Ruby, source, root, &mut result);
     ruby_symbols(source, root, file_path, &mut result);
+    crate::receivers::annotate(Language::Ruby, source, root, &mut result);
     Ok(result)
 }
 
@@ -8424,7 +8424,8 @@ fn ruby_symbols(source: &[u8], root: Node<'_>, file_path: &str, result: &mut Ext
         }
         let name = node_text(source, node).trim_start_matches(':');
         let Some(around) = node.up() else { return };
-        let member = if around.kind() == "block_argument" {
+        let is_each = around.kind() == "block_argument";
+        let member = if is_each {
             serde_json::json!({})
         } else {
             // `rescue_from Lost, with: :handle`, `only: [:show]`
@@ -8465,7 +8466,10 @@ fn ruby_symbols(source: &[u8], root: Node<'_>, file_path: &str, result: &mut Ext
             "callee_name": name,
             "member": member,
         });
-        if crate::reads::is_one_of_several(source, start, name) {
+        if is_each {
+            // For `receivers`, which knows what is in the list.
+            properties["at"] = serde_json::json!(start);
+        } else if crate::reads::is_one_of_several(source, start, name) {
             properties[crate::reads::PLACES] = serde_json::json!([[line, start]]);
         }
         found.push(ExtractedEdge {

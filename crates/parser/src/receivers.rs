@@ -24,7 +24,7 @@
 //! (field types), functions and methods `returns`, so that the index can
 //! follow a path.
 
-use crate::held::{is_project_name, step_in, takes_out, Held, Ty, OPEN, SELF};
+use crate::held::{is_project_name, step_in, takes_out, Held, Ty, OPEN, PARTS, SELF};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -34,6 +34,8 @@ use serde_json::{json, Value as Json};
 use tree_sitter::Node;
 
 use crate::{ExtractionResult, Language};
+
+mod apart;
 
 /// How deep a value is followed: `a = b`, `b = c`, `c = d()` and so on.
 const MAX_DEPTH: usize = 14;
@@ -162,9 +164,17 @@ enum From<'t> {
     Argument(usize, usize),
     /// `box` in `load().then(box => ..)`
     Awaited,
+    /// `box` in `for await (const box of boxes)`
+    Settled,
+    /// The parameter of a function, as the type tells that it must have. The
+    /// value is the function.
+    Given(usize),
     /// `box` in `const { box } = shapes`
     Member(Node<'t>),
 }
+
+/// The name that a loop gives, its type, and what it goes over.
+type Loop<'t> = (Option<Node<'t>>, Option<Node<'t>>, Option<Node<'t>>);
 
 struct Binding<'t> {
     scope: usize,
@@ -252,7 +262,12 @@ enum Receiver<'t> {
     None,
     This,
     Super,
-    Value { node: Node<'t>, arrow: bool },
+    Value {
+        node: Node<'t>,
+        arrow: bool,
+    },
+    /// Each of what `boxes.map(&:area)` goes through.
+    Each(Node<'t>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -319,6 +334,8 @@ struct Pass<'t, 's> {
     required: HashSet<String>,
     /// Extension functions: name, row, extended type.
     extensions: Vec<(String, usize, Node<'t>)>,
+    /// (owner or "", name) → each function of that name, and its scope.
+    takers: HashMap<(String, String), Vec<(Node<'t>, usize)>>,
     /// `using Fast = Table<int>`: another name of a type, its row and that type.
     /// The line, the type, and the scope of the parameters of `using List = Vec<T>`.
     same: HashMap<String, Vec<(usize, Node<'t>, usize)>>,
@@ -356,6 +373,7 @@ pub(crate) fn annotate(
         aliases: HashMap::new(),
         required: HashSet::new(),
         extensions: Vec::new(),
+        takers: HashMap::new(),
         same: HashMap::new(),
         told: HashMap::new(),
         has_docs: matches!(language.name(), "php" | "javascript") && crate::doc::is_in(source),
@@ -453,6 +471,19 @@ impl<'t> Pass<'t, '_> {
                     receiver,
                     scope: inner,
                 });
+            }
+            // `boxes.each(&:area)`
+            if self.lang == Lang::Ruby && node.kind() == "block_argument" {
+                let name = node.named_child(0);
+                if let Some(name) = name.filter(|name| name.kind() == "simple_symbol") {
+                    self.calls.push(Call {
+                        name: self.text(name).trim_start_matches(':').to_string(),
+                        at: [name.start_byte() + 1, name.end_byte()],
+                        line: name.start_position().row as u32 + 1,
+                        receiver: Receiver::Each(node),
+                        scope: inner,
+                    });
+                }
             }
             // `new z.Box()`, where `z` is a module.
             if self.lang == Lang::Js && node.kind() == "new_expression" {
@@ -1479,6 +1510,13 @@ impl<'t> Pass<'t, '_> {
         if let Some(extended) = self.extended_type(node, name) {
             self.extensions.push((text.clone(), row, extended));
         }
+        let key = (owner.clone().unwrap_or_default(), text.clone());
+        let takers = self.takers.entry(key).or_default();
+        // Dart has the signature within the function.
+        let is_same = |(other, _): &(Node<'t>, usize)| other.start_byte() == node.start_byte();
+        if !takers.last().is_some_and(is_same) {
+            takers.push((node, inner));
+        }
         let ty = ["return_type", "returns", "result", "type"]
             .into_iter()
             .find_map(|field| node.child_by_field_name(field))
@@ -1890,6 +1928,9 @@ impl<'t> Pass<'t, '_> {
         if let Some(inner) = inner {
             return deeper(inner);
         }
+        if let Some(ty) = self.told_parts(text, depth) {
+            return Some(ty);
+        }
         if let Some(element) = text.strip_suffix("[]") {
             return Some(Ty::with("[]", deeper(element).map(Box::new)));
         }
@@ -1961,10 +2002,25 @@ impl<'t> Pass<'t, '_> {
         self.say(scope, &text, said);
     }
 
-    /// What the parameter `index` of a lambda is taken of: of the list whose
-    /// `map` or `forEach` it is passed to, or of the value itself for Kotlin's
-    /// `let`.
+    /// What the parameter `index` of a lambda is taken of, else the lambda, whose
+    /// type may tell.
     fn lambda_argument(
+        &self,
+        lambda: Node<'t>,
+        scope: usize,
+        index: usize,
+        count: usize,
+    ) -> Option<(Node<'t>, usize, From<'t>)> {
+        self.listed_argument(lambda, scope, index, count).or(Some((
+            lambda,
+            scope,
+            From::Given(index),
+        )))
+    }
+
+    /// The same for the list whose `map` or `forEach` it is passed to, or for the
+    /// value itself with Kotlin's `let`.
+    fn listed_argument(
         &self,
         lambda: Node<'t>,
         scope: usize,
@@ -2146,8 +2202,7 @@ impl<'t> Pass<'t, '_> {
             }
             _ => self.part_of_pattern(pattern, scope)?,
         };
-        let of = self.infer(value, outer, depth + 1)?;
-        self.taken(of, from, depth + 1)
+        self.got(value, outer, from, depth + 1)
     }
 
     /// A list of `Box` for `useState<Box>(..)`, whose first one is the state.
@@ -2178,7 +2233,10 @@ impl<'t> Pass<'t, '_> {
             ) {
                 let name = self.text(node).to_string();
                 let is_js = self.lang == Lang::Js;
-                let value = is_js.then(|| self.part_of_pattern(node, scope)).flatten();
+                let value = match is_js {
+                    true => self.part_of_pattern(node, scope),
+                    false => self.place_of(node, scope),
+                };
                 self.declare(scope, &name, None, value);
             } else if node.kind() == "pair_pattern" {
                 stack.extend(node.child_by_field_name("value"));
@@ -2263,6 +2321,31 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// `n, self.box = 1, make()`, `n, self.box = pair`
+    fn bind_parts(&mut self, scope: usize, left: Node<'t>, right: Option<Node<'t>>) {
+        let parts = named(left);
+        let values = right.and_then(|right| self.values_of(right));
+        let values = values.filter(|values| values.len() == parts.len());
+        for (index, part) in parts.into_iter().enumerate() {
+            let is_name = matches!(part.kind(), "identifier" | "variable_name");
+            match (&values, self.access(part)) {
+                (Some(values), access) if is_name || access.is_some() => {
+                    self.assign(scope, part, values[index], None);
+                }
+                (None, Some((object, name))) => {
+                    let is_own = matches!(object, Receiver::This)
+                        || matches!(object, Receiver::Value { node, .. } if self.is_this(node));
+                    if let Some(owner) = self.this_scope(scope).filter(|_| is_own) {
+                        let name = self.text(name).to_string();
+                        let value = Some((left, scope, From::Item(index)));
+                        self.declare(owner, &name, None, value);
+                    }
+                }
+                _ => self.declare_pattern(scope, part),
+            }
+        }
+    }
+
     fn bind(&mut self, node: Node<'t>, outer: usize, inner: usize) {
         let field = |name: &str| node.child_by_field_name(name);
         let text = |pass: &Self, node: Node<'t>| pass.text(node).to_string();
@@ -2337,9 +2420,10 @@ impl<'t> Pass<'t, '_> {
                                 let Some(name) = part.named_child(0) else {
                                     continue;
                                 };
-                                let of = self.lambda_argument(lambda, outer, 0, 1);
+                                let of = self.listed_argument(lambda, outer, 0, 1);
                                 let of = of.filter(|_| (index, parts.len()) == (1, 2));
                                 let of = of.map(|(list, scope, _)| (list, scope, From::Entry));
+                                let of = of.or_else(|| self.place_of(name, outer));
                                 let name = text(self, name);
                                 self.declare(outer, &name, part.named_child(1), of);
                             }
@@ -2629,7 +2713,7 @@ impl<'t> Pass<'t, '_> {
                                 self.declare(inner, &name, None, value);
                             }
                         }
-                        _ => self.declare_pattern(inner, left),
+                        _ => self.bind_parts(inner, left, right),
                     }
                 }
             }
@@ -2696,6 +2780,29 @@ impl<'t> Pass<'t, '_> {
                         let element = field("right").and_then(|right| Some((right, outer, from?)));
                         self.declare(outer, &name, None, element);
                     }
+                }
+            }
+            // `var (n, box) = pair;`
+            "variable_declarator"
+                if node
+                    .named_child(0)
+                    .is_some_and(|name| name.kind() == "tuple_pattern") =>
+            {
+                if let Some(pattern) = node.named_child(0) {
+                    self.declare_pattern(outer, pattern);
+                }
+            }
+            // Dart's `final (n, box) = pair;`
+            "pattern_variable_declaration" => {
+                if let Some(pattern) = node.named_child(0) {
+                    self.declare_pattern(outer, pattern);
+                }
+            }
+            // Scala's `case (n, box) =>`
+            "case_clause" if self.lang == Lang::Scala => {
+                let pattern = field("pattern").filter(|part| part.kind() == "tuple_pattern");
+                if let Some(pattern) = pattern {
+                    self.declare_pattern(inner, pattern);
                 }
             }
             "variable_declarator" => {
@@ -2923,7 +3030,8 @@ impl<'t> Pass<'t, '_> {
                 (both.next(), both.next())
             }
             Lang::Dart => (
-                node.child_by_field_name("name"),
+                node.child_by_field_name("name")
+                    .or_else(|| children.iter().copied().find(is_name)),
                 children.iter().copied().find(|c| c.kind() == "type"),
             ),
             _ => (
@@ -3080,15 +3188,22 @@ impl<'t> Pass<'t, '_> {
                 node.child_by_field_name("value"),
             ),
         };
+        // Swift's `let (n, box) = pair`
+        if let (None, Lang::Swift, Some(pattern)) =
+            (name, self.lang, node.child_by_field_name("name"))
+        {
+            return self.declare_pattern(scope, pattern);
+        }
         if let Some(name) = name {
             let name = self.text(name).to_string();
             self.declare(scope, &name, ty, value.map(|v| (v, scope, From::Value)));
         }
     }
 
-    fn bind_loop(&mut self, node: Node<'t>, scope: usize) {
+    /// The name that a loop gives, its type, and what it goes over.
+    fn loop_of(&self, node: Node<'t>) -> Option<Loop<'t>> {
         let field = |name: &str| node.child_by_field_name(name);
-        let (name, ty, over) = match (self.lang, node.kind()) {
+        Some(match (self.lang, node.kind()) {
             (Lang::Python, _) => (field("left"), None, field("right")),
             (Lang::Js, "for_in_statement") => {
                 let of = field("operator").is_none_or(|operator| self.text(operator) == "of");
@@ -3099,9 +3214,6 @@ impl<'t> Pass<'t, '_> {
             }
             (Lang::CSharp, "foreach_statement") => (field("left"), field("type"), field("right")),
             (Lang::Cpp, "for_range_loop") => {
-                if field("type").is_some_and(|ty| ty.kind() != "placeholder_type_specifier") {
-                    return self.bind_declarators(node, scope, field("type"));
-                }
                 let mut name = field("declarator");
                 while let Some(inner) = name.filter(|n| n.kind() == "reference_declarator") {
                     name = inner.named_child(0);
@@ -3133,7 +3245,7 @@ impl<'t> Pass<'t, '_> {
                     )
                 };
                 let Some(at) = children.iter().position(is_name) else {
-                    return;
+                    return None;
                 };
                 let one = Some(children[at]).filter(|c| c.kind() == "variable_declaration");
                 (
@@ -3166,7 +3278,19 @@ impl<'t> Pass<'t, '_> {
                 });
                 (field("pattern"), None, list)
             }
-            _ => return,
+            _ => return None,
+        })
+    }
+
+    fn bind_loop(&mut self, node: Node<'t>, scope: usize) {
+        let ty = node.child_by_field_name("type");
+        if node.kind() == "for_range_loop"
+            && ty.is_some_and(|ty| ty.kind() != "placeholder_type_specifier")
+        {
+            return self.bind_declarators(node, scope, ty);
+        }
+        let Some((name, ty, over)) = self.loop_of(node) else {
+            return;
         };
         // Scala's `for (a <- as; b <- a.items)` binds for all that follows.
         let scope = if node.kind() == "enumerator" {
@@ -3201,21 +3325,32 @@ impl<'t> Pass<'t, '_> {
             "identifier" | "simple_identifier" | "variable_name"
         ) {
             let name = self.text(name).to_string();
-            let element = over.map(|over| (over, scope, From::Element));
-            self.declare(scope, &name, ty, element);
+            let mut cursor = node.walk();
+            let waits = node
+                .children(&mut cursor)
+                .any(|part| part.kind() == "await");
+            let from = match waits {
+                true => From::Settled,
+                false => From::Element,
+            };
+            self.declare(scope, &name, ty, over.map(|over| (over, scope, from)));
         } else if let ([key, value], true) = (
             &*named(name),
             matches!(
                 name.kind(),
                 "pattern_list"
                     | "tuple_pattern"
+                    | "list_literal"
                     | "array_pattern"
                     | "structured_binding_declarator"
                     | "multi_variable_declaration"
             ) || self.lang == Lang::Swift && name.kind() == "pattern",
         ) {
             self.declare_pattern(scope, *key);
-            let inner = value.named_child(0).unwrap_or(*value);
+            let inner = value
+                .named_child(0)
+                .filter(|_| value.named_child_count() == 1);
+            let inner = inner.unwrap_or(*value);
             if matches!(inner.kind(), "identifier" | "simple_identifier") {
                 let name = self.text(inner).to_string();
                 let entry = over.map(|over| (over, scope, From::Entry));
@@ -3568,10 +3703,7 @@ impl<'t> Pass<'t, '_> {
             if is_null(value.kind()) || self.text(*value) == "null" || self.text(*value) == "nil" {
                 continue;
             }
-            let of = match from {
-                From::Result(index) => self.result_at(*value, *scope, *index, depth + 1)?,
-                _ => self.taken(self.infer(*value, *scope, depth + 1)?, *from, depth + 1)?,
-            };
+            let of = self.got(*value, *scope, *from, depth + 1)?;
             match &found {
                 Some(before) if *before != of => return None,
                 _ => found = Some(of),
@@ -3586,10 +3718,29 @@ impl<'t> Pass<'t, '_> {
         found.map(|(name, _)| name.as_str())
     }
 
+    /// What `value` gives where a name gets something `from` it.
+    fn got(&self, value: Node<'t>, scope: usize, from: From<'t>, depth: usize) -> Option<Of> {
+        match from {
+            From::Result(index) => self.result_at(value, scope, index, depth),
+            From::Given(index) => self.given(value, scope, index, depth),
+            From::Item(index) if self.is_apart(value) => self.item_of(value, scope, index, depth),
+            _ => self.taken(self.infer(value, scope, depth)?, from, depth),
+        }
+    }
+
     /// The value itself or something in it.
     fn taken(&self, of: Of, from: From<'t>, depth: usize) -> Option<Of> {
         let step = match from {
-            From::Value | From::Result(_) => return Some(Of { named: false, ..of }),
+            From::Value | From::Result(_) | From::Given(_) => {
+                return Some(Of { named: false, ..of })
+            }
+            From::Settled => {
+                let of = self.step(of, "[]".to_string(), depth)?;
+                return match of.known().is_some_and(Ty::is_awaited) {
+                    true => self.step(of, "await".to_string(), depth),
+                    false => Some(of),
+                };
+            }
             From::Element => "[]".to_string(),
             From::Entry => "{}".to_string(),
             From::Item(index) => format!("[{index}]"),
@@ -3972,6 +4123,22 @@ impl<'t> Pass<'t, '_> {
             "compound_literal_expression" => self.type_of(field("type")?, scope).map(Of::ty),
             // `(x := boxes[0]).area()`
             "named_expression" => self.infer(field("value")?, scope, depth + 1),
+            "tuple" | "expression_list" | "tuple_expression" | "record_literal"
+                if node.named_child_count() > 1 && self.values_of(node).is_some() =>
+            {
+                let values = self.values_of(node)?;
+                self.of_values(PARTS, &values, scope, depth)
+                    .or_else(|| Some(Of::ty(Ty::plain("{}"))))
+            }
+            // `1 to box`, `1 -> box`
+            "infix_expression" if matches!(self.lang, Lang::Kotlin | Lang::Scala) => {
+                let parts = named(node);
+                let [first, sign, second] = parts.as_slice() else {
+                    return None;
+                };
+                matches!(self.text(*sign), "to" | "->")
+                    .then(|| self.of_values(PARTS, &[*first, *second], scope, depth))?
+            }
             "tuple_expression" if self.lang == Lang::Swift && node.named_child_count() == 1 => {
                 self.infer(node.named_child(0)?, scope, depth + 1)
             }
@@ -4186,6 +4353,13 @@ impl<'t> Pass<'t, '_> {
                     Some(ty) => Some(Box::new(ty)),
                     None => self.common_type(self.elements(node), scope, depth),
                 };
+                // `[1, new Box()]` is most likely taken apart.
+                let is_loose = matches!(self.lang, Lang::Js | Lang::Php | Lang::Ruby);
+                if is_loose && arg.is_none() && !self.has_names(node) {
+                    if let Some(of) = self.of_values(PARTS, &all, scope, depth) {
+                        return Some(of);
+                    }
+                }
                 let name = "[]";
                 Some(Of::ty(Ty {
                     arg,
@@ -4201,14 +4375,12 @@ impl<'t> Pass<'t, '_> {
                 let body = self.text(body);
                 let place = names.iter().position(|name| self.text(*name) == body)?;
                 let (list, _, from) = self.lambda_argument(node, scope, place, names.len())?;
-                let of = self.infer(list, scope, depth + 1)?;
-                self.taken(of, from, depth + 1)
+                self.got(list, scope, from, depth + 1)
             }
             // Scala's `boxes.map(_.area())`
             "wildcard" if self.lang == Lang::Scala => {
                 let (list, _, from) = self.lambda_argument(node, scope, 0, 1)?;
-                let of = self.infer(list, scope, depth + 1)?;
-                self.taken(of, from, depth + 1)
+                self.got(list, scope, from, depth + 1)
             }
             // `{"a": Box()}`
             "dictionary" | "hash" | "dictionary_comprehension"
@@ -4276,9 +4448,17 @@ impl<'t> Pass<'t, '_> {
                 if is_part {
                     return Some(of);
                 }
-                let number = index.map(|index| self.text(index).trim_matches(['[', ']']));
-                let number = number.and_then(|number| number.parse::<usize>().ok());
-                let step = number.map_or("[k]".to_string(), |number| format!("[{number}]"));
+                let index = index.map_or("", |index| self.text(index).trim_matches(['[', ']']));
+                // `$pair['box']`
+                let key = index.trim_matches('\'');
+                let is_key = self.lang == Lang::Php
+                    && key.len() + 2 == index.len()
+                    && key.chars().all(|c| c.is_alphanumeric() || c == '_');
+                let step = match index.parse::<i32>() {
+                    Ok(number) => format!("[{number}]"),
+                    Err(_) if is_key => format!("[{key}]"),
+                    Err(_) => "[k]".to_string(),
+                };
                 self.step(of, step, depth)
             }
             "slice_expression" => self.infer(field("operand")?, scope, depth + 1),
@@ -4332,6 +4512,9 @@ impl<'t> Pass<'t, '_> {
             let ty = of.known().filter(|_| !of.named)?;
             let common = common.get_or_insert_with(|| ty.clone());
             if common.name != ty.name {
+                return None;
+            }
+            if common.parts != ty.parts {
                 return None;
             }
             if common.arg != ty.arg {
@@ -4450,6 +4633,9 @@ impl<'t> Pass<'t, '_> {
             }
         }
         let name = self.real_name(self.text(callee));
+        if let Some(of) = self.made_parts(node, name, scope, depth) {
+            return Some(of);
+        }
         if let Some(list) = self.list_of(node, name, receiver, scope, depth) {
             return Some(list);
         }
@@ -4468,6 +4654,18 @@ impl<'t> Pass<'t, '_> {
                 // `make().Area()` with `make func() *Box`
                 if let Some(given) = self.given_by(binding) {
                     return Some(Of::ty(given));
+                }
+                // `make := func() *Box { .. }`
+                if let ([(value, inner, From::Value)], Lang::Go) =
+                    (binding.values.as_slice(), self.lang)
+                {
+                    let result = Some(value).filter(|value| value.kind() == "func_literal");
+                    let result = result.and_then(|value| value.child_by_field_name("result"));
+                    if let Some(ty) = result {
+                        let first = Some(ty).filter(|ty| ty.kind() == "parameter_list");
+                        let first = first.and_then(|ty| result_types(ty).first().copied());
+                        return self.type_of(first.unwrap_or(ty), *inner).map(Of::ty);
+                    }
                 }
                 // `kind()` with `kind: type[Box]`
                 if self.lang == Lang::Python {
@@ -4856,6 +5054,10 @@ impl<'t> Pass<'t, '_> {
             Receiver::None => None,
             Receiver::This => self.this_type(scope),
             Receiver::Super => self.super_type(scope),
+            Receiver::Each(block) => {
+                let (list, _, from) = self.listed_argument(block, scope, 0, 1)?;
+                self.got(list, scope, from, depth + 1)
+            }
             Receiver::Value { node, arrow } => {
                 let of = self.infer(node, scope, depth)?;
                 match of.known() {
@@ -4939,12 +5141,19 @@ impl<'t> Pass<'t, '_> {
         ty.arg = held
             .and_then(|held| self.of_parameters(*held, scope, is_open))
             .map(Box::new);
+        for part in &mut ty.parts {
+            let held = part.ty.take();
+            part.ty = held.and_then(|held| self.of_parameters(held, scope, is_open));
+        }
         Some(ty)
     }
 
     fn written_type(&self, node: Node<'t>, depth: usize) -> Option<Ty> {
         if depth > 6 {
             return None;
+        }
+        if let Some(ty) = self.written_parts(node, depth) {
+            return Some(ty);
         }
         let field = |name: &str| node.child_by_field_name(name);
         if self.lang == Lang::Zig {
@@ -5168,7 +5377,8 @@ impl<'t> Pass<'t, '_> {
 
     /// The first type argument, or the last one of a map.
     fn first_argument(&self, node: Node<'t>, depth: usize) -> Option<Box<Ty>> {
-        let is_map = Ty::plain(self.text(node).split(['<', '[']).next()?.trim()).is_map();
+        let name = Ty::plain(self.text(node).split(['<', '[']).next()?.trim());
+        let is_map = name.is_map() || name.is_entry();
         let argument = named(node)
             .into_iter()
             .find(|child| {
@@ -5312,6 +5522,10 @@ impl<'t> Pass<'t, '_> {
                     }
                 }
             }
+            Receiver::Each(_) => match self.receiver_type(call.receiver, call.scope, 0) {
+                Some(of) => of,
+                None => return Some(json!({})),
+            },
             Receiver::Super => {
                 let this = self.this_type(call.scope)?;
                 return Some(json!({ "of": this.known()?.name, "super": true }));
@@ -5334,7 +5548,7 @@ impl<'t> Pass<'t, '_> {
         };
         let mut member = serde_json::Map::new();
         // What a method of a `Stream<Box>` gives may be a `Box`.
-        let holds = matches!(&of.start, Start::Type(ty) if ty.arg.is_some());
+        let holds = matches!(&of.start, Start::Type(ty) if ty.holds());
         if !of.path.is_empty() && (holds || of.told) {
             member.insert("holds".into(), json!(true));
         }
@@ -5495,7 +5709,7 @@ impl<'t> Pass<'t, '_> {
         // `type Rows = Box[]`
         for (name, all) in &self.same {
             for (row, ty, scope) in all {
-                let ty = self.open_type_of(*ty, *scope).filter(|ty| ty.arg.is_some());
+                let ty = self.open_type_of(*ty, *scope).filter(Ty::holds);
                 if let Some(ty) = ty.and_then(|ty| ty.written()) {
                     result.held.push((name.clone(), *row as u32 + 1, ty));
                 }

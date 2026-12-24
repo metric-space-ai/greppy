@@ -26,6 +26,16 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `(x as Box)` in Dart; `Box{}`, `optional.value()` and `(*box)` in C++; `tap`
   and `for` in Ruby; `Pick<Shop, "boxes">`, `[first, ...rest]` and
   `boxes.map(({ size }) => size)` in TypeScript.
+- The parts of a tuple are known, also those that another file gives:
+  `for name, box in pairs()`, `pair[1]` and `(k, (n, box))` in Python,
+  `[string, Box]` in TypeScript, `(int n, Box box)` and `Tuple` in C#, `Pair` in
+  Kotlin, `std::pair` and `std::get<1>(pair)` in C++, records in Dart, tuples in
+  Swift and Scala, and `array{n: int, box: Box}` in the comments of PHP.
+- So is what a function without types gets where a type tells it:
+  `run(box => box.open())` with `run(cb: (box: Box) => void)`, `Action<Box>` in
+  C#, `Consumer<Box>` and interfaces of one method in Java, and the like in
+  Kotlin, Swift, Scala and Dart. `boxes.each(&:open)` in Ruby counts, too.
+- `for i, (name, box) in enumerate(pairs)` in Python took `name` for the box.
 - `box..open()` in Dart is a call and no use.
 - `isolate` says why there is no answer for a name that is unknown or stands for
   several definitions. It listed `direct callers and usages: 0` first.

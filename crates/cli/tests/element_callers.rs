@@ -100,8 +100,8 @@ export function z(items: Item[]) { items.concat(items).flatMap(i => [i.twice()])
         ],
         &[(
             "Item::twice",
-            "a b c d e f g h i j k l m o p q r s t u v w x y z",
-            "n",
+            "a b c d e f g h i j k l m n o p q r s t u v w x y z",
+            "",
         )],
     );
 }
@@ -1383,5 +1383,456 @@ end
 "#,
         )],
         &[("Item::load", "a b", "")],
+    );
+}
+
+// ---- tuples, and functions that are handed over where a type tells what they get
+
+#[test]
+fn typescript_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.ts",
+            r#"export class Item { load() { return 1 } }
+type Cb = (x: Item, n: number) => void;
+export function c8() { const f: Cb = (x) => x.load(); f(null as any, 1); }
+"#,
+        )],
+        &[("Item::load", "f", "")],
+    );
+}
+
+#[test]
+fn python_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.py",
+            r#"class Item:
+    def load(self): return 1
+class Other:
+    def load(self): return 2
+def a6(m: dict[str, tuple[int, Item]]):
+    for k, (n, x) in m.items(): x.load()
+def b7(xs: list[tuple[int, Item]]):
+    for i, (n, x) in enumerate(xs):
+        x.load()
+"#,
+        )],
+        &[("Item::load", "a6 b7", "")],
+    );
+    check(
+        &[(
+            "b.py",
+            r#"class Item:
+    def load(self): return 1
+class Other:
+    def load(self): return 2
+class Shop:
+    def __init__(self):
+        self.a, self.b = 1, Item()
+        self.c, self.d = pair()
+    def b1(self): self.b.load()
+    def b2(self): self.d.load()
+def pair() -> tuple[int, Item]: return 1, Item()
+def two(): return 1, Item()
+def b3():
+    n, x = two()
+    x.load()
+def b4(names: list[str], items: list[Item]):
+    for i, (n, x) in enumerate(zip(names, items)): x.load()
+def b5():
+    a, b = Item(), Item()
+    a, b = b, a
+    a.load()
+def b6():
+    xs = [(1, Item()), (2, Item())]
+    for n, x in xs: x.load()
+def b7(d: dict[tuple[int, int], Item]):
+    for (a, b), x in d.items(): x.load()
+def b8(x: Item, o):
+    x.size, o.size = 1, 2
+    x.load()
+def b9(p: tuple[Item, Item]):
+    for x in p: x.load()
+"#,
+        )],
+        &[("Item::load", "b1 b2 b3 b4 b6 b7 b8 b9", "b5")],
+    );
+}
+
+#[test]
+fn csharp_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.cs",
+            r#"using System; using System.Collections.Generic;
+class Item { public int load() => 1; }
+class Other { public int load() => 2; }
+class Shop {
+  void a1((int n, Item x) p) { p.x.load(); }
+  void a2((int, Item) p) { p.Item2.load(); }
+  void a3((int, Item) p) { var (n, x) = p; x.load(); }
+  void a4(List<(int n, Item x)> ps) { foreach (var (n, x) in ps) x.load(); }
+  void a5(List<(int n, Item x)> ps) { foreach (var p in ps) p.x.load(); }
+  void a6(Tuple<int, Item> p) { p.Item2.load(); }
+  void a7(Action<Item> f) { a7(x => x.load()); }
+  void a8() { Action<Item> f = x => x.load(); }
+  void a9() { Func<Item, int> f = x => x.load(); }
+  void b1(KeyValuePair<string, Item> p) { p.Value.load(); }
+}
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1", "")],
+    );
+}
+
+#[test]
+fn kotlin_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.kt",
+            r#"class Item { fun load() = 1 }
+class Other { fun load() = 2 }
+fun a1(p: Pair<Int, Item>) { p.second.load() }
+fun a2(p: Pair<Int, Item>) { val (n, x) = p; x.load() }
+fun a3(ps: List<Pair<Int, Item>>) { for ((n, x) in ps) x.load() }
+fun a4(ps: List<Pair<Int, Item>>) { ps.forEach { (n, x) -> x.load() } }
+fun a5(p: Pair<Item, Int>) { p.first.load() }
+fun a6() { val f: (Item) -> Int = { it.load() } }
+fun a7() { val f: (Item) -> Int = { x -> x.load() } }
+fun run(f: (Item) -> Int) {}
+fun a8() { run { it.load() } }
+fun a9() { run { x -> x.load() } }
+fun b1(e: Map.Entry<String, Item>) { e.value.load() }
+fun with1(f: Item.() -> Unit) {}
+fun b2() { with1 { load() } }
+fun b3(x: Item) { with(x) { load() } }
+fun b4(x: Item) { x.apply { load() } }
+fun b5(x: Item) { x.run { load() } }
+"#,
+        )],
+        &[(
+            "Item::load",
+            "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2 b3 b4 b5",
+            "",
+        )],
+    );
+}
+
+#[test]
+fn swift_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.swift",
+            r#"class Item { func load() -> Int { 1 } }
+class Other { func load() -> Int { 2 } }
+func a1(p: (Int, Item)) { p.1.load() }
+func a2(p: (Int, Item)) { let (n, x) = p; x.load() }
+func a3(ps: [(Int, Item)]) { for (n, x) in ps { x.load() } }
+func a4(p: (n: Int, x: Item)) { p.x.load() }
+func a5() { let f: (Item) -> Int = { x in x.load() } }
+func a6() { let f: (Item) -> Int = { $0.load() } }
+func run(f: (Item) -> Int) {}
+func a7() { run { $0.load() } }
+func a8() { run { x in x.load() } }
+func a9(ps: [(Int, Item)]) { ps.forEach { $0.1.load() } }
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7 a8 a9", "")],
+    );
+}
+
+#[test]
+fn cpp_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.cpp",
+            r#"#include <tuple>
+struct Item { int load() { return 1; } };
+struct Other { int load() { return 2; } };
+void a6(std::tuple<int, Item> p) { std::get<1>(p).load(); }
+void a7(std::tuple<int, Item> p) { auto x = std::get<1>(p); x.load(); }
+"#,
+        )],
+        &[("Item::load", "a6 a7", "")],
+    );
+}
+
+#[test]
+fn dart_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.dart",
+            r#"class Item { int load() => 1; }
+class Other { int load() => 2; }
+void run(void Function(Item) f) {}
+void a5() { run((x) => x.load()); }
+void a6() { run((x) { x.load(); }); }
+"#,
+        )],
+        &[("Item::load", "a5 a6", "")],
+    );
+    check(
+        &[(
+            "b.dart",
+            r#"class Item { int load() => 1; }
+class Other { int load() => 2; }
+void b1(List<Item> xs) { xs.forEach((x) { x.load(); }); }
+void b2(List<Item> xs) { xs.map((x) { return x.load(); }); }
+void b3(Future<Item> f) { f.then((x) { x.load(); }); }
+void b4(List<(int, Item)> xs) { for (final (n, x) in xs) { x.load(); } }
+void b5(Map<String, Item> m) { m.forEach((k, x) { x.load(); }); }
+"#,
+        )],
+        &[("Item::load", "b1 b2 b3 b5", "b4")],
+    );
+}
+
+#[test]
+fn scala_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.scala",
+            r#"class Item { def load(): Int = 1 }
+class Other { def load(): Int = 2 }
+object U {
+  def a1(p: (Int, Item)) = p._2.load()
+  def a2(p: (Int, Item)) = { val (n, x) = p; x.load() }
+  def a3(ps: List[(Int, Item)]) = for ((n, x) <- ps) x.load()
+  def a4(ps: List[(Int, Item)]) = ps.map { case (n, x) => x.load() }
+  def a5() = { val f: Item => Int = x => x.load() }
+  def a6() = { val f: Item => Int = _.load() }
+  def run(f: Item => Int) = 1
+  def a7() = run(x => x.load())
+  def a8() = run(_.load())
+  def a9(ps: List[(Int, Item)]) = ps.map(_._2.load())
+}
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7 a8 a9", "")],
+    );
+}
+
+#[test]
+fn java_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.java",
+            r#"import java.util.*; import java.util.function.*;
+class Item { int load() { return 1; } }
+class Other { int load() { return 2; } }
+interface Cb { void on(Item x); }
+class A {
+  void a1() { Consumer<Item> f = x -> x.load(); }
+  void a2() { Function<Item, Integer> f = x -> x.load(); }
+  void a3() { Cb f = x -> x.load(); }
+  void run(Cb f) {}
+  void a4() { run(x -> x.load()); }
+  void each(Consumer<Item> f) {}
+  void a5() { each(x -> x.load()); }
+  void a6(Map.Entry<String, Item> e) { e.getValue().load(); }
+  void a7(Map<String, Item> m) { for (Map.Entry<String, Item> e : m.entrySet()) e.getValue().load(); }
+  void a8(Map<String, Item> m) { for (var e : m.entrySet()) e.getValue().load(); }
+  void a9() { Consumer<Item> f = Item::load; }
+  void b1() { each(Item::load); }
+  void b2(Map<String, Item> m) { m.entrySet().stream().map(e -> e.getValue().load()); }
+}
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2", "")],
+    );
+}
+
+#[test]
+fn ruby_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.rb",
+            r#"class Item
+  def load; 1; end
+end
+class Other
+  def load; 2; end
+end
+class Shop
+  def initialize; @items = [Item.new]; end
+  def a1; @items.map(&:load); end
+  def a2; @items.select { |x| x }.each(&:load); end
+  def a3; xs = [Item.new]; xs.sum(&:load); end
+  def a4; Item.new.then(&:load); end
+  def a5; @items.each_with_index { |x, i| x.load }; end
+  def a6; @items.first&.load; end
+  def a7; n, x = 1, Item.new; x.load; end
+end
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7", "")],
+    );
+}
+
+#[test]
+fn go_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.go",
+            r#"package m
+type Item struct{}
+type Other struct{}
+func (i *Item) load() int { return 1 }
+func (i *Other) load() int { return 2 }
+type Cb func(x *Item)
+func two() (int, *Item) { return 1, nil }
+func run(f func(*Item)) {}
+func a1() { _, x := two(); x.load() }
+func a2(m map[string]*Item) { if x, ok := m["a"]; ok { x.load() } }
+func a3(m map[string]*Item) { for _, x := range m { x.load() } }
+func a4(c chan *Item) { x := <-c; x.load() }
+func a5(c chan *Item) { for x := range c { x.load() } }
+func a6(c chan *Item) { select { case x := <-c: x.load() } }
+func a7(o any) { if x, ok := o.(*Item); ok { x.load() } }
+func a8(o any) { switch x := o.(type) { case *Item: x.load() } }
+func a9(xs [3]*Item) { xs[0].load() }
+func b1() { f := func() *Item { return nil }; f().load() }
+func b2(xs [][]*Item) { for _, r := range xs { for _, x := range r { x.load() } } }
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6 a7 a8 a9 b1 b2", "")],
+    );
+}
+
+#[test]
+fn php_tuples_and_callbacks() {
+    check(
+        &[(
+            "a.php",
+            r#"<?php
+class Item { function load() { return 1; } }
+class Other { function load() { return 2; } }
+class Shop {
+  /** @return array{int, Item} */
+  function pair() { return [1, new Item]; }
+  function a1() { [$n, $x] = $this->pair(); $x->load(); }
+  function a2() { [$n, $x] = [1, new Item]; $x->load(); }
+  /** @param array{n: int, x: Item} $p */
+  function a3($p) { $p['x']->load(); }
+  /** @param list<array{int, Item}> $ps */
+  function a4($ps) { foreach ($ps as [$n, $x]) $x->load(); }
+  function a5() { $f = fn(Item $x) => $x->load(); }
+  function a6() { $x = $this->pair()[1]; $x->load(); }
+}
+"#,
+        )],
+        &[("Item::load", "a1 a2 a3 a4 a5 a6", "")],
+    );
+}
+
+#[test]
+fn tuples_of_other_files() {
+    check(
+        &[
+            (
+                "m.py",
+                r#"class Item:
+    def load(self): return 1
+class Other:
+    def load(self): return 2
+def pair() -> tuple[int, Item]: return 1, Item()
+def pairs() -> list[tuple[int, Item]]: return []
+class Shop:
+    both: tuple[int, Item]
+    def all(self) -> dict[str, tuple[int, Item]]: return {}
+"#,
+            ),
+            (
+                "u.py",
+                r#"from m import pair, pairs, Shop
+def c1():
+    n, x = pair()
+    x.load()
+def c2():
+    for n, x in pairs(): x.load()
+def c3(s: Shop): s.both[1].load()
+def c4(s: Shop):
+    for k, (n, x) in s.all().items(): x.load()
+def c5(): return [x.load() for n, x in pairs()]
+def c6(): pair()[1].load()
+"#,
+            ),
+        ],
+        &[("Item::load", "c1 c2 c3 c4 c5 c6", "")],
+    );
+}
+
+/// The part, the class and the function that is meant, and none of another.
+#[test]
+fn a_part_or_a_callback_is_that_of_no_other_type() {
+    check(
+        &[(
+            "a.ts",
+            r#"export class Item { load() { return 1 } }
+export class Other { load() { return 2 } }
+class Shop { run(cb: (x: Item) => void) {} both: [Other, Item] = null as any }
+class Bar { run(cb: (x: Other) => void) {} }
+export function a(s: Shop) { s.run(x => x.load()); }
+export function b(s: Bar) { s.run(x => x.load()); }
+export function c(s: any) { s.run(x => x.load()); }
+export function d(s: Shop) { s.both[0].load(); }
+export function e(s: Shop) { s.both[1].load(); }
+export function f(s: Shop) { const [x, y] = s.both; x.load(); }
+function each(cb: (x: Item) => void) {}
+export function g(each: any) { each(x => x.load()); }
+const some = (n: number, cb: (x: Item) => void) => {};
+export function h() { some(1, x => x.load()); }
+"#,
+        )],
+        &[
+            ("Item::load", "a e h", "c g"),
+            ("Other::load", "b d f", "c g"),
+        ],
+    );
+    check(
+        &[(
+            "a.java",
+            r#"import java.util.function.*;
+class Item { int load() { return 1; } }
+class Other { int load() { return 2; } }
+class Pair<A, B> { A first; B second; int size() { return 2; } }
+class A {
+  void run(Consumer<Item> f) {}
+  void run(Function<Other, Integer> f) {}
+  void a() { run(x -> x.load()); }
+  void b() { BiFunction<Item, Other, Integer> f = (x, y) -> y.load(); }
+  void c() { Supplier<Item> f = () -> new Item(); f.get().load(); }
+  void d(Pair<Item, Other> p) { p.first.load(); }
+  void e(Pair<Item, Other> p) { p.size(); }
+}
+"#,
+        )],
+        &[
+            ("Item::load", "c d", "a"),
+            ("Other::load", "b", "a"),
+            ("Pair::size", "e", ""),
+        ],
+    );
+    check(
+        &[(
+            "a.py",
+            r#"class Item:
+    def load(self): return 1
+class Other:
+    def load(self): return 2
+def a(p: tuple[Item, Other]): p[0].load()
+def b(p: tuple[Item, Other]): p[1].load()
+def c(ps: list[tuple[Item, Other]]):
+    for x, y in ps: y.load()
+def d(ps: list[tuple[Item, Other]]):
+    for p in ps: p[0].load()
+def e(p: tuple[Item, Other], i: int): p[i].load()
+def f(x: Item):
+    x, y = Other(), x
+    y.load()
+"#,
+        )],
+        &[("Item::load", "a d f", "e"), ("Other::load", "b c", "e")],
     );
 }
