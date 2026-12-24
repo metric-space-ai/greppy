@@ -67,7 +67,7 @@ impl Lang {
             Language::Kotlin => Self::Kotlin,
             Language::Swift => Self::Swift,
             Language::Scala => Self::Scala,
-            Language::Cpp => Self::Cpp,
+            Language::C | Language::Cpp => Self::Cpp,
             Language::Zig => Self::Zig,
             Language::Registered(d) if d.name == "dart" => Self::Dart,
             _ => return None,
@@ -310,6 +310,8 @@ struct Pass<'t, 's> {
     made: RefCell<HashMap<usize, Option<Of>>>,
     functions: HashSet<String>,
     calls: Vec<Call<'t>>,
+    /// Members that are read and not called.
+    reads: Vec<Call<'t>>,
     /// What this file calls an imported name: alias → its real name.
     aliases: HashMap<String, String>,
     /// Extension functions: name, row, extended type.
@@ -341,6 +343,7 @@ pub(crate) fn annotate(
         made: RefCell::default(),
         functions: HashSet::new(),
         calls: Vec::new(),
+        reads: Vec::new(),
         aliases: HashMap::new(),
         extensions: Vec::new(),
         same: HashMap::new(),
@@ -354,6 +357,7 @@ pub(crate) fn annotate(
     let name = name.map(|node| node.name.clone());
     pass.collect(root, name.as_deref());
     pass.write_calls(result);
+    pass.write_reads(result);
     pass.write_definitions(result);
 }
 
@@ -421,6 +425,21 @@ impl<'t> Pass<'t, '_> {
                     receiver,
                     scope: inner,
                 });
+            }
+            if let Some((receiver, name)) = self.access(node) {
+                let is_called = node
+                    .up()
+                    .and_then(|around| self.callee(around))
+                    .is_some_and(|(called, _)| called.id() == name.id());
+                if !is_called {
+                    self.reads.push(Call {
+                        name: self.text(name).to_string(),
+                        at: [name.start_byte(), node.end_byte()],
+                        line: name.start_position().row as u32 + 1,
+                        receiver,
+                        scope: inner,
+                    });
+                }
             }
             let first = stack.len();
             let mut cursor = node.walk();
@@ -3402,6 +3421,41 @@ impl<'t> Pass<'t, '_> {
             }
             if let Some(member) = verdicts.get(&key) {
                 edge.properties["member"] = member.clone();
+            }
+        }
+    }
+
+    /// Reads of members whose owner the file tells. What it does not tell stays
+    /// with the passes that go by names.
+    fn write_reads(&self, result: &mut ExtractionResult) {
+        for read in &self.reads {
+            // `this.size` of a class that has no `size` and gets none.
+            if let (Receiver::This, Some(this)) = (read.receiver, self.this_type(read.scope)) {
+                let facts = this.known().and_then(|ty| self.types.get(&ty.name));
+                let is_known = |facts: &TypeFacts| {
+                    facts.bases.is_empty() && !facts.methods.contains(&read.name)
+                };
+                if facts.is_some_and(is_known) {
+                    continue;
+                }
+            }
+            let Some(member) = self.verdict(read) else {
+                continue;
+            };
+            let text = |key: &str| member.get(key).and_then(Json::as_str);
+            let has_path = member.get("path").is_some();
+            let is_told = match text("of") {
+                Some(owner) => has_path || is_project_name(owner),
+                None => ["fn", "fixture", "value"]
+                    .iter()
+                    .any(|key| text(key).is_some()),
+            };
+            if is_told {
+                result.reads.push(crate::reads::Read {
+                    line: read.line,
+                    name: read.name.clone(),
+                    member,
+                });
             }
         }
     }

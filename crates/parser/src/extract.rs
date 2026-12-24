@@ -57,6 +57,8 @@ pub struct ExtractionResult {
     pub imports: crate::imports::Imports,
     /// The types of the global values, `=Box`, until their nodes are there.
     pub(crate) globals: std::collections::HashMap<String, String>,
+    /// Members that are read, for [`crate::reads`].
+    pub(crate) reads: Vec<crate::reads::Read>,
 }
 
 impl ExtractionResult {
@@ -70,6 +72,7 @@ impl ExtractionResult {
         self.imports.imports.extend(other.imports.imports);
         self.imports.exports.extend(other.imports.exports);
         self.globals.extend(other.globals);
+        self.reads.extend(other.reads);
     }
 }
 
@@ -106,6 +109,7 @@ pub fn extract(
             &mut result,
         );
     }
+    crate::reads::enter(language.name(), source, file_path, &mut result);
     if language == Language::Cpp {
         let tree = crate::parse_once(language, source)?;
         cpp_objects_made(source, tree.root_node(), file_path, &mut result);
@@ -5726,7 +5730,11 @@ fn emit_python_usages(
         && !is_definition_name(node)
     {
         let text = node_text(source, node);
-        if !text.is_empty() && !is_python_usage_keyword(text) {
+        // The name in `box.size` has an edge of its own. Together the two name a
+        // definition only as `Form.Meta` does, a type within a type.
+        let is_of_type = |name: &str| name.starts_with(|first: char| first.is_uppercase());
+        let is_told = node.kind() != "attribute" || text.split('.').all(is_of_type);
+        if is_told && !text.is_empty() && !is_python_usage_keyword(text) {
             let source_qname = python_enclosing_usage_qname(source, node, file_path)
                 .unwrap_or_else(|| file_module_qname.to_string());
             result.edges.push(ExtractedEdge {

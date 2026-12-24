@@ -4481,6 +4481,7 @@ fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge)
         map.remove("bare");
         map.remove(greppy_parser::members::STATIC);
         map.remove(greppy_parser::members::MODULE);
+        map.remove(greppy_parser::reads::READ);
         map.remove("own");
         map.remove("within");
     }
@@ -5467,6 +5468,8 @@ struct GraphIndex {
     named_modules: named::Modules,
     /// Methods by the name of their type and their own, outside of Rust.
     methods_by_owner: Map<String, Map<String, Vec<i64>>>,
+    /// Fields and properties, but those of Rust.
+    fields_by_owner: Map<String, Map<String, Vec<i64>>>,
     /// What `method_with_overrides` found, by type, method and file.
     method_memo: std::sync::Mutex<MethodMemo>,
     /// Which classes declare no constructor, by `class_without_constructor`.
@@ -6685,6 +6688,7 @@ impl GraphIndex {
         let mut imports = Map::default();
         let mut seen = Map::default();
         let mut methods_by_owner: Map<String, Map<String, Vec<i64>>> = Map::default();
+        let mut fields_by_owner: Map<String, Map<String, Vec<i64>>> = Map::default();
         let mut result_types = Map::default();
         let mut named_modules = named::Modules::default();
         let mut extensions: Map<(String, String), Vec<i64>> = Map::default();
@@ -6818,10 +6822,17 @@ impl GraphIndex {
                 if let Some(return_type) = rust_return_type.filter(|ty| !ty.is_empty()) {
                     rust_return_types.insert(id, return_type);
                 }
-                if label == "Method" && !file_path.ends_with(".rs") {
-                    let owner = qname.rsplit("::").nth(1);
+                let members = match &*label {
+                    _ if file_path.ends_with(".rs") => None,
+                    "Method" => Some(&mut methods_by_owner),
+                    "Field" | "Property" | "Variable" => Some(&mut fields_by_owner),
+                    _ => None,
+                };
+                if let Some(members) = members {
+                    // `Variable` of `a.py::Variable::size`, which has no owner.
+                    let owner = qname.rsplit("::").nth(1).filter(|owner| *owner != label);
                     if let Some(owner) = owner.map(simple_type_name) {
-                        methods_by_owner
+                        members
                             .entry(owner.to_string())
                             .or_default()
                             .entry(name.clone())
@@ -7074,6 +7085,7 @@ impl GraphIndex {
             result_types,
             named_modules,
             methods_by_owner,
+            fields_by_owner,
             method_memo: std::sync::Mutex::default(),
             constructor_memo: std::sync::Mutex::default(),
             step_memo: std::sync::Mutex::default(),
@@ -7833,6 +7845,12 @@ impl GraphIndex {
     /// different ones in different places of the file.
     /// What a reference names, if the project tells it without a guess.
     fn target_of(&self, edge: &ExtractedEdge, src_id: i64, member: &MemberCall) -> Option<i64> {
+        let is_read = matches!(&*edge.edge_type, "USAGE" | "USES");
+        match member {
+            MemberCall::Method { target, .. } if is_read => return Some(*target),
+            _ if edge.properties.get(greppy_parser::reads::READ).is_some() => return None,
+            _ => {}
+        }
         match edge.edge_type.as_str() {
             "CALLS" => self.resolve_call_target_as(edge, member),
             "TYPE_REF" => self
@@ -8219,10 +8237,11 @@ impl GraphIndex {
     /// receiver.
     fn member_call(&self, src_id: i64, edge: &ExtractedEdge) -> MemberCall {
         let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+        let is_read = matches!(&*edge.edge_type, "USAGE" | "USES");
         let Some(member) = edge
             .properties
             .get("member")
-            .filter(|_| edge.edge_type == "CALLS")
+            .filter(|member| edge.edge_type == "CALLS" || is_read && member.is_object())
         else {
             // `[box half]` in Objective-C is no call of the function `half`.
             let message = [".m", ".mm"]
@@ -8243,7 +8262,7 @@ impl GraphIndex {
                 _ => MemberCall::ByName,
             };
         };
-        let name = text("callee_name").unwrap_or("");
+        let name = text(if is_read { "ref_name" } else { "callee_name" }).unwrap_or("");
         let file = edge.file_path.as_str();
         let text = |key: &str| member.get(key).and_then(|value| value.as_str());
         // The receiver's type and the file whose names it is written in, and
@@ -8397,6 +8416,11 @@ impl GraphIndex {
         let mut free = false;
         let mut hands_on = false;
         if let Some((owner, file)) = &owner {
+            if is_read {
+                let read = self.method_of(owner, name, file);
+                let read = read.or_else(|| self.field_of(owner, name, file));
+                return read.map_or(MemberCall::ByName, MemberCall::method);
+            }
             if let Some((target, overrides)) = self.method_with_overrides(owner, name, file) {
                 return MemberCall::Method { target, overrides };
             }
@@ -8739,6 +8763,37 @@ impl GraphIndex {
             }
         }
         declared
+    }
+
+    /// The field or property `name` of `owner` or of a type above it.
+    fn field_of(&self, owner: &str, name: &str, file: &str) -> Option<i64> {
+        let mut seen = std::collections::HashSet::new();
+        let start = (owner.to_string(), file.to_string());
+        let mut queue = std::collections::VecDeque::from([start]);
+        while let Some((owner, file)) = queue.pop_front() {
+            if seen.len() > 32 || !seen.insert((owner.clone(), file.clone())) {
+                continue;
+            }
+            let types = self.types_named(&owner, &file);
+            let fields = self.fields_by_owner.get(simple_type_name(&owner));
+            let mut fields = fields
+                .and_then(|fields| fields.get(name))
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.by_id.get(id))
+                .filter(NodeLite::seen_from(&file))
+                .collect::<Vec<_>>();
+            self.keep_members(&mut fields, &types);
+            if let Some(found) = self.nearest(&fields, &types, &file) {
+                return Some(found);
+            }
+            for ty in types {
+                let facts = self.type_facts.get(&ty.id);
+                let bases = facts.into_iter().flat_map(|facts| &facts.bases);
+                queue.extend(bases.map(|base| (base.clone(), ty.file_path.clone())));
+            }
+        }
+        None
     }
 
     /// Of the methods of several types of one name those of `types`.

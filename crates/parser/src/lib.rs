@@ -30,6 +30,7 @@ pub mod members;
 pub mod provider;
 pub mod qualified;
 pub mod query;
+pub mod reads;
 pub mod receivers;
 pub(crate) mod references;
 pub mod registry;
@@ -59,7 +60,7 @@ pub const LEGACY_EXTRACTION_REVISION: &str = "greppy-extractor-v1";
 pub fn extraction_revision(language: Language) -> &'static str {
     match language {
         Language::JavaScript | Language::TypeScript { .. } => "greppy-extractor-js-ts-v5",
-        Language::C => "greppy-extractor-c-cpp-v5",
+        Language::C => "greppy-extractor-c-v6",
         Language::Cpp => "greppy-extractor-cpp-v8",
         Language::Rust => "greppy-extractor-rust-v5",
         _ if receivers::supports(language) => "greppy-extractor-receivers-v3",
