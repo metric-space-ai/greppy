@@ -19,6 +19,7 @@
 
 mod alias;
 mod attributes;
+mod component;
 pub mod extract;
 pub mod grounded_hint;
 mod header;

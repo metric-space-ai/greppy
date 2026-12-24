@@ -3396,7 +3396,7 @@ pub fn recover_persisted_js_ts_usages(
                 // properties. Recovery must publish it just as fresh indexing
                 // does, or navigation falls back to the owner's definition.
                 new_raw_edge_for(project, &edge.file_path, edge).properties,
-                edge.edge_type.clone(),
+                persisted_edge_label(edge).to_string(),
             ));
         }
     }
@@ -4525,7 +4525,13 @@ fn new_edge(project: &str, source_id: i64, target_id: i64, edge: &ExtractedEdge)
 /// retain the compatibility rule `TYPE_REF`/`USES`/`USAGE` → `USAGE`. A provider
 /// that has certified distinct logical reference classes can set
 /// `preserve_reference_kind=true` to persist `TYPE_REF` / `USES` verbatim.
+///
+/// `<Card/>` runs the function `Card`, as `Card()` does. So it is a call of it,
+/// for `callees`, `path` and `trace`, too.
 fn persisted_edge_label(edge: &ExtractedEdge) -> &str {
+    if edge.properties.get("jsx_component").is_some() {
+        return "CALLS";
+    }
     if edge
         .properties
         .get("preserve_reference_kind")
@@ -10116,6 +10122,9 @@ impl GraphIndex {
     }
 
     fn resolve_usage_target(&self, edge: &ExtractedEdge, src_id: i64) -> Option<i64> {
+        if let Some(module) = edge.properties.get(greppy_parser::imports::LOADS) {
+            return self.exported_there(&edge.file_path, module.as_str()?, "default");
+        }
         let id = self.resolve_used_name(edge, src_id)?;
         Some(self.value_beside_type(edge, id).unwrap_or(id))
     }
@@ -12983,7 +12992,7 @@ export function invalidCalls() { plainValue(); effectValue(); }
             .unwrap();
         assert_eq!(
             store
-                .incoming_edges(boundary.id, Some("USAGE"), 10)
+                .incoming_edges(boundary.id, Some("CALLS"), 10)
                 .unwrap()
                 .len(),
             1
@@ -13050,7 +13059,7 @@ export function invalidCalls() { plainValue(); effectValue(); }
             .unwrap();
         assert_eq!(
             overlay
-                .incoming_edges(boundary.id, Some("USAGE"), 10)
+                .incoming_edges(boundary.id, Some("CALLS"), 10)
                 .unwrap()
                 .len(),
             1
@@ -13322,7 +13331,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             .unwrap()
             .unwrap();
         let usages = store
-            .incoming_edges(boundary.id, Some("USAGE"), 100)
+            .incoming_edges(boundary.id, Some("CALLS"), 100)
             .unwrap();
         assert_eq!(usages.len(), 1);
         store
@@ -13345,7 +13354,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
         assert_eq!(
             usages,
             store
-                .incoming_edges(boundary.id, Some("USAGE"), 100)
+                .incoming_edges(boundary.id, Some("CALLS"), 100)
                 .unwrap()
         );
         assert!(!js_ts_usages_repaired(&store).unwrap());
@@ -13394,7 +13403,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             .unwrap();
         assert_eq!(
             overlay
-                .incoming_edges(boundary.id, Some("USAGE"), 100)
+                .incoming_edges(boundary.id, Some("CALLS"), 100)
                 .unwrap()
                 .len(),
             1
@@ -13470,7 +13479,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
                 .unwrap();
             assert_eq!(
                 store
-                    .incoming_edges(target.id, Some("USAGE"), 100)
+                    .incoming_edges(target.id, Some("CALLS"), 100)
                     .unwrap()
                     .len(),
                 1
@@ -13492,7 +13501,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             .unwrap();
         assert_eq!(
             private
-                .incoming_edges(target.id, Some("USAGE"), 100)
+                .incoming_edges(target.id, Some("CALLS"), 100)
                 .unwrap()
                 .len(),
             1
@@ -13563,7 +13572,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             .get_node_by_qname("test", "view.tsx::Function::Render")
             .unwrap()
             .unwrap();
-        let incoming = store.incoming_edges(target.id, Some("USAGE"), 100).unwrap();
+        let incoming = store.incoming_edges(target.id, Some("CALLS"), 100).unwrap();
         assert_eq!(
             incoming.len(),
             1,
@@ -13575,7 +13584,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             store.list_raw_edges("test").unwrap()
         );
         assert!(store
-            .incoming_edges(other.id, Some("USAGE"), 100)
+            .incoming_edges(other.id, Some("CALLS"), 100)
             .unwrap()
             .is_empty());
     }
@@ -13619,7 +13628,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
             .get_node_by_qname("test", "views/good.tsx::Function::Render")
             .unwrap()
             .unwrap();
-        let incoming = store.incoming_edges(target.id, Some("USAGE"), 100).unwrap();
+        let incoming = store.incoming_edges(target.id, Some("CALLS"), 100).unwrap();
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].source_id, render.id);
         for (file, name) in [
@@ -13631,7 +13640,7 @@ module.exports = function ExportedInternal() { return helper() + Boundary; };
                 .unwrap()
                 .unwrap();
             assert!(store
-                .outgoing_edges(source.id, Some("USAGE"), 100)
+                .outgoing_edges(source.id, Some("CALLS"), 100)
                 .unwrap()
                 .is_empty());
         }

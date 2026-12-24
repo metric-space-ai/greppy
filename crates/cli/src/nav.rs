@@ -1328,6 +1328,7 @@ pub(crate) fn dispatch_impact(
     // to run first, and the tree would claim a route the code does not take.
     let mut frontier: std::collections::VecDeque<(i64, usize)> =
         starts.iter().map(|id| (*id, 0)).collect();
+    let mut sources: std::collections::HashMap<String, Option<Vec<String>>> = Default::default();
     while let Some((id, hops)) = frontier.pop_front() {
         if hops >= depth {
             continue;
@@ -1346,12 +1347,47 @@ pub(crate) fn dispatch_impact(
                     greppy_search::ReachDirection::Incoming => edge.source_id,
                     greppy_search::ReachDirection::Outgoing => edge.target_id,
                 };
-                let Some(node) = store.get_node(next)? else {
+                let Some(mut node) = store.get_node(next)? else {
                     continue;
                 };
-                if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name)
-                    || !path_filters.matches(&node.file_path)
-                {
+                if !path_filters.matches(&node.file_path) {
+                    continue;
+                }
+                if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
+                    // What a file does outside of every definition, such as
+                    // the tests in `test("adds", () => ..)`. Nothing calls it,
+                    // and its imports alone say nothing.
+                    let uses = matches!(dir, greppy_search::ReachDirection::Incoming)
+                        && edge.edge_type != "IMPORTS";
+                    if !uses || starts.contains(&next) {
+                        continue;
+                    }
+                    let source = sources
+                        .entry(node.file_path.clone())
+                        .or_insert_with(|| nav_file_lines(&repo_root, &node.file_path));
+                    let line = crate::member_rename::lines_of(&edge.properties)
+                        .filter(|line| {
+                            let source = source.as_ref();
+                            !source.is_some_and(|source| is_in_import(source, *line))
+                        })
+                        .min();
+                    let Some(line) = line else {
+                        continue;
+                    };
+                    // Each with its own line: one test uses this, one that.
+                    node.start_line = line as i64;
+                    let steps = children.entry(id).or_default();
+                    let known = steps
+                        .iter()
+                        .find(|step| **step < 0 && nodes[*step].file_path == node.file_path);
+                    match known.and_then(|step| nodes.get_mut(step)) {
+                        Some(known) => known.start_line = known.start_line.min(node.start_line),
+                        None => {
+                            let place = -1 - nodes.len() as i64;
+                            steps.push(place);
+                            nodes.insert(place, node);
+                        }
+                    }
                     continue;
                 }
                 // The edge is recorded even when the node was already reached on
@@ -1377,7 +1413,6 @@ pub(crate) fn dispatch_impact(
         .flatten()
         .copied()
         .collect();
-    let mut sources: std::collections::HashMap<String, Option<Vec<String>>> = Default::default();
     // The size law binds impact too: a reachable set of hundreds is an answer
     // that must arrive as a screen plus a true count, never as one 812-line
     // drop. `--all` is the flag that says "yes, really all of it".
@@ -1467,7 +1502,11 @@ pub(crate) fn print_impact_tree(
         }
         *budget -= 1;
         let indent = "  ".repeat(depth);
-        let name = nav_short_name(node);
+        let is_file = is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name);
+        let name = match is_file {
+            true => "<module>".to_string(),
+            false => nav_short_name(node),
+        };
         let address = format!("{}:{}", node.file_path, node.start_line.max(1));
         if !printed.insert(id) {
             println!("{indent}{address}  {name}  (above)");
@@ -1480,6 +1519,8 @@ pub(crate) fn print_impact_tree(
         if nav_is_test(lines.as_ref(), node) {
             // A test's name states what it checks; a sentence would restate it.
             println!("{indent}{address}  {name}  test");
+        } else if is_file {
+            println!("{indent}{address}  {name}");
         } else {
             match impact_node_sentence(repo_root, node) {
                 Some(sentence) => println!("{indent}{address}  {name} — {sentence}"),
@@ -2547,9 +2588,6 @@ impl<'a> BriefRender<'a> {
             let Some(caller) = self.store.get_node(edge.source_id)? else {
                 continue;
             };
-            if is_synthetic_file_anchor(&caller.label, &caller.name, &caller.qualified_name) {
-                continue;
-            }
             callers.push(caller);
         }
         if callers.is_empty() {
@@ -2566,6 +2604,9 @@ impl<'a> BriefRender<'a> {
             let is_test = nav_is_test(self.lines(&caller.file_path), caller);
             if is_test {
                 tests += 1;
+            } else if is_synthetic_file_anchor(&caller.label, &caller.name, &caller.qualified_name)
+            {
+                names.push(caller.file_path.clone());
             } else {
                 names.push(nav_short_name(caller));
             }
@@ -4300,7 +4341,7 @@ pub(crate) fn dispatch_who_calls(
     Ok(0)
 }
 
-fn open_reads(
+pub(crate) fn open_reads(
     store: &greppy_store::Store,
     root: Option<&str>,
     targets: &[i64],
@@ -4310,7 +4351,7 @@ fn open_reads(
     crate::open_reads::of(store, &root, targets, |path| filters.matches(path))
 }
 
-fn simple_name(store: &greppy_store::Store, targets: &[i64]) -> Result<String> {
+pub(crate) fn simple_name(store: &greppy_store::Store, targets: &[i64]) -> Result<String> {
     let first = targets.first().map(|id| store.get_node(*id)).transpose()?;
     Ok(first.flatten().map(|node| node.name).unwrap_or_default())
 }

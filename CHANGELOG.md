@@ -79,14 +79,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `import datetime` and `import { path } from "node:path"` are no uses of a
   `datetime.py` or a function `path` that the project happens to have. In Django
   250 calls of `datetime.date()` and others led to its template filters.
-
-### Rename
-
-- A parameter or a variable of a function that is called as the renamed field,
-  function or class stays as it is, in all languages: `this.total = total`
-  becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
-  in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
-  `total` is a parameter of `fr`.
 - The components of Java and C# records are symbols: `who-calls Row.cell`,
   `rename Row.cell size`.
 - The members of `type Shape = { side: number }` have their uses in the file that
@@ -106,23 +98,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Rust: `t.paint()` and `T::paint(&t)` with `T: Draw`, `Draw::paint(&t)`,
   `<Dot as Draw>::paint(&t)`, what a trait has of another one, and receivers like
   `Dot { hue: 1 }` and `Can` in macros are calls of the method they mean.
-- Rust: `host.greet()` with `impl Greets for Host {}` is a call of the method that
-  the trait `Greets` does itself, and `crate::greet::Host` no longer keeps `rename`
-  from changing a function `greet`.
-- `class Node { Node left; }` uses itself. `who-calls Node` left these uses out,
-  and where the project had a second `Node`, `rename` left them as they were.
-- `rename` in C and C++ works where another file has the name, too, such as two
-  `static` functions `run`. It ended with `failed its postcondition`. It takes the
-  prototypes of a function along, and says which places it left.
 - `z.Card` in TypeScript is the type of the module `z`, also where another module
   has a type `Card`, and also where `z` reaches the file through
   `export * from "./index"`. These uses were missing, or went to the other type.
 - `who-calls` lists the uses outside of every function of a file that also calls
   the definition there: `let a: Card;` beside `new Card()`.
-- `rename` in C finds the name of a definition that stands below its first line,
-  as in `static size_t` and `run(..)` on the next, or at the end of a `typedef`.
-- `rename` of a function in an object, `refine({ when: .. })`, names the field of
-  the type that keeps the name.
 - A test tells the type of a value where it holds: `isinstance(x, Box)`,
   `x instanceof Box`, `x is Box`, `x.is_a?(Box)`, `case Box:` of a `switch` on the
   type in Go, and the variables that a pattern in Java, C# and C++ names. Under
@@ -131,17 +111,25 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `who-calls` lists possible callers outside of every function, too. It said
   `no callers` where a script or a test file calls a method of a value whose type
   is not known.
+- `impact` names the files that use the symbol outside of every function, with the
+  line: `a.test.js:4  <module>  test`. It said `nothing reached` for what only a
+  test in JavaScript calls, as `test("adds", () => { add() })` is in no function.
+  `brief` counts these tests, too, and names such files.
+- `<Card/>` is a call of `Card` for `callees`, `path`, `trace` and `brief`, which
+  did not know it.
+- `Card.vue` and `Card.svelte` are the component `Card`: `who-calls Card` lists every
+  `<Card/>`, also as `<shop-card/>` in Vue and where nothing imports it, and what
+  JavaScript does with it. It said `is a module, not a function`. `impact` goes from
+  a function through the components that need it to the pages, `{{ total() }}` in
+  the markup is a call, and `rename Card` says that it is a file to be moved.
+- `() => import("./Card.vue")` and `lazy(() => import("./card"))` are uses of what
+  the file exports by default.
+- `latest_run.py` is no test, and `src/__tests__/a.js`, `spec/a.rb` and
+  `ShopTest.java` are.
 - `who-calls` on a field says how many lines read a field of that name of a value
   whose type is not known, and lists them if they are few.
-- `rename` says so where it leaves something that only looks like another
-  definition of the name. `shop::Box box;` in C++ was one of these.
 - `shop::Box` in C++ is the class where a source file has its constructor, too:
   `namespace shop { Box::Box() {} }`. These uses were missing.
-- Constructors and destructors get the new name of their class: `Cog::~Cog` in
-  C++, `factory Cog.of()` in Dart, `~Cog` in C#. With a second class of the name
-  `rename` left them without a word.
-- Types in quotes are uses in Python: `up: "Node | None"`, `cast("Node", x)` and
-  `ForeignKey("Node")`. `rename` left them without a word.
 - `self.inner.flush()` in a method `flush` hands on to another object. If no other
   definition had the name, `who-calls` and `impact` took it for a call of itself.
   It is now listed as a possible use.
@@ -150,6 +138,35 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   calls, so that `who-calls` had no callers of the `load` that the file imports,
   and `rename` changed the import but not the calls. `api.load()` is now known to
   mean the member, in other files, too.
+- A parameter that `mock.patch` or `parametrize` fills in is no use of a fixture
+  or function of that name.
+
+### Rename
+
+- A parameter or a variable of a function that is called as the renamed field,
+  function or class stays as it is, in all languages: `this.total = total`
+  becomes `this.sum = total`. Greppy renamed it, too, and all others of that name
+  in the file. `{ total }` becomes `{ sum: total }`, and `fr(total: 2)` stays if
+  `total` is a parameter of `fr`.
+- Rust: `host.greet()` with `impl Greets for Host {}` is a call of the method that
+  the trait `Greets` does itself, and `crate::greet::Host` no longer keeps `rename`
+  from changing a function `greet`.
+- `class Node { Node left; }` uses itself. `who-calls Node` left these uses out,
+  and where the project had a second `Node`, `rename` left them as they were.
+- `rename` in C and C++ works where another file has the name, too, such as two
+  `static` functions `run`. It ended with `failed its postcondition`. It takes the
+  prototypes of a function along, and says which places it left.
+- `rename` in C finds the name of a definition that stands below its first line,
+  as in `static size_t` and `run(..)` on the next, or at the end of a `typedef`.
+- `rename` of a function in an object, `refine({ when: .. })`, names the field of
+  the type that keeps the name.
+- `rename` says so where it leaves something that only looks like another
+  definition of the name. `shop::Box box;` in C++ was one of these.
+- Constructors and destructors get the new name of their class: `Cog::~Cog` in
+  C++, `factory Cog.of()` in Dart, `~Cog` in C#. With a second class of the name
+  `rename` left them without a word.
+- Types in quotes are uses in Python: `up: "Node | None"`, `cast("Node", x)` and
+  `ForeignKey("Node")`. `rename` left them without a word.
 - `rename a.java::value` of a method that an interface in the file and its class
   both have changes the two. It ended with `failed its postcondition`.
 - `rename Draw::paint` changes the trait and all types that have it, and also
@@ -169,8 +186,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Python: a path in a string, such as `"shop.cart.total"` in `mock.patch` or a
   setting, and the names in `__all__` are uses of what they name. In Django that
   finds 1,260 more, so that middleware and backends no longer seem unused.
-- A parameter that `mock.patch` or `parametrize` fills in is no use of a fixture
-  or function of that name.
 - `rename Store.Get Fetch` changes the methods that fulfil the Go interface, with
   their signature, too. Of a method alone it says which interface asks for it.
 - `({ title }) => ..` is a use of `Props.title` in

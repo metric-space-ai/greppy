@@ -2092,3 +2092,104 @@ fn uses_beside_a_call_outside_of_every_function() {
     assert_eq!(places(&project.users("Card")), "a.ts:2 a.ts:3");
     assert_eq!(places(&project.users("run")), "b.py:5 b.py:7");
 }
+
+/// Tests in JavaScript stand outside of every function, and `<Card/>` runs
+/// `Card`. `impact` said that nothing reaches what only a test calls.
+#[test]
+fn impact_and_path_know_tests_and_elements() {
+    let files = [
+        (
+            "a.js",
+            "export function load() { return 1; }\nexport function save() { return load(); }\nexport function dead() {}\n",
+        ),
+        (
+            "a.test.js",
+            "import { load, save, dead } from \"./a\";\n\ntest(\"a\", () => { load(); });\ntest(\"b\", () => { save(); });\n",
+        ),
+        ("card.tsx", "export function Card() { return <b/>; }\n"),
+        (
+            "page.tsx",
+            "import { Card } from \"./card\";\nexport function Page() { return <Card />; }\n",
+        ),
+        ("m.py", "def f():\n    return 1\n\nclass Box:\n    size = 1\n"),
+        ("latest_run.py", "from m import f\n\nx = f()\nprint(x.size)\n"),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    for (question, answer) in [
+        (
+            &["impact", "load"][..],
+            "a.js:2  save\n  a.test.js:4  <module>  test\na.test.js:3  <module>  test\n",
+        ),
+        (&["impact", "save"], "a.test.js:4  <module>  test\n"),
+        (&["impact", "dead"], "nothing reached\n"),
+        (&["impact", "f"], "latest_run.py:3  <module>\n"),
+        (&["impact", "Card"], "page.tsx:2  Page\n"),
+        (&["callees", "Page"], "card.tsx:1  Card\n"),
+        (
+            &["path", "--from", "Page", "--to", "Card"],
+            "page.tsx:2  Page\n  page.tsx:2  Card\n",
+        ),
+        (
+            &["who-calls", "Box::size", "f"],
+            "Box::size\nno resolved callers\npossible use: latest_run.py:4 — receiver type not proven\n\nf\nlatest_run.py:3  <module>\n",
+        ),
+    ] {
+        let said = project.ask(question).join("\n") + "\n";
+        assert_eq!(said, answer, "{question:?}");
+    }
+    let brief = project.ask(&["brief", "load"]).join("\n");
+    assert!(brief.contains("called by save and 1 test"), "{brief}");
+    let brief = project.ask(&["brief", "f"]).join("\n");
+    assert!(brief.contains("called by latest_run.py"), "{brief}");
+}
+
+/// `Card.vue` and `Card.svelte` are the component `Card`, whatever uses it.
+#[test]
+fn a_component_is_its_file() {
+    let files = [
+        ("api.js", "export function load() { return 1; }\n"),
+        (
+            "Card.svelte",
+            "<script>\n  import { load } from './api';\n  function pick() { return load(); }\n</script>\n<b on:click={pick}/>\n",
+        ),
+        (
+            "Page.svelte",
+            "<script>\n  import Card from './Card.svelte';\n</script>\n<p/>\n<Card title='a' />\n",
+        ),
+        (
+            "use.ts",
+            "import Card from './Card.svelte';\nexport function show() { return new Card({}); }\n",
+        ),
+        (
+            "ui/Box.vue",
+            "<template>\n  <p>{{ hue() }}</p>\n</template>\n<script setup>\nfunction hue() { return 2 }\n</script>\n",
+        ),
+        ("ui/ShopItem.vue", "<template><p/></template>\n"),
+        (
+            "App.vue",
+            "<template>\n  <Box/>\n  <shop-item/>\n</template>\n<script setup>\nimport Box from './ui/Box.vue'\nimport ShopItem from './ui/ShopItem.vue'\n</script>\n",
+        ),
+        ("Auto.vue", "<template>\n  <Box/>\n</template>\n"),
+        (
+            "routes.js",
+            "export const routes = [\n  { component: () => import('./ui/Box.vue') },\n];\n",
+        ),
+    ];
+    let project = Project::new(files.map(|(file, text)| (file.into(), text.into())));
+    for (question, answer) in [
+        (&["who-calls", "Card"][..], "Page.svelte:5  Page\nuse.ts:2  show"),
+        (
+            &["impact", "load"],
+            "Card.svelte:3  pick\n  Card.svelte:1  Card\n    Page.svelte:1  Page\n    use.ts:2  show",
+        ),
+        (
+            &["who-calls", "Box"],
+            "App.vue:2  App\nAuto.vue:2  Auto\nroutes.js:2  component",
+        ),
+        (&["who-calls", "ShopItem"], "App.vue:3  App"),
+        (&["callees", "Box"], "ui/Box.vue:5  hue"),
+        (&["search-symbol", "Box"], "ui/Box.vue:1  Box  class"),
+    ] {
+        assert_eq!(project.ask(question).join("\n"), answer, "{question:?}");
+    }
+}

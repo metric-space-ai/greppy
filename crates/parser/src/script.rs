@@ -158,6 +158,11 @@ pub fn component_script(source: &[u8]) -> Option<ComponentScript> {
 }
 
 impl ComponentScript {
+    /// Whether the byte stands in the script or in the styles.
+    pub(crate) fn is_outside_markup(&self, at: usize) -> bool {
+        self.outside_markup.iter().any(|part| part.contains(&at))
+    }
+
     /// Names in the expressions of the markup, with the byte each starts at: `{{ total }}`,
     /// `@click="save"`, `:items="rows"`, `{total}` and `on:click={save}`.
     pub fn names_in_markup<'a>(&self, source: &'a [u8]) -> Vec<(usize, &'a str)> {

@@ -4439,6 +4439,18 @@ fn rename_symbol(
         .with("candidates", serde_json::json!(several))));
     }
     let short_name = def_nodes[0].name.clone();
+    if def_nodes[0].properties.get("component").is_some() {
+        let path = &def_nodes[0].file_path;
+        let (folder, file) = path.split_at(path.rfind('/').map_or(0, |at| at + 1));
+        let to = file.replacen(&short_name, new_name, 1);
+        return Ok(Err(EditRefusal::new(
+            "component_is_a_file",
+            format!(
+                "`{short_name}` is the file {path}, nothing written: move it with `git mv {path} {folder}{to}` and change its imports: greppy search-pattern --fixed '{file}'"
+            ),
+            11,
+        )));
+    }
     // `greppy rename Cup.@hot warm`
     let with_sign;
     let new_name = if short_name.starts_with('@') && !new_name.starts_with('@') {
@@ -4618,6 +4630,8 @@ fn rename_symbol(
             .push(*definition_scope);
         for edge in store.incoming_edges(def.id, None, 100_000)? {
             let property = match edge.edge_type.as_str() {
+                // `<Card/>` is a call, too.
+                "CALLS" if edge.properties.get("callee_name").is_none() => "ref_name",
                 "CALLS" => "callee_name",
                 "USAGE" | "USES" => "ref_name",
                 "TYPE_REF" => "type_name",

@@ -4,6 +4,8 @@
 
 use tree_sitter::Node;
 
+use crate::up::Up;
+
 pub type Row = [String; 3];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -246,6 +248,25 @@ fn loaded_module<'a>(value: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     let module = call.child_by_field_name("arguments")?.named_child(0)?;
     (matches!(text(source, function), "require" | "import") && module.kind() == "string")
         .then(|| string(source, module))
+}
+
+/// Property of a use: the module whose default export it is.
+pub const LOADS: &str = "loads";
+
+/// The module of `() => import("./Card.vue")` and `lazy(() => import("./card"))`:
+/// whoever loads it so means what it exports by default. What `await` and
+/// `.then()` take from it is named there.
+pub(crate) fn loaded_later<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    if node.kind() != "call_expression" || node.child_by_field_name("function")?.kind() != "import"
+    {
+        return None;
+    }
+    let module = loaded_module(node, source)?;
+    let is_whole = !matches!(
+        node.up()?.kind(),
+        "await_expression" | "member_expression" | "variable_declarator" | "expression_statement"
+    );
+    (is_whole && module.starts_with(['.', '@', '~', '#'])).then_some(module)
 }
 
 /// Whether `const { run } = require("./run")` only gives names to what is

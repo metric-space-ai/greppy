@@ -8995,26 +8995,35 @@ fn ensure_unambiguous_target(store: &greppy_store::Store, target: &str, ids: &[i
 /// are all part of the definition. Import anchors of OTHER files stay — they
 /// A definition that only exists to exercise other code. `brief` reports "the
 /// tests that reach it" and `impact` "the tests among it"; both mean the
-/// callable test functions, never the synthetic per-file anchors.
+/// test functions and, where a file has its tests outside of every function,
+/// as `test("adds", () => ..)` in JavaScript, that file.
 fn is_test_node(node: &greppy_store::Node) -> bool {
+    let in_test_tree = is_test_path(&node.file_path);
     if is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
-        return false;
+        return in_test_tree;
     }
-    let path = node.file_path.as_str();
-    let in_test_tree = path.starts_with("tests/")
-        || path.starts_with("test/")
-        || path.contains("/tests/")
-        || path.contains("/test/")
-        || path.contains("_test.")
-        || path.contains("test_")
-        || path.contains(".test.")
-        || path.contains(".spec.");
     let name = node.name.as_str();
     let test_name = name.starts_with("test_")
         || name.starts_with("t_")
         || name.starts_with("Test")
         || name.ends_with("_test");
     in_test_tree || test_name
+}
+
+/// `tests/a.py`, `a_test.go`, `a.spec.ts`, `src/__tests__/a.js`, `ShopTest.java`.
+fn is_test_path(path: &str) -> bool {
+    let (folders, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let is_test_folder = |part: &str| matches!(part, "test" | "tests" | "__tests__" | "spec");
+    let stem = file.split('.').next().unwrap_or(file);
+    folders.split('/').any(is_test_folder)
+        || path.split('/').any(|part| part.starts_with("test_"))
+        || path.contains("_test.")
+        || path.contains("_spec.")
+        || path.contains(".test.")
+        || path.contains(".spec.")
+        || ["Test", "Tests", "Spec"]
+            .iter()
+            .any(|end| stem.len() > end.len() && stem.ends_with(end))
 }
 
 /// The raw `--limit`, without the offset `cli_result_limit` folds in: the
@@ -9398,8 +9407,21 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
         let unresolved_page = &unresolved_by_target[index];
         let unresolved_incomplete =
             unresolved_page.total > 0 || unresolved_page.omitted > 0 || unresolved_page.truncated;
+        let open = match req.kind {
+            NavKind::WhoCalls => {
+                crate::nav::open_reads(&store, req.root, &resolved[index], &path_filters)?
+            }
+            NavKind::Callees => Vec::new(),
+        };
+        let field = match open.is_empty() {
+            true => String::new(),
+            false => crate::nav::simple_name(&store, &resolved[index])?,
+        };
         if totals[index] == 0 {
-            if !unresolved_incomplete {
+            if !unresolved_incomplete && !open.is_empty() {
+                println!("no resolved callers");
+                crate::open_reads::print(&open, &field);
+            } else if !unresolved_incomplete {
                 println!("{empty_word}");
                 if matches!(req.kind, NavKind::Callees) {
                     println!("inspect source with: greppy read {symbol}");
@@ -9407,6 +9429,7 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
             } else {
                 println!("no resolved callers");
                 print_multi_unresolved_receivers(unresolved_page, unresolved_starts[index]);
+                crate::open_reads::print(&open, &field);
             }
             continue;
         }
@@ -9454,6 +9477,7 @@ fn dispatch_nav_multi(req: NavMultiRequest<'_>) -> Result<i32> {
         if unresolved_incomplete {
             print_multi_unresolved_receivers(unresolved_page, unresolved_starts[index]);
         }
+        crate::open_reads::print(&open, &field);
     }
     if !req.all
         && cli_result_offset() == 0
@@ -10484,7 +10508,12 @@ pub(crate) fn edit_impact_lines(
         let mut tests: Vec<String> = Vec::new();
         for step in reached.iter().filter(|step| step.node.id != row.id) {
             match store.get_node(step.node.id) {
-                Ok(Some(node)) if is_test_node(&node) => tests.push(step.node.name.clone()),
+                Ok(Some(node)) if is_test_node(&node) => tests.push(
+                    match is_synthetic_file_anchor(&node.label, &node.name, &node.qualified_name) {
+                        true => node.file_path,
+                        false => node.name,
+                    },
+                ),
                 _ => dependents += 1,
             }
         }

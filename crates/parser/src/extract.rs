@@ -3830,6 +3830,7 @@ fn extract_component(
         .map_err(|e| greppy_core::Error::Parse(format!("compile {} queries: {e}", d.name)))?;
     let mut result = crate::spec::spec_extract(language, d.spec, queries, source, file_path)?;
     let Some(script) = crate::script::component_script(source) else {
+        crate::component::enter(source, None, file_path, &mut result);
         return Ok(result);
     };
     crate::forget_tree();
@@ -3860,6 +3861,18 @@ fn extract_component(
         line += between.iter().filter(|byte| **byte == b'\n').count() as u32;
         counted = at;
         if names.contains(name) && seen.insert((line, name)) {
+            // `{{ total() }}`
+            if source[at + name.len()..].starts_with(b"(") {
+                result.edges.push(ExtractedEdge {
+                    edge_type: "CALLS".into(),
+                    source_qualified_name: format!("{file_path}::__file__"),
+                    target_qualified_name: format!("{file_path}::Function::{name}"),
+                    file_path: file_path.to_string(),
+                    line,
+                    properties: serde_json::json!({ "callee_name": name, "callee_text": name }),
+                });
+                continue;
+            }
             result.edges.push(ExtractedEdge {
                 edge_type: "USAGE".into(),
                 source_qualified_name: format!("{file_path}::__file__"),
@@ -3870,6 +3883,7 @@ fn extract_component(
             });
         }
     }
+    crate::component::enter(source, Some(&script), file_path, &mut result);
     Ok(result)
 }
 
@@ -4853,6 +4867,25 @@ fn try_emit_js_ts_usage(
     bindings: &mut JsBindings<'_>,
     result: &mut ExtractionResult,
 ) {
+    if let Some(module) = crate::imports::loaded_later(node, source) {
+        let stem = module.rsplit('/').next().unwrap_or(module);
+        let stem = stem.split('.').next().unwrap_or(stem);
+        result.edges.push(ExtractedEdge {
+            edge_type: "USAGE".into(),
+            source_qualified_name: js_ts_enclosing_qname(
+                node,
+                source,
+                file_path,
+                effect_import,
+                twins,
+            ),
+            target_qualified_name: format!("{file_path}::__ref__::{stem}"),
+            file_path: file_path.to_owned(),
+            line: node.start_position().row as u32 + 1,
+            properties: serde_json::json!({ "ref_name": stem, (crate::imports::LOADS): module }),
+        });
+        return;
+    }
     if !matches!(node.kind(), "identifier" | "type_identifier") {
         return;
     }
