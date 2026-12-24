@@ -6114,7 +6114,7 @@ export function caller() { target(); }
                 .get_workspace_state(repo.path().canonicalize().unwrap().to_str().unwrap())
                 .unwrap()
                 .unwrap();
-            base.conn().execute_batch("DELETE FROM raw_edges WHERE json_extract(properties,'$.jsx_component')=1; DELETE FROM edges WHERE edge_type='USAGE';").unwrap();
+            base.conn().execute_batch("DELETE FROM raw_edges WHERE json_extract(properties,'$.jsx_component')=1; DELETE FROM edges WHERE edge_type IN ('CALLS','USAGE');").unwrap();
         }
         let base_bytes = std::fs::read(&base_path).unwrap();
         let visibility = VisibilityIndex::default();
@@ -6148,7 +6148,7 @@ export function caller() { target(); }
             .unwrap();
         assert_eq!(
             overlay
-                .incoming_edges(target.id, Some("USAGE"), 100)
+                .incoming_edges(target.id, Some("CALLS"), 100)
                 .unwrap()
                 .len(),
             1
@@ -6167,7 +6167,7 @@ export function caller() { target(); }
             .iter()
             .all(|edge| edge.file_path != "view.tsx"));
         assert!(overlay
-            .incoming_edges(target.id, Some("USAGE"), 100)
+            .incoming_edges(target.id, Some("CALLS"), 100)
             .unwrap()
             .is_empty());
     }
