@@ -1155,6 +1155,9 @@ const CLICKED_DIALOG: Duration = Duration::from_millis(1_500);
 /// How long a refused question about cookies may take to go away.
 const REFUSED_CONSENT: Duration = Duration::from_secs(3);
 
+/// The same for a question on a page of its own: the page behind it loads then.
+const REFUSED_ON_ITS_OWN_PAGE: Duration = Duration::from_secs(15);
+
 /// Whether the page is covered by a dialog without anything to act on.
 fn is_waiting_dialog(state: &serde_json::Value) -> bool {
     let scope = &state["working_scope"];
@@ -3061,25 +3064,29 @@ impl Daemon {
         if self.engine_call("locator.click", click).is_err() {
             return (state, None);
         }
-        self.settle(page, FIRST_REQUEST_MS, SETTLE_MS);
-        let began = Instant::now();
-        loop {
-            match self.observe_page(session_id, page) {
-                Ok(next) => state = next,
-                Err(_) => return (state, None),
-            }
-            if crate::consent::refusal(&state).is_none() {
-                break;
-            }
-            if began.elapsed() >= REFUSED_CONSENT {
-                return (state, None);
-            }
-            self.settle(page, 120, SETTLE_MS);
-        }
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.refused_consent.insert(page.to_owned());
         }
-        (state, Some(name))
+        let patience = if crate::consent::is_consent_page(&state) {
+            REFUSED_ON_ITS_OWN_PAGE
+        } else {
+            REFUSED_CONSENT
+        };
+        self.settle(page, FIRST_REQUEST_MS, SETTLE_MS);
+        let began = Instant::now();
+        loop {
+            // A page about to be replaced may not answer.
+            if let Ok(next) = self.observe_page(session_id, page) {
+                state = next;
+                if crate::consent::refusal(&state).is_none() {
+                    return (state, Some(name));
+                }
+            }
+            if began.elapsed() >= patience {
+                return (state, Some(format!("{name}, but the question is still there")));
+            }
+            self.settle(page, 120, SETTLE_MS);
+        }
     }
 
     /// The window a click opened becomes the tab the next command works on,

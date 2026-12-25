@@ -153,6 +153,14 @@ pub(crate) fn is_refusal_target(selector: &Value) -> bool {
         })
 }
 
+/// Whether the question is a page of its own, which leads to the one asked for.
+pub(crate) fn is_consent_page(state: &Value) -> bool {
+    url::Url::parse(state["url"].as_str().unwrap_or_default())
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.starts_with("consent.")))
+        .unwrap_or(false)
+}
+
 /// The control that refuses the question which covers the page: its reference
 /// and its name.
 pub(crate) fn refusal(state: &Value) -> Option<(u64, String)> {
@@ -164,11 +172,7 @@ pub(crate) fn refusal(state: &Value) -> Option<(u64, String)> {
             .iter()
             .any(|word| about.iter().any(|text| text.contains(word)));
     let address = state["url"].as_str().unwrap_or_default();
-    let is_consent_page = url::Url::parse(address)
-        .ok()
-        .and_then(|url| url.host_str().map(|host| host.starts_with("consent.")))
-        .unwrap_or(false);
-    if !covers && !is_consent_page {
+    if !covers && !is_consent_page(state) {
         return None;
     }
     let within = scope["actionable_refs"].as_array();
