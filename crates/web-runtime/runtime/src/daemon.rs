@@ -1107,6 +1107,42 @@ const STORED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// for it used to cost 30 seconds each time.
 const ABSENT_TARGET_MS: u64 = 6_000;
 
+/// How long an action looks for an element that says just the words of `text=`
+/// before one that has them within a longer text will do.
+const WHOLE_TEXT_FIRST_MS: u64 = 1_000;
+
+/// The words of a `text=` target as whole words of a longer text, as people
+/// and other browser tools mean it: "senden" for a button "Jetzt senden".
+fn within_a_longer_text(selector: &serde_json::Value) -> Option<serde_json::Value> {
+    if selector["type"] != "text" || !selector["flags"].is_null() {
+        return None;
+    }
+    let mut words = String::new();
+    for word in selector["value"].as_str()?.split_whitespace() {
+        if !words.is_empty() {
+            words.push_str(r"\s+");
+        }
+        for ch in word.chars() {
+            if r"\.+*?()|[]{}^$/".contains(ch) {
+                words.push('\\');
+            }
+            words.push(ch);
+        }
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let edge = r"[^\p{L}\p{N}]";
+    let mut looser = selector.clone();
+    looser["value"] = json!(format!("(^|{edge}){words}($|{edge})"));
+    looser["flags"] = json!("iu");
+    Some(looser)
+}
+
+fn is_no_match(error: &str) -> bool {
+    recovery_for_locator_error(error).0 == "NO_MATCH"
+}
+
 /// How soon after an action its first request shows.
 const FIRST_REQUEST_MS: u64 = 40;
 
@@ -4641,6 +4677,39 @@ impl Daemon {
         })
     }
 
+    /// Click the element that says just the words of a `text=` target, else the
+    /// only one that has them within a longer text. Whether it was the latter.
+    fn click_what_says(
+        &mut self,
+        params: serde_json::Value,
+        looser: serde_json::Value,
+    ) -> (Result<serde_json::Value, String>, bool) {
+        let click = "locator.click";
+        let patience = params["absentMs"].as_u64().unwrap_or(ABSENT_TARGET_MS);
+        let mut attempt = params.clone();
+        attempt["absentMs"] = json!(WHOLE_TEXT_FIRST_MS.min(patience));
+        let missing = match self.engine_call(click, attempt.clone()) {
+            Err(error) if is_no_match(&error) => error,
+            outcome => return (outcome, false),
+        };
+        attempt["selector"] = looser;
+        attempt["absentMs"] = json!(0);
+        let unclear = match self.engine_call(click, attempt) {
+            Err(error) => error,
+            clicked => return (clicked, true),
+        };
+        if patience <= WHOLE_TEXT_FIRST_MS {
+            return (Err(missing), false);
+        }
+        // Nothing or several: the element that says just this may still come.
+        let outcome = self.engine_call(click, params);
+        let several = !is_no_match(&unclear);
+        match outcome {
+            Err(error) if several && is_no_match(&error) => (Err(unclear), false),
+            outcome => (outcome, false),
+        }
+    }
+
     fn web_locator_method(
         &mut self,
         request: &Request,
@@ -4697,7 +4766,14 @@ impl Daemon {
                         }
                     }
                 }
-                match self.engine_call(method, params) {
+                let looser = (method == "locator.click")
+                    .then(|| within_a_longer_text(&params["selector"]))
+                    .flatten();
+                let (outcome, within) = match looser {
+                    None => (self.engine_call(method, params), false),
+                    Some(looser) => self.click_what_says(params, looser),
+                };
+                match outcome {
                     Ok(result) => {
                         if method == "locator.inspect" {
                             self.finish_session(&session_id);
@@ -4718,6 +4794,10 @@ impl Daemon {
                             "ok": true,
                             "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
                         });
+                        if within {
+                            response["target"] =
+                                json!("the only element with these words in a longer text");
+                        }
                         if let (Some(dispatch), Some(object)) = (dispatch, response.as_object_mut())
                         {
                             object.insert("dispatch".into(), dispatch);
@@ -8076,6 +8156,24 @@ mod redirect_chain_tests {
         let error = unrelated.error.unwrap();
         assert_eq!(error.code, "engine_error");
         assert_eq!(error.exit_code, 34);
+    }
+
+    #[test]
+    fn a_text_target_is_also_looked_for_within_a_longer_text() {
+        let looser = super::within_a_longer_text(&json!({"type": "text", "value": "Jetzt  (neu)"}));
+        let looser = looser.expect("a looser target");
+        assert_eq!(looser["flags"], "iu");
+        assert_eq!(
+            looser["value"],
+            r"(^|[^\p{L}\p{N}])Jetzt\s+\(neu\)($|[^\p{L}\p{N}])"
+        );
+        for other in [
+            json!({"type": "text", "value": " "}),
+            json!({"type": "text", "value": "x", "flags": "i"}),
+            json!({"type": "css", "value": "x"}),
+        ] {
+            assert!(super::within_a_longer_text(&other).is_none(), "{other}");
+        }
     }
 
     #[test]

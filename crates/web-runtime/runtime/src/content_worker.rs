@@ -32,6 +32,9 @@ use url::Url;
 
 /// How long nothing may arrive for a page that only waits for the network.
 const SILENT_RESOURCE: Duration = Duration::from_secs(8);
+/// The same for a parsed page that lacks only its `load` event: a tracker that
+/// never answers.
+const SILENT_AFTER_PARSING: Duration = Duration::from_secs(2);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTENT_CONFIG_DIR_ENV: &str = "GREPPY_WEB_CONTENT_CONFIG_DIR";
 const PERSISTENT_PROFILE_ROOT_ENV: &str = "GREPPY_WEB_PERSISTENT_PROFILE_ROOT";
@@ -3515,13 +3518,32 @@ impl ContentEngine {
                 }
                 let still_loading = match load_grace {
                     _ if stalled.get() => true,
-                    Some(grace) => !self.spin_until_loaded_until(
-                        &loading,
-                        grace,
-                        WaitUntil::Load,
-                        || false,
-                        || true,
-                    )?,
+                    Some(grace) => {
+                        let mut received = self.network_bytes_for(&traffic);
+                        let mut quiet_since = Instant::now();
+                        let silent = Cell::new(false);
+                        let loaded = self.spin_until_loaded_until(
+                            &loading,
+                            grace,
+                            WaitUntil::Load,
+                            || {
+                                let now = self.network_bytes_for(&traffic);
+                                if now != received {
+                                    received = now;
+                                    quiet_since = Instant::now();
+                                } else if quiet_since.elapsed() >= SILENT_AFTER_PARSING {
+                                    // Scripts at work may still ask for more.
+                                    let wait = Duration::from_millis(100);
+                                    let idle = self.evaluate_until(loading.clone(), "1", wait);
+                                    silent.set(idle.is_ok());
+                                    quiet_since = Instant::now();
+                                }
+                                silent.get()
+                            },
+                            || true,
+                        )?;
+                        silent.get() || !loaded
+                    }
                     None => false,
                 };
                 // Hypothese 11 (Fund 023): die Navigation nimmt dem View den

@@ -49,8 +49,9 @@ Every field is optional. `--deliver` takes the JSON itself or a file.
   the failures and continues.
 
 Greppy does the checking, not the model. Without `--deliver` nothing is checked.
-The agent sees the checks only when they fail, so say in the task which files
-you want.
+The agent does not see the contract, so say in the task which files you want.
+Once it writes one of them, Greppy adds to the answer whether the file matches
+its schema; the other checks it sees only when they fail.
 
 ## Read the result
 

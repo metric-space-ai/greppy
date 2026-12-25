@@ -4,6 +4,33 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Web
+
+- A page that keeps changing, as one with a clock does, no longer grows while
+  nobody looks at it: every picture of it was kept, half a gigabyte after a
+  minute.
+- `web open` and `web goto` refuse a cookie question that covers the page and
+  answer with the page. That took a call of its own on nearly every site. The
+  answer says so with `cookies: "refused: …"`; `--cookies keep` leaves the
+  question as it is. Only a button that refuses is used, never one that agrees.
+- A click that answers a dialog waits until the dialog has faded out, instead of
+  showing it once more.
+- `web click text=senden` finds the button "Jetzt senden" if nothing says just
+  "senden", if it is the only one; it gave up after six seconds. `web find` and
+  `web extract` answer with such elements at once and say so.
+- `web expand`, `web next`, `web tabs`, `web close` and `web stop` work, and
+  `greppy expand` takes the cursor of a web answer.
+- Large pages open faster on a small machine: a page that is still loading was
+  laid out anew for every change, and once more for every font.
+- A parsed page that lacks only the answer of a silent tracker is shown after two
+  quiet seconds instead of eight.
+
+### Agent
+
+- When the agent writes a file that `--deliver` checks, the answer says whether
+  the file is valid and matches its schema, and what is in it. Agents looked
+  through it once more with a script of their own.
+
 ## [0.4.13] — 2026-12-25
 
 ### Index

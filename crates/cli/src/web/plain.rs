@@ -52,6 +52,16 @@ pub(crate) fn meant(words: &[String]) -> Option<Vec<String>> {
         tab.extend_from_slice(&words[1..]);
         return Some(meant(&tab).unwrap_or(tab));
     }
+    let whole = match words.first().map(String::as_str) {
+        Some("stop") => Some("runtime"),
+        Some("close") => Some("session"),
+        _ => None,
+    };
+    if let Some(noun) = whole {
+        let mut step = vec![noun.to_owned()];
+        step.extend_from_slice(words);
+        return Some(step);
+    }
     let bare_tab = words.first().is_some_and(|verb| verb == "tab")
         && words.get(1).is_none_or(|word| word.starts_with("--"));
     if bare_tab {
@@ -153,6 +163,11 @@ mod tests {
         assert_eq!(meant(&words("expand 12")), None);
         assert_eq!(meant(&words("tabs --json")), Some(words("tab list --json")));
         assert_eq!(meant(&words("tabs close t2")), Some(words("tab close t2")));
+        assert_eq!(meant(&words("stop")), Some(words("runtime stop")));
+        assert_eq!(
+            meant(&words("close --json")),
+            Some(words("session close --json"))
+        );
     }
 
     #[test]

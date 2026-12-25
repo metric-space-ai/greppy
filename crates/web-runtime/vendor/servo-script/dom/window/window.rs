@@ -2684,6 +2684,8 @@ impl Window {
                 document.dirty_all_nodes(cx.no_gc());
             }
 
+            document.dirty_all_nodes_for_web_fonts(cx.no_gc());
+
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
             let pending_restyles = document.drain_pending_restyles(cx.no_gc());
             let dirty_root = document

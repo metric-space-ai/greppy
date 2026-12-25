@@ -4426,7 +4426,7 @@ fn an_action_waits_for_what_it_asked_the_server() {
                          <form id=f method=post action=/register></form>\
                          <a href=# onclick=\"setTimeout(() => f.submit(), 300)\">SI</a>\
                          <button id=ask onclick=\"busy.style.display='block'; setTimeout(() => f.submit(), 500)\">\
-                         Ask</button><div id=busy role=dialog aria-modal=true style=display:none>Please wait</div>",
+                         Ask the register</button><div id=busy role=dialog aria-modal=true style=display:none>Please wait</div>",
                     )
                 };
                 let _ = write!(
@@ -4478,11 +4478,12 @@ fn an_action_waits_for_what_it_asked_the_server() {
     assert!(shown.to_string().contains("Witzlebenstrasse"), "{shown}");
     assert_eq!(shown["downloads"][0]["name"], "SI.xml", "{shown}");
 
-    // A dialog that only asks to wait is no answer.
+    // A dialog that only asks to wait is no answer. The button says more than
+    // the words that name it here.
     open();
     let asked = call(
         "web.click",
-        json!({ "session_id": id, "selector": { "type": "css", "value": "#ask" } }),
+        json!({ "session_id": id, "selector": { "type": "text", "value": "Register" } }),
     );
     assert!(asked.to_string().contains("Witzlebenstrasse"), "{asked}");
 
@@ -4495,10 +4496,11 @@ fn an_action_waits_for_what_it_asked_the_server() {
 }
 
 /// A page with a clock, while no command runs: nobody looks at its frames, and
-/// they were kept, half a gigabyte after a minute.
+/// they were kept, half a gigabyte after a minute. Its picture never comes, and
+/// `open` waited eight seconds for that.
 #[test]
 fn a_page_that_keeps_changing_does_not_keep_its_frames() {
-    let html = "<!DOCTYPE html><title>Clock</title><p id=now>0</p>\
+    let html = "<!DOCTYPE html><title>Clock</title><p id=now>0</p><img src='/silent.png'>\
                 <script>let n = 0; setInterval(() => { now.textContent = ++n }, 10)</script>";
     let site = serve_with_silent_paths(html);
     let socket = std::env::temp_dir().join(format!("greppy-web-fr-{}.sock", std::process::id()));
@@ -4519,7 +4521,9 @@ fn a_page_that_keeps_changing_does_not_keep_its_frames() {
         (answer.result.expect("result"), peak)
     };
     let id = call("web.session.create", json!({ "profile": "project" })).0["session_id"].clone();
+    let started = Instant::now();
     call("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(started.elapsed() < Duration::from_secs(7), "{:?}", started.elapsed());
     let count = || {
         let source = "Number(document.getElementById('now').textContent)";
         let (answer, peak) = call("web.evaluate", json!({ "session_id": id, "source": source }));

@@ -872,6 +872,11 @@ pub(super) fn part_hint(part: &str) -> String {
     format!("no element's whole text is this, but it is part of one: use '{part}'")
 }
 
+/// What to say when the answer is that of [`part_query`].
+pub(super) fn part_note(part: &str) -> String {
+    format!("no element's whole text is this; these have it within a longer text ({part})")
+}
+
 /// Build the expression for a query-based command.
 pub(super) fn query_expression_pub(query: &str, body: &str) -> String {
     query_expression(query, body)
