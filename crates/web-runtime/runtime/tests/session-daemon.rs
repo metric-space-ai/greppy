@@ -4536,6 +4536,122 @@ fn a_page_that_keeps_changing_does_not_keep_its_frames() {
     assert!(after < before + 60, "{before} MB, then {after} MB after {} changes", last - first);
 }
 
+/// Pages declare their fonts in dozens of files, one for every script and weight.
+/// All of them were fetched, which was two of three requests on some pages.
+#[test]
+fn only_the_fonts_that_text_needs_are_fetched() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    let fetched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = fetched.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]).into_owned();
+            let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+            let (status, body) = if let Some(font) = path.strip_prefix("/font/") {
+                seen.lock().unwrap().push(font.to_owned());
+                ("404 Not Found", "")
+            } else {
+                (
+                    "200 OK",
+                    "<!DOCTYPE html><title>Fonts</title><style>\
+                     @font-face { font-family: Page; src: url(/font/latin); unicode-range: U+0-FF }\
+                     @font-face { font-family: Page; src: url(/font/cyrillic); unicode-range: U+400-4FF }\
+                     @font-face { font-family: Page; src: url(/font/bold); font-weight: 700; unicode-range: U+0-FF }\
+                     @font-face { font-family: Unused; src: url(/font/unused) }\
+                     @font-face { font-family: Second; src: url(/font/second) }\
+                     body { font-family: PAGE, serif } .late { font-family: Late }</style>\
+                     <p id=text>Main Street</p><p class=late>Late</p>",
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-fo-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_fonts", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_fonts", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let run = |source: &str| call("web.evaluate", json!({ "session_id": id, "source": source }));
+    let fetches = |expected: &[&str]| {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while *fetched.lock().unwrap() != expected && std::time::Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(*fetched.lock().unwrap(), expected);
+    };
+    fetches(&["latin"]);
+    run("text.textContent = 'Улица'");
+    fetches(&["latin", "cyrillic"]);
+    run("text.innerHTML = '<b>Main</b>'");
+    fetches(&["latin", "cyrillic", "bold"]);
+    // The rule comes after the text that it is for.
+    run("document.head.insertAdjacentHTML('beforeend',\
+         '<style>@font-face { font-family: Late; src: url(/font/late) }</style>')");
+    fetches(&["latin", "cyrillic", "bold", "late"]);
+    assert_eq!(run("document.fonts.check('16px Second')")["value"], false);
+    run("document.fonts.load('16px Second').then(() => { window.loaded = true })");
+    fetches(&["latin", "cyrillic", "bold", "late", "second"]);
+    assert_eq!(run("window.loaded")["value"], true);
+    assert_eq!(run("document.fonts.check('16px Second')")["value"], true);
+    assert_eq!(run("document.fonts.status")["value"], "loaded");
+}
+
+/// A page that draws itself anew sixty times a second, as a chart that moves
+/// into place does. Its scripts go on while nobody looks, its layout does not
+/// keep up with them, and a command sees all of it again.
+#[test]
+fn an_animation_nobody_sees_is_laid_out_less_often() {
+    let html = "<!DOCTYPE html><title>Chart</title><div id=box style='width:10px'>x</div>\
+                <script>let ticks = 0, seen = 0;\
+                new ResizeObserver(() => ++seen).observe(box);\
+                const step = () => { box.style.width = (10 + ++ticks % 500) + 'px';\
+                requestAnimationFrame(step) }; step()</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-an-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_unseen", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_unseen", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let value = |source: &str| {
+        let answer = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        answer["value"].as_f64().expect("a number")
+    };
+    thread::sleep(Duration::from_millis(1_000));
+    let (ticks, seen) = (value("ticks"), value("seen"));
+    thread::sleep(Duration::from_secs(4));
+    let (ticks, seen) = (value("ticks") - ticks, value("seen") - seen);
+    assert!(ticks > 80.0, "the scripts went on: {ticks}");
+    assert!(seen > 10.0 && seen < ticks * 0.6, "{seen} layouts for {ticks} ticks");
+}
+
 /// A question about cookies over the page. An agent used to spend a call on it,
 /// and a second one as the dialog was still fading out in the answer.
 #[test]
@@ -4554,10 +4670,11 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
             } else {
                 "We use cookies."
             };
+            let hidden = if line.starts_with("GET /quiet") { "hidden" } else { "" };
             let body = format!(
                 "<!DOCTYPE html><title>Firm</title><p>Main Street 1</p>\
                  <a href='/other'>Other</a><p id=said>nothing</p>\
-                 <div id=ask role=dialog aria-modal=true><p>{question}</p>\
+                 <div id=ask {hidden} role=dialog aria-modal=true><p>{question}</p>\
                  <button onclick=\"done('agreed')\">Alle akzeptieren</button>\
                  <button onclick=\"done('refused')\">Alles ablehnen</button></div>\
                  <script>function done(what) {{ said.textContent = what;\
@@ -4612,6 +4729,11 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
     // A page that a click opens asks as well.
     let other = click("other");
     assert_eq!(other["cookies"], "refused: Alles ablehnen", "{other}");
+
+    // The next page knows the answer, and so does greppy.
+    assert_eq!(open("/quiet", json!(null))["cookies"], json!(null));
+    let clicked = click("alles ablehnen");
+    assert_eq!(clicked["cookies"], "already refused when the page was opened", "{clicked}");
 
     // Kept, the question stays, and the click that answers it shows the page
     // without it.

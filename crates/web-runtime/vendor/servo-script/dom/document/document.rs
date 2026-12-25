@@ -3051,6 +3051,10 @@ impl Document {
     /// Whether or not this [`Document`] needs a rendering update, due to changed
     /// contents or pending events. This is used to decide whether or not to schedule
     /// a call to the "update the rendering" algorithm.
+    pub(crate) fn has_rendering_update_reasons(&self) -> bool {
+        !self.rendering_update_reasons.get().is_empty()
+    }
+
     pub(crate) fn needs_rendering_update(&self, no_gc: &NoGC) -> bool {
         if !self.is_fully_active() {
             return false;

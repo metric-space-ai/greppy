@@ -155,10 +155,12 @@ pub(crate) fn is_refusal_target(selector: &Value) -> bool {
 
 /// Whether the question is a page of its own, which leads to the one asked for.
 pub(crate) fn is_consent_page(state: &Value) -> bool {
-    url::Url::parse(state["url"].as_str().unwrap_or_default())
-        .ok()
-        .and_then(|url| url.host_str().map(|host| host.starts_with("consent.")))
-        .unwrap_or(false)
+    host(state).is_some_and(|host| host.starts_with("consent."))
+}
+
+pub(crate) fn host(state: &Value) -> Option<String> {
+    let url = url::Url::parse(state["url"].as_str()?).ok()?;
+    url.host_str().map(str::to_owned)
 }
 
 /// The control that refuses the question which covers the page: its reference

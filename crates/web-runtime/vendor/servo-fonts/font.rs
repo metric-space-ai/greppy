@@ -44,6 +44,7 @@ use style::values::computed::{
 use unicode_script::Script;
 use webrender_api::{FontInstanceFlags, FontInstanceKey, FontVariation};
 
+use crate::declared_fonts::{DeclaredFontFaces, unsettled};
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::platform::font::{FontTable, PlatformFont};
 use crate::platform::font_list::fallback_font_families;
@@ -820,6 +821,7 @@ impl FontGroup {
 
         if let Some(font) = self.find(
             font_context,
+            options.character,
             &char_in_template,
             &font_has_glyph_and_presentation,
         ) {
@@ -870,7 +872,7 @@ impl FontGroup {
         // > Note: it does not matter whether that font actually has a glyph for the space character.
         let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
-        self.find(font_context, &space_in_template, &font_predicate)
+        self.find(font_context, ' ', &space_in_template, &font_predicate)
             .or_else(|| {
                 self.find_fallback_using_system_font_list(
                     font_context,
@@ -884,15 +886,23 @@ impl FontGroup {
     /// Attempts to find a font which matches the given `template_predicate` and `font_predicate`.
     /// This method mutates because we may need to load new font data in the process of finding
     /// a suitable font.
+    ///
+    /// The web font that has `character` begins to load if it has not yet, and
+    /// something else is found until it is there.
     fn find(
         &self,
         font_context: &FontContext,
+        character: char,
         template_predicate: &impl Fn(FontTemplateRef) -> bool,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
+        let mut comes_later = false;
         self.families
             .iter()
-            .flat_map(|family| family.templates(font_context, &self.descriptor))
+            .flat_map(|family| {
+                comes_later = comes_later || family.want(font_context, &self.descriptor, character);
+                family.templates(font_context, &self.descriptor)
+            })
             .find_map(|template| {
                 template.font_if_matches(
                     font_context,
@@ -999,6 +1009,9 @@ impl FontGroupFamilyTemplate {
 struct FontGroupFamily {
     family_descriptor: FontFamilyDescriptor,
     members: OnceLock<Vec<FontGroupFamilyTemplate>>,
+    /// The `@font-face` rules for this family, while there are some to load.
+    #[ignore_malloc_size_of = "This is measured in the FontContext."]
+    declared: OnceLock<DeclaredFontFaces>,
 }
 
 impl From<FontFamilyDescriptor> for FontGroupFamily {
@@ -1006,6 +1019,7 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
         Self {
             family_descriptor,
             members: Default::default(),
+            declared: Default::default(),
         }
     }
 }
@@ -1013,6 +1027,25 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
 impl FontGroupFamily {
     fn local_or_web(family: &SingleFontFamily) -> FontGroupFamily {
         FontFamilyDescriptor::new(family.clone(), FontSearchScope::Any).into()
+    }
+
+    fn want(
+        &self,
+        font_context: &FontContext,
+        font_descriptor: &FontDescriptor,
+        character: char,
+    ) -> bool {
+        let declared = self.declared.get_or_init(|| {
+            let descriptor = &self.family_descriptor;
+            match &descriptor.family {
+                SingleFontFamily::FamilyName(family) if descriptor.scope == FontSearchScope::Any => {
+                    let name = family.name.clone().into();
+                    unsettled(font_context.declared_fonts.matching(name, font_descriptor))
+                },
+                _ => Vec::new(),
+            }
+        });
+        !declared.is_empty() && font_context.declared_fonts.want(declared, character)
     }
 
     fn templates(

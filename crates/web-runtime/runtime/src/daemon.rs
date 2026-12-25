@@ -2943,6 +2943,9 @@ impl Daemon {
                 state = next;
                 if let Some(name) = refused {
                     result["cookies"] = json!(format!("refused: {name}"));
+                    if result["url"].is_string() && state["url"].is_string() {
+                        result["url"] = state["url"].clone();
+                    }
                 }
             }
             Ok(state)
@@ -3048,9 +3051,16 @@ impl Daemon {
         let Some(session) = self.sessions.get_mut(session_id) else {
             return (state, None);
         };
-        session.refused_consent.remove(page);
         if session.keeps_consent {
+            session.refused_consent.remove(page);
             return (state, None);
+        }
+        let refused = crate::consent::host(&state)
+            .is_some_and(|host| session.refusing_hosts.contains(&host));
+        if refused {
+            session.refused_consent.insert(page.to_owned());
+        } else {
+            session.refused_consent.remove(page);
         }
         let Some((reference, name)) = crate::consent::refusal(&state) else {
             return (state, None);
@@ -3058,16 +3068,22 @@ impl Daemon {
         let Some(selector) = self.observed_selector(session_id, page, reference) else {
             return (state, None);
         };
+        // Such a page is left with the click, which may take that long to say so
+        // or not say it at all.
+        let on_its_own_page = crate::consent::is_consent_page(&state);
         let click = json!({
-            "page": page, "selector": selector, "timeout": 2_000, "absentMs": 200,
+            "page": page, "selector": selector, "absentMs": 200,
+            "timeout": if on_its_own_page { 10_000 } else { 2_000 },
         });
-        if self.engine_call("locator.click", click).is_err() {
+        let clicked = self.engine_call("locator.click", click).is_ok();
+        if !clicked && !on_its_own_page {
             return (state, None);
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
             session.refused_consent.insert(page.to_owned());
+            session.refusing_hosts.extend(crate::consent::host(&state));
         }
-        let patience = if crate::consent::is_consent_page(&state) {
+        let patience = if on_its_own_page {
             REFUSED_ON_ITS_OWN_PAGE
         } else {
             REFUSED_CONSENT
@@ -3079,8 +3095,15 @@ impl Daemon {
             if let Ok(next) = self.observe_page(session_id, page) {
                 state = next;
                 if crate::consent::refusal(&state).is_none() {
+                    // A question on a host of its own was about this one.
+                    if let Some(session) = self.sessions.get_mut(session_id) {
+                        session.refusing_hosts.extend(crate::consent::host(&state));
+                    }
                     return (state, Some(name));
                 }
+            }
+            if !clicked && began.elapsed() >= REFUSED_CONSENT {
+                return (state, None);
             }
             if began.elapsed() >= patience {
                 return (state, Some(format!("{name}, but the question is still there")));
@@ -4819,7 +4842,9 @@ impl Daemon {
                     }
                     Err(error) => {
                         let response = locator_error(request, error);
-                        let is_absent = |error: &ErrorObject| error.code == "NO_MATCH";
+                        let is_absent = |error: &ErrorObject| {
+                            error.code == "NO_MATCH" || error.message.contains("lies outside the page")
+                        };
                         if is_done && response.error.as_ref().is_some_and(is_absent) {
                             let done = json!({
                                 "session_id": session_id,

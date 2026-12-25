@@ -171,6 +171,17 @@ impl LastCall {
     }
 }
 
+/// How long after a command its effects are still laid out and drawn at once.
+const UNSEEN_AFTER_CALL: Duration = Duration::from_millis(500);
+
+/// Calls that wait for a page and return no picture of it.
+fn shows_no_frame(method: &str) -> bool {
+    matches!(
+        method,
+        "page.goto" | "page.reload" | "page.goBack" | "page.goForward" | "page.settle"
+    )
+}
+
 #[derive(Clone)]
 struct WakeFlag {
     state: Arc<(Mutex<WakeInner>, Condvar)>,
@@ -1958,6 +1969,16 @@ impl ContentEngine {
         ) {
             reclaim_tracked_token(&self.pump_pending, token);
         }
+    }
+
+    /// The page as it is now, after renderings were left out.
+    fn catch_up_with_frames(&self, params: &serde_json::Value) {
+        let page = params.get("page").and_then(|value| value.as_str());
+        let Some((webview, _)) = page.and_then(|page| self.page(page).ok()) else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        self.pump_servo(webview, Duration::from_millis(60), deadline);
     }
 
     fn pump_servo(&self, webview: &WebView, min: Duration, deadline: Instant) -> bool {
@@ -6163,6 +6184,8 @@ fn engine_preferences(proxy_uri: &str) -> Preferences {
     preferences.network_http_no_proxy = String::new();
     preferences.network_enforce_tls_enabled = false;
     preferences.dom_intersection_observer_enabled = true;
+    // `document.fonts` is there without it, and `document.fonts.load()` threw.
+    preferences.dom_fontface_enabled = true;
     // Servo 0.5.0 reaches rsa 0.10.0-rc.18 for RSA-OAEP private-key
     // decryption (RUSTSEC-2023-0071). There is no fixed rsa release on this
     // dependency line. Fail closed by removing SubtleCrypto from page script
@@ -7891,6 +7914,14 @@ pub fn run() -> io::Result<()> {
                     Instant::now()
                 });
                 LAST_CALL.set(CallState::Running);
+                let unseen = shows_no_frame(&method);
+                if !unseen && servo::rests_between_renderings() {
+                    servo::rest_between_renderings(None);
+                    if method == "page.screenshot" {
+                        engine.catch_up_with_frames(&params);
+                    }
+                }
+                servo::rest_between_renderings(unseen.then(Instant::now));
                 let reply = match engine.handle(&method, params) {
                     Ok(result) => Message::engine_result(request_id, true, result, None),
                     Err(error) => Message::engine_result(
@@ -7901,6 +7932,8 @@ pub fn run() -> io::Result<()> {
                     ),
                 };
                 LAST_CALL.set(CallState::EndedAt(Instant::now()));
+                let pause = if unseen { Duration::ZERO } else { UNSEEN_AFTER_CALL };
+                servo::rest_between_renderings(Some(Instant::now() + pause));
                 if let Some(started) = call_started {
                     if crate::supervisor::phase_trace_enabled() {
                         eprintln!(

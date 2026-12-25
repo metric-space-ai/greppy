@@ -51,6 +51,8 @@ pub struct Session {
     pub locator_snapshots: HashMap<String, LocatorSnapshot>,
     /// Pages whose question about cookies was refused without being asked to.
     pub refused_consent: std::collections::HashSet<String>,
+    /// The hosts of those pages. They remember the answer and do not ask again.
+    pub refusing_hosts: std::collections::HashSet<String>,
     /// The caller answers such questions.
     pub keeps_consent: bool,
     /// The tab in which references up to this number were given out.
@@ -118,6 +120,7 @@ impl Session {
             tab_aliases: HashMap::new(),
             locator_snapshots: HashMap::new(),
             refused_consent: Default::default(),
+            refusing_hosts: Default::default(),
             keeps_consent: false,
             ref_pages: BTreeMap::new(),
             shown: None,

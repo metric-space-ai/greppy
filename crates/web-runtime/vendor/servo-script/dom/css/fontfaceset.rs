@@ -20,7 +20,9 @@ use script_bindings::codegen::GenericBindings::FontFaceBinding::{
 use script_bindings::like::Setlike;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 
-use crate::dom::bindings::codegen::Bindings::FontFaceSetBinding::FontFaceSetMethods;
+use crate::dom::bindings::codegen::Bindings::FontFaceSetBinding::{
+    FontFaceSetLoadStatus, FontFaceSetMethods,
+};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
@@ -196,6 +198,26 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         self.promise.borrow().clone()
     }
 
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-status>
+    fn Status(&self) -> FontFaceSetLoadStatus {
+        let loading = DomRoot::downcast::<Window>(self.global())
+            .is_some_and(|window| window.font_context().web_fonts_still_loading() != 0);
+        if loading {
+            FontFaceSetLoadStatus::Loading
+        } else {
+            FontFaceSetLoadStatus::Loaded
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-check>
+    fn Check(&self, font: DOMString, text: DOMString) -> bool {
+        DomRoot::downcast::<Window>(self.global()).is_none_or(|window| {
+            window
+                .font_context()
+                .web_fonts_named_are_there(&font.str(), &text.str())
+        })
+    }
+
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-add>
     fn Add(&self, cx: &mut JSContext, font_face: &FontFace) -> Fallible<DomRoot<FontFaceSet>> {
         // Step 1. If font is already in the FontFaceSet’s set entries,
@@ -253,7 +275,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     }
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-load>
-    fn Load(&self, cx: &mut JSContext, _font: DOMString, _text: DOMString) -> Rc<Promise> {
+    fn Load(&self, cx: &mut JSContext, font: DOMString, text: DOMString) -> Rc<Promise> {
         // Step 1. Let font face set be the FontFaceSet object this method was called on. Let
         // promise be a newly-created promise object.
         let load_promise = Promise::new(cx, &self.global());
@@ -263,7 +285,17 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
         // the found faces flag). If a syntax error was returned, reject promise with a SyntaxError
         // exception and terminate these steps.
         //
-        // TODO: Implement this.
+        // TODO: Implement this. Until then, all faces of the families that are named in
+        // the font are loaded with the next layout, and the promise waits for them.
+        self.flush_author_font_set(cx);
+        if let Some(window) = DomRoot::downcast::<Window>(self.global()) &&
+            window
+                .font_context()
+                .want_web_fonts_named(&font.str(), &text.str())
+        {
+            self.switch_to_loading(cx);
+            window.Document().note_web_font_loaded();
+        }
 
         #[derive(MallocSizeOf, JSTraceable)]
         struct LoadPromiseFulfillmentHandler {

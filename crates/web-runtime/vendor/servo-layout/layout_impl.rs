@@ -17,7 +17,7 @@ use embedder_traits::{
     EmbedderMsg, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
 use euclid::{Point2D, Rect, Scale, Size2D};
-use fonts::{FontContext, FontContextWebFontMethods};
+use fonts::{FontContext, FontContextWebFontMethods, WebFontDocumentContext};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locid::subtags::Language;
 use layout_api::{
@@ -668,7 +668,15 @@ impl Layout for LayoutThread {
             profile_time::ProfilerCategory::Layout,
             self.profiler_metadata(),
             self.time_profiler_chan.clone(),
-            || with_layout_state(|| self.handle_reflow(reflow_request)),
+            || {
+                with_layout_state(|| {
+                    let document = reflow_request.document;
+                    let document_context = reflow_request.document_context.clone();
+                    let result = self.handle_reflow(reflow_request);
+                    self.load_wanted_web_fonts(&document, &document_context);
+                    result
+                })
+            },
         )
     }
 
@@ -756,6 +764,32 @@ impl Layout for LayoutThread {
 }
 
 impl LayoutThread {
+    /// Load the web fonts that this layout found text for.
+    fn load_wanted_web_fonts(
+        &self,
+        document: &TrustedNodeAddress,
+        document_context: &WebFontDocumentContext,
+    ) {
+        if !self.font_context.some_web_fonts_are_wanted() {
+            return;
+        }
+        let document = unsafe { ServoLayoutNode::new(document) };
+        let document = unsafe { document.dangerous_style_node() }
+            .as_document()
+            .unwrap();
+        let shared_locks = document.shared_style_locks();
+        let guards = StylesheetGuards {
+            author: &shared_locks.author.read(),
+            ua_or_user: &shared_locks.ua_or_user.read(),
+        };
+        self.font_context.load_wanted_web_fonts(
+            self.webview_id,
+            &guards,
+            self.web_font_finished_loading_callback.clone(),
+            document_context,
+        );
+    }
+
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
         config
@@ -1118,15 +1152,10 @@ impl LayoutThread {
         let changed_web_fonts =
             if need_user_agent_stylesheet_addition || reflow_request.stylesheets_changed() {
                 self.font_context.invalidate_font_feature_values_map();
-                // Load new @font-face rules and remove old ones if necessary.
+                // Note new @font-face rules and remove old ones if necessary.
                 // TODO: Can we make the invalidation set tell us whether any @font-face rules changed?
-                self.font_context.rebuild_font_face_set(
-                    self.webview_id,
-                    &self.stylist,
-                    guards,
-                    self.web_font_finished_loading_callback.clone(),
-                    &reflow_request.document_context,
-                )
+                self.font_context
+                    .rebuild_font_face_set(&self.stylist, guards)
             } else {
                 WebFontSetDifference::default()
             };

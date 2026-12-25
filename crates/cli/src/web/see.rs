@@ -259,7 +259,7 @@ pub(super) fn dispatch(command: SeeCommand, root: Option<&str>) -> Result<i32> {
                 json,
                 session,
                 resolve_tab(root, tab),
-                &query_expression(&query, &body),
+                &query_or_part_expression(&query, &body),
             )
         }
         SeeCommand::Dom { command } => match command {
@@ -285,7 +285,8 @@ pub(super) fn dispatch(command: SeeCommand, root: Option<&str>) -> Result<i32> {
                         "return {{ count: nodes.length, html: nodes.map(function(e) \
                          {{ return e.outerHTML.slice(0, {limit}); }}) }};"
                     );
-                    super::runtimes::evaluate(root, json, session, &query_expression(&query, &body))
+                    let source = query_or_part_expression(&query, &body);
+                    super::runtimes::evaluate(root, json, session, &source)
                 }
             },
             DomCommand::Stats { session, json } => {
@@ -880,6 +881,25 @@ pub(super) fn part_note(part: &str) -> String {
 /// Build the expression for a query-based command.
 pub(super) fn query_expression_pub(query: &str, body: &str) -> String {
     query_expression(query, body)
+}
+
+/// As [`query_expression`], with the elements that have the words of a `text=`
+/// query within a longer text where no element says just them. `body` returns an
+/// object, which then says so.
+fn query_or_part_expression(query: &str, body: &str) -> String {
+    let Some(part) = part_query(query) else {
+        return query_expression(query, body);
+    };
+    let (looser, note) = (json!(part), json!(part_note(&part)));
+    query_expression(
+        query,
+        &format!(
+            "var part = nodes.length ? [] : resolve({looser}); \
+             if (part.length) nodes = part; \
+             var answer = (function(){{ {body} }})(); \
+             if (part.length) answer.hint = {note}; return answer;"
+        ),
+    )
 }
 
 fn query_expression(query: &str, body: &str) -> String {

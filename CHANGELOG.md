@@ -16,12 +16,24 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - A click that answers a dialog waits until the dialog has faded out, instead of
   showing it once more.
 - `web click text=senden` finds the button "Jetzt senden" if nothing says just
-  "senden", if it is the only one; it gave up after six seconds. `web find` and
-  `web extract` answer with such elements at once and say so.
+  "senden", if it is the only one; it gave up after six seconds. `web find`,
+  `web extract`, `web inspect` and `web dom html` answer with such elements at
+  once and say so.
 - `web expand`, `web next`, `web tabs`, `web close` and `web stop` work, and
   `greppy expand` takes the cursor of a web answer.
-- Large pages open faster on a small machine: a page that is still loading was
-  laid out anew for every change, and once more for every font.
+- `web` commands are understood by the names other browser tools have for them
+  (`eval`, `text`, `links`, `snapshot`, `navigate`, `key`, `sleep`, …), as one
+  quoted word (`web "open URL"`) and with several addresses (`web read URL URL`).
+- Large pages open with a third to half of the work on a small machine. A page
+  that is still loading was laid out and drawn anew for every change, though
+  nobody sees it then.
+- A page fetches only the fonts that its text needs. All of them were fetched,
+  one for every script and weight: two of three requests on some pages. Icons
+  for a browser tab and pages that may be opened next are not fetched at all.
+- `document.fonts.load()`, `check()` and `status` exist; a script that used them
+  ended there.
+- A cookie question on a page of its own, as Google has one, is refused too, and
+  the answer shows the page behind it.
 - A parsed page that lacks only the answer of a silent tracker is shown after two
   quiet seconds instead of eight.
 

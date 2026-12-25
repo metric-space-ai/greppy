@@ -579,10 +579,30 @@ impl ScriptThreadFactory for ScriptThread {
     }
 }
 
-/// How long the page's scripts go before its rendering is updated once more: an
-/// update that takes 5 ms keeps its pace, and one that takes 50 ms rests for 200.
-fn rest_after_rendering(took: Duration) -> Duration {
-    (took * 4).min(Duration::from_millis(300))
+/// From when on nobody looks at the frames of a page, or `None` for all of them.
+static UNSEEN_FROM: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// An embedder that only reads pages says from when on it does without most of
+/// their frames. Scripts, their layout queries and their animation callbacks go
+/// on; the page is laid out and drawn in larger steps.
+pub fn rest_between_renderings(from: Option<Instant>) {
+    *UNSEEN_FROM.lock().unwrap_or_else(|error| error.into_inner()) = from;
+}
+
+pub fn rests_between_renderings() -> bool {
+    UNSEEN_FROM
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some_and(|from| Instant::now() >= from)
+}
+
+/// How long the next unseen rendering waits after one that took this long: a
+/// page that is still loading changes all the time, and laying it out anew for
+/// every change took most of the time that its scripts needed to finish it. An
+/// animation asks for one sixty times a second.
+fn rest_after_rendering(took: Duration, animates: bool) -> Duration {
+    let least = Duration::from_millis(if animates { 100 } else { 0 });
+    (took * 4).max(least).min(Duration::from_millis(300))
 }
 
 #[servo_tracing::instrument_all(skip_all)]
@@ -1189,6 +1209,27 @@ impl ScriptThread {
         *self.scheduled_update_the_rendering.borrow_mut() = Some(timer_id);
     }
 
+    /// Whether this rendering can be left out for now. Input and what asks for a
+    /// rendering of its own, as a new `IntersectionObserver` does, do not wait.
+    fn rests_after_last_rendering(&self) -> bool {
+        let Some((took, ended)) = self.last_rendering_update.get() else {
+            return false;
+        };
+        if !rests_between_renderings() {
+            return false;
+        }
+        let documents = self.documents.borrow();
+        let waits = documents.iter().any(|(_, document)| {
+            document.event_handler().has_pending_input_events() ||
+                document.has_rendering_update_reasons()
+        });
+        let animates = documents.iter().any(|(_, document)| {
+            document.has_active_request_animation_frame_callbacks() ||
+                document.animations().running_animation_count() != 0
+        });
+        !waits && ended.elapsed() < rest_after_rendering(took, animates)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
     ///
     /// Attempt to update the rendering and then do a microtask checkpoint if rendering was
@@ -1224,6 +1265,23 @@ impl ScriptThread {
         // > In the steps below that iterate over docs, each Document must be processed in
         // > the order it is found in the list.
         let documents_in_order = self.documents.borrow().documents_in_order();
+
+        if self.rests_after_last_rendering() {
+            for pipeline_id in documents_in_order {
+                let document = self.documents.borrow().find_document(pipeline_id);
+                let Some(document) = document.filter(|document| {
+                    document.is_fully_active() &&
+                        !document.is_render_blocked() &&
+                        document.has_active_request_animation_frame_callbacks()
+                }) else {
+                    continue;
+                };
+                let mut realm = enter_auto_realm(cx, &*document);
+                document.run_the_animation_frame_callbacks(&mut realm.current_realm());
+            }
+            self.perform_a_microtask_checkpoint(cx);
+            return false;
+        }
 
         // TODO: The specification reads: "for doc in docs" at each step whereas this runs all
         // steps per doc in docs. Currently `<iframe>` resizing depends on a parent being able to
@@ -1445,21 +1503,9 @@ impl ScriptThread {
             .map(|last_render_opportunity_time| Instant::now() - last_render_opportunity_time)
             .unwrap_or(Duration::MAX)
             .min(animation_delay);
-        let mut delay = animation_delay - time_since_last_rendering_opportunity;
-        // A large page that is still loading changes all the time, and laying it
-        // out anew for every change took most of the time that its scripts needed
-        // to finish it. Input does not wait.
-        let has_input = self
-            .documents
-            .borrow()
-            .iter()
-            .any(|(_, document)| document.event_handler().has_pending_input_events());
-        if has_input {
-            self.cancel_scheduled_update_the_rendering();
-        } else if let Some((took, ended)) = self.last_rendering_update.get() {
-            delay = delay.max(rest_after_rendering(took).saturating_sub(ended.elapsed()));
-        }
-        self.schedule_update_the_rendering_timer_if_necessary(delay);
+        self.schedule_update_the_rendering_timer_if_necessary(
+            animation_delay - time_since_last_rendering_opportunity,
+        );
     }
 
     /// Fulfill the possibly-pending pending `document.fonts.ready` promise if
