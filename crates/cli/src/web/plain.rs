@@ -31,6 +31,27 @@ pub(crate) fn meant(words: &[String]) -> Option<Vec<String>> {
         chain.extend_from_slice(words);
         return Some(chain);
     }
+    // `web expand CURSOR`, `web next CURSOR`, `web result CURSOR`: the rest of
+    // an answer, by the name other commands have for it.
+    let cursor = |at: usize| {
+        words
+            .get(at)
+            .is_some_and(|word| super::view::is_cursor(word))
+    };
+    if matches!(
+        words.first().map(String::as_str),
+        Some("expand" | "next" | "result")
+    ) && cursor(1)
+    {
+        let mut rest = vec!["result".to_owned(), "next".to_owned()];
+        rest.extend_from_slice(&words[1..]);
+        return Some(rest);
+    }
+    if words.first().is_some_and(|verb| verb == "tabs") {
+        let mut tab = vec!["tab".to_owned()];
+        tab.extend_from_slice(&words[1..]);
+        return Some(meant(&tab).unwrap_or(tab));
+    }
     let bare_tab = words.first().is_some_and(|verb| verb == "tab")
         && words.get(1).is_none_or(|word| word.starts_with("--"));
     if bare_tab {
@@ -117,6 +138,21 @@ mod tests {
             Some(words("do goto https://a.example :: observe"))
         );
         assert_eq!(meant(&words("do goto https://a.example :: observe")), None);
+    }
+
+    #[test]
+    fn the_rest_of_an_answer_has_several_names() {
+        for verb in ["expand", "next", "result"] {
+            assert_eq!(
+                meant(&words(&format!(
+                    "{verb} view1:c67ffc86a2b1299c:8010 --session s"
+                ))),
+                Some(words("result next view1:c67ffc86a2b1299c:8010 --session s"))
+            );
+        }
+        assert_eq!(meant(&words("expand 12")), None);
+        assert_eq!(meant(&words("tabs --json")), Some(words("tab list --json")));
+        assert_eq!(meant(&words("tabs close t2")), Some(words("tab close t2")));
     }
 
     #[test]

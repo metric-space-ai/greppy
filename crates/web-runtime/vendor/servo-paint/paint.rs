@@ -756,6 +756,11 @@ impl Paint {
             if let Some(painter) = self.maybe_painter(*painter_id) {
                 painter.handle_new_webrender_frame_ready(*repaint_needed);
             }
+            if let Some(mut painter) = self.maybe_painter_mut(*painter_id) {
+                if painter.has_too_many_undrawn_frames() {
+                    painter.render(&self.time_profiler_chan);
+                }
+            }
         }
     }
 

@@ -1,0 +1,311 @@
+//! Questions about cookies: what refuses them. Nothing here ever agrees.
+
+use serde_json::Value;
+
+/// Words that say a dialog asks for consent.
+const SUBJECT: &[&str] = &[
+    "cookie",
+    "consent",
+    "einwillig",
+    "zustimm",
+    "datenschutz",
+    "privacy",
+    "personal data",
+    "données personnelles",
+    "privacidad",
+    "privacidade",
+    "riservatezza",
+];
+
+const REFUSE: &[&str] = &[
+    "ablehnen",
+    "verweigern",
+    "reject",
+    "decline",
+    "deny",
+    "refuse",
+    "refuser",
+    "rifiuta",
+    "rechazar",
+    "rechazarlas",
+    "weigeren",
+    "afwijzen",
+    "rejeitar",
+    "recusar",
+    "odrzuć",
+    "odmítnout",
+    "avvisa",
+    "afvis",
+    "avvis",
+];
+
+const ONLY: &[&str] = &["nur", "only", "just", "uniquement", "solo", "alleen"];
+
+const NECESSARY: &[&str] = &[
+    "notwendige",
+    "notwendigen",
+    "erforderliche",
+    "erforderlichen",
+    "essenzielle",
+    "essenziellen",
+    "essentielle",
+    "essentiellen",
+    "necessary",
+    "essential",
+    "required",
+    "nécessaires",
+    "essentiels",
+    "necessari",
+    "necesarias",
+    "noodzakelijke",
+];
+
+/// What may stand beside them without a change of the meaning. "Reject and
+/// subscribe" has a word that is not among them.
+const FILLER: &[&str] = &[
+    "alle",
+    "alles",
+    "all",
+    "cookies",
+    "cookie",
+    "optionale",
+    "optionalen",
+    "optional",
+    "non-essential",
+    "nonessential",
+    "tout",
+    "tous",
+    "les",
+    "tutto",
+    "tutti",
+    "todo",
+    "todas",
+    "todos",
+    "tudo",
+    "wszystkie",
+    "wszystko",
+    "vše",
+    "alla",
+    "i",
+];
+
+const WITH_NECESSARY: &[&str] = &[
+    "technisch",
+    "technically",
+    "strictly",
+    "unbedingt",
+    "accept",
+    "allow",
+    "use",
+    "akzeptieren",
+    "zulassen",
+    "erlauben",
+    "verwenden",
+    "annehmen",
+    "accepter",
+];
+
+const WITHOUT_CONSENT: &[&str] = &[
+    "weiter ohne einwilligung",
+    "weiter ohne zustimmung",
+    "ohne einwilligung fortfahren",
+    "ohne zustimmung fortfahren",
+    "continue without accepting",
+    "continue without consent",
+    "continuer sans accepter",
+    "continua senza accettare",
+    "continuar sin aceptar",
+];
+
+/// Whether a control with this name refuses the question, all of it at once.
+pub(crate) fn is_refusal(name: &str) -> bool {
+    if name.chars().count() > 80 {
+        return false;
+    }
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    let only = |lists: &[&[&str]]| {
+        words
+            .iter()
+            .all(|word| lists.iter().any(|list| list.contains(word)))
+    };
+    WITHOUT_CONSENT.contains(&words.join(" ").as_str())
+        || (has(REFUSE) && only(&[REFUSE, FILLER]))
+        || (has(ONLY) && has(NECESSARY) && only(&[ONLY, NECESSARY, WITH_NECESSARY, FILLER]))
+}
+
+/// Whether a click on this target was meant to refuse. A text target reaches
+/// the runtime as an anchored expression.
+pub(crate) fn is_refusal_target(selector: &Value) -> bool {
+    matches!(selector["type"].as_str(), Some("text" | "role"))
+        && ["value", "name"].iter().any(|key| {
+            selector[*key].as_str().is_some_and(|value| {
+                is_refusal(&value.replace(r"\s+", " ").replace(['^', '$', '\\'], ""))
+            })
+        })
+}
+
+/// The control that refuses the question which covers the page: its reference
+/// and its name.
+pub(crate) fn refusal(state: &Value) -> Option<(u64, String)> {
+    let scope = &state["working_scope"];
+    let text = |key: &str| scope[key].as_str().unwrap_or_default().to_lowercase();
+    let about = [text("name"), text("text")];
+    let covers = scope["kind"] == "modal"
+        && SUBJECT
+            .iter()
+            .any(|word| about.iter().any(|text| text.contains(word)));
+    let address = state["url"].as_str().unwrap_or_default();
+    let is_consent_page = url::Url::parse(address)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.starts_with("consent.")))
+        .unwrap_or(false);
+    if !covers && !is_consent_page {
+        return None;
+    }
+    let within = scope["actionable_refs"].as_array();
+    let here = |url: &str| url.split('#').next().map(str::to_owned);
+    state["actionables"].as_array()?.iter().find_map(|control| {
+        let name = control["name"].as_str()?;
+        let reference = control["ref"].as_str()?;
+        let is_button = match control["role"].as_str()? {
+            "button" => true,
+            "link" => control["href"]
+                .as_str()
+                .is_some_and(|url| here(url) == here(address)),
+            _ => false,
+        };
+        let is_inside = !covers || within?.iter().any(|its| its == reference);
+        (is_button && is_inside && control["disabled"] != true && is_refusal(name))
+            .then(|| Some((reference.strip_prefix('@')?.parse().ok()?, name.to_owned())))?
+    })
+}
+
+/// What a dialog over the page looks like, or nothing without one. As long as
+/// it stays the same, a click in it has not shown its effect yet.
+pub(crate) fn dialog_mark(state: &Value) -> Option<String> {
+    let scope = &state["working_scope"];
+    if scope["kind"] != "modal" {
+        return None;
+    }
+    let its = scope["actionable_refs"].as_array();
+    let mut mark = scope["text"].as_str().unwrap_or_default().to_owned();
+    for control in state["actionables"].as_array().into_iter().flatten() {
+        if its.is_some_and(|its| its.contains(&control["ref"])) {
+            for key in [
+                "name", "checked", "selected", "expanded", "disabled", "value",
+            ] {
+                mark.push_str(&format!("\u{1}{}", control[key]));
+            }
+        }
+    }
+    Some(mark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_plain_refusal_is_one() {
+        for name in [
+            "Alles ablehnen",
+            "Alle ablehnen",
+            "Alle Cookies ablehnen",
+            "ABLEHNEN",
+            "Reject all",
+            "Decline",
+            "Only technically necessary cookies",
+            "Nur notwendige Cookies akzeptieren",
+            "Tout refuser",
+            "Rifiuta tutti",
+            "Rechazar todo",
+            "Continue without accepting →",
+            "Nur essenzielle Cookies",
+            "Use necessary cookies only",
+        ] {
+            assert!(is_refusal(name), "{name}");
+        }
+        for name in [
+            "Alle akzeptieren",
+            "Accept all",
+            "Einstellungen",
+            "Ablehnen und bezahlen",
+            "Reject and subscribe",
+            "Notwendige Cookies",
+            "Reject order 12",
+            "",
+            "Cookies",
+            "Manage or reject cookies",
+            "Only accept all cookies",
+        ] {
+            assert!(!is_refusal(name), "{name}");
+        }
+        let text = |value: &str| json!({ "type": "text", "value": value, "flags": "i" });
+        assert!(is_refusal_target(&text(r"^alle\s+ablehnen$")));
+        assert!(!is_refusal_target(&text("^alle akzeptieren$")));
+        assert!(!is_refusal_target(
+            &json!({ "type": "css", "value": "ablehnen" })
+        ));
+    }
+
+    fn page(text: &str, controls: Value) -> Value {
+        let refs: Vec<Value> = controls
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|control| control["behind"] != true)
+            .map(|control| control["ref"].clone())
+            .collect();
+        json!({
+            "url": "https://a.example/firm",
+            "working_scope": { "kind": "modal", "text": text, "actionable_refs": refs },
+            "actionables": controls,
+        })
+    }
+
+    #[test]
+    fn the_question_has_to_cover_the_page() {
+        let controls = json!([
+            { "ref": "@3", "role": "button", "name": "Alle akzeptieren" },
+            { "ref": "@4", "role": "link", "name": "Alles ablehnen", "href": "https://a.example/firm#" },
+        ]);
+        let mut state = page("Wir nutzen Cookies.", controls.clone());
+        assert_eq!(refusal(&state), Some((4, "Alles ablehnen".into())));
+        state["working_scope"]["kind"] = json!("document");
+        assert_eq!(refusal(&state), None);
+        state["url"] = json!("https://consent.google.com/m?continue=x");
+        state["actionables"][1]["role"] = json!("button");
+        assert_eq!(refusal(&state), Some((4, "Alles ablehnen".into())));
+        // Another dialog with such a button is none of our business.
+        assert_eq!(refusal(&page("Max möchte dir folgen.", controls)), None);
+        let elsewhere = json!([
+            { "ref": "@5", "role": "link", "name": "Ablehnen", "href": "https://b.example/pay" },
+            { "ref": "@6", "role": "button", "name": "Ablehnen", "disabled": true },
+            { "ref": "@7", "role": "button", "name": "Ablehnen", "behind": true },
+        ]);
+        assert_eq!(refusal(&page("Cookies", elsewhere)), None);
+    }
+
+    #[test]
+    fn a_dialog_is_the_same_until_something_in_it_changes() {
+        let mut state = page(
+            "Cookies",
+            json!([
+                { "ref": "@1", "role": "checkbox", "name": "Marketing", "checked": false },
+            ]),
+        );
+        let mark = dialog_mark(&state);
+        assert!(mark.is_some());
+        state["actionables"][0]["checked"] = json!(true);
+        assert_ne!(dialog_mark(&state), mark);
+        state["working_scope"]["kind"] = json!("document");
+        assert_eq!(dialog_mark(&state), None);
+    }
+}

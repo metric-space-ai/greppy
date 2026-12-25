@@ -264,6 +264,50 @@ fn a_red_check_goes_back_to_the_agent_until_it_is_green() {
     assert_eq!(file["bytes"], 17);
 }
 
+/// Of 18 runs 17 wrote a script that counted what was in the file they had just
+/// written, although greppy checks it.
+#[test]
+fn a_written_file_is_answered_with_what_its_schema_says() {
+    let desk = Desk::new(true);
+    let shell = |line: &str| Say::Do(["bash-smart", "--", line].map(str::to_owned).to_vec());
+    let good = r#"{"grade": 1, "fields": [{"field": "phone", "value": "1"},
+        {"field": "town", "value": "1"}], "contacts": []}"#;
+    let (endpoint, requests) = model(vec![
+        shell("true"),
+        write("result.json", r#"{"fields": []}"#),
+        write("result.json", good),
+        write("other.txt", "beside it"),
+        Say::Text("Done\nStatus: done"),
+    ]);
+    desk.run(&endpoint, &["--deliver", CONTRACT]);
+    let requests = requests.lock().unwrap();
+    let last = |request: &String| {
+        let request: Value = serde_json::from_str(request).unwrap();
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    let answers: Vec<String> = requests[1..5].iter().map(last).collect();
+    assert!(!answers[0].contains("result.json"), "{}", answers[0]);
+    let red = "result.json does not match its schema";
+    assert!(
+        answers[1].contains(red) && answers[1].contains("grade"),
+        "{}",
+        answers[1]
+    );
+    for part in [
+        "result.json is valid JSON and matches its schema",
+        "- fields: 2 (phone, town)",
+        "- contacts: 0",
+    ] {
+        assert!(answers[2].contains(part), "{part}: {}", answers[2]);
+    }
+    assert!(!answers[3].contains("matches its schema"), "{}", answers[3]);
+}
+
 #[test]
 fn what_stays_red_ends_as_partial_with_its_reason() {
     let desk = Desk::new(true);

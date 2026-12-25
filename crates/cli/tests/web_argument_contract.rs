@@ -32,6 +32,7 @@ fn web_parse_errors_never_rewrite_or_dispatch_another_operation() {
         ],
         vec!["web", "runtime", "stop", "unexpected-owner", "--json"],
         vec!["web", "tab", "switch"],
+        vec!["web", "expand", "12"],
     ];
     for (index, args) in cases.iter().enumerate() {
         // A private namespace and deliberately absent runtime also keep the

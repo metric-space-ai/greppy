@@ -90,6 +90,21 @@ pub enum WebCommand {
     Diagnose(DiagnoseCommand),
 }
 
+/// Whether an id that `expand` was given is the rest of a web answer.
+pub(crate) fn is_rest(id: &str) -> bool {
+    view::is_cursor(id)
+}
+
+pub(crate) fn rest(cursor: String, json: bool) -> WebCommand {
+    WebCommand::Results(ResultsCommand::Result {
+        command: results::ResultCommand::Next {
+            cursor,
+            session: None,
+            json,
+        },
+    })
+}
+
 pub fn dispatch(command: WebCommand, root: Option<&str>) -> Result<i32> {
     struct StandaloneShutdown;
     impl Drop for StandaloneShutdown {

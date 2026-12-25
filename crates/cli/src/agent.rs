@@ -1342,6 +1342,10 @@ fn run_agent(
             );
         }
     };
+    let watch = ending.contract.as_ref();
+    if let Some(look) = watch.and_then(|contract| contract.watch(workspace.worktree_path())) {
+        env.set_work_hook(look);
+    }
     if let Some(screen) = bootstrap.as_mut() {
         screen.advance(4, "Opening interactive session");
     }

@@ -2901,6 +2901,9 @@ fn dispatch_subcommand(
             }
             Ok(if outcome.is_error { 1 } else { 0 })
         }
+        Command::Expand { id: Some(id), json } if web::is_rest(&id) => {
+            web::dispatch(web::rest(id, json), root)
+        }
         Command::Expand { id, json } => dispatch_expand(id.as_deref(), json, root),
         Command::Read {
             symbols,

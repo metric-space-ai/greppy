@@ -10,6 +10,9 @@ pub struct LocatorSnapshot {
     pub token: String,
     pub page_id: String,
     pub ref_ceiling: u64,
+    /// The address without its fragment, and the dialog that covered the page.
+    pub address: String,
+    pub dialog: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +49,10 @@ pub struct Session {
     /// Document-bound recipes per page. Observing one tab must not replace
     /// another tab's scope. The worker independently checks actual node identity.
     pub locator_snapshots: HashMap<String, LocatorSnapshot>,
+    /// Pages whose question about cookies was refused without being asked to.
+    pub refused_consent: std::collections::HashSet<String>,
+    /// The caller answers such questions.
+    pub keeps_consent: bool,
     /// The tab in which references up to this number were given out.
     pub ref_pages: BTreeMap<u64, String>,
     /// When a page was last shown to the caller, and in answer to which request.
@@ -110,6 +117,8 @@ impl Session {
             swapped_tabs: Vec::new(),
             tab_aliases: HashMap::new(),
             locator_snapshots: HashMap::new(),
+            refused_consent: Default::default(),
+            keeps_consent: false,
             ref_pages: BTreeMap::new(),
             shown: None,
             spare_tabs: Vec::new(),

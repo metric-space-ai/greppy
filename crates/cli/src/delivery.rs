@@ -138,6 +138,43 @@ impl Contract {
         })
     }
 
+    /// What the agent hears of the JSON files it has to deliver, whenever one of
+    /// them has changed: whether its schema accepts it and what is in it. Agents
+    /// used to write a script for that and to spend a call on it.
+    pub fn watch(
+        &self,
+        worktree: &Path,
+    ) -> Option<impl Fn(&Path) -> Option<String> + Send + Sync + 'static> {
+        // A link is refused when the work is handed in.
+        let state = |place: &Path| {
+            std::fs::symlink_metadata(place)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|entry| (entry.len(), entry.modified().ok()))
+        };
+        let files: Vec<Expected> = self
+            .files
+            .iter()
+            .filter(|file| file.schema.is_some())
+            .cloned()
+            .collect();
+        let at_start = files.iter().map(|file| state(&worktree.join(&file.path)));
+        let seen = std::sync::Mutex::new(at_start.collect::<Vec<_>>());
+        (!files.is_empty()).then_some(move |worktree: &Path| {
+            let mut seen = seen.lock().ok()?;
+            let mut notes = Vec::new();
+            for (file, seen) in files.iter().zip(seen.iter_mut()) {
+                let place = worktree.join(&file.path);
+                let now = state(&place);
+                if now.is_some() && *seen != now {
+                    notes.push(file.note(&place));
+                }
+                *seen = now;
+            }
+            (!notes.is_empty()).then(|| notes.join("\n"))
+        })
+    }
+
     /// Compare the work with what was asked for. `run` executes the check
     /// command where the agent's own commands run, with the same limits.
     pub fn verify(
@@ -260,6 +297,26 @@ impl Expected {
         })
     }
 
+    fn note(&self, place: &Path) -> String {
+        let schema = self.schema.as_ref().expect("only files with a schema");
+        let path = &self.path;
+        match read_json(place) {
+            Err(error) => format!("{path}: {error}"),
+            Ok(data) => match schema.errors(&data) {
+                errors if errors.is_empty() => {
+                    format!(
+                        "{path} is valid JSON and matches its schema{}",
+                        outline(&data)
+                    )
+                }
+                errors => format!(
+                    "{path} does not match its schema:\n{}",
+                    clip(&errors.join("\n"))
+                ),
+            },
+        }
+    }
+
     fn covers(&self, path: &str) -> bool {
         path.strip_prefix(&self.path)
             .is_some_and(|rest| rest.is_empty() || (self.directory && rest.starts_with('/')))
@@ -307,6 +364,40 @@ impl Expected {
             ));
         }
     }
+}
+
+/// What the lists in a file hold: how many entries, and the short text that
+/// tells them apart if they have one.
+fn outline(data: &Value) -> String {
+    let Some(object) = data.as_object() else {
+        return String::new();
+    };
+    let lists = object.iter().filter_map(|(name, value)| {
+        let entries = value.as_array()?;
+        let mut line = format!("\n- {name}: {}", entries.len());
+        if let Some(names) = names_of(entries) {
+            line.push_str(&format!(" ({})", names.join(", ")));
+        }
+        Some(line)
+    });
+    lists.take(12).collect()
+}
+
+/// The first field that names every entry, each one differently.
+fn names_of(entries: &[Value]) -> Option<Vec<&str>> {
+    let first = entries.first()?.as_object()?;
+    first.keys().find_map(|key| {
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.get(key)?.as_str())
+            .collect::<Option<_>>()?;
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let is_name = |name: &&str| (1..=40).contains(&name.len()) && !name.contains('\n');
+        (names.len() <= 30 && sorted.len() == names.len() && names.iter().all(is_name))
+            .then_some(names)
+    })
 }
 
 impl Check {

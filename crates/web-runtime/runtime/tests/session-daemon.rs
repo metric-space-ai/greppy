@@ -4494,6 +4494,133 @@ fn an_action_waits_for_what_it_asked_the_server() {
     assert!(opened.contains("Firm 1"), "{opened}");
 }
 
+/// A page with a clock, while no command runs: nobody looks at its frames, and
+/// they were kept, half a gigabyte after a minute.
+#[test]
+fn a_page_that_keeps_changing_does_not_keep_its_frames() {
+    let html = "<!DOCTYPE html><title>Clock</title><p id=now>0</p>\
+                <script>let n = 0; setInterval(() => { now.textContent = ++n }, 10)</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-fr-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_frames", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_frames", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        let peak = answer.metrics.peak_rss_bytes / (1 << 20);
+        (answer.result.expect("result"), peak)
+    };
+    let id = call("web.session.create", json!({ "profile": "project" })).0["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let count = || {
+        let source = "Number(document.getElementById('now').textContent)";
+        let (answer, peak) = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        (answer["value"].as_f64().expect("a number"), peak)
+    };
+    let (first, before) = count();
+    thread::sleep(Duration::from_secs(12));
+    let (last, after) = count();
+    assert!(last - first > 200.0, "the clock ran on: {first} to {last}");
+    assert!(after < before + 60, "{before} MB, then {after} MB after {} changes", last - first);
+}
+
+/// A question about cookies over the page. An agent used to spend a call on it,
+/// and a second one as the dialog was still fading out in the answer.
+#[test]
+fn a_question_about_cookies_is_refused_and_out_of_the_way() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]);
+            let question = if line.starts_with("GET /friends") {
+                "Max wants to follow you."
+            } else {
+                "We use cookies."
+            };
+            let body = format!(
+                "<!DOCTYPE html><title>Firm</title><p>Main Street 1</p>\
+                 <a href='/other'>Other</a><p id=said>nothing</p>\
+                 <div id=ask role=dialog aria-modal=true><p>{question}</p>\
+                 <button onclick=\"done('agreed')\">Alle akzeptieren</button>\
+                 <button onclick=\"done('refused')\">Alles ablehnen</button></div>\
+                 <script>function done(what) {{ said.textContent = what;\
+                 setTimeout(() => ask.remove(), 700) }}</script>"
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-ck-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_cookies", |command| {
+        command.arg("--fixture-url").arg(format!("{site}/"));
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_cookies", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let open = |path: &str, cookies: serde_json::Value| {
+        let url = format!("{site}{path}");
+        call("web.goto", json!({ "session_id": id, "url": url, "cookies": cookies }))
+    };
+    let click = |text: &str| {
+        let selector = json!({ "type": "text", "value": format!("^{text}$"), "flags": "i" });
+        call("web.click", json!({ "session_id": id, "selector": selector }))
+    };
+    let covered = |answer: &serde_json::Value| {
+        answer["page_state"]["snapshot"]["working_scope"]["kind"] == "modal"
+    };
+
+    let opened = open("/", json!(null));
+    assert_eq!(opened["cookies"], "refused: Alles ablehnen", "{opened}");
+    assert!(!covered(&opened), "{opened}");
+    let text = opened["page_state"]["snapshot"]["text"].as_str().unwrap();
+    assert!(text.contains("refused") && text.contains("Main Street 1"), "{text}");
+
+    // Who clicks it anyway hears that it is done.
+    let clicked = click("alles ablehnen");
+    assert_eq!(clicked["cookies"], "already refused when the page was opened", "{clicked}");
+
+    // A page that a click opens asks as well.
+    let other = click("other");
+    assert_eq!(other["cookies"], "refused: Alles ablehnen", "{other}");
+
+    // Kept, the question stays, and the click that answers it shows the page
+    // without it.
+    let kept = open("/", json!("keep"));
+    assert!(covered(&kept) && kept["cookies"].is_null(), "{kept}");
+    let answered = click("alle akzeptieren");
+    assert!(!covered(&answered), "{answered}");
+
+    // Another dialog with the same buttons is not answered.
+    let friends = open("/friends", json!(null));
+    assert!(covered(&friends) && friends["cookies"].is_null(), "{friends}");
+}
+
 /// Answers every path but those with "silent" in them, which it accepts and
 /// then leaves without a byte.
 fn serve_with_silent_paths(html: &'static str) -> String {

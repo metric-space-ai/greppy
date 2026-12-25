@@ -102,6 +102,9 @@ pub enum NavCommand {
         session: Option<String>,
         #[arg(long)]
         tab: Option<String>,
+        /// A question about cookies over the page: refuse it, or keep it there.
+        #[arg(long, value_parser = ["refuse", "keep"], default_value = "refuse")]
+        cookies: String,
         #[arg(long)]
         json: bool,
     },
@@ -112,6 +115,9 @@ pub enum NavCommand {
         session: Option<String>,
         #[arg(long)]
         tab: Option<String>,
+        /// A question about cookies over the page: refuse it, or keep it there.
+        #[arg(long, value_parser = ["refuse", "keep"], default_value = "refuse")]
+        cookies: String,
         #[arg(long)]
         json: bool,
     },
@@ -160,14 +166,16 @@ pub(super) fn dispatch(command: NavCommand, root: Option<&str>) -> Result<i32> {
             url,
             session,
             tab,
+            cookies,
             json,
-        } => goto_url(root, url, session, tab, json, false),
+        } => goto_url(root, url, session, tab, &cookies, json, false),
         NavCommand::Open {
             url,
             session,
             tab,
+            cookies,
             json,
-        } => goto_url(root, url, session, tab, json, true),
+        } => goto_url(root, url, session, tab, &cookies, json, true),
         NavCommand::Back { session, tab, json } => history(root, session, tab, json, "web.back"),
         NavCommand::Forward { session, tab, json } => {
             history(root, session, tab, json, "web.forward")
@@ -183,6 +191,7 @@ fn goto_url(
     url: String,
     session: Option<String>,
     tab: Option<String>,
+    cookies: &str,
     json: bool,
     create: bool,
 ) -> Result<i32> {
@@ -198,6 +207,9 @@ fn goto_url(
     let mut payload = json!({ "session_id": session, "url": url });
     if let Some(tab) = &tab {
         payload["tab_id"] = json!(tab);
+    }
+    if cookies == "keep" {
+        payload["cookies"] = json!(cookies);
     }
     // A remembered session may belong to a runtime that is gone. `open` is the
     // command that must recover from that, so try once, and if the runtime
