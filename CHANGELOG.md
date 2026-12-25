@@ -4,7 +4,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
-## [0.4.13] — 2026-12-24
+## [0.4.13] — 2026-12-25
 
 ### Index
 

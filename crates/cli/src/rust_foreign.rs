@@ -89,15 +89,11 @@ fn root_of_import(name: SyntaxNode) -> Option<SyntaxNode> {
 /// `mpsc` for `channel` in `mpsc::channel`, in a macro as well.
 fn start_of_path(name: SyntaxNode) -> SyntaxNode {
     let mut start = name;
-    while let Some(path) = start.parent() {
-        let is_end = path.child_by_field_name("name") == Some(start);
-        if !path.kind().starts_with("scoped_") || !is_end {
-            break;
-        }
-        let Some(before) = path.child_by_field_name("path") else {
-            return path;
-        };
-        return first_segment(before);
+    let is_path = |path: &SyntaxNode| {
+        path.kind().starts_with("scoped_") && path.child_by_field_name("name") == Some(start)
+    };
+    if let Some(path) = start.parent().filter(is_path) {
+        return path.child_by_field_name("path").map_or(path, first_segment);
     }
     while let Some(before) = start.prev_sibling().filter(|colons| colons.kind() == "::") {
         match before.prev_sibling() {
