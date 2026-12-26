@@ -22,6 +22,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - "Reject non-essential cookies" and its like are recognised as a refusal, and
   so is saving a selection in which nothing optional is chosen. The window
   stayed over the page before.
+- A header that is made `position: fixed` or floats only after the page was laid
+  out, as many do once it is scrolled, is shown again. It had vanished, and asking
+  for a place in it ended the page's scripts: the page then took 15 to 25 seconds.
+- A frame that may run no scripts no longer ends the scripts of the page it is in.
+- Should a page's script thread be lost after all, the page is opened again at once
+  instead of after 15 seconds.
+- A cookie question whose button was not ready for the first click is clicked
+  once more instead of staying over the page.
 - A page that shows nothing yet because its scripts still build it is waited for
   up to five seconds instead of being handed over empty.
 

@@ -3105,6 +3105,14 @@ impl Window {
         &self,
         external_scroll_id: ExternalScrollId,
     ) -> Vector2D<f32, LayoutPixel> {
+        // greppy: what is not scrolled stays so, whatever its layout has become. A
+        // box that is scrolled may have shrunk, and the tree of stacking contexts
+        // says how far it is scrolled now.
+        self.layout_reflow(QueryMsg::ClientRectQuery);
+        let offset = self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id);
+        if offset == Vector2D::zero() {
+            return offset;
+        }
         self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
         self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
     }

@@ -5069,6 +5069,81 @@ fn an_animation_nobody_sees_is_laid_out_less_often() {
     assert!(seen > 10.0 && seen < ticks * 0.6, "{seen} layouts for {ticks} ticks");
 }
 
+/// A frame that may run no scripts took the thread of the whole page with it, as
+/// greppy's own script ran there. The page then answered nothing any more.
+#[test]
+fn a_frame_without_scripts_does_not_take_the_page_down() {
+    let html = "<!DOCTYPE html><title>Frames</title><p id=said>waiting</p>\
+                <iframe sandbox='allow-same-origin' srcdoc='<head></head><p>inside</p>'></iframe>\
+                <script>setTimeout(() => said.textContent = 'still here', 300)</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-sf-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_frames", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_frames", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let began = Instant::now();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    thread::sleep(Duration::from_millis(500));
+    let said = call("web.evaluate", json!({ "session_id": id, "source": "said.textContent" }));
+    assert_eq!(said["value"], "still here", "{said}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+/// A header that is fixed once the page is scrolled. It was laid out where it
+/// had been, never shown, and asking for a place in it ended the page.
+#[test]
+fn a_header_that_becomes_fixed_leaves_the_flow() {
+    let html = "<!DOCTYPE html><title>Header</title><style>body{margin:0}\
+                #bar{display:flex;height:40px;position:relative} .top{position:fixed!important;top:5px;left:7px}\
+                .side{float:right} #menu{position:absolute;top:30px;transform:translateY(2px)}\
+                </style><p style='margin:0;height:100px'>Above</p>\
+                <header><div id=bar><b id=name>Firm</b><div id=menu><a id=link>Contact</a></div>\
+                </div></header><p id=below style='margin:0;height:4000px'>Below</p>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-hf-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_header", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_header", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let places = |change: &str| {
+        let source = format!(
+            "{change}; (() => {{ const at = e => {{ const r = e.getBoundingClientRect();\
+             return [r.left, r.top].map(Math.round).join() }};\
+             return [at(document.getElementById('name')), at(link), at(below)].join(' ') }})()"
+        );
+        call("web.evaluate", json!({ "session_id": id, "source": source }))["value"].clone()
+    };
+    let seen = |x: u32, y: u32| {
+        let source = format!("document.elementFromPoint({x}, {y}).id");
+        call("web.evaluate", json!({ "session_id": id, "source": source }))["value"].clone()
+    };
+    assert_eq!(places("0"), "0,100 0,132 0,140");
+    assert_eq!(places("bar.className = 'top'"), "7,5 7,37 0,100");
+    assert_eq!(seen(9, 10), "name");
+    assert_eq!(places("scrollTo(0, 300)"), "7,5 7,37 0,-200");
+    assert_eq!(places("scrollTo(0, 0); bar.className = ''"), "0,100 0,132 0,140");
+    let floated = places("bar.className = 'side'");
+    assert!(floated.as_str().unwrap().ends_with(" 0,100"), "{floated}");
+}
+
 /// A question about cookies over the page. An agent used to spend a call on it,
 /// and a second one as the dialog was still fading out in the answer.
 #[test]
@@ -5088,13 +5163,17 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
                 "We use cookies."
             };
             let hidden = if line.starts_with("GET /quiet") { "hidden" } else { "" };
+            // The buttons are there before the script that answers for them.
+            let deaf = if line.starts_with("GET /deaf") { "let deaf = true;\
+                addEventListener('click', () => setTimeout(() => deaf = false, 200));" }
+                else { "let deaf = false;" };
             let body = format!(
                 "<!DOCTYPE html><title>Firm</title><p>Main Street 1</p>\
                  <a href='/other'>Other</a><p id=said>nothing</p>\
                  <div id=ask {hidden} role=dialog aria-modal=true><p>{question}</p>\
                  <button onclick=\"done('agreed')\">Alle akzeptieren</button>\
                  <button onclick=\"done('refused')\">Alles ablehnen</button></div>\
-                 <script>function done(what) {{ said.textContent = what;\
+                 <script>{deaf} function done(what) {{ if (deaf) return; said.textContent = what;\
                  setTimeout(() => ask.remove(), 700) }}</script>"
             );
             let _ = write!(
@@ -5138,6 +5217,10 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
     assert!(!covered(&opened), "{opened}");
     let text = opened["page_state"]["snapshot"]["text"].as_str().unwrap();
     assert!(text.contains("refused") && text.contains("Main Street 1"), "{text}");
+
+    let deaf = open("/deaf", json!(null));
+    assert_eq!(deaf["cookies"], "refused: Alles ablehnen", "{deaf}");
+    assert!(!covered(&deaf), "{deaf}");
 
     // Who clicks it anyway hears that it is done.
     let clicked = click("alles ablehnen");

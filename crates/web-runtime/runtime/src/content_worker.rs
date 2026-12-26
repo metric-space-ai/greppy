@@ -59,6 +59,23 @@ use crate::retained_records::{RecordBudget, RetainedRecords};
 #[cfg(debug_assertions)]
 static LIVE_DELEGATES: AtomicU64 = AtomicU64::new(0);
 
+/// How many threads that run the scripts of pages have panicked. Nobody else
+/// hears of it: the page just never answers again.
+static LOST_SCRIPT_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a page may take to show that the lost thread was not its own.
+const LOST_PAGE: Duration = Duration::from_secs(1);
+
+fn count_lost_script_threads() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if std::thread::current().name().is_some_and(|name| name.starts_with("Script#")) {
+            LOST_SCRIPT_THREADS.fetch_add(1, Ordering::Relaxed);
+        }
+        report(panic);
+    }));
+}
+
 struct SlowOp<'a> {
     method: &'a str,
     started: Instant,
@@ -3362,10 +3379,19 @@ impl ContentEngine {
                 let stuck = Cell::new(false);
                 let mut asked = Instant::now();
                 let mut answered = asked;
+                let mut lost_threads = LOST_SCRIPT_THREADS.load(Ordering::Relaxed);
                 let mut scripts_hang = || {
                     let Some(limit) = stuck_after else {
                         return false;
                     };
+                    let lost_now = LOST_SCRIPT_THREADS.load(Ordering::Relaxed);
+                    if std::mem::replace(&mut lost_threads, lost_now) != lost_now {
+                        // A frame has a thread of its own, unless it is of the same site.
+                        let answer = engine.evaluate_until(loading.clone(), "1", LOST_PAGE);
+                        if answer.is_err() && !engine.parent_dead() {
+                            stuck.set(true);
+                        }
+                    }
                     if asked.elapsed() >= limit / 5 {
                         if engine
                             .evaluate_until(loading.clone(), "1", limit / 10)
@@ -7882,6 +7908,7 @@ pub fn run() -> io::Result<()> {
     trace_startup("protocol-channel");
     let (mut protocol_in, mut protocol_out) = crate::worker::take_protocol_channel()?;
     let parent_alive = Arc::new(AtomicBool::new(true));
+    count_lost_script_threads();
     let mut engine = ContentEngine::new(Arc::clone(&parent_alive), capability.clone())?;
     trace_startup("read-hello");
     match read_message(&mut protocol_in)? {

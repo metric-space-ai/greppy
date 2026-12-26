@@ -1155,6 +1155,9 @@ const CLICKED_DIALOG: Duration = Duration::from_millis(1_500);
 /// How long a refused question about cookies may take to go away.
 const REFUSED_CONSENT: Duration = Duration::from_secs(3);
 
+/// After this long the click that refuses is repeated once.
+const DEAF_BUTTON: Duration = Duration::from_millis(900);
+
 /// How long a page that shows nothing may take until its scripts have built it.
 const NOTHING_YET: Duration = Duration::from_secs(5);
 
@@ -3128,6 +3131,7 @@ impl Daemon {
         };
         self.settle(page, FIRST_REQUEST_MS, SETTLE_MS);
         let began = Instant::now();
+        let mut once_more = clicked && !on_its_own_page;
         loop {
             // A page about to be replaced may not answer.
             if let Ok(next) = self.observe_page(session_id, page) {
@@ -3138,6 +3142,20 @@ impl Daemon {
                         session.refusing_hosts.extend(crate::consent::host(&state));
                     }
                     return (state, Some(name));
+                }
+                // The button was there before the script that answers for it.
+                if once_more && began.elapsed() >= DEAF_BUTTON {
+                    once_more = false;
+                    let same = crate::consent::refusal(&state).filter(|(_, now)| *now == name);
+                    let button = same.and_then(|(reference, _)| {
+                        self.observed_selector(session_id, page, reference)
+                    });
+                    if let Some(selector) = button {
+                        let click = json!({
+                            "page": page, "selector": selector, "absentMs": 200, "timeout": 2_000,
+                        });
+                        let _ = self.engine_call("locator.click", click);
+                    }
                 }
             }
             if !clicked && began.elapsed() >= REFUSED_CONSENT {

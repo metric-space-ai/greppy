@@ -72,7 +72,10 @@ fn root_transform_for_layout_node(
     let Some(stacking_context_tree) = stacking_context_tree else {
         return Some(FastLayoutTransform::identity());
     };
-    let scroll_tree_node_id = box_fragment.spatial_tree_node()?;
+    // greppy: a fragment the tree does not have may still name a node of an older one.
+    let scroll_tree_node_id = box_fragment.spatial_tree_node().filter(|id| {
+        id.index < stacking_context_tree.paint_info.scroll_tree.nodes.len()
+    })?;
     Some(
         stacking_context_tree
             .paint_info
