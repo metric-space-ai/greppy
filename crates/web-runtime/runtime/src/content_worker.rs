@@ -3892,7 +3892,14 @@ impl ContentEngine {
             "page.content" => {
                 let page_id = required_str(&params, "page")?;
                 let (webview, _) = self.page(&page_id)?.clone();
-                match self.evaluate(webview, "document.documentElement.outerHTML")? {
+                // For a reader the page is what its author wrote; a page that is
+                // set aside keeps the marks by which its elements are found.
+                let source = if params.get("for_reader") == Some(&json!(true)) {
+                    format!("{}(document.documentElement)", greppy_web_client::NODE_HTML_JS)
+                } else {
+                    "document.documentElement.outerHTML".to_owned()
+                };
+                match self.evaluate(webview, &source)? {
                     JSValue::String(html) => Ok(json!({ "html": html })),
                     other => Err(io::Error::other(format!("content returned {other:?}"))),
                 }
@@ -4087,8 +4094,9 @@ impl ContentEngine {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let describe = greppy_web_client::DESCRIBE_NODE_JS;
+                let node_html = greppy_web_client::NODE_HTML_JS;
                 let source = format!(
-                    "var describe = {describe}; var out = {{ count: 1, node: describe(nodes[0], {attrs}) }}; if ({html}) out.html = nodes[0].outerHTML.slice(0, 20000); return out;"
+                    "var describe = {describe}; var out = {{ count: 1, node: describe(nodes[0], {attrs}) }}; if ({html}) out.html = {node_html}(nodes[0]).slice(0, 20000); return out;"
                 );
                 Ok(
                     json!({ "serialized": serialize_jsvalue(self.locator_eval(&params, &source)?)? }),
@@ -7525,7 +7533,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
     tree.observation_scope.text_truncated = text.length > 8000;
     tree.observation_scope.headings_truncated = scopedHeadings.truncated;
     tree.observation_scope.links_truncated = scopedLinks.truncated;
-    if (includeHtml) tree.scoped_html = selectedScope.roots.map(function(node) { return node.outerHTML; }).join('\n');
+    if (includeHtml) tree.scoped_html = selectedScope.roots.map(__GREPPY_NODE_HTML__).join('\n');
   }
   return JSON.stringify(tree);
 })(__GREPPY_SNAPSHOT__, __GREPPY_REF_FIRST__, __GREPPY_REF_LAST__, __GREPPY_QUERY__, __GREPPY_INCLUDE_HTML__, __GREPPY_EXPECTED_SNAPSHOT__)"#;
@@ -7570,6 +7578,7 @@ fn observe_script(
             "__GREPPY_REF_LIMIT__",
             &crate::observed_refs::OBSERVED_REF_LIMIT.to_string(),
         )
+        .replace("__GREPPY_NODE_HTML__", greppy_web_client::NODE_HTML_JS)
         .replace("__GREPPY_REF_FIRST__", &first.to_string())
         .replace("__GREPPY_REF_LAST__", &last.to_string())
         .replace("__GREPPY_SNAPSHOT__", &encoded)

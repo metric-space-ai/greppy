@@ -3363,7 +3363,10 @@ impl Daemon {
                                             "scoped observation returned no HTML".to_owned()
                                         })
                                 } else {
-                                    self.engine_call("page.content", json!({ "page": page }))
+                                    self.engine_call(
+                                        "page.content",
+                                        json!({ "page": page, "for_reader": true }),
+                                    )
                                 };
                                 match content {
                                     Ok(value) => match Self::html_from_page_content(&value) {

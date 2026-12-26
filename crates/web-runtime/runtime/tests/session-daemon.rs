@@ -7856,6 +7856,8 @@ fn inspect_refs_read_disabled_nodes_and_refuse_replacement_nodes() {
     assert_eq!(result["value"]["node"]["value"], "DE");
     assert_eq!(result["value"]["node"]["disabled"], true);
     assert_eq!(result["value"]["node"]["attrs"]["data-proof"], "original");
+    // What greppy marks the page with is not part of the page.
+    assert!(!result.to_string().contains("data-greppy"), "{result}");
     assert!(result["value"]["html"]
         .as_str()
         .unwrap()
@@ -8318,6 +8320,7 @@ fn explicit_observation_query_scopes_native_dom_and_preserves_ref_identity() {
             );
             assert_eq!(result["observation_scope"]["query"], query);
             assert_eq!(result["observation_scope"]["roots_returned"], 1);
+            assert!(!result.to_string().contains("data-greppy"), "{result}");
         }
     }
     assert_eq!(
@@ -12403,6 +12406,7 @@ fn observe_html_engine_error_is_typed_not_empty_success() {
         Duration::from_secs(20),
     )
     .expect("observe html ok");
+    assert!(!format!("{html_ok:?}").contains("data-greppy"), "{html_ok:?}");
     assert_eq!(html_ok.status, "ok", "{html_ok:?}");
     let html = html_ok.result.as_ref().unwrap()["html"]
         .as_str()

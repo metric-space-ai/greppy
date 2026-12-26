@@ -44,6 +44,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   the answer shows the page behind it.
 - A parsed page that lacks only the answer of a silent tracker is shown after two
   quiet seconds instead of eight.
+- `web dom html`, `web inspect` and `web observe` print the page without the marks
+  that greppy puts on every button and link.
 - The browser leaves when it is not used, also if nobody ever opened a page in it
   or a request broke off. It stayed until the machine was restarted.
 - A browser process that is started without its channel says so. It took a file
