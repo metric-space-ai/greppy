@@ -4536,6 +4536,48 @@ fn a_page_that_keeps_changing_does_not_keep_its_frames() {
     assert!(after < before + 60, "{before} MB, then {after} MB after {} changes", last - first);
 }
 
+#[test]
+fn a_cookie_for_the_domain_outlives_the_removal_of_one_for_the_host() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<p>Cookies</p>"
+            );
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-ho-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_host_only", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_host_only", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let run = |source: &str| {
+        call("web.evaluate", json!({ "session_id": id, "source": source }))["value"].clone()
+    };
+    run("document.cookie = 'consent=refused; path=/; domain=127.0.0.1; max-age=600'");
+    run("document.cookie = 'consent=; path=/; max-age=0'");
+    assert_eq!(run("document.cookie"), "consent=refused");
+    // The same cookie is still replaced, not kept twice.
+    run("document.cookie = 'consent=given; path=/; domain=127.0.0.1; max-age=600'");
+    assert_eq!(run("document.cookie"), "consent=given");
+    run("document.cookie = 'consent=; path=/; domain=127.0.0.1; max-age=0'");
+    assert_eq!(run("document.cookie"), "");
+}
+
 /// Pages declare their fonts in dozens of files, one for every script and weight.
 /// All of them were fetched, which was two of three requests on some pages.
 #[test]

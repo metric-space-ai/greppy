@@ -32,6 +32,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   for a browser tab and pages that may be opened next are not fetched at all.
 - `document.fonts.load()`, `check()` and `status` exist; a script that used them
   ended there.
+- A page that removes a cookie for its host no longer loses the one of the same
+  name for its domain. Sites asked for consent again on every page.
 - A cookie question on a page of its own, as Google has one, is refused too, and
   the answer shows the page behind it.
 - A parsed page that lacks only the answer of a silent tracker is shown after two

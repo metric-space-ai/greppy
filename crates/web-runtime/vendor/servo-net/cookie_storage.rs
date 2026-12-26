@@ -74,9 +74,12 @@ impl CookieStorage {
             }
         }
 
-        // Step 11.1
+        // Step 11.1, with the host-only-flag as in RFC 6265bis: a cookie for this
+        // host alone and one for its whole domain are two cookies. Pages remove
+        // the one and mean to keep the other.
         let position = cookies.iter().position(|c| {
-            c.cookie.domain() == cookie.cookie.domain() &&
+            c.host_only == cookie.host_only &&
+                c.cookie.domain() == cookie.cookie.domain() &&
                 c.cookie.path() == cookie.cookie.path() &&
                 c.cookie.name() == cookie.cookie.name()
         });
