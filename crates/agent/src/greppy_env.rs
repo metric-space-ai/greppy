@@ -69,10 +69,12 @@ pub fn agent_runtime_dir(run_id: &str) -> PathBuf {
 /// The subprocess byte streams and its exit status remain unchanged.
 pub type ContextStatusHook = fn(&Path, &[String], &str) -> Option<String>;
 
+type LooksAtWork = dyn Fn(&Path) -> Option<String> + Send + Sync;
+
 /// Looks at the worktree after a command that may have changed it. What it
 /// returns is added to the answer of that command.
 #[derive(Clone)]
-pub struct WorkHook(Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>);
+pub struct WorkHook(Arc<LooksAtWork>);
 
 impl std::fmt::Debug for WorkHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
