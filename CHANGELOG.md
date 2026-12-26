@@ -13,6 +13,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Fixed
 
+- `performance.timing` and `performance.timeOrigin` hold times of the day. They
+  counted from the start of the page and of the machine, and the measuring script
+  "boomerang" of many sites then counted up from minus the current time: the page
+  kept a processor busy until the browser ended, which made every page read after
+  it take twice as long.
+- A script that computes for more than 30 seconds without a break is ended; the
+  page and the session stay usable.
 - `greppy web read` on a PDF or another file no longer prints only "Unknown
   content type" when it is the first page of a session. The document stood
   before the last bytes of the file were there; now they are waited for.

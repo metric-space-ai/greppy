@@ -5165,6 +5165,71 @@ fn a_page_whose_script_never_returns_does_not_block_the_session() {
     assert_eq!(read.status, "ok", "{read:?}");
 }
 
+/// `performance.timing` holds times of the day. A measuring script on many sites
+/// takes them for that and counts up in steps from one to the other, so with
+/// times relative to the page it never came to an end.
+#[test]
+fn performance_timing_can_be_compared_with_the_clock_and_a_script_without_end_is_ended() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><title>times</title><p>text</p><script>\
+         function loop() { setTimeout(() => { for (;;) {} }, 0); return 'looping' }</script>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-time-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_page_times", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        unix_request(
+            &socket,
+            &Request::new("run_page_times", method, payload),
+            Duration::from_secs(90),
+        )
+        .expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let evaluate = |source: &str| {
+        call(
+            "web.evaluate",
+            json!({ "session_id": id, "source": source }),
+        )
+    };
+    let checks = evaluate(
+        "(() => { const t = performance.timing, now = Date.now(); \
+         const order = [t.navigationStart, t.fetchStart, t.domainLookupStart, t.requestStart, \
+            t.responseStart, t.domInteractive, t.domContentLoadedEventStart, \
+            t.domContentLoadedEventEnd, t.domComplete, t.loadEventStart, now]; \
+         return JSON.stringify({ \
+            recent: now - t.navigationStart < 600000, \
+            whole: order.every(Number.isInteger), \
+            ordered: order.every((at, i) => i === 0 || order[i - 1] <= at) || order, \
+            origin: Math.abs(performance.timeOrigin - t.navigationStart) <= 1, \
+            never: t.redirectStart + t.unloadEventEnd, \
+            same: performance.timing === t, json: t.toJSON().navigationStart === t.navigationStart, \
+            entry: performance.getEntriesByType('navigation')[0].domInteractive < 600000 }) })()",
+    );
+    let checks = serde_json::to_string(&checks.result).unwrap().replace('\\', "");
+    let expected = "{\"recent\":true,\"whole\":true,\"ordered\":true,\"origin\":true,\"never\":0,\"same\":true,\"json\":true,\"entry\":true}";
+    assert!(checks.contains(expected), "{checks}");
+
+    evaluate("loop()");
+    let began = Instant::now();
+    thread::sleep(Duration::from_secs(1));
+    loop {
+        let answer = evaluate("document.querySelector('p').textContent");
+        if answer.status == "ok" {
+            assert!(format!("{:?}", answer.result).contains("text"), "{answer:?}");
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(80), "{answer:?}");
+        thread::sleep(Duration::from_secs(2));
+    }
+    assert!(began.elapsed() > Duration::from_secs(20), "ended too early");
+}
+
 #[test]
 fn native_transport_failure_is_typed_without_classifying_page_words() {
     let reset = spawn_reset_server();

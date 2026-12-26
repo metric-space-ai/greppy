@@ -56,6 +56,7 @@ mod script_mutation_observers;
 pub(crate) mod script_runtime;
 #[expect(unsafe_code)]
 pub(crate) mod script_thread;
+mod script_time_limit;
 pub(crate) mod serviceworker_manager;
 mod stylesheet_loader;
 mod stylesheet_set;
