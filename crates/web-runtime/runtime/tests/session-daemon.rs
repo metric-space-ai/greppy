@@ -13285,6 +13285,21 @@ fn idle_sessions_are_reaped() {
     assert!(sessions.is_empty());
 }
 
+/// It stayed forever, and with it its memory.
+#[test]
+fn supervisor_exits_when_nobody_ever_opens_a_session() {
+    let socket =
+        std::env::temp_dir().join(format!("greppy-web-idle-none-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let mut guard = Supervisor::spawn(&socket, "run_idlenone", |command| {
+        command.arg("--idle-ttl-ms").arg("80");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let status = guard.wait_exited(Duration::from_secs(40));
+    assert!(status.success(), "idle exit must be success, got {status}");
+    assert_no_leftover_web_runtime_processes("run_idlenone");
+}
+
 #[test]
 fn supervisor_exits_after_typed_idle_ttl() {
     let socket =

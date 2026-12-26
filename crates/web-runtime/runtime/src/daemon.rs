@@ -1181,6 +1181,9 @@ const REMEMBERED_REF_RANGES: usize = 256;
 /// How long an action waits for what it asked the server.
 const SETTLE_MS: u64 = 5_000;
 
+/// How long a browser that nobody has opened a session in stays at least.
+const FIRST_SESSION: Duration = Duration::from_secs(10);
+
 struct Daemon {
     socket: PathBuf,
     run_id: String,
@@ -6718,9 +6721,14 @@ impl Daemon {
     }
 
     fn should_idle_exit(&self) -> bool {
-        self.ever_had_session
-            && self.sessions.is_empty()
-            && self.last_request.elapsed() >= self.idle_ttl
+        // Who started it may still be about to ask for the first session, but
+        // it does not wait for one forever.
+        let patience = if self.ever_had_session {
+            self.idle_ttl
+        } else {
+            self.idle_ttl.max(FIRST_SESSION)
+        };
+        self.sessions.is_empty() && self.last_request.elapsed() >= patience
     }
 
     fn idle_exit(&mut self) {
@@ -6749,10 +6757,7 @@ impl Daemon {
         let stale: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, session)| {
-                session.state != SessionState::Busy
-                    && now.duration_since(session.last_heartbeat) > session.limits.idle_ttl
-            })
+            .filter(|(_, session)| is_left_alone(session, now))
             .map(|(id, _)| id.clone())
             .collect();
         for session_id in stale {
@@ -7119,6 +7124,14 @@ fn locator_error(request: &Request, message: impl Into<String>) -> Response {
         request,
         ErrorObject::new(code, message, request.request_id.clone(), 34, next_action),
     )
+}
+
+/// Whether nobody has used the session for as long as it may be idle. Requests
+/// are handled one after another and this is asked between two of them: one that
+/// is still busy was left so by a request that broke off. It would keep the
+/// browser alive forever.
+fn is_left_alone(session: &Session, now: Instant) -> bool {
+    now.saturating_duration_since(session.last_heartbeat) > session.limits.idle_ttl
 }
 
 fn release_navigation_budget(session: &mut Session) {
@@ -8534,6 +8547,18 @@ mod redirect_chain_tests {
         assert_eq!(sessions["nav"].navigation_network_bytes, 60);
         assert_eq!(sessions["nav"].network_bytes, 180);
         assert_ne!(sessions["nav"].state, super::SessionState::Failed);
+    }
+
+    #[test]
+    fn a_session_that_a_broken_request_left_busy_is_left_alone_like_any_other() {
+        let mut session = super::Session::new("nav", "run", super::NetworkProfile::Research);
+        session.transition(super::SessionState::Ready).unwrap();
+        session.begin_operation("broke off").unwrap();
+        let now = session.last_heartbeat;
+        assert!(!super::is_left_alone(&session, now));
+        assert!(!super::is_left_alone(&session, now + session.limits.idle_ttl));
+        let later = now + session.limits.idle_ttl + std::time::Duration::from_secs(1);
+        assert!(super::is_left_alone(&session, later));
     }
 
     #[test]
