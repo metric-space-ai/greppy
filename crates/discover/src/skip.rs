@@ -110,6 +110,10 @@ pub const GENERATED_DIRS: &[&str] = &[
     "vendored",
 ];
 
+/// Names of folders for output that source folders have, too, as `go/build` and
+/// `modules/build`. Where Git tracks source in one, it is a source folder.
+pub const OUTPUT_OR_SOURCE_DIRS: &[&str] = &["build", "coverage", "obj", "target"];
+
 /// File suffixes that are always ignored: compiled artifacts, images,
 /// fonts, archives, and on-disk databases. These are matched case-insensitively
 /// against the filename. Note this is intentionally *broader* than the

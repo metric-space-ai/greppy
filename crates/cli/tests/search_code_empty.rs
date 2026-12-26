@@ -118,10 +118,10 @@ fn empty_search_pattern_names_the_path_filter_and_next_actions() {
 
 #[test]
 fn scoped_pattern_miss_discloses_excluded_tracked_source() {
-    let (repo, store) = fresh_workspace("excluded-tracked-target");
-    std::fs::create_dir_all(repo.join("tests/target")).unwrap();
+    let (repo, store) = fresh_workspace("excluded-tracked-vendor");
+    std::fs::create_dir_all(repo.join("tests/vendor")).unwrap();
     std::fs::create_dir_all(repo.join("src")).unwrap();
-    let target_path = "tests/target/adapter.c";
+    let target_path = "tests/vendor/adapter.c";
     let definition = "int board_target_initialize(void) { return 7; }\n";
     std::fs::write(repo.join(target_path), definition).unwrap();
     std::fs::write(
@@ -177,7 +177,7 @@ fn scoped_pattern_miss_discloses_excluded_tracked_source() {
             "search-pattern",
             "board_target_initialize",
             "--path",
-            "tests/target",
+            "tests/vendor",
             "--limit",
             "8",
         ],
@@ -186,7 +186,7 @@ fn scoped_pattern_miss_discloses_excluded_tracked_source() {
     println!("excluded tracked source scoped result:\n{stdout}");
     assert!(
         stdout
-            .contains("scope: live Greppy-discovered source files under path filter tests/target"),
+            .contains("scope: live Greppy-discovered source files under path filter tests/vendor"),
         "{stdout}"
     );
     assert!(stdout.contains("excluded files"), "{stdout}");

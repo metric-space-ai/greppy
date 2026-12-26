@@ -4,6 +4,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [0.4.14] — 2026-12-26
 
+### Index
+
+- A folder named `build`, `target`, `coverage` or `obj` is indexed where Git
+  tracks source in it. Whole modules were missing, and `who-calls` left out the
+  calls in them without a word.
+
 ### Web
 
 - A page that keeps changing, as one with a clock does, no longer grows while

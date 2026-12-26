@@ -20,7 +20,7 @@ pub use binary::{is_binary_bytes, is_binary_file, SNIFF_PREFIX_BYTES};
 pub use language::{detect_language, detect_language_with_shebang, DetectedLanguage};
 pub use skip::{
     is_generated_dir, is_ignored_file, SkipPolicy, DEFAULT_MAX_FILE_SIZE, GENERATED_DIRS,
-    IGNORED_SUFFIXES,
+    IGNORED_SUFFIXES, OUTPUT_OR_SOURCE_DIRS,
 };
 
 /// Directory basenames that are always excluded from the walk,
@@ -31,7 +31,8 @@ pub use skip::{
 ///   `standard_filters`, but we enforce it here too so the walk is
 ///   correct even when git handling is disabled or the dir is not a
 ///   repo).
-/// - `target` — Rust build artifacts.
+/// - `target` — Rust build artifacts, unless Git tracks source in it (see
+///   [`OUTPUT_OR_SOURCE_DIRS`]).
 /// - `.vendor` — a vendored mirror in this repo.
 /// - `.greppy` — greppy' own per-workspace state/sidecar directory;
 ///   indexing it would record our own outputs as project files and make
@@ -467,6 +468,7 @@ pub fn walk_scoped_with_policy_and_overrides(
             in_scope && scoped_hidden_components_are_explicit(&relative, scopes)
         });
     }
+    let source_folders = SourceFolders::new(root);
     let walker = builder.build();
     for dent in walker {
         let dent = match dent {
@@ -498,11 +500,18 @@ pub fn walk_scoped_with_policy_and_overrides(
         // Normalize to forward-slash early so all path-component checks
         // below (skip-dir, store-dir) behave identically on Windows.
         let rel = rel.replace('\\', "/");
-        entries.extend(inventory_entry(&rel, abs, policy));
+        entries.extend(inventory_entry(&rel, abs, policy, &source_folders));
     }
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     if root.join(".git").exists() && overrides.is_empty() {
-        let more = tracked_but_ignored(root, policy, scopes, store_relative.as_deref(), &entries);
+        let more = tracked_but_ignored(
+            root,
+            policy,
+            scopes,
+            store_relative.as_deref(),
+            &entries,
+            &source_folders,
+        );
         if !more.is_empty() {
             entries.extend(more);
             entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -519,6 +528,7 @@ fn tracked_but_ignored(
     scopes: Option<&[String]>,
     store: Option<&Path>,
     entries: &[InventoryEntry],
+    source_folders: &SourceFolders<'_>,
 ) -> Vec<InventoryEntry> {
     let is_known = |path: &str| {
         path.split('/').any(|part| part.starts_with('.'))
@@ -545,26 +555,99 @@ fn tracked_but_ignored(
         })
         .map(|path| (root.join(&path), path))
         .filter(|(abs, _)| std::fs::symlink_metadata(abs).is_ok_and(|meta| meta.is_file()))
-        .filter_map(|(abs, path)| inventory_entry(&path, abs, policy))
+        .filter_map(|(abs, path)| inventory_entry(&path, abs, policy, source_folders))
         .collect()
+}
+
+/// Whether a file that Git tracks shows that its folder holds source. Reports
+/// and settings do not, nor does JavaScript, which is often checked in as built.
+fn is_program_text(path: &str) -> bool {
+    use DetectedLanguage as L;
+    let language = detect_language(Path::new(path));
+    language.is_detected()
+        && !matches!(
+            language,
+            L::Css
+                | L::Dotenv
+                | L::Html
+                | L::Ini
+                | L::JavaScript
+                | L::Json
+                | L::Markdown
+                | L::Toml
+                | L::Xml
+                | L::Yaml
+        )
+}
+
+/// The folders named as those for output in which Git tracks source. Git is
+/// asked when the first such folder comes up; most projects have none.
+struct SourceFolders<'a> {
+    root: &'a Path,
+    tracked: std::cell::OnceCell<std::collections::HashSet<String>>,
+}
+
+impl<'a> SourceFolders<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            tracked: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn contains(&self, folder: &str) -> bool {
+        let tracked = self.tracked.get_or_init(|| {
+            greppy_git::tracked_folders(
+                self.root,
+                |name| OUTPUT_OR_SOURCE_DIRS.contains(&name),
+                is_program_text,
+            )
+        });
+        tracked.contains(folder)
+    }
+
+    /// `rel` without the folders that hold source despite their names, which
+    /// is what the rules about names are for.
+    fn leave_out<'p>(&self, rel: &'p str) -> std::borrow::Cow<'p, str> {
+        let named_as_output = |part: &str| OUTPUT_OR_SOURCE_DIRS.contains(&part);
+        if !rel.split('/').any(named_as_output) {
+            return rel.into();
+        }
+        let mut end = 0;
+        let mut rest = Vec::new();
+        for part in rel.split('/') {
+            end += part.len();
+            if !(named_as_output(part) && self.contains(&rel[..end])) {
+                rest.push(part);
+            }
+            end += 1;
+        }
+        rest.join("/").into()
+    }
 }
 
 /// The inventory entry of a file that no ignore rule leaves out, unless one of
 /// greppy's own rules does.
-fn inventory_entry(rel: &str, abs: PathBuf, policy: &skip::SkipPolicy) -> Option<InventoryEntry> {
+fn inventory_entry(
+    rel: &str,
+    abs: PathBuf,
+    policy: &skip::SkipPolicy,
+    source_folders: &SourceFolders<'_>,
+) -> Option<InventoryEntry> {
     // Filter out always-skip directories (`.git`, `target`,
     // `.vendor`, `.greppy`) by basename anywhere in the path. This
     // is enforced independent of `.gitignore` so the inventory is
     // correct even in a non-git tree or when standard filters are
     // bypassed.
-    if has_skipped_dir_component(rel) {
+    let named = source_folders.leave_out(rel);
+    if has_skipped_dir_component(&named) {
         return None;
     }
     // Generated/vendored directory skip (node_modules, dist, build,
     // .venv, __pycache__, …). Configurable via `policy`; runs in
     // addition to — never instead of — gitignore. The default policy
     // mirrors upstream `ALWAYS_SKIP_DIRS`.
-    if policy.should_skip_dir_component(rel) {
+    if policy.should_skip_dir_component(&named) {
         return None;
     }
     // Skip the workspace's own store dir
@@ -1009,6 +1092,56 @@ mod tests {
             ["app/package.json", "made/api.rs", "src/main.rs"]
         );
         assert_eq!(names(Some(&["made".to_string()])), ["made/api.rs"]);
+    }
+
+    #[test]
+    fn a_folder_named_as_output_is_source_where_git_tracks_source_in_it() {
+        let root = &tempdir_via_env().join("repo");
+        fs::create_dir_all(root).unwrap();
+        write(&root.join(".gitignore"), "/app/target/\n");
+        let source = [
+            "modules/build/src/lib.rs",
+            "modules/build/target/spec.rs",
+            "src/coverage/graph.rs",
+        ];
+        let left_out = [
+            "app/build/made.rs",
+            "app/target/debug/made.rs",
+            "modules/build/node_modules/a.ts",
+            "site/build/bundle.js",
+            "site/coverage/index.html",
+            "vendor/build/lib.rs",
+        ];
+        let not_added = "modules/build/src/new.rs";
+        for file in source.iter().chain(&left_out).chain([&not_added]) {
+            write(&root.join(file), "x");
+        }
+        let names = |scopes: Option<&[String]>| {
+            let policy = skip::SkipPolicy::walk_default();
+            let none = WalkOverrides::empty();
+            walk_scoped_with_policy_and_overrides(root, &policy, &none, scopes)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.rel_path)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(None).is_empty(), "{:?}", names(None));
+        let git = |args: &[&str]| {
+            let mut command = greppy_git::command();
+            let done = command.args(args).current_dir(root).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        git(&["init", "-q"]);
+        let mut add = vec!["add", "-f"];
+        add.extend(source);
+        add.extend(&left_out[2..]);
+        git(&add);
+        let mut expected = source.to_vec();
+        expected.push(not_added);
+        expected.sort_unstable();
+        assert_eq!(names(None), expected);
+        let scope = "modules/build/src".to_string();
+        assert_eq!(names(Some(&[scope])), [source[0], not_added]);
     }
 
     #[test]

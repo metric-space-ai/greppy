@@ -45,6 +45,36 @@ pub fn uses_builtin() -> bool {
     matches!(program(), Program::Builtin(_))
 }
 
+/// The folders below `root` with a name that `is_wanted` in which Git tracks a
+/// file that `counts`.
+pub fn tracked_folders(
+    root: &Path,
+    is_wanted: impl Fn(&str) -> bool,
+    counts: impl Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
+    let mut folders = std::collections::HashSet::new();
+    let index = git2::Repository::open(root).and_then(|repository| repository.index());
+    let Ok(index) = index else {
+        return folders;
+    };
+    for entry in index.iter() {
+        let Ok(path) = std::str::from_utf8(&entry.path) else {
+            continue;
+        };
+        let mut checked = None;
+        for (end, _) in path.match_indices('/') {
+            let folder = &path[..end];
+            if is_wanted(folder.rsplit('/').next().unwrap_or(folder))
+                && !folders.contains(folder)
+                && *checked.get_or_insert_with(|| counts(path))
+            {
+                folders.insert(folder.to_owned());
+            }
+        }
+    }
+    folders
+}
+
 /// The files below `root` that a `.gitignore` names although Git tracks them:
 /// for Git an ignored file that was added is a file as any other. `is_known`
 /// tells which ones the caller has already.
