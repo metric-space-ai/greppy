@@ -866,6 +866,9 @@ impl WebViewDelegate for Delegate {
             if !load.request.is_redirect && !promoted {
                 self.main_frame_navigation_epoch
                     .set(self.main_frame_navigation_epoch.get().wrapping_add(1));
+                // Also when a click or a script leads there.
+                self.observed_network.set(0);
+                self.budget_exhausted.set(false);
             }
             if promoted {
                 self.promoted_navigation_url.replace(None);
@@ -4637,6 +4640,9 @@ impl ContentEngine {
                     &delegate.downloads.borrow(),
                     &delegate.last_responses.borrow(),
                 );
+                // The log keeps the answers of every page before; the limit is
+                // one for each page.
+                usage.network_bytes = delegate.observed_network.get();
                 if delegate.last_console.borrow().overflowed() ||
                     delegate.downloads.borrow().overflowed() ||
                     delegate.requests.borrow().overflowed() ||

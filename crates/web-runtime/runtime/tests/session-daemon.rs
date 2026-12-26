@@ -14577,6 +14577,38 @@ fn install_refuses_mutated_bin_and_leaves_dest_unmutated() {
     let _ = std::fs::remove_dir_all(&dest);
 }
 
+/// The budget is one for each page, however many a session has read before.
+#[test]
+fn pages_read_before_do_not_use_up_the_network_budget() {
+    let html = format!("<title>long</title><a id=next href='/next'>next</a><p>{}</p>", "word ".repeat(30_000));
+    let (_owner, page) = serve_fixture(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-budget-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_budget", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_budget", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let limits = json!({ "profile": "project", "limits": { "max_network_bytes": 400_000 } });
+    let id = call("web.session.create", limits)["session_id"].clone();
+    for round in 0..4 {
+        let url = format!("{page}?{round}");
+        let read = call("web.read", json!({ "session_id": id, "url": url }));
+        assert_eq!(read["source"]["partial"], json!(false), "{round}: {}", read["source"]["reason"]);
+    }
+    for round in 0..4 {
+        let link = json!({ "type": "css", "value": "#next" });
+        call("web.click", json!({ "session_id": id, "selector": link }));
+        let read = call("web.read", json!({ "session_id": id }));
+        assert_eq!(read["source"]["partial"], json!(false), "{round}: {}", read["source"]["reason"]);
+    }
+}
+
 #[test]
 fn max_network_bytes_limit_is_enforced_on_read() {
     let socket =

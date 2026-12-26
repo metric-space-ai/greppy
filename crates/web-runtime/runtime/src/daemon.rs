@@ -7883,16 +7883,14 @@ fn apply_record_limits(
     session.limits.check_download_bytes(0, download_bytes)?;
     session.console_bytes = console_bytes;
     session.download_bytes = download_bytes;
-    // `network_bytes` is the current document's retained total (main's
-    // payload-free record usage). The navigation counter is a high-water
-    // mark that `begin_navigation` clears, so the next page gets a new
-    // budget. The session total only grows, for metrics.
+    // `network_bytes` is what the current document has loaded. Less than last
+    // time means that a click or a script led to another one, which has its own
+    // budget, as after `begin_navigation`. The session total only grows.
     let snapshot = records.network_bytes;
-    if snapshot > session.navigation_network_bytes {
-        let delta = snapshot - session.navigation_network_bytes;
-        session.navigation_network_bytes = snapshot;
-        session.network_bytes = session.network_bytes.saturating_add(delta);
-    }
+    let known = session.navigation_network_bytes;
+    let new = if snapshot < known { snapshot } else { snapshot - known };
+    session.navigation_network_bytes = snapshot;
+    session.network_bytes = session.network_bytes.saturating_add(new);
     session
         .limits
         .check_network_bytes(0, session.navigation_network_bytes)?;

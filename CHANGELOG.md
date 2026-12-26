@@ -19,6 +19,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   an error after thirty, and `web read` took as long.
 - The answer to a `HEAD` request over HTTP/2 is no longer taken for a broken
   gzip file, which left pages without what their scripts asked for.
+- The network budget is one for each page again. It counted what the whole
+  session had read, so that after some fifteen pages every further one was
+  called incomplete, and pages reached by a click could lose their scripts.
 - What a frame of a page loads by itself no longer counts as the page's own
   answer, which gave a wrong status or let the page run into the time limit.
 
