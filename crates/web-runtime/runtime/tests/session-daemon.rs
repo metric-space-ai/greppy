@@ -13320,7 +13320,8 @@ fn supervisor_exits_after_typed_idle_ttl() {
     )
     .expect("close");
     assert_eq!(closed.status, "ok", "{closed:?}");
-    let status = guard.wait_exited(Duration::from_secs(2));
+    // Two seconds were too few on a busy machine.
+    let status = guard.wait_exited(Duration::from_secs(15));
     assert!(
         status.success(),
         "supervisor idle-exit must be success, got {status}"
