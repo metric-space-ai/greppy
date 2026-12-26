@@ -1174,6 +1174,13 @@ fn gc_locked(
     // not reduce `remaining`, so the quota continues through later unlocked
     // entries instead of stopping early on bytes it could not reclaim.
     let mut processed = vec![false; entries.len()];
+    let mut newest_assets = std::collections::HashMap::new();
+    for entry in entries.iter().filter(|e| e.kind == ManagedKind::Model) {
+        if let Some(name) = asset_name(&entry.path) {
+            // Sorted by their last use.
+            newest_assets.insert((entry.path.parent(), name), entry.last_used);
+        }
+    }
     for (idx, entry) in entries.iter().enumerate() {
         if current_hash.as_deref() == Some(entry.id.as_str()) {
             continue;
@@ -1186,7 +1193,13 @@ fn gc_locked(
             .orphaned_since
             .and_then(|since| now.duration_since(since).ok())
             .is_some_and(|orphan_age| orphan_age > Duration::from_secs(ORPHAN_GRACE_SECS));
-        if expired || orphan_expired {
+        let replaced = policy.ttl > Duration::ZERO
+            && age > REPLACED_ASSET_AGE
+            && entry.kind == ManagedKind::Model
+            && asset_name(&entry.path).is_some_and(|name| {
+                newest_assets.get(&(entry.path.parent(), name)) > Some(&entry.last_used)
+            });
+        if expired || orphan_expired || replaced {
             processed[idx] = true;
             if remove_managed_entry(entry, dry_run, &mut report)? {
                 remaining = remaining.saturating_sub(entry.bytes);
@@ -1208,6 +1221,18 @@ fn gc_locked(
         }
     }
     Ok(report)
+}
+
+/// How long the browser or a model stays that another version of the program
+/// brought along, after a newer one of the same name has taken its place.
+const REPLACED_ASSET_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The file that a model entry holds, by the marker beside it.
+fn asset_name(dir: &Path) -> Option<String> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|file| {
+        let name = file.file_name().into_string().ok()?;
+        name.strip_suffix(".sha256").map(str::to_owned)
+    })
 }
 
 fn remove_managed_entry(
@@ -3106,6 +3131,51 @@ mod tests {
         );
         assert_eq!(models_root(), shared.join("models").join("v1"));
         std::env::remove_var(ENV_SHARED_INFERENCE_ROOT);
+        std::env::remove_var("GREPPY_STORE_DIR");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// An update leaves the browser of the old version behind. A model of two
+    /// files has two entries, of which none replaces the other.
+    #[test]
+    fn a_replaced_asset_goes_a_day_after_its_last_use() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let base = tempdir("replaced-asset");
+        std::env::set_var("GREPPY_STORE_DIR", base.join("data"));
+        let day = 24 * 60 * 60;
+        let entry = |model: &str, digit: &str, file: &str, age: u64| {
+            let digest = digit.repeat(64);
+            let dir = ensure_model_entry(model, &digest).unwrap();
+            fs::write(dir.join(file), "x").unwrap();
+            fs::write(dir.join(format!("{file}.sha256")), &digest).unwrap();
+            fs::write(
+                dir.join(LAST_USED_FILE),
+                (unix_now_secs() - age).to_string(),
+            )
+            .unwrap();
+            dir
+        };
+        let old = entry("web-runtime", "a", "web-runtime", 2 * day);
+        let busy = entry("web-runtime", "b", "web-runtime", 2 * day);
+        let recent = entry("web-runtime", "c", "web-runtime", day / 2);
+        let current = entry("web-runtime", "d", "web-runtime", 0);
+        let weights = entry("model", "e", "model.gguf", 3 * day);
+        let words = entry("model", "f", "tokenizer.json", 2 * day);
+        let lease = acquire_model_lifecycle(&"b".repeat(64), LockMode::Shared, true).unwrap();
+        let policy = GcPolicy {
+            ttl: Duration::from_secs(14 * day),
+            high_water_bytes: 0,
+            low_water_bytes: 0,
+            interval: Duration::ZERO,
+        };
+        let report = run_gc(&policy, false, None).unwrap();
+        assert_eq!(report.removed, [old.clone()]);
+        assert!(!old.exists());
+        assert!([&busy, &recent, &current, &weights, &words]
+            .iter()
+            .all(|dir| dir.exists()));
+        drop(lease);
+        assert_eq!(run_gc(&policy, false, None).unwrap().removed, [busy]);
         std::env::remove_var("GREPPY_STORE_DIR");
         let _ = fs::remove_dir_all(base);
     }

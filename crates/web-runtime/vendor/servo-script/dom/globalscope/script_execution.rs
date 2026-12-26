@@ -74,7 +74,6 @@ pub(crate) enum RethrowErrors {
 impl GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#creating-a-classic-script>
     #[expect(clippy::too_many_arguments)]
-    #[expect(unsafe_code)]
     pub(crate) fn create_a_classic_script(
         &self,
         cx: &mut JSContext,

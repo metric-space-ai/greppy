@@ -615,7 +615,13 @@ impl GreppyEnv {
                         if !outcome.content.is_empty() && !outcome.content.ends_with('\n') {
                             outcome.content.push('\n');
                         }
-                        outcome.content.push_str(&notice.text);
+                        // `write` has named what a JSON file holds.
+                        let news = notice.text.lines().filter(|line| {
+                            !(line.starts_with("- ")
+                                && outcome.content.lines().any(|said| said == *line))
+                        });
+                        let news = news.collect::<Vec<_>>().join("\n");
+                        outcome.content.push_str(&news);
                         self.finished.store(notice.finished, Ordering::Relaxed);
                     }
                 }

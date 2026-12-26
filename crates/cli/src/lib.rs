@@ -10552,9 +10552,11 @@ mod embedded_web_runtime {
 
     fn unpack(packed: &Packed) -> std::io::Result<PathBuf> {
         let model_root = Path::new(NAME);
-        let ready = greppy_core::cache::ensure_model_entry(NAME, packed.sha256)?.join(NAME);
+        let entry = greppy_core::cache::ensure_model_entry(NAME, packed.sha256)?;
+        let ready = entry.join(NAME);
         let marker = ready.with_extension("sha256");
         if super::embedded_asset_marker_matches(&ready, &marker, packed.sha256, packed.length) {
+            greppy_core::cache::touch_last_used_dir(&entry);
             return Ok(ready);
         }
         let mut bytes = Vec::with_capacity(packed.length);

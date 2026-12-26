@@ -617,7 +617,10 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
             if is_bot_check(receipt.get("status"), result.get("title")) {
                 body.push_str(BOT_CHECK);
             }
-            let text = result.get("text").and_then(Value::as_str).unwrap_or_default();
+            let text = result
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if let Some(line) = refused_content(result, text) {
                 body.push_str(&line);
             }

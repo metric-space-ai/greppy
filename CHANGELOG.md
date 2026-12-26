@@ -10,8 +10,20 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   write that completes its files. In 34 of 34 measured researches the agent
   then only checked the file once more and said that it was done, which was a
   third of all tokens it read.
+- `greppy web read` and `web open` show the text and tables of Word, Excel and
+  PowerPoint files, as they do for PDF files.
+- `greppy write` on a `.json` file says that it is valid JSON and what its lists
+  hold.
+- A page whose scripts were refused their content says so and names the server,
+  for example `api.example.com (403)`. Such pages looked merely empty.
 
 ### Fixed
+
+- "Reject non-essential cookies" and its like are recognised as a refusal, and
+  so is saving a selection in which nothing optional is chosen. The window
+  stayed over the page before.
+- A page that shows nothing yet because its scripts still build it is waited for
+  up to five seconds instead of being handed over empty.
 
 - `performance.timing` and `performance.timeOrigin` hold times of the day. They
   counted from the start of the page and of the machine, and the measuring script
@@ -52,6 +64,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   processor time of a page.
 - Large scripts that the next page of the same site uses as well are parsed
   once.
+- `search-code` and `search-pattern` search with greppy's own engine and need no
+  `grep` on the machine; only back references such as `\1` still do. Free disk
+  space and parent processes are read without `df` and `ps`.
+- The browser that an earlier version of greppy unpacked is removed a day after
+  its last use. Each update left 180 MB behind for two weeks.
 - When the last file of a `--deliver` contract is written, its answer also says
   that every file to hand in is there.
 

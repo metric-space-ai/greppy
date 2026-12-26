@@ -308,7 +308,11 @@ fn empty_search_pattern_scans_its_scope_without_a_grep() {
     };
     let (code, stdout) = search("absent_value");
     assert_eq!(code, Some(1), "{stdout}");
-    assert_eq!(stdout.lines().next(), Some("status: no_matches"), "{stdout}");
+    assert_eq!(
+        stdout.lines().next(),
+        Some("status: no_matches"),
+        "{stdout}"
+    );
     assert!(stdout.contains("case-insensitive: 1 matches"), "{stdout}");
     let (code, stdout) = search(r"^pub fn \w+_Value\(\) {");
     assert_eq!(code, Some(0), "{stdout}");

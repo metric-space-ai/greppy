@@ -401,6 +401,15 @@ impl Expected {
     }
 }
 
+/// The same for a JSON file that was just written; nothing for any other text.
+pub(crate) fn json_outline(content: &[u8]) -> Option<String> {
+    if content.len() as u64 > MAX_JSON_BYTES {
+        return None;
+    }
+    let data = serde_json::from_slice(content).ok()?;
+    Some(outline(&data))
+}
+
 /// What the lists in a file hold: how many entries, and the short text that
 /// tells them apart if they have one.
 fn outline(data: &Value) -> String {

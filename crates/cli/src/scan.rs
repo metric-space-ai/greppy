@@ -29,6 +29,7 @@ pub(crate) fn lines(
     let pattern = regex::RegexBuilder::new(&expression)
         .case_insensitive(ignore_case)
         .multi_line(true)
+        .crlf(true)
         .build()
         .map_err(|error| Error::Invalid(format!("not a regular expression: {error}")))?;
     let mut hits = Vec::new();
@@ -76,9 +77,10 @@ fn translated(query: &str) -> Option<String> {
                 Some('1'..='9') => return None,
                 Some('<') => out.push_str(r"\b{start}"),
                 Some('>') => out.push_str(r"\b{end}"),
-                Some('`') => out.push_str(r"\A"),
-                Some('\'') => out.push_str(r"\z"),
-                Some(c) if c.is_ascii_alphabetic() && !"wWsSbBdDnrtfvaAzxuUpP".contains(c) => {
+                // The text here is one line.
+                Some('`' | 'A') => out.push('^'),
+                Some('\'' | 'z') => out.push('$'),
+                Some(c) if c.is_ascii_alphabetic() && !"wWsSbBdDnrtfvaxuUpP".contains(c) => {
                     out.push(c);
                 }
                 Some(c) if !c.is_ascii() => out.push(c),
@@ -159,7 +161,12 @@ fn bracket(rest: &mut std::iter::Peekable<std::str::Chars>, out: &mut String) {
 }
 
 /// For a back reference, where a `grep` is installed.
-fn with_grep(query: &str, root: &Path, paths: &[String], ignore_case: bool) -> Result<Vec<CodeHit>> {
+fn with_grep(
+    query: &str,
+    root: &Path,
+    paths: &[String],
+    ignore_case: bool,
+) -> Result<Vec<CodeHit>> {
     let mut hits = Vec::new();
     for chunk in paths.chunks(128) {
         let output = std::process::Command::new("grep")
@@ -200,11 +207,18 @@ mod tests {
     fn found(query: &str, fixed: bool, ignore_case: bool) -> Vec<String> {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("a.txt"), TEXT).unwrap();
-        lines(query, root.path(), &["a.txt".into()], fixed, ignore_case, None)
-            .unwrap()
-            .into_iter()
-            .map(|hit| hit.location.replace("a.txt:", ""))
-            .collect()
+        lines(
+            query,
+            root.path(),
+            &["a.txt".into()],
+            fixed,
+            ignore_case,
+            None,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|hit| hit.location.replace("a.txt:", ""))
+        .collect()
     }
 
     /// Asks the real `grep` the same, where it knows the pattern.
@@ -232,7 +246,7 @@ mod tests {
             r"x\{2\}",
             "[&&]",
             "--",
-            "[a--]",
+            "[+--]",
             "[[:upper:]]+",
             "[[:space:]]$|^[[:digit:]]",
             r"\(paren\)",
@@ -258,7 +272,11 @@ mod tests {
                     .lines()
                     .map(|line| line.split(':').next().unwrap().to_owned())
                     .collect();
-                assert_eq!(found(query, false, ignore_case), expected, "{query} {ignore_case}");
+                assert_eq!(
+                    found(query, false, ignore_case),
+                    expected,
+                    "{query} {ignore_case}"
+                );
             }
         }
     }
@@ -273,6 +291,14 @@ mod tests {
         assert_eq!(found("grÖsse", false, true), ["13"]);
         assert_eq!(found("a[0]", true, false), ["2"]);
         assert_eq!(found("FN MAIN() {", true, true), ["1"]);
+        assert_eq!(found(r"foobar\z|\Aaa", false, false), ["4", "7"]);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("w.txt"), "one\r\ntwo\r\n").unwrap();
+        let hits = lines("two$", root.path(), &["w.txt".into()], false, false, None).unwrap();
+        assert_eq!(
+            (hits[0].location.as_str(), hits[0].snippet.as_str()),
+            ("w.txt:2", "two")
+        );
         let wrong = lines("func (", Path::new("/"), &["x".into()], false, false, None);
         assert!(matches!(wrong, Err(Error::Invalid(_))));
     }

@@ -5502,6 +5502,7 @@ impl ContentEngine {
                     row["failure"].as_str().unwrap_or("no copy was kept")
                 ),
                 pages: Vec::new(),
+                headings: Vec::new(),
             },
         };
         let start = format!(
@@ -5513,13 +5514,18 @@ impl ContentEngine {
         self.evaluate(webview.clone(), &start)?;
         let numbered = shown.pages.len() > 1;
         for (index, page) in shown.pages.iter().enumerate() {
-            let heading = if numbered {
-                format!(
-                    "document.body.appendChild(document.createElement('h2')).textContent = 'Page {}';",
-                    index + 1
-                )
+            let heading = match shown.headings.get(index) {
+                Some(heading) => heading.clone(),
+                None if numbered => format!("Page {}", index + 1),
+                None => String::new(),
+            };
+            let heading = if heading.is_empty() {
+                heading
             } else {
-                String::new()
+                format!(
+                    "document.body.appendChild(document.createElement('h2')).textContent = {};",
+                    js_text(&heading)?
+                )
             };
             let add = format!(
                 "{heading} var part = document.body.appendChild(document.createElement('div')); \

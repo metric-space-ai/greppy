@@ -9002,6 +9002,7 @@ dependencies = [
  "deno_core",
  "deno_error",
  "dpi",
+ "flate2",
  "fst",
  "gleam",
  "glow",
