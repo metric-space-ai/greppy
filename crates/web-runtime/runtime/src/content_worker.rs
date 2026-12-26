@@ -575,6 +575,19 @@ impl Delegate {
         }
     }
 
+    /// Adds what the site refused to the scripts of its own page, which then
+    /// lacks that part and does not say so itself.
+    fn with_refused_content(&self, mut state: serde_json::Value) -> serde_json::Value {
+        let requests = self.requests.borrow();
+        let responses = self.last_responses.borrow();
+        if let (Ok(requests), Ok(responses)) = (requests.snapshot(), responses.snapshot()) {
+            if let Some(refused) = refused_content(requests, responses, state["url"].as_str()) {
+                state["content_refused"] = json!(refused);
+            }
+        }
+        state
+    }
+
     fn record_main_frame_failure(&self, request_id: &str, url: &str, error_text: &str, kind: &str) {
         if self.current_main_frame_request.borrow().as_deref() == Some(request_id) {
             let preserve_specific_failure = kind == "transport"
@@ -890,12 +903,16 @@ impl WebViewDelegate for Delegate {
                 );
             }
         }
+        // What scripts fetch has no destination.
+        let kind = format!("{:?}", load.request.destination).to_ascii_lowercase();
+        let by_script = !load.request.is_for_main_frame && matches!(kind.as_str(), "none" | "");
         requests.push(json!({
             "requestId": request_id,
             "url": url,
             "method": load.request.method.to_string(),
             "main_frame": load.request.is_for_main_frame,
             "redirect": load.request.is_redirect,
+            "by_script": by_script,
             "headers": headers,
             "failure": failure.as_ref().map(|error_text| json!({ "errorText": error_text })),
         }));
@@ -926,7 +943,6 @@ impl WebViewDelegate for Delegate {
                     rule.continue_headers.clone(),
                 )
             });
-        let kind = format!("{:?}", load.request.destination).to_ascii_lowercase();
         if crate::text_mode::cancel_subresource(
             load.request.is_for_main_frame,
             self.text_only.get(),
@@ -939,8 +955,7 @@ impl WebViewDelegate for Delegate {
                 .cancel();
             return;
         }
-        // What scripts fetch has no destination.
-        if load.request.is_for_main_frame || matches!(kind.as_str(), "none" | "") {
+        if load.request.is_for_main_frame || by_script {
             let fetch = load.request.id.fetch_id.to_string();
             let mut awaited = self.awaited_answers.borrow_mut();
             let since = awaited
@@ -4036,6 +4051,7 @@ impl ContentEngine {
                         "JSON.stringify({url: document.URL, title: document.title})",
                     )? {
                         JSValue::String(encoded) => serde_json::from_str(&encoded)
+                            .map(|state| delegate.with_refused_content(state))
                             .map_err(|error| io::Error::other(format!("page metadata json: {error}"))),
                         other => Err(io::Error::other(format!("page metadata returned {other:?}"))),
                     };
@@ -4050,6 +4066,7 @@ impl ContentEngine {
                     &observe_script(snapshot, first, last, query, include_html, expected_snapshot),
                 )? {
                     JSValue::String(text) => serde_json::from_str(&text)
+                        .map(|state| delegate.with_refused_content(state))
                         .map_err(|error| io::Error::other(format!("observe json: {error}"))),
                     JSValue::Object(values) => Ok(jsvalue_to_json(JSValue::Object(values))),
                     other => Err(io::Error::other(format!("observe returned {other:?}"))),
@@ -6475,6 +6492,56 @@ fn navigation_failure_matches_after(
     current_epoch > baseline_epoch
         && failure.get("kind").and_then(serde_json::Value::as_str) == Some(kind)
         && navigation_failure_belongs_to_epoch(Some(failure), current_epoch)
+}
+
+/// The hosts of this site that refused what the scripts of the page asked for,
+/// with the status each gave last. That one is not signed in is no refusal.
+fn refused_content(
+    requests: &[serde_json::Value],
+    responses: &[serde_json::Value],
+    page: Option<&str>,
+) -> Option<String> {
+    let site = |url: &str| {
+        let url = url::Url::parse(url).ok()?;
+        let host = url.host_str()?.to_owned();
+        let labels: Vec<&str> = host.rsplit('.').collect();
+        // co.uk and its like are no site of their own.
+        let its = if labels.len() > 2 && labels[0].len() == 2 && labels[1].len() <= 3 { 3 } else { 2 };
+        let site = labels[..its.min(labels.len())].join(".");
+        Some((site, host))
+    };
+    let (own, _) = site(page?)?;
+    let from = requests
+        .iter()
+        .rposition(|row| row["main_frame"] == true && row["redirect"] != true)
+        .unwrap_or(0);
+    let mut refused: Vec<(String, u64)> = Vec::new();
+    for row in requests[from..].iter().filter(|row| row["by_script"] == true) {
+        let Some((its, host)) = row["url"].as_str().and_then(site) else {
+            continue;
+        };
+        if its != own {
+            continue;
+        }
+        let status = match row.pointer("/failure/errorText").and_then(|text| text.as_str()) {
+            Some(text) => text
+                .split_once("the server answered ")
+                .and_then(|(_, status)| status.parse().ok()),
+            None => response_for_request(responses, row["requestId"].as_str())
+                .and_then(|response| response["status"].as_u64()),
+        };
+        if let Some(status @ (403 | 429 | 500..=599)) = status {
+            match refused.iter_mut().find(|(known, _)| *known == host) {
+                Some((_, last)) => *last = status,
+                None => refused.push((host, status)),
+            }
+        }
+    }
+    let named: Vec<String> = refused
+        .iter()
+        .map(|(host, status)| format!("{host} ({status})"))
+        .collect();
+    (!named.is_empty()).then(|| named.join(", "))
 }
 
 fn response_for_request<'a>(

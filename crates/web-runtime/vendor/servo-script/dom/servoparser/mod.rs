@@ -1451,6 +1451,7 @@ impl FetchResponseListener for ParserContext {
                 },
                 NetworkError::UnsupportedScheme |
                 NetworkError::CorsGeneral |
+                NetworkError::CorsRefused(_) |
                 NetworkError::CrossOriginResponse |
                 NetworkError::CorsCredentials |
                 NetworkError::CorsAllowMethods |

@@ -4261,6 +4261,58 @@ fn a_large_script_starts_afresh_on_each_page() {
     assert!(seen.iter().all(|text| *text == seen[0]), "{seen:?}");
 }
 
+/// A page whose scripts build it late is waited for, and one that its own site
+/// refuses the content says so. A foreign host that refuses does not matter.
+#[test]
+fn a_page_without_its_content_says_who_refused_it() {
+    use std::io::{Read, Write};
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let port = refusing.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in refusing.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"
+            );
+        }
+    });
+    let (_owner, page) = serve_fixture(format!(
+        "<!DOCTYPE html><script>\
+         var refused = 0, ask = host => fetch('http://' + host + ':{port}/pages').catch(() => refused++);\
+         if (location.search) ask(location.search.slice(1));\
+         setTimeout(() => {{ document.body.textContent = 'Late but here.'; }}, 1500);</script>"
+    ));
+    let socket = std::env::temp_dir().join(format!("greppy-web-refused-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_refused", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_refused", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    for (query, refused) in [
+        ("?127.0.0.1", json!("127.0.0.1 (403)")),
+        ("?localhost", json!(null)),
+        ("", json!(null)),
+    ] {
+        let url = format!("{page}{query}");
+        let shown = call("web.goto", json!({ "session_id": id, "url": url }));
+        let state = &shown["page_state"]["snapshot"];
+        assert_eq!(state["text"], "Late but here.", "{shown}");
+        assert_eq!(state["content_refused"], refused, "{shown}");
+        let read = call("web.read", json!({ "session_id": id, "url": url }));
+        assert_eq!(read["source"]["text"], "Late but here.", "{read}");
+        assert_eq!(read["source"]["content_refused"], refused, "{read}");
+    }
+}
+
 /// The styles of what is not displayed are kept between two questions, and must
 /// not outlive any change that they depend on.
 #[test]

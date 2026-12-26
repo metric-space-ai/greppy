@@ -1155,6 +1155,9 @@ const CLICKED_DIALOG: Duration = Duration::from_millis(1_500);
 /// How long a refused question about cookies may take to go away.
 const REFUSED_CONSENT: Duration = Duration::from_secs(3);
 
+/// How long a page that shows nothing may take until its scripts have built it.
+const NOTHING_YET: Duration = Duration::from_secs(5);
+
 /// The same for a question on a page of its own: the page behind it loads then.
 const REFUSED_ON_ITS_OWN_PAGE: Duration = Duration::from_secs(15);
 
@@ -2938,6 +2941,9 @@ impl Daemon {
             let mut state = self
                 .observe_page(session_id, page)
                 .map(|state| self.observe_past_waiting(session_id, page, state))?;
+            if goes {
+                state = self.observe_past_nothing(session_id, page, state);
+            }
             if acted {
                 state = self.observe_past_clicked_dialog(session_id, page, state, before.1);
             }
@@ -3008,6 +3014,35 @@ impl Daemon {
         let mut state = state;
         let began = Instant::now();
         while is_waiting_dialog(&state) && began.elapsed() < WAITING_DIALOG {
+            self.settle(page, 250, SETTLE_MS);
+            match self.observe_page(session_id, page) {
+                Ok(next) => state = next,
+                Err(_) => break,
+            }
+        }
+        state
+    }
+
+    /// The page shows nothing at all yet. Many pages are built by their scripts
+    /// only after they have loaded.
+    fn observe_past_nothing(&mut self, session_id: &str, page: &str, mut state: Value) -> Value {
+        let began = Instant::now();
+        let shows_nothing = |state: &Value| {
+            state["url"].as_str().is_some_and(|url| url.starts_with("http"))
+                && state["text"].as_str().is_some_and(|text| text.trim().is_empty())
+                && state["actionables"].as_array().is_some_and(Vec::is_empty)
+        };
+        if !shows_nothing(&state)
+            || !self
+                .engine_call(
+                    "page.evaluate",
+                    json!({ "page": page, "source": "document.scripts.length > 0" }),
+                )
+                .is_ok_and(|answer| answer["serialized"]["b"] == true)
+        {
+            return state;
+        }
+        while shows_nothing(&state) && began.elapsed() < NOTHING_YET {
             self.settle(page, 250, SETTLE_MS);
             match self.observe_page(session_id, page) {
                 Ok(next) => state = next,
@@ -5773,6 +5808,7 @@ impl Daemon {
                 "reason": if degraded { Some(reason_code) } else { None },
                 "partial": degraded,
                 "partial_reason": partial_reason,
+                "content_refused": tree.get("content_refused"),
                 "session_id": session_id,
                 "operation_id": request.request_id,
                 "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",

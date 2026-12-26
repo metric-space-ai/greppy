@@ -1169,6 +1169,8 @@ pub enum NetworkError {
     Crash(String),
     UnsupportedScheme,
     CorsGeneral,
+    /// The server answered with this status and did not allow the page to read it.
+    CorsRefused(u16),
     CrossOriginResponse,
     CorsCredentials,
     CorsAllowMethods,
@@ -1203,6 +1205,9 @@ impl fmt::Debug for NetworkError {
         match self {
             NetworkError::UnsupportedScheme => write!(f, "Unsupported scheme"),
             NetworkError::CorsGeneral => write!(f, "CORS check failed"),
+            NetworkError::CorsRefused(status) => {
+                write!(f, "CORS check failed, the server answered {status}")
+            },
             NetworkError::CrossOriginResponse => write!(f, "Cross-origin response"),
             NetworkError::CorsCredentials => write!(f, "Cross-origin credentials check failed"),
             NetworkError::CorsAllowMethods => write!(f, "CORS ACAM check failed"),
@@ -1258,6 +1263,7 @@ impl NetworkError {
                 NetworkError::Nosniff |
                 NetworkError::InvalidPort |
                 NetworkError::CorsGeneral |
+                NetworkError::CorsRefused(_) |
                 NetworkError::CrossOriginResponse |
                 NetworkError::CorsCredentials |
                 NetworkError::CorsAllowMethods |
