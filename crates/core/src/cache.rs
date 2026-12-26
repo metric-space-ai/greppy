@@ -3169,7 +3169,7 @@ mod tests {
             interval: Duration::ZERO,
         };
         let report = run_gc(&policy, false, None).unwrap();
-        assert_eq!(report.removed, [old.clone()]);
+        assert_eq!(report.removed, std::slice::from_ref(&old));
         assert!(!old.exists());
         assert!([&busy, &recent, &current, &weights, &words]
             .iter()
