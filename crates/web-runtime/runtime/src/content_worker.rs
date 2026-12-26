@@ -35,6 +35,11 @@ const SILENT_RESOURCE: Duration = Duration::from_secs(8);
 /// The same for a parsed page that lacks only its `load` event: a tracker that
 /// never answers.
 const SILENT_AFTER_PARSING: Duration = Duration::from_secs(2);
+/// After this long a page that already has [`ENOUGH_TEXT`] is shown, whatever its
+/// scripts still do and whatever else still arrives.
+const LONG_ENOUGH: Duration = Duration::from_secs(12);
+const ENOUGH_TEXT: &str =
+    "!!document.body && document.body.innerText.trim().length >= 400";
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a file at the address of a page may take to be read with it.
 const FILE_ARRIVAL: Duration = Duration::from_secs(20);
@@ -3361,6 +3366,7 @@ impl ContentEngine {
                 let traffic = json!({ "page": page_id });
                 let mut received = engine.network_bytes_for(&traffic);
                 let mut quiet_since = Instant::now();
+                let mut looked_at = None;
                 let mut waits_for_silence = || {
                     let has_document = || {
                         denied.document_generation.get() != document_generation_before
@@ -3370,6 +3376,15 @@ impl ContentEngine {
                             )
                             .is_some_and(|row| row["status"].is_u64())
                     };
+                    if looked_at.is_none() && has_document() {
+                        looked_at = Some(Instant::now() + LONG_ENOUGH);
+                    }
+                    if looked_at.is_some_and(|due| due <= Instant::now()) {
+                        let wait = Duration::from_millis(500);
+                        let text = engine.evaluate_until(loading.clone(), ENOUGH_TEXT, wait);
+                        stalled.set(matches!(text, Ok(JSValue::Boolean(true))));
+                        looked_at = Some(Instant::now() + Duration::from_secs(1));
+                    }
                     if quiet_since.elapsed() < Duration::from_secs(1) || !has_document() {
                         return stalled.get();
                     }

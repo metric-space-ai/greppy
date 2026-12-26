@@ -14,6 +14,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   without the `Origin` header, and the stored answer then failed the CORS check;
   the store also returned answers for requests that differ in a header its
   `Vary` names.
+- A page that already has its text is shown after twelve seconds, even if its
+  scripts still work and files still arrive. `greppy web open` used to end with
+  an error after thirty, and `web read` took as long.
+- The answer to a `HEAD` request over HTTP/2 is no longer taken for a broken
+  gzip file, which left pages without what their scripts asked for.
 - What a frame of a page loads by itself no longer counts as the page's own
   answer, which gave a wrong status or let the page run into the time limit.
 

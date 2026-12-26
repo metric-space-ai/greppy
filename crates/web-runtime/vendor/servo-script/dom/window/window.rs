@@ -3074,14 +3074,15 @@ impl Window {
     }
 
     pub(crate) fn scrolling_size_query(&self, node: &Node) -> Size2D<i32, CSSPixel> {
-        self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
+        // As for the size of the client area, the layout is enough.
+        self.layout_reflow(QueryMsg::ClientRectQuery);
         self.layout
             .borrow()
             .query_scrolling_size(node.to_trusted_node_address())
     }
 
     pub(crate) fn offset_size_query(&self, node: &Node) -> Size2D<Au, CSSPixel> {
-        self.layout_reflow(QueryMsg::OffsetParentQuery);
+        self.layout_reflow(QueryMsg::ClientRectQuery);
         self.layout
             .borrow()
             .query_offset_size(node.to_trusted_node_address())

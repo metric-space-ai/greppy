@@ -5016,7 +5016,7 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
 }
 
 /// Answers every path but those with "silent" in them, which it accepts and
-/// then leaves without a byte.
+/// then leaves without a byte, and those with "drip" in them, which take minutes.
 fn serve_with_silent_paths(html: &'static str) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
@@ -5030,6 +5030,17 @@ fn serve_with_silent_paths(html: &'static str) -> String {
             let line = String::from_utf8_lossy(&request[..read]);
             if line.lines().next().is_some_and(|line| line.contains("silent")) {
                 kept.push(stream);
+                continue;
+            }
+            if line.lines().next().is_some_and(|line| line.contains("drip")) {
+                thread::spawn(move || {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 1000\r\n\r\n";
+                    let mut sent = stream.write_all(head.as_bytes());
+                    while sent.is_ok() {
+                        thread::sleep(Duration::from_millis(200));
+                        sent = stream.write_all(b"\n");
+                    }
+                });
                 continue;
             }
             let _ = write!(
@@ -5082,6 +5093,43 @@ fn a_silent_server_costs_seconds_and_never_shows_the_previous_page() {
     let error = silent.error.as_ref().unwrap_or_else(|| panic!("{silent:?}"));
     assert_eq!(error.code, "no_answer", "{error:?}");
     assert!(silent.result.is_none(), "{silent:?}");
+}
+
+/// Its scripts work, its files arrive, and it is never done: a reader sees the
+/// text all the while.
+#[test]
+fn a_page_that_is_never_done_is_shown_as_it_is() {
+    let html = format!(
+        "<!DOCTYPE html><title>shop</title><p>Opening hours: 9 to 5</p><p>{}</p>\
+         <script>setInterval(() => {{ for (var at = Date.now() + 80; Date.now() < at;); }}, 100)</script>\
+         <script src='/drip.js'></script><p>never parsed</p>",
+        "All about our shop. ".repeat(30)
+    );
+    let page = serve_with_silent_paths(html.leak());
+    let socket = std::env::temp_dir().join(format!("greppy-web-drip-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_never_done", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_never_done", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.as_ref().unwrap()["session_id"].clone();
+    let started = Instant::now();
+    let read = call("web.read", json!({ "session_id": id, "url": page }));
+    let source = &read.result.as_ref().unwrap_or_else(|| panic!("{read:?}"))["source"];
+    assert!(source["text"].to_string().contains("Opening hours: 9 to 5"), "{source}");
+    assert_eq!(source["partial"], json!(true), "{source}");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    let started = Instant::now();
+    let opened = call("web.goto", json!({ "session_id": id, "url": page }));
+    let opened = opened.result.as_ref().unwrap_or_else(|| panic!("{opened:?}"));
+    assert_eq!(opened["still_loading"], json!(true), "{opened}");
+    assert!(opened["page_state"].to_string().contains("Opening hours: 9 to 5"), "{opened}");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 #[test]

@@ -1449,11 +1449,7 @@ impl LayoutThread {
                     QueryMsg::BoxAreas |
                     QueryMsg::ScrollingAreaOrOffsetQuery
             )
-        ) && !self.is_scrolled() ||
-            matches!(
-                reflow_goal,
-                ReflowGoal::LayoutQuery(QueryMsg::OffsetParentQuery)
-            )
+        ) && !self.is_scrolled()
         {
             return ReflowPhases::empty();
         }
@@ -2041,9 +2037,10 @@ impl ReflowPhases {
                 QueryMsg::BoxAreas |
                 QueryMsg::ElementsFromPoint |
                 QueryMsg::FlushForUpdateTheRenderingQuery |
-                QueryMsg::OffsetParentQuery |
                 QueryMsg::ScrollingAreaOrOffsetQuery |
                 QueryMsg::TextIndexQuery => Self::StackingContextTreeConstruction,
+                // greppy: builds what it needs, which is mostly nothing.
+                QueryMsg::OffsetParentQuery |
                 QueryMsg::ClientRectQuery |
                 QueryMsg::CurrentCSSZoomQuery |
                 QueryMsg::EffectiveOverflow |
