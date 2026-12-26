@@ -3997,6 +3997,12 @@ fn files_and_new_tabs_reach_the_reader() {
                 "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
+            if path == "/slow.pdf" {
+                let _ = stream.write_all(&body[..200]);
+                thread::sleep(Duration::from_millis(1500));
+                let _ = stream.write_all(&body[200..]);
+                continue;
+            }
             let _ = stream.write_all(&body);
         }
     });
@@ -4029,6 +4035,11 @@ fn files_and_new_tabs_reach_the_reader() {
     };
     let start = call("web.goto", json!({ "session_id": id, "url": page }));
     let first_tab = start["tab_id"].clone();
+
+    // The first file is still on its way when its document already stands.
+    let slow = call("web.read", json!({ "session_id": id, "url": format!("{page}slow.pdf") }));
+    assert!(slow["source"]["text"].as_str().unwrap().contains("Bilanzsumme 4711"), "{slow}");
+    call("web.goto", json!({ "session_id": id, "url": page }));
 
     // A new window comes to the front, whether a link or a script opens it.
     let other = click("New window");
@@ -4078,6 +4089,169 @@ fn files_and_new_tabs_reach_the_reader() {
     let accepted = click("Accept");
     assert!(text(&accepted).contains("Other page"), "{accepted}");
     assert!(accepted.get("downloads").is_none(), "{accepted}");
+}
+
+fn decode_base64(text: &str) -> Vec<u8> {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut bytes, mut bits, mut held) = (Vec::new(), 0u32, 0);
+    for letter in text.bytes().filter(|letter| *letter != b'=') {
+        let value = alphabet.iter().position(|it| *it == letter).expect("base64");
+        bits = bits << 6 | value as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push((bits >> held) as u8);
+        }
+    }
+    bytes
+}
+
+/// Every way of mixing colours that CSS knows is drawn; some ended the engine.
+#[test]
+fn blend_modes_are_drawn() {
+    let modes = [
+        ("multiply", [78, 78, 29]),
+        ("screen", [222, 222, 171]),
+        ("overlay", [0, 0, 0]),
+        ("darken", [100, 100, 50]),
+        ("lighten", [200, 200, 150]),
+        ("color-dodge", [0, 0, 0]),
+        ("color-burn", [0, 0, 0]),
+        ("hard-light", [0, 0, 0]),
+        ("soft-light", [0, 0, 0]),
+        ("difference", [100, 100, 100]),
+        ("exclusion", [143, 143, 141]),
+        ("hue", [0, 0, 0]),
+        ("saturation", [0, 0, 0]),
+        ("color", [0, 0, 0]),
+        ("luminosity", [0, 0, 0]),
+        ("plus-lighter", [255, 255, 200]),
+    ];
+    let boxes: String = modes
+        .iter()
+        .map(|(mode, _)| format!("<div style='mix-blend-mode:{mode}'></div>"))
+        .collect();
+    let (_owner, page) = serve_fixture(format!(
+        "<!DOCTYPE html><style>body{{margin:0;height:400px;background:rgb(200,100,50)}}\
+         div{{height:20px;background:rgb(100,200,150)}}</style>{boxes}"
+    ));
+    let socket = std::env::temp_dir().join(format!("greppy-web-blend-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_blend", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_blend", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let shot = call("web.screenshot", json!({ "session_id": id }));
+    let bytes = decode_base64(shot["png_base64"].as_str().unwrap());
+    let mut reader = png::Decoder::new(bytes.as_slice()).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    let size = info.color_type.samples();
+    for (row, (mode, expected)) in modes.iter().enumerate() {
+        let at = (row * 20 + 10) * info.line_size + 40 * size;
+        let shown = &pixels[at..at + 3];
+        if *expected == [0, 0, 0] {
+            assert_ne!(shown, [100, 200, 150], "{mode} was drawn without its backdrop");
+            continue;
+        }
+        for (is, should) in shown.iter().zip(expected) {
+            assert!(is.abs_diff(*should) <= 2, "{mode}: {shown:?} for {expected:?}");
+        }
+    }
+}
+
+/// Modules are fetched once and as CORS wants it, scripts and pictures that the
+/// page does not use are not fetched ahead, and what a frame loads is not
+/// taken for the page.
+#[test]
+fn modules_of_other_hosts_run_and_frames_do_not_answer_for_the_page() {
+    use std::io::{Read, Write};
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let serve = |bodies: Box<dyn Fn(&str, &str) -> (u16, String, String) + Send>| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::clone(&asked);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                asked.lock().unwrap().push(path.clone());
+                let (status, headers, body) = bodies(&path, &head);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        at
+    };
+    let other = serve(Box::new(|path, head| {
+        let mut headers =
+            "Content-Type: text/javascript\r\nCache-Control: max-age=999\r\nVary: Origin\r\n".to_owned();
+        if head.contains("\norigin:") {
+            headers.push_str("Access-Control-Allow-Origin: *\r\n");
+        }
+        let id = path.trim_matches('/').replace(".js", "");
+        (200, headers, format!("document.getElementById('{id}').textContent = '{id} ran'"))
+    }));
+    let page = serve(Box::new(move |path, _| {
+        let html = "Content-Type: text/html\r\n".to_owned();
+        match path {
+            "/" => (200, html, format!(
+                "<!DOCTYPE html><title>page</title><p id=module></p><p id=classic></p>\
+                 <iframe src=/frame></iframe><script>1</script><script src=/wait.js></script>\
+                 <script src={other}/classic.js></script>\
+                 <script type=module src={other}/module.js></script>\
+                 <script nomodule src={other}/old.js></script>\
+                 <script type=text/template src={other}/template.js></script>\
+                 <img src=/small.png srcset='/large.png 1x'>"
+            )),
+            "/wait.js" => {
+                thread::sleep(Duration::from_millis(700));
+                (200, "Content-Type: text/javascript\r\n".to_owned(), "1".to_owned())
+            }
+            "/frame" => (200, html, "<script>location.href = '/gone'</script>".to_owned()),
+            _ => (404, html, "gone".to_owned()),
+        }
+    }));
+
+    let socket = std::env::temp_dir().join(format!("greppy-web-modules-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_modules", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_modules", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let opened = call("web.goto", json!({ "session_id": id, "url": format!("{page}/") }));
+    assert_eq!(opened["status"], 200, "{opened}");
+    let text = opened["page_state"]["snapshot"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("module ran") && text.contains("classic ran"), "{opened}");
+    let asked = asked.lock().unwrap().clone();
+    let times = |path: &str| asked.iter().filter(|it| *it == path).count();
+    assert_eq!(times("/gone"), 1, "{asked:?}");
+    assert_eq!(times("/module.js"), 1, "{asked:?}");
+    assert_eq!(times("/classic.js"), 1, "{asked:?}");
+    for unused in ["/old.js", "/template.js", "/small.png"] {
+        assert_eq!(times(unused), 0, "{unused} {asked:?}");
+    }
 }
 
 /// A page that loads a document of its own after it was read must not pass for

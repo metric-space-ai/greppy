@@ -36,6 +36,8 @@ const SILENT_RESOURCE: Duration = Duration::from_secs(8);
 /// never answers.
 const SILENT_AFTER_PARSING: Duration = Duration::from_secs(2);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a file at the address of a page may take to be read with it.
+const FILE_ARRIVAL: Duration = Duration::from_secs(20);
 const CONTENT_CONFIG_DIR_ENV: &str = "GREPPY_WEB_CONTENT_CONFIG_DIR";
 const PERSISTENT_PROFILE_ROOT_ENV: &str = "GREPPY_WEB_PERSISTENT_PROFILE_ROOT";
 const FIELD_RUNTIME: &str = include_str!("../js/field-runtime.js");
@@ -5407,7 +5409,27 @@ impl ContentEngine {
     /// the engine makes for it.
     fn show_file(&self, page_id: &str) -> io::Result<()> {
         let (webview, delegate) = self.page(page_id)?.clone();
-        if delegate.download_files.borrow().is_empty() {
+        // The document stands as soon as the first bytes of the file are here.
+        let arriving = || {
+            let current = delegate.current_main_frame_request.borrow();
+            let fetch = current.as_deref().and_then(|id| id.split(':').next());
+            delegate.awaited_answers.borrow().iter().any(|(known, _)| Some(known.as_str()) == fetch)
+        };
+        if delegate.download_files.borrow().is_empty() && !arriving() {
+            return Ok(());
+        }
+        let is_placeholder = "!!document.body && document.body.children.length === 1 && \
+             /^(Unknown content type \\(.*\\)\\.|This file is still arriving.*)$/.test(document.body.textContent.trim())";
+        if !matches!(self.evaluate(webview.clone(), is_placeholder)?, JSValue::Boolean(true)) {
+            return Ok(());
+        }
+        let wake = self.wake_for_webview(&webview);
+        if !self.spin_until_on(&wake, FILE_ARRIVAL, || !arriving())? {
+            self.evaluate(
+                webview,
+                "document.body.children[0].textContent = 'This file is still arriving; \
+                 it is large or its server is slow. Read this page again to see it.'; true",
+            )?;
             return Ok(());
         }
         let current = delegate.current_main_frame_request.borrow().clone();
@@ -5425,11 +5447,6 @@ impl ContentEngine {
         let Some(row) = row else { return Ok(()) };
         let id = row["requestId"].as_str().unwrap_or_default().to_owned();
         if delegate.shown_files.borrow().contains(&id) {
-            return Ok(());
-        }
-        let is_placeholder = "!!document.body && document.body.children.length === 1 && \
-             /^Unknown content type \\(.*\\)\\.$/.test(document.body.textContent.trim())";
-        if !matches!(self.evaluate(webview.clone(), is_placeholder)?, JSValue::Boolean(true)) {
             return Ok(());
         }
         delegate.shown_files.borrow_mut().insert(id.clone());

@@ -649,16 +649,14 @@ pub(crate) fn construct_response(
                     match request.headers.get(vary_val) {
                         Some(header_data) => {
                             // If the header is present in the request.
-                            if let Some(original_header_data) =
-                                original_request_headers.get(vary_val)
-                            {
-                                // Check that the value of the nominated header field,
-                                // in the original request, matches the value in the current request.
-                                if original_header_data != header_data {
-                                    debug!("headers don't match, not caching");
-                                    can_be_constructed = false;
-                                    break;
-                                }
+                            // Check that the value of the nominated header field,
+                            // in the original request, matches the value in the current request.
+                            // greppy: a header that only this request has is no match either.
+                            // Answers without `Origin` lack what a CORS check looks for.
+                            if original_request_headers.get(vary_val) != Some(header_data) {
+                                debug!("headers don't match, not caching");
+                                can_be_constructed = false;
+                                break;
                             }
                         },
                         None => {
