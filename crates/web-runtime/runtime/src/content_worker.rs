@@ -32,6 +32,9 @@ use url::Url;
 
 /// How long nothing may arrive for a page that only waits for the network.
 const SILENT_RESOURCE: Duration = Duration::from_secs(8);
+/// The same for a parsed page that lacks only its `load` event: a tracker that
+/// never answers.
+const SILENT_AFTER_PARSING: Duration = Duration::from_secs(2);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTENT_CONFIG_DIR_ENV: &str = "GREPPY_WEB_CONTENT_CONFIG_DIR";
 const PERSISTENT_PROFILE_ROOT_ENV: &str = "GREPPY_WEB_PERSISTENT_PROFILE_ROOT";
@@ -166,6 +169,17 @@ impl LastCall {
             CallState::EndedAt(end) => now.saturating_duration_since(end) < FRAMES_AFTER_LAST_CALL,
         }
     }
+}
+
+/// How long after a command its effects are still laid out and drawn at once.
+const UNSEEN_AFTER_CALL: Duration = Duration::from_millis(500);
+
+/// Calls that wait for a page and return no picture of it.
+fn shows_no_frame(method: &str) -> bool {
+    matches!(
+        method,
+        "page.goto" | "page.reload" | "page.goBack" | "page.goForward" | "page.settle"
+    )
 }
 
 #[derive(Clone)]
@@ -1957,6 +1971,16 @@ impl ContentEngine {
         }
     }
 
+    /// The page as it is now, after renderings were left out.
+    fn catch_up_with_frames(&self, params: &serde_json::Value) {
+        let page = params.get("page").and_then(|value| value.as_str());
+        let Some((webview, _)) = page.and_then(|page| self.page(page).ok()) else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        self.pump_servo(webview, Duration::from_millis(60), deadline);
+    }
+
     fn pump_servo(&self, webview: &WebView, min: Duration, deadline: Instant) -> bool {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining < Duration::from_millis(4) {
@@ -3515,13 +3539,32 @@ impl ContentEngine {
                 }
                 let still_loading = match load_grace {
                     _ if stalled.get() => true,
-                    Some(grace) => !self.spin_until_loaded_until(
-                        &loading,
-                        grace,
-                        WaitUntil::Load,
-                        || false,
-                        || true,
-                    )?,
+                    Some(grace) => {
+                        let mut received = self.network_bytes_for(&traffic);
+                        let mut quiet_since = Instant::now();
+                        let silent = Cell::new(false);
+                        let loaded = self.spin_until_loaded_until(
+                            &loading,
+                            grace,
+                            WaitUntil::Load,
+                            || {
+                                let now = self.network_bytes_for(&traffic);
+                                if now != received {
+                                    received = now;
+                                    quiet_since = Instant::now();
+                                } else if quiet_since.elapsed() >= SILENT_AFTER_PARSING {
+                                    // Scripts at work may still ask for more.
+                                    let wait = Duration::from_millis(100);
+                                    let idle = self.evaluate_until(loading.clone(), "1", wait);
+                                    silent.set(idle.is_ok());
+                                    quiet_since = Instant::now();
+                                }
+                                silent.get()
+                            },
+                            || true,
+                        )?;
+                        silent.get() || !loaded
+                    }
                     None => false,
                 };
                 // Hypothese 11 (Fund 023): die Navigation nimmt dem View den
@@ -3849,7 +3892,14 @@ impl ContentEngine {
             "page.content" => {
                 let page_id = required_str(&params, "page")?;
                 let (webview, _) = self.page(&page_id)?.clone();
-                match self.evaluate(webview, "document.documentElement.outerHTML")? {
+                // For a reader the page is what its author wrote; a page that is
+                // set aside keeps the marks by which its elements are found.
+                let source = if params.get("for_reader") == Some(&json!(true)) {
+                    format!("{}(document.documentElement)", greppy_web_client::NODE_HTML_JS)
+                } else {
+                    "document.documentElement.outerHTML".to_owned()
+                };
+                match self.evaluate(webview, &source)? {
                     JSValue::String(html) => Ok(json!({ "html": html })),
                     other => Err(io::Error::other(format!("content returned {other:?}"))),
                 }
@@ -4044,8 +4094,9 @@ impl ContentEngine {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let describe = greppy_web_client::DESCRIBE_NODE_JS;
+                let node_html = greppy_web_client::NODE_HTML_JS;
                 let source = format!(
-                    "var describe = {describe}; var out = {{ count: 1, node: describe(nodes[0], {attrs}) }}; if ({html}) out.html = nodes[0].outerHTML.slice(0, 20000); return out;"
+                    "var describe = {describe}; var out = {{ count: 1, node: describe(nodes[0], {attrs}) }}; if ({html}) out.html = {node_html}(nodes[0]).slice(0, 20000); return out;"
                 );
                 Ok(
                     json!({ "serialized": serialize_jsvalue(self.locator_eval(&params, &source)?)? }),
@@ -6141,6 +6192,8 @@ fn engine_preferences(proxy_uri: &str) -> Preferences {
     preferences.network_http_no_proxy = String::new();
     preferences.network_enforce_tls_enabled = false;
     preferences.dom_intersection_observer_enabled = true;
+    // `document.fonts` is there without it, and `document.fonts.load()` threw.
+    preferences.dom_fontface_enabled = true;
     // Servo 0.5.0 reaches rsa 0.10.0-rc.18 for RSA-OAEP private-key
     // decryption (RUSTSEC-2023-0071). There is no fixed rsa release on this
     // dependency line. Fail closed by removing SubtleCrypto from page script
@@ -7480,7 +7533,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
     tree.observation_scope.text_truncated = text.length > 8000;
     tree.observation_scope.headings_truncated = scopedHeadings.truncated;
     tree.observation_scope.links_truncated = scopedLinks.truncated;
-    if (includeHtml) tree.scoped_html = selectedScope.roots.map(function(node) { return node.outerHTML; }).join('\n');
+    if (includeHtml) tree.scoped_html = selectedScope.roots.map(__GREPPY_NODE_HTML__).join('\n');
   }
   return JSON.stringify(tree);
 })(__GREPPY_SNAPSHOT__, __GREPPY_REF_FIRST__, __GREPPY_REF_LAST__, __GREPPY_QUERY__, __GREPPY_INCLUDE_HTML__, __GREPPY_EXPECTED_SNAPSHOT__)"#;
@@ -7525,6 +7578,7 @@ fn observe_script(
             "__GREPPY_REF_LIMIT__",
             &crate::observed_refs::OBSERVED_REF_LIMIT.to_string(),
         )
+        .replace("__GREPPY_NODE_HTML__", greppy_web_client::NODE_HTML_JS)
         .replace("__GREPPY_REF_FIRST__", &first.to_string())
         .replace("__GREPPY_REF_LAST__", &last.to_string())
         .replace("__GREPPY_SNAPSHOT__", &encoded)
@@ -7869,6 +7923,14 @@ pub fn run() -> io::Result<()> {
                     Instant::now()
                 });
                 LAST_CALL.set(CallState::Running);
+                let unseen = shows_no_frame(&method);
+                if !unseen && servo::rests_between_renderings() {
+                    servo::rest_between_renderings(None);
+                    if method == "page.screenshot" {
+                        engine.catch_up_with_frames(&params);
+                    }
+                }
+                servo::rest_between_renderings(unseen.then(Instant::now));
                 let reply = match engine.handle(&method, params) {
                     Ok(result) => Message::engine_result(request_id, true, result, None),
                     Err(error) => Message::engine_result(
@@ -7879,6 +7941,8 @@ pub fn run() -> io::Result<()> {
                     ),
                 };
                 LAST_CALL.set(CallState::EndedAt(Instant::now()));
+                let pause = if unseen { Duration::ZERO } else { UNSEEN_AFTER_CALL };
+                servo::rest_between_renderings(Some(Instant::now() + pause));
                 if let Some(started) = call_started {
                     if crate::supervisor::phase_trace_enabled() {
                         eprintln!(

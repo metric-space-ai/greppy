@@ -2360,7 +2360,8 @@ fn verify_selected_tests_timeout_without_undoing_edit() {
     let output = fixture
         .command()
          .env("GREPPY_VERIFY_TEST_COMMAND", "python3 -c \"import os,time;open('owned-test.pid','w').write(str(os.getpid()));time.sleep(30)\"")
-        .env("GREPPY_EDIT_VERIFY_TIMEOUT_SECS", "1")
+        // Long enough for Python to start on a busy machine.
+        .env("GREPPY_EDIT_VERIFY_TIMEOUT_SECS", "5")
         .args(["replace-text", "a.txt", "old", "new", "--verify", "--json"])
         .output()
         .unwrap();

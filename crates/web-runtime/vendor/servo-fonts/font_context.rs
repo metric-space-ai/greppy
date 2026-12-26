@@ -54,6 +54,7 @@ use url::Url;
 use uuid::Uuid;
 use webrender_api::{FontInstanceFlags, FontInstanceKey, FontKey, FontVariation};
 
+use crate::declared_fonts::DeclaredFonts;
 use crate::font::{Font, FontFamilyDescriptor, FontGroup, FontRef, FontSearchScope};
 use crate::font_feature_values::{
     AlternateKindRequiringResolution, FontFeatureValue, FontFeatureValueMap,
@@ -100,6 +101,9 @@ pub struct FontContext {
     resolved_font_groups: RwLock<HashMap<FontGroupCacheKey, FontGroupRef>>,
 
     web_fonts: CrossThreadFontStore,
+
+    /// The `@font-face` rules of the page and which of them its text needs.
+    pub(crate) declared_fonts: DeclaredFonts,
 
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
@@ -181,6 +185,7 @@ impl FontContext {
             fonts: Default::default(),
             resolved_font_groups: Default::default(),
             web_fonts: Default::default(),
+            declared_fonts: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
@@ -190,6 +195,33 @@ impl FontContext {
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
         }
+    }
+
+    /// Whether `@font-face` rules were added for families that text had been laid
+    /// out with before, which has to be done again to know what it needs of them.
+    pub fn take_declared_after_use(&self) -> bool {
+        self.declared_fonts.take_declared_after_use()
+    }
+
+    /// Whether web fonts began to load since the last call.
+    pub fn take_started_loading(&self) -> bool {
+        self.declared_fonts.take_started_loading()
+    }
+
+    /// Ask for the web fonts that the value of a `font` property names. They are
+    /// loaded with the next layout. Whether there are any that were not asked for.
+    pub fn want_web_fonts_named(&self, font: &str, text: &str) -> bool {
+        self.declared_fonts.want_all_named(font, text)
+    }
+
+    /// Whether none of the web fonts that the value of a `font` property names is
+    /// still to be loaded.
+    pub fn web_fonts_named_are_there(&self, font: &str, text: &str) -> bool {
+        self.declared_fonts.all_named_are_settled(font, text)
+    }
+
+    pub fn some_web_fonts_are_wanted(&self) -> bool {
+        self.declared_fonts.some_are_wanted()
     }
 
     pub fn web_fonts_still_loading(&self) -> usize {
@@ -558,6 +590,10 @@ impl FontContext {
         let Ok(handle) =
             PlatformFont::new_from_data(identifier.clone(), &font_data, None, &[], false)
         else {
+            for download_state in download_states {
+                let font_context = download_state.font_context.clone();
+                font_context.process_next_web_font_source(download_state);
+            }
             return false;
         };
 
@@ -665,6 +701,9 @@ impl WebFontDownloadState {
                     .write()
                     .add_new_template(family_name, new_template);
                 self.font_context
+                    .declared_fonts
+                    .settle(&initiator.created_by);
+                self.font_context
                     .invalidate_font_groups_after_web_font_load();
 
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
@@ -684,6 +723,9 @@ impl WebFontDownloadState {
         let family_name = self.css_font_face_descriptors.family_name.clone();
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
+                self.font_context
+                    .declared_fonts
+                    .settle(&initiator.created_by);
                 if self
                     .font_context
                     .number_of_loading_web_fonts
@@ -706,12 +748,17 @@ impl WebFontDownloadState {
 pub trait FontContextWebFontMethods {
     fn rebuild_font_face_set(
         &self,
-        webview_id: WebViewId,
         stylist: &Stylist,
+        guards: &StylesheetGuards<'_>,
+    ) -> WebFontSetDifference;
+    /// Start to load the fonts that text was laid out for and that were not there.
+    fn load_wanted_web_fonts(
+        &self,
+        webview_id: WebViewId,
         guards: &StylesheetGuards<'_>,
         callback: StylesheetWebFontLoadFinishedCallback,
         document_context: &WebFontDocumentContext,
-    ) -> WebFontSetDifference;
+    );
     fn load_single_font_face_rule(
         &self,
         webview_id: WebViewId,
@@ -761,27 +808,38 @@ impl FontContextWebFontMethods for Arc<FontContext> {
             document_context,
         );
     }
-    fn rebuild_font_face_set(
+    fn load_wanted_web_fonts(
         &self,
         webview_id: WebViewId,
-        stylist: &Stylist,
         guards: &StylesheetGuards<'_>,
         callback: StylesheetWebFontLoadFinishedCallback,
         document_context: &WebFontDocumentContext,
+    ) {
+        for rule in self.declared_fonts.take_wanted() {
+            self.load_single_font_face_rule(
+                webview_id,
+                &rule,
+                guards,
+                callback.clone(),
+                document_context,
+            );
+        }
+    }
+
+    fn rebuild_font_face_set(
+        &self,
+        stylist: &Stylist,
+        guards: &StylesheetGuards<'_>,
     ) -> WebFontSetDifference {
         let difference = self
             .known_font_face_rules
             .lock()
             .diff_old_and_new_font_face_rules(stylist, guards);
 
-        for added_rule in &difference.added_font_faces {
-            self.load_single_font_face_rule(
-                webview_id,
-                added_rule,
-                guards,
-                callback.clone(),
-                document_context,
-            );
+        self.declared_fonts.update(&difference, guards);
+        if !difference.added_font_faces.is_empty() {
+            // The groups know which declared fonts to ask for.
+            self.resolved_font_groups.write().clear();
         }
         for removed_rule in &difference.removed_font_faces {
             let removed_rule = removed_rule.read_with(guards);
@@ -1301,7 +1359,7 @@ impl RemoteWebFontDownloader {
         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
         let url = match url_source.url.url() {
             Some(url) => url.clone(),
-            None => return,
+            None => return font_context.process_next_web_font_source(state),
         };
 
         let webview_id = state.webview_id;

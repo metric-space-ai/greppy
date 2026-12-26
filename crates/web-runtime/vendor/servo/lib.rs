@@ -97,6 +97,7 @@ pub use servo_geometry::{
 };
 #[doc(hidden)]
 pub use servo_tracing;
+pub use script::{rest_between_renderings, rests_between_renderings};
 pub use servo_url::ServoUrl;
 pub use style::Zero;
 pub use style_traits::CSSPixel;

@@ -12,12 +12,21 @@ pub const ATTACH_TOKEN_FD: i32 = 4;
 /// Bidirectional framed protocol socket. stdin/stdout are a log channel, not the frame channel.
 pub const PROTOCOL_FD: i32 = 5;
 
+/// Whether the parent passed this descriptor on. What survived `exec` cannot be
+/// close-on-exec; a descriptor that this process opened itself is, and it gets
+/// the same number if the parent passed nothing.
+#[cfg(unix)]
+fn is_inherited(fd: i32) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags >= 0 && (flags & libc::FD_CLOEXEC) == 0
+}
+
 /// Take the inherited protocol socket. The original FD is owned by the writer;
 /// the reader is a `dup` so both ends can be used independently.
 #[cfg(unix)]
 pub fn take_protocol_channel() -> io::Result<(std::fs::File, std::fs::File)> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    if unsafe { libc::fcntl(PROTOCOL_FD, libc::F_GETFD) } < 0 {
+    if !is_inherited(PROTOCOL_FD) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "missing inherited protocol FD",
@@ -258,7 +267,7 @@ pub fn give_child_attach_token(
 #[cfg(unix)]
 pub fn take_parent_attach_token() -> Option<String> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    if unsafe { libc::fcntl(ATTACH_TOKEN_FD, libc::F_GETFD) } < 0 {
+    if !is_inherited(ATTACH_TOKEN_FD) {
         return None;
     }
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(ATTACH_TOKEN_FD) });
@@ -690,7 +699,7 @@ pub fn require_inherited_capability() -> io::Result<String> {
     {
         use std::fs::File;
         use std::os::fd::{FromRawFd, OwnedFd};
-        if unsafe { libc::fcntl(CAPABILITY_FD, libc::F_GETFD) } < 0 {
+        if !is_inherited(CAPABILITY_FD) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "missing inherited capability FD",

@@ -628,6 +628,8 @@ pub(crate) struct Document {
     /// waiting it will not do any new layout until the canvas images are up-to-date in
     /// the renderer.
     waiting_on_canvas_image_updates: Cell<bool>,
+    /// Whether a web font arrived since the last layout.
+    web_font_loaded: Cell<bool>,
     /// Whether we have already noted that the document element was removed.
     root_removal_noted: Cell<bool>,
     /// The current rendering epoch, which is used to track updates in the renderer.
@@ -1116,6 +1118,10 @@ impl Document {
             condition.insert(RestyleReason::PendingRestyles);
         }
 
+        if self.web_font_loaded.get() {
+            condition.insert(RestyleReason::DOMChanged);
+        }
+
         condition
     }
 
@@ -1460,6 +1466,17 @@ impl Document {
     pub(crate) fn send_to_embedder(&self, msg: EmbedderMsg) {
         let window = self.window();
         window.send_to_embedder(msg);
+    }
+
+    /// The next layout has to look at all text again.
+    pub(crate) fn note_web_font_loaded(&self) {
+        self.web_font_loaded.set(true);
+    }
+
+    pub(crate) fn dirty_all_nodes_for_web_fonts(&self, no_gc: &NoGC) {
+        if self.web_font_loaded.take() {
+            self.dirty_all_nodes(no_gc);
+        }
     }
 
     pub(crate) fn dirty_all_nodes(&self, no_gc: &NoGC) {
@@ -3034,6 +3051,10 @@ impl Document {
     /// Whether or not this [`Document`] needs a rendering update, due to changed
     /// contents or pending events. This is used to decide whether or not to schedule
     /// a call to the "update the rendering" algorithm.
+    pub(crate) fn has_rendering_update_reasons(&self) -> bool {
+        !self.rendering_update_reasons.get().is_empty()
+    }
+
     pub(crate) fn needs_rendering_update(&self, no_gc: &NoGC) -> bool {
         if !self.is_fully_active() {
             return false;
@@ -3849,6 +3870,7 @@ impl Document {
             pending_scroll_events: Default::default(),
             rendering_update_reasons: Default::default(),
             waiting_on_canvas_image_updates: Cell::new(false),
+            web_font_loaded: Cell::new(false),
             root_removal_noted: Cell::new(true),
             current_rendering_epoch: Default::default(),
             custom_element_reaction_stack,

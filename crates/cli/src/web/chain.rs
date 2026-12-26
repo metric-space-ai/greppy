@@ -517,7 +517,7 @@ fn run_chain_mode(
     let mut commands = Vec::new();
     for (index, step) in parsed.iter().enumerate() {
         let read = StepParser::try_parse_from(step).or_else(|error| {
-            super::plain::joined_text(step)
+            super::plain::step_as_meant(step)
                 .and_then(|meant| StepParser::try_parse_from(meant).ok())
                 .ok_or(error)
         });

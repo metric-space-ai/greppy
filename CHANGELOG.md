@@ -2,7 +2,60 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
-## [Unreleased]
+## [0.4.14] — 2026-12-26
+
+### Index
+
+- A folder named `build`, `target`, `coverage` or `obj` is indexed where Git
+  tracks source in it. Whole modules were missing, and `who-calls` left out the
+  calls in them without a word.
+
+### Web
+
+- A page that keeps changing, as one with a clock does, no longer grows while
+  nobody looks at it: every picture of it was kept, half a gigabyte after a
+  minute.
+- `web open` and `web goto` refuse a cookie question that covers the page and
+  answer with the page. That took a call of its own on nearly every site. The
+  answer says so with `cookies: "refused: …"`; `--cookies keep` leaves the
+  question as it is. Only a button that refuses is used, never one that agrees.
+- A click that answers a dialog waits until the dialog has faded out, instead of
+  showing it once more.
+- `web click text=senden` finds the button "Jetzt senden" if nothing says just
+  "senden", if it is the only one; it gave up after six seconds. `web find`,
+  `web extract`, `web inspect` and `web dom html` answer with such elements at
+  once and say so.
+- `web expand`, `web next`, `web tabs`, `web close` and `web stop` work, and
+  `greppy expand` takes the cursor of a web answer.
+- `web` commands are understood by the names other browser tools have for them
+  (`eval`, `text`, `links`, `snapshot`, `navigate`, `key`, `sleep`, …), as one
+  quoted word (`web "open URL"`) and with several addresses (`web read URL URL`).
+- Large pages open with a third to half of the work on a small machine. A page
+  that is still loading was laid out and drawn anew for every change, though
+  nobody sees it then.
+- A page fetches only the fonts that its text needs. All of them were fetched,
+  one for every script and weight: two of three requests on some pages. Icons
+  for a browser tab and pages that may be opened next are not fetched at all.
+- `document.fonts.load()`, `check()` and `status` exist; a script that used them
+  ended there.
+- A page that removes a cookie for its host no longer loses the one of the same
+  name for its domain. Sites asked for consent again on every page.
+- A cookie question on a page of its own, as Google has one, is refused too, and
+  the answer shows the page behind it.
+- A parsed page that lacks only the answer of a silent tracker is shown after two
+  quiet seconds instead of eight.
+- `web dom html`, `web inspect` and `web observe` print the page without the marks
+  that greppy puts on every button and link.
+- The browser leaves when it is not used, also if nobody ever opened a page in it
+  or a request broke off. It stayed until the machine was restarted.
+- A browser process that is started without its channel says so. It took a file
+  of its own for the channel and crashed.
+
+### Agent
+
+- When the agent writes a file that `--deliver` checks, the answer says whether
+  the file is valid and matches its schema, and what is in it. Agents looked
+  through it once more with a script of their own.
 
 ## [0.4.13] — 2026-12-25
 

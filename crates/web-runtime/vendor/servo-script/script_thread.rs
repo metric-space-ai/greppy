@@ -326,6 +326,9 @@ pub struct ScriptThread {
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
 
+    /// How long the last call to *update the rendering* took and when it ended.
+    last_rendering_update: Cell<Option<(Duration, Instant)>>,
+
     /// The documents for pipelines managed by this thread
     documents: DomRefCell<DocumentCollection>,
     /// The window proxies known by this thread
@@ -574,6 +577,32 @@ impl ScriptThreadFactory for ScriptThread {
             })
             .expect("Thread spawning failed")
     }
+}
+
+/// From when on nobody looks at the frames of a page, or `None` for all of them.
+static UNSEEN_FROM: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// An embedder that only reads pages says from when on it does without most of
+/// their frames. Scripts, their layout queries and their animation callbacks go
+/// on; the page is laid out and drawn in larger steps.
+pub fn rest_between_renderings(from: Option<Instant>) {
+    *UNSEEN_FROM.lock().unwrap_or_else(|error| error.into_inner()) = from;
+}
+
+pub fn rests_between_renderings() -> bool {
+    UNSEEN_FROM
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some_and(|from| Instant::now() >= from)
+}
+
+/// How long the next unseen rendering waits after one that took this long: a
+/// page that is still loading changes all the time, and laying it out anew for
+/// every change took most of the time that its scripts needed to finish it. An
+/// animation asks for one sixty times a second.
+fn rest_after_rendering(took: Duration, animates: bool) -> Duration {
+    let least = Duration::from_millis(if animates { 100 } else { 0 });
+    (took * 4).max(least).min(Duration::from_millis(300))
 }
 
 #[servo_tracing::instrument_all(skip_all)]
@@ -1052,6 +1081,7 @@ impl ScriptThread {
                 Self {
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    last_rendering_update: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1179,6 +1209,27 @@ impl ScriptThread {
         *self.scheduled_update_the_rendering.borrow_mut() = Some(timer_id);
     }
 
+    /// Whether this rendering can be left out for now. Input and what asks for a
+    /// rendering of its own, as a new `IntersectionObserver` does, do not wait.
+    fn rests_after_last_rendering(&self) -> bool {
+        let Some((took, ended)) = self.last_rendering_update.get() else {
+            return false;
+        };
+        if !rests_between_renderings() {
+            return false;
+        }
+        let documents = self.documents.borrow();
+        let waits = documents.iter().any(|(_, document)| {
+            document.event_handler().has_pending_input_events() ||
+                document.has_rendering_update_reasons()
+        });
+        let animates = documents.iter().any(|(_, document)| {
+            document.has_active_request_animation_frame_callbacks() ||
+                document.animations().running_animation_count() != 0
+        });
+        !waits && ended.elapsed() < rest_after_rendering(took, animates)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#update-the-rendering>
     ///
     /// Attempt to update the rendering and then do a microtask checkpoint if rendering was
@@ -1186,7 +1237,8 @@ impl ScriptThread {
     ///
     /// Returns true if any reflows produced a new display list.
     pub(crate) fn update_the_rendering(&self, cx: &mut js::context::JSContext) -> bool {
-        self.last_render_opportunity_time.set(Some(Instant::now()));
+        let started = Instant::now();
+        self.last_render_opportunity_time.set(Some(started));
         self.cancel_scheduled_update_the_rendering();
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
@@ -1213,6 +1265,23 @@ impl ScriptThread {
         // > In the steps below that iterate over docs, each Document must be processed in
         // > the order it is found in the list.
         let documents_in_order = self.documents.borrow().documents_in_order();
+
+        if self.rests_after_last_rendering() {
+            for pipeline_id in documents_in_order {
+                let document = self.documents.borrow().find_document(pipeline_id);
+                let Some(document) = document.filter(|document| {
+                    document.is_fully_active() &&
+                        !document.is_render_blocked() &&
+                        document.has_active_request_animation_frame_callbacks()
+                }) else {
+                    continue;
+                };
+                let mut realm = enter_auto_realm(cx, &*document);
+                document.run_the_animation_frame_callbacks(&mut realm.current_realm());
+            }
+            self.perform_a_microtask_checkpoint(cx);
+            return false;
+        }
 
         // TODO: The specification reads: "for doc in docs" at each step whereas this runs all
         // steps per doc in docs. Currently `<iframe>` resizing depends on a parent being able to
@@ -1368,6 +1437,8 @@ impl ScriptThread {
         // Perform a microtask checkpoint as the specifications says that *update the rendering*
         // should be run in a task and a microtask checkpoint is always done when running tasks.
         self.perform_a_microtask_checkpoint(cx);
+        self.last_rendering_update
+            .set(Some((started.elapsed(), Instant::now())));
         should_generate_frame
     }
 
@@ -1961,7 +2032,7 @@ impl ScriptThread {
                 // so it attempts to resolve the document.fonts.ready promise. This happens as a result
                 // of processing this message, so there's nothing more to do.
                 if event == WebFontLoadEvent::LoadedSuccessfully {
-                    self.handle_web_font_loaded(cx.no_gc(), pipeline_id)
+                    self.handle_web_font_loaded(pipeline_id)
                 }
             },
             ScriptThreadMessage::DispatchIFrameLoadEvent {
@@ -3418,14 +3489,16 @@ impl ScriptThread {
     }
 
     /// Handles a Web font being loaded. Does nothing if the page no longer exists.
-    fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
+    fn handle_web_font_loaded(&self, pipeline_id: PipelineId) {
         let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
             warn!("Web font loaded in closed pipeline {}.", pipeline_id);
             return;
         };
 
         // TODO: This should only dirty nodes that are waiting for a web font to finish loading!
-        document.dirty_all_nodes(no_gc);
+        // Pages load many fonts, one after another, and every one of them walked the
+        // whole document: once before the next layout is enough.
+        document.note_web_font_loaded();
 
         document
             .window()

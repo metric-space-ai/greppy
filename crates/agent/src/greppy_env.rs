@@ -69,6 +69,19 @@ pub fn agent_runtime_dir(run_id: &str) -> PathBuf {
 /// The subprocess byte streams and its exit status remain unchanged.
 pub type ContextStatusHook = fn(&Path, &[String], &str) -> Option<String>;
 
+type LooksAtWork = dyn Fn(&Path) -> Option<String> + Send + Sync;
+
+/// Looks at the worktree after a command that may have changed it. What it
+/// returns is added to the answer of that command.
+#[derive(Clone)]
+pub struct WorkHook(Arc<LooksAtWork>);
+
+impl std::fmt::Debug for WorkHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkHook")
+    }
+}
+
 /// Credential / secret env vars stripped from every tool subprocess.
 ///
 /// This is a **blocklist**, not a sandbox: PATH, HOME, and everything else
@@ -105,6 +118,7 @@ pub struct GreppyEnv {
     run_scratch: PathBuf,
     sandbox: SandboxMode,
     context_status: Option<(String, ContextStatusHook)>,
+    after_work: Option<WorkHook>,
     /// When the answer arrived whose calls are running, in Unix milliseconds.
     answered_ms: Option<u128>,
     /// Web and desktop manuals enabled for this run. Shared so `&self` tool
@@ -145,6 +159,7 @@ impl GreppyEnv {
             run_scratch,
             sandbox: SandboxMode::Off,
             context_status: None,
+            after_work: None,
             answered_ms: None,
             capabilities: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prompted: 0,
@@ -228,6 +243,13 @@ impl GreppyEnv {
     }
 
     /// Attach the host contextual status engine for this agent session.
+    pub fn set_work_hook(
+        &mut self,
+        look: impl Fn(&Path) -> Option<String> + Send + Sync + 'static,
+    ) {
+        self.after_work = Some(WorkHook(Arc::new(look)));
+    }
+
     pub fn with_context_status(mut self, scope: String, hook: ContextStatusHook) -> Self {
         self.context_status = Some((scope, hook));
         self
@@ -574,6 +596,16 @@ impl GreppyEnv {
                     if let Some(name) = capability_enable_name(&args) {
                         self.capabilities
                             .fetch_or(capability_bit(name), Ordering::Relaxed);
+                    }
+                }
+                let may_change =
+                    is_edit_command(&args) || args.first().is_some_and(|it| it == "bash-smart");
+                if let Some(WorkHook(look)) = self.after_work.as_ref().filter(|_| may_change) {
+                    if let Some(notice) = look(&self.root) {
+                        if !outcome.content.is_empty() && !outcome.content.ends_with('\n') {
+                            outcome.content.push('\n');
+                        }
+                        outcome.content.push_str(&notice);
                     }
                 }
                 if actual_success {

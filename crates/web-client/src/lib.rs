@@ -27,6 +27,10 @@ pub const NODE_QUERY_RESOLVER_JS: &str = concat!(
 );
 /// Shadow trees and same-origin frames as part of the page.
 pub const DEEP_DOM_JS: &str = include_str!("deep-dom.js");
+/// The HTML of a node as the page has it, without the marks by which greppy
+/// finds observed elements again.
+pub const NODE_HTML_JS: &str =
+    r#"(function(e) { return e.outerHTML.replace(/ data-greppy-ref(-snapshot)?="[^"]*"/g, ""); })"#;
 /// Shared DOM description for native ref inspection and CLI query inspection.
 pub const DESCRIBE_NODE_JS: &str = concat!(
     "(function() {\n",

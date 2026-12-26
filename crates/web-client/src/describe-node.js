@@ -15,7 +15,11 @@
   if (e.href) out.href = e.href;
   if (withAttrs) {
     out.attrs = {};
-    for (var i = 0; i < e.attributes.length; i++) out.attrs[e.attributes[i].name] = e.attributes[i].value;
+    for (var i = 0; i < e.attributes.length; i++) {
+      // The marks by which greppy finds the element again are not the page's.
+      if (/^data-greppy-ref/.test(e.attributes[i].name)) continue;
+      out.attrs[e.attributes[i].name] = e.attributes[i].value;
+    }
   }
   return out;
 })

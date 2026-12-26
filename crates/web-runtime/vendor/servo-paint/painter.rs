@@ -89,6 +89,9 @@ pub(crate) struct Painter {
     /// The number of frames pending to receive from WebRender.
     pub(crate) pending_frames: Cell<usize>,
 
+    /// The number of frames WebRender has built since the last [`Painter::render`].
+    undrawn_frames: Cell<usize>,
+
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
 
@@ -273,6 +276,7 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
+            undrawn_frames: Default::default(),
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
@@ -400,6 +404,7 @@ impl Painter {
 
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
+        self.undrawn_frames.set(0);
         let refresh_driver = self.refresh_driver.clone();
         refresh_driver.notify_will_paint(self);
 
@@ -764,6 +769,7 @@ impl Painter {
 
     pub(crate) fn decrement_pending_frames(&self) {
         self.pending_frames.set(self.pending_frames.get() - 1);
+        self.undrawn_frames.set(self.undrawn_frames.get() + 1);
     }
 
     pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -1460,6 +1466,15 @@ impl Painter {
         ) {
             warn!("Sending event to constellation failed ({:?}).", error);
         }
+    }
+
+    /// Built frames wait in a channel until the renderer takes them, a few
+    /// hundred kilobytes each, however small the page. An embedder that leaves
+    /// out frames nobody looks at would let them pile up: a page with a clock
+    /// held half a gigabyte after a minute.
+    pub(crate) fn has_too_many_undrawn_frames(&self) -> bool {
+        const MOST: usize = 8;
+        self.undrawn_frames.get() >= MOST
     }
 
     pub(crate) fn handle_new_webrender_frame_ready(&self, repaint_needed: bool) {

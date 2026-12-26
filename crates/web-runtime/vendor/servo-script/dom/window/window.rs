@@ -2684,6 +2684,8 @@ impl Window {
                 document.dirty_all_nodes(cx.no_gc());
             }
 
+            document.dirty_all_nodes_for_web_fonts(cx.no_gc());
+
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
             let pending_restyles = document.drain_pending_restyles(cx.no_gc());
             let dirty_root = document
@@ -2747,6 +2749,12 @@ impl Window {
         }
 
         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
+        if self.font_context().take_declared_after_use() {
+            document.note_web_font_loaded();
+        }
+        if self.font_context().take_started_loading() {
+            document.Fonts(cx).switch_to_loading(cx);
+        }
 
         self.handle_pending_images_post_reflow(
             cx,

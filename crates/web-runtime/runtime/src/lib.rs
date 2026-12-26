@@ -8,6 +8,8 @@ mod navigation_fixture_stream_contract;
 #[cfg(target_os = "linux")]
 mod process_rss;
 mod address;
+#[cfg(unix)]
+mod consent;
 pub mod artifacts;
 #[cfg(test)]
 mod download_staging;

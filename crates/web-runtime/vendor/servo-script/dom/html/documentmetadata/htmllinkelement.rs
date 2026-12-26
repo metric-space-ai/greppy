@@ -617,6 +617,12 @@ impl HTMLLinkElement {
 
     /// The `fetch and process the linked resource` algorithm for [`rel="prefetch"`](https://html.spec.whatwg.org/multipage/#link-type-prefetch)
     fn fetch_and_process_prefetch_link(&self, href: &str) {
+        // A hint for pages that may be opened next, at the expense of this one.
+        const FETCHES_AHEAD: bool = false;
+        if !FETCHES_AHEAD {
+            return;
+        }
+
         // Step 1. If el's href attribute's value is the empty string, then return.
         if href.is_empty() {
             return;
@@ -730,6 +736,12 @@ impl HTMLLinkElement {
     }
 
     fn handle_favicon_url(&self, href: &str) {
+        // Nobody sees them here, and some pages name nine.
+        const SHOWS_FAVICONS: bool = false;
+        if !SHOWS_FAVICONS {
+            return;
+        }
+
         // If el's href attribute's value is the empty string, then return.
         if href.is_empty() {
             return;

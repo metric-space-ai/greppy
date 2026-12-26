@@ -6,6 +6,7 @@ use super::common::*;
 use clap::Subcommand;
 use greppy_core::error::Result;
 use greppy_web_client::record_query::{matches, parse as parse_query};
+use greppy_web_client::NODE_HTML_JS;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -245,9 +246,9 @@ pub(super) fn dispatch(command: SeeCommand, root: Option<&str>) -> Result<i32> {
                 return emit_error(json, invalid(&format!("web inspect: {message}")));
             }
             let with_html = if html {
-                "if (nodes.length) out.html = nodes[0].outerHTML.slice(0, 20000);"
+                format!("if (nodes.length) out.html = {NODE_HTML_JS}(nodes[0]).slice(0, 20000);")
             } else {
-                ""
+                String::new()
             };
             let body = format!(
                 "if (!nodes.length) return {{ count: 0, node: null }}; \
@@ -259,7 +260,7 @@ pub(super) fn dispatch(command: SeeCommand, root: Option<&str>) -> Result<i32> {
                 json,
                 session,
                 resolve_tab(root, tab),
-                &query_expression(&query, &body),
+                &query_or_part_expression(&query, &body),
             )
         }
         SeeCommand::Dom { command } => match command {
@@ -271,7 +272,7 @@ pub(super) fn dispatch(command: SeeCommand, root: Option<&str>) -> Result<i32> {
             } => match query {
                 None => {
                     let source = format!(
-                        "(function(){{ var h = document.documentElement.outerHTML; \
+                        "(function(){{ var h = {NODE_HTML_JS}(document.documentElement); \
                          return {{ bytes: h.length, truncated: h.length > {limit}, \
                          html: h.slice(0, {limit}) }}; }})()"
                     );
@@ -283,9 +284,10 @@ pub(super) fn dispatch(command: SeeCommand, root: Option<&str>) -> Result<i32> {
                     }
                     let body = format!(
                         "return {{ count: nodes.length, html: nodes.map(function(e) \
-                         {{ return e.outerHTML.slice(0, {limit}); }}) }};"
+                         {{ return {NODE_HTML_JS}(e).slice(0, {limit}); }}) }};"
                     );
-                    super::runtimes::evaluate(root, json, session, &query_expression(&query, &body))
+                    let source = query_or_part_expression(&query, &body);
+                    super::runtimes::evaluate(root, json, session, &source)
                 }
             },
             DomCommand::Stats { session, json } => {
@@ -872,9 +874,33 @@ pub(super) fn part_hint(part: &str) -> String {
     format!("no element's whole text is this, but it is part of one: use '{part}'")
 }
 
+/// What to say when the answer is that of [`part_query`].
+pub(super) fn part_note(part: &str) -> String {
+    format!("no element's whole text is this; these have it within a longer text ({part})")
+}
+
 /// Build the expression for a query-based command.
 pub(super) fn query_expression_pub(query: &str, body: &str) -> String {
     query_expression(query, body)
+}
+
+/// As [`query_expression`], with the elements that have the words of a `text=`
+/// query within a longer text where no element says just them. `body` returns an
+/// object, which then says so.
+fn query_or_part_expression(query: &str, body: &str) -> String {
+    let Some(part) = part_query(query) else {
+        return query_expression(query, body);
+    };
+    let (looser, note) = (json!(part), json!(part_note(&part)));
+    query_expression(
+        query,
+        &format!(
+            "var part = nodes.length ? [] : resolve({looser}); \
+             if (part.length) nodes = part; \
+             var answer = (function(){{ {body} }})(); \
+             if (part.length) answer.hint = {note}; return answer;"
+        ),
+    )
 }
 
 fn query_expression(query: &str, body: &str) -> String {

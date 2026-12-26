@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+mod declared_fonts;
 mod font;
 mod font_context;
 pub mod font_feature_values;

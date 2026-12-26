@@ -1107,17 +1107,68 @@ const STORED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// for it used to cost 30 seconds each time.
 const ABSENT_TARGET_MS: u64 = 6_000;
 
+/// How long an action looks for an element that says just the words of `text=`
+/// before one that has them within a longer text will do.
+const WHOLE_TEXT_FIRST_MS: u64 = 1_000;
+
+/// The words of a `text=` target as whole words of a longer text, as people
+/// and other browser tools mean it: "senden" for a button "Jetzt senden".
+fn within_a_longer_text(selector: &serde_json::Value) -> Option<serde_json::Value> {
+    if selector["type"] != "text" || !selector["flags"].is_null() {
+        return None;
+    }
+    let mut words = String::new();
+    for word in selector["value"].as_str()?.split_whitespace() {
+        if !words.is_empty() {
+            words.push_str(r"\s+");
+        }
+        for ch in word.chars() {
+            if r"\.+*?()|[]{}^$/".contains(ch) {
+                words.push('\\');
+            }
+            words.push(ch);
+        }
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let edge = r"[^\p{L}\p{N}]";
+    let mut looser = selector.clone();
+    looser["value"] = json!(format!("(^|{edge}){words}($|{edge})"));
+    looser["flags"] = json!("iu");
+    Some(looser)
+}
+
+fn is_no_match(error: &str) -> bool {
+    recovery_for_locator_error(error).0 == "NO_MATCH"
+}
+
 /// How soon after an action its first request shows.
 const FIRST_REQUEST_MS: u64 = 40;
 
 /// How long a dialog that offers nothing is waited for.
 const WAITING_DIALOG: Duration = Duration::from_secs(4);
 
+/// How long a dialog may stay as it was after a click in it. Many fade out.
+const CLICKED_DIALOG: Duration = Duration::from_millis(1_500);
+
+/// How long a refused question about cookies may take to go away.
+const REFUSED_CONSENT: Duration = Duration::from_secs(3);
+
+/// The same for a question on a page of its own: the page behind it loads then.
+const REFUSED_ON_ITS_OWN_PAGE: Duration = Duration::from_secs(15);
+
 /// Whether the page is covered by a dialog without anything to act on.
 fn is_waiting_dialog(state: &serde_json::Value) -> bool {
     let scope = &state["working_scope"];
     let its = scope["actionable_refs"].as_array();
     scope["kind"] == "modal" && its.is_some_and(Vec::is_empty)
+}
+
+/// The document an address names; its parts share one address.
+fn without_fragment(url: &Value) -> String {
+    let url = url.as_str().unwrap_or_default();
+    url.split('#').next().unwrap_or_default().to_owned()
 }
 
 fn is_failed_navigation(error: &str) -> bool {
@@ -1129,6 +1180,9 @@ const REMEMBERED_REF_RANGES: usize = 256;
 
 /// How long an action waits for what it asked the server.
 const SETTLE_MS: u64 = 5_000;
+
+/// How long a browser that nobody has opened a session in stays at least.
+const FIRST_SESSION: Duration = Duration::from_secs(10);
 
 struct Daemon {
     socket: PathBuf,
@@ -2787,6 +2841,8 @@ impl Daemon {
                     token,
                     page_id: page.to_owned(),
                     ref_ceiling: range.last,
+                    address: without_fragment(&tree["url"]),
+                    dialog: crate::consent::dialog_mark(&tree),
                 },
             );
         }
@@ -2868,9 +2924,34 @@ impl Daemon {
         }
         let page = adopted.as_deref().unwrap_or(page);
         let is_observed = !self.workflow_defer_observation && terminal_failure.is_none();
-        let observation = is_observed.then(|| {
-            self.observe_page(session_id, page)
-                .map(|state| self.observe_past_waiting(session_id, page, state))
+        let before = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.locator_snapshots.get(page))
+            .map(|snapshot| (snapshot.address.clone(), snapshot.dialog.clone()))
+            .unwrap_or_default();
+        let goes = matches!(
+            request.operation.as_str(),
+            "web.goto" | "web.back" | "web.forward" | "web.reload"
+        );
+        let observation = is_observed.then(|| -> Result<Value, String> {
+            let mut state = self
+                .observe_page(session_id, page)
+                .map(|state| self.observe_past_waiting(session_id, page, state))?;
+            if acted {
+                state = self.observe_past_clicked_dialog(session_id, page, state, before.1);
+            }
+            if goes || (acted && without_fragment(&state["url"]) != before.0) {
+                let (next, refused) = self.refuse_consent(session_id, page, state);
+                state = next;
+                if let Some(name) = refused {
+                    result["cookies"] = json!(format!("refused: {name}"));
+                    if result["url"].is_string() && state["url"].is_string() {
+                        result["url"] = state["url"].clone();
+                    }
+                }
+            }
+            Ok(state)
         });
         let navigation_error = terminal_failure.or_else(|| match observation.as_ref() {
             Some(Err(error)) if is_failed_navigation(error) => Some(error.clone()),
@@ -2934,6 +3015,104 @@ impl Daemon {
             }
         }
         state
+    }
+
+    /// The dialog in which was clicked is still there as it was. Pages let it
+    /// fade out, or close it when the server has answered; shown too early, it
+    /// looks as if the click had missed.
+    fn observe_past_clicked_dialog(
+        &mut self,
+        session_id: &str,
+        page: &str,
+        mut state: Value,
+        before: Option<String>,
+    ) -> Value {
+        let began = Instant::now();
+        while before.is_some()
+            && crate::consent::dialog_mark(&state) == before
+            && began.elapsed() < CLICKED_DIALOG
+        {
+            self.settle(page, 120, SETTLE_MS);
+            match self.observe_page(session_id, page) {
+                Ok(next) => state = next,
+                Err(_) => break,
+            }
+        }
+        state
+    }
+
+    /// A question about cookies over a page just opened is refused, as many
+    /// browsers do it: what was asked for is behind it. Returns the page after
+    /// that and the name of the button. Nothing is ever agreed to, and without
+    /// such a button the question stays.
+    fn refuse_consent(
+        &mut self,
+        session_id: &str,
+        page: &str,
+        mut state: Value,
+    ) -> (Value, Option<String>) {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return (state, None);
+        };
+        if session.keeps_consent {
+            session.refused_consent.remove(page);
+            return (state, None);
+        }
+        let refused = crate::consent::host(&state)
+            .is_some_and(|host| session.refusing_hosts.contains(&host));
+        if refused {
+            session.refused_consent.insert(page.to_owned());
+        } else {
+            session.refused_consent.remove(page);
+        }
+        let Some((reference, name)) = crate::consent::refusal(&state) else {
+            return (state, None);
+        };
+        let Some(selector) = self.observed_selector(session_id, page, reference) else {
+            return (state, None);
+        };
+        // Such a page is left with the click, which may take that long to say so
+        // or not say it at all.
+        let on_its_own_page = crate::consent::is_consent_page(&state);
+        let click = json!({
+            "page": page, "selector": selector, "absentMs": 200,
+            "timeout": if on_its_own_page { 10_000 } else { 2_000 },
+        });
+        let clicked = self.engine_call("locator.click", click).is_ok();
+        if !clicked && !on_its_own_page {
+            return (state, None);
+        }
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.refused_consent.insert(page.to_owned());
+            session.refusing_hosts.extend(crate::consent::host(&state));
+        }
+        let patience = if on_its_own_page {
+            REFUSED_ON_ITS_OWN_PAGE
+        } else {
+            REFUSED_CONSENT
+        };
+        self.settle(page, FIRST_REQUEST_MS, SETTLE_MS);
+        let began = Instant::now();
+        loop {
+            // A page about to be replaced may not answer.
+            if let Ok(next) = self.observe_page(session_id, page) {
+                state = next;
+                if crate::consent::refusal(&state).is_none() {
+                    // A question on a host of its own was about this one.
+                    if let Some(session) = self.sessions.get_mut(session_id) {
+                        session.refusing_hosts.extend(crate::consent::host(&state));
+                    }
+                    return (state, Some(name));
+                }
+            }
+            if !clicked && began.elapsed() >= REFUSED_CONSENT {
+                return (state, None);
+            }
+            if began.elapsed() >= patience {
+                return (state, Some(format!("{name}, but the question is still there")));
+            }
+            self.settle(page, 120, SETTLE_MS);
+        }
     }
 
     /// The window a click opened becomes the tab the next command works on,
@@ -3184,7 +3363,10 @@ impl Daemon {
                                             "scoped observation returned no HTML".to_owned()
                                         })
                                 } else {
-                                    self.engine_call("page.content", json!({ "page": page }))
+                                    self.engine_call(
+                                        "page.content",
+                                        json!({ "page": page, "for_reader": true }),
+                                    )
                                 };
                                 match content {
                                     Ok(value) => match Self::html_from_page_content(&value) {
@@ -3858,9 +4040,13 @@ impl Daemon {
             return protocol_error(request, "web.goto requires url");
         };
         let url = url.to_owned();
+        let consent = request.payload.get("cookies").and_then(Value::as_str);
         match self.with_session_page(request, "web.goto") {
             Err(response) => response,
             Ok((session_id, page)) => {
+                if let Some(session) = self.sessions.get_mut(&session_id) {
+                    session.keeps_consent = consent == Some("keep");
+                }
                 let beside = self.tab_beside_unseen_page(request, &session_id, &page);
                 let kept = beside.is_some().then(|| page.clone()).filter(|page| {
                     self.sessions.get(&session_id).is_some_and(|it| it.tabs.contains(page))
@@ -4495,7 +4681,7 @@ impl Daemon {
         request: &Request,
         session_id: &str,
         page: &str,
-        mut selector: serde_json::Value,
+        selector: serde_json::Value,
     ) -> Result<serde_json::Value, Response> {
         if selector.get("type").and_then(|value| value.as_str()) != Some("ref") {
             return Ok(selector);
@@ -4506,25 +4692,58 @@ impl Daemon {
                 "ref selector requires a positive integer value",
             ));
         };
-        let snapshot = self.sessions.get(session_id).and_then(|session| {
-            session.locator_snapshots.get(page).and_then(|snapshot| {
-                (snapshot.page_id == page && ref_number > 0 && ref_number <= snapshot.ref_ceiling)
-                    .then(|| snapshot.token.clone())
-            })
-        });
-        let Some(snapshot) = snapshot else {
-            return Err(locator_error(
+        self.observed_selector(session_id, page, ref_number).ok_or_else(|| {
+            locator_error(
                 request,
                 "STALE_REF: run web.observe and use a ref from its current page snapshot",
-            ));
+            )
+        })
+    }
+
+    fn observed_selector(&self, session_id: &str, page: &str, reference: u64) -> Option<Value> {
+        let snapshot = self.sessions.get(session_id)?.locator_snapshots.get(page)?;
+        let known = snapshot.page_id == page && reference > 0 && reference <= snapshot.ref_ceiling;
+        known.then(|| {
+            json!({
+                "type": "css",
+                "value": format!("[data-greppy-ref=\"{}:{reference}\"]", snapshot.token),
+                "snapshot": snapshot.token,
+                "observed_ref": reference,
+            })
+        })
+    }
+
+    /// Click the element that says just the words of a `text=` target, else the
+    /// only one that has them within a longer text. Whether it was the latter.
+    fn click_what_says(
+        &mut self,
+        params: serde_json::Value,
+        looser: serde_json::Value,
+    ) -> (Result<serde_json::Value, String>, bool) {
+        let click = "locator.click";
+        let patience = params["absentMs"].as_u64().unwrap_or(ABSENT_TARGET_MS);
+        let mut attempt = params.clone();
+        attempt["absentMs"] = json!(WHOLE_TEXT_FIRST_MS.min(patience));
+        let missing = match self.engine_call(click, attempt.clone()) {
+            Err(error) if is_no_match(&error) => error,
+            outcome => return (outcome, false),
         };
-        selector = json!({
-            "type": "css",
-            "value": format!("[data-greppy-ref=\"{}:{}\"]", snapshot, ref_number),
-            "snapshot": snapshot,
-            "observed_ref": ref_number,
-        });
-        Ok(selector)
+        attempt["selector"] = looser;
+        attempt["absentMs"] = json!(0);
+        let unclear = match self.engine_call(click, attempt) {
+            Err(error) => error,
+            clicked => return (clicked, true),
+        };
+        if patience <= WHOLE_TEXT_FIRST_MS {
+            return (Err(missing), false);
+        }
+        // Nothing or several: the element that says just this may still come.
+        let outcome = self.engine_call(click, params);
+        let several = !is_no_match(&unclear);
+        match outcome {
+            Err(error) if several && is_no_match(&error) => (Err(unclear), false),
+            outcome => (outcome, false),
+        }
     }
 
     fn web_locator_method(
@@ -4562,11 +4781,19 @@ impl Daemon {
                     .get("timeout")
                     .and_then(|value| value.as_u64())
                     .unwrap_or(30_000);
+                // `open` has done already what this click is for.
+                let is_done = method == "locator.click"
+                    && crate::consent::is_refusal_target(&selector)
+                    && self
+                        .sessions
+                        .get(&session_id)
+                        .is_some_and(|session| session.refused_consent.contains(&page));
+                let absent = if is_done { 300 } else { ABSENT_TARGET_MS };
                 let mut params = json!({
                     "page": page,
                     "selector": selector,
                     "timeout": timeout,
-                    "absentMs": ABSENT_TARGET_MS.min(timeout),
+                    "absentMs": absent.min(timeout),
                 });
                 if let Some(object) = extra.as_object() {
                     if let Some(dst) = params.as_object_mut() {
@@ -4575,7 +4802,14 @@ impl Daemon {
                         }
                     }
                 }
-                match self.engine_call(method, params) {
+                let looser = (method == "locator.click")
+                    .then(|| within_a_longer_text(&params["selector"]))
+                    .flatten();
+                let (outcome, within) = match looser {
+                    None => (self.engine_call(method, params), false),
+                    Some(looser) => self.click_what_says(params, looser),
+                };
+                match outcome {
                     Ok(result) => {
                         if method == "locator.inspect" {
                             self.finish_session(&session_id);
@@ -4596,6 +4830,10 @@ impl Daemon {
                             "ok": true,
                             "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
                         });
+                        if within {
+                            response["target"] =
+                                json!("the only element with these words in a longer text");
+                        }
                         if let (Some(dispatch), Some(object)) = (dispatch, response.as_object_mut())
                         {
                             object.insert("dispatch".into(), dispatch);
@@ -4610,6 +4848,19 @@ impl Daemon {
                     }
                     Err(error) => {
                         let response = locator_error(request, error);
+                        let is_absent = |error: &ErrorObject| {
+                            error.code == "NO_MATCH" || error.message.contains("lies outside the page")
+                        };
+                        if is_done && response.error.as_ref().is_some_and(is_absent) {
+                            let done = json!({
+                                "session_id": session_id,
+                                "ok": true,
+                                "cookies": "already refused when the page was opened",
+                                "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
+                            });
+                            return self
+                                .finish_action_with_page_state(request, &session_id, &page, done);
+                        }
                         if method == "locator.inspect" {
                             self.finish_session(&session_id);
                             response
@@ -6473,9 +6724,14 @@ impl Daemon {
     }
 
     fn should_idle_exit(&self) -> bool {
-        self.ever_had_session
-            && self.sessions.is_empty()
-            && self.last_request.elapsed() >= self.idle_ttl
+        // Who started it may still be about to ask for the first session, but
+        // it does not wait for one forever.
+        let patience = if self.ever_had_session {
+            self.idle_ttl
+        } else {
+            self.idle_ttl.max(FIRST_SESSION)
+        };
+        self.sessions.is_empty() && self.last_request.elapsed() >= patience
     }
 
     fn idle_exit(&mut self) {
@@ -6504,10 +6760,7 @@ impl Daemon {
         let stale: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, session)| {
-                session.state != SessionState::Busy
-                    && now.duration_since(session.last_heartbeat) > session.limits.idle_ttl
-            })
+            .filter(|(_, session)| is_left_alone(session, now))
             .map(|(id, _)| id.clone())
             .collect();
         for session_id in stale {
@@ -6874,6 +7127,14 @@ fn locator_error(request: &Request, message: impl Into<String>) -> Response {
         request,
         ErrorObject::new(code, message, request.request_id.clone(), 34, next_action),
     )
+}
+
+/// Whether nobody has used the session for as long as it may be idle. Requests
+/// are handled one after another and this is asked between two of them: one that
+/// is still busy was left so by a request that broke off. It would keep the
+/// browser alive forever.
+fn is_left_alone(session: &Session, now: Instant) -> bool {
+    now.saturating_duration_since(session.last_heartbeat) > session.limits.idle_ttl
 }
 
 fn release_navigation_budget(session: &mut Session) {
@@ -7946,6 +8207,24 @@ mod redirect_chain_tests {
     }
 
     #[test]
+    fn a_text_target_is_also_looked_for_within_a_longer_text() {
+        let looser = super::within_a_longer_text(&json!({"type": "text", "value": "Jetzt  (neu)"}));
+        let looser = looser.expect("a looser target");
+        assert_eq!(looser["flags"], "iu");
+        assert_eq!(
+            looser["value"],
+            r"(^|[^\p{L}\p{N}])Jetzt\s+\(neu\)($|[^\p{L}\p{N}])"
+        );
+        for other in [
+            json!({"type": "text", "value": " "}),
+            json!({"type": "text", "value": "x", "flags": "i"}),
+            json!({"type": "css", "value": "x"}),
+        ] {
+            assert!(super::within_a_longer_text(&other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
     fn missing_target_guidance_differs_from_ambiguous_target_guidance() {
         let request = super::Request::new("locator-diagnostic", "web.click", json!({}));
         let missing = super::locator_error(
@@ -8271,6 +8550,18 @@ mod redirect_chain_tests {
         assert_eq!(sessions["nav"].navigation_network_bytes, 60);
         assert_eq!(sessions["nav"].network_bytes, 180);
         assert_ne!(sessions["nav"].state, super::SessionState::Failed);
+    }
+
+    #[test]
+    fn a_session_that_a_broken_request_left_busy_is_left_alone_like_any_other() {
+        let mut session = super::Session::new("nav", "run", super::NetworkProfile::Research);
+        session.transition(super::SessionState::Ready).unwrap();
+        session.begin_operation("broke off").unwrap();
+        let now = session.last_heartbeat;
+        assert!(!super::is_left_alone(&session, now));
+        assert!(!super::is_left_alone(&session, now + session.limits.idle_ttl));
+        let later = now + session.limits.idle_ttl + std::time::Duration::from_secs(1);
+        assert!(super::is_left_alone(&session, later));
     }
 
     #[test]
