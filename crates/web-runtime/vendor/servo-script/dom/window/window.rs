@@ -3159,6 +3159,7 @@ impl Window {
             property,
             animations,
             document.current_animation_timeline_value(),
+            document.upcast::<Node>().inclusive_descendants_version(),
         ))
     }
 

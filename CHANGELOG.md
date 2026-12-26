@@ -46,6 +46,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   question and took half of the time of such pages.
 - `nomodule` scripts, scripts of other types and pictures with `srcset` are not
   fetched ahead any more.
+- Styles that scripts ask for of elements that are not displayed are resolved
+  once and not for each property, and what a request for a font needs is put
+  together only for such a request. The two were up to a quarter of the
+  processor time of a page.
 - When the last file of a `--deliver` contract is written, its answer also says
   that every file to hand in is there.
 

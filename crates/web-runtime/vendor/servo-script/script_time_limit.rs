@@ -53,7 +53,9 @@ fn used_by_this_thread() -> Duration {
 /// The limit of one script thread.
 pub(crate) struct ScriptTimeLimit {
     step: Arc<Step>,
-    used_before: Cell<Duration>,
+    /// The event that was running when somebody first looked, and the processor
+    /// time used until then. Asking for that time at each event would be costly.
+    first_look: Cell<(u64, Duration)>,
 }
 
 impl ScriptTimeLimit {
@@ -75,7 +77,7 @@ impl ScriptTimeLimit {
         });
         Self {
             step,
-            used_before: Cell::new(Duration::ZERO),
+            first_look: Cell::new((0, Duration::ZERO)),
         }
     }
 
@@ -83,7 +85,6 @@ impl ScriptTimeLimit {
     pub(crate) fn begin(&self) -> bool {
         let is_outermost = self.step.began_ms.load(Ordering::Relaxed) == 0;
         if is_outermost {
-            self.used_before.set(used_by_this_thread());
             self.step.began_ms.store(now_ms(), Ordering::Relaxed);
         }
         is_outermost
@@ -96,12 +97,21 @@ impl ScriptTimeLimit {
     }
 
     pub(crate) fn is_reached(&self) -> bool {
-        self.step.began_ms.load(Ordering::Relaxed) != 0 &&
-            used_by_this_thread().saturating_sub(self.used_before.get()) > LIMIT
+        let began = self.step.began_ms.load(Ordering::Relaxed);
+        if began == 0 {
+            return false;
+        }
+        let used = used_by_this_thread();
+        let (looked_at, used_before) = self.first_look.get();
+        if looked_at != began {
+            self.first_look.set((began, used));
+            return false;
+        }
+        used.saturating_sub(used_before) > LIMIT
     }
 }
 
-/// Has the scripts asked that may be over the limit; they look themselves.
+/// Has the scripts that run for long asked; they look at the time themselves.
 fn watch() {
     loop {
         std::thread::sleep(LOOK_EVERY);
@@ -111,7 +121,7 @@ fn watch() {
         };
         for step in steps {
             let began = step.began_ms.load(Ordering::Relaxed);
-            if began != 0 && Duration::from_millis(now_ms().saturating_sub(began)) > LIMIT {
+            if began != 0 && Duration::from_millis(now_ms().saturating_sub(began)) > LOOK_EVERY {
                 step.js_context.request_interrupt_callback();
             }
         }

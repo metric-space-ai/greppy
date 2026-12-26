@@ -4,7 +4,7 @@
 
 #![expect(unsafe_code)]
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fmt::Debug;
@@ -69,7 +69,7 @@ use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
 use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
 use style::stylist::Stylist;
-use style::traversal::DomTraversal;
+use style::traversal::{DomTraversal, UndisplayedStyleCache};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, FontSize, Length, NonNegativeLength};
@@ -166,6 +166,11 @@ pub struct LayoutThread {
 
     /// Whether the last display list we sent was effectively empty.
     last_display_list_was_empty: Cell<bool>,
+
+    /// The styles scripts asked for of elements that are not displayed, and the
+    /// version of the document they are from. Layout has none for these, and to
+    /// resolve one again for each property asked for is costly.
+    undisplayed_styles: RefCell<(u64, UndisplayedStyleCache)>,
 
     /// Whether a new display list is necessary due to changes to layout or stacking
     /// contexts. This is set to true every time layout changes, even when a display list
@@ -530,8 +535,10 @@ impl Layout for LayoutThread {
         property_id: PropertyId,
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
+        document_version: u64,
     ) -> String {
         with_layout_state(|| {
+            self.forget_undisplayed_styles_before(document_version);
             let node = unsafe { ServoLayoutNode::new(&node) };
             let document = unsafe { node.dangerous_style_node() }.owner_doc();
             let shared_locks = document.shared_style_locks();
@@ -821,6 +828,17 @@ impl Layout for LayoutThread {
 }
 
 impl LayoutThread {
+    fn forget_undisplayed_styles_before(&self, document_version: u64) {
+        let mut styles = self.undisplayed_styles.borrow_mut();
+        if styles.0 != document_version {
+            *styles = (document_version, Default::default());
+        }
+    }
+
+    pub(crate) fn undisplayed_styles(&self) -> RefMut<'_, UndisplayedStyleCache> {
+        RefMut::map(self.undisplayed_styles.borrow_mut(), |styles| &mut styles.1)
+    }
+
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
         config
@@ -871,6 +889,7 @@ impl LayoutThread {
             have_added_user_agent_stylesheets: false,
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
+            undisplayed_styles: Default::default(),
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
@@ -1212,6 +1231,7 @@ impl LayoutThread {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
             None => return Default::default(),
         };
+        self.undisplayed_styles.borrow_mut().1.clear();
 
         let shared_locks = document.shared_style_locks();
         let user_agent_stylesheets = get_ua_stylesheets(&shared_locks.ua_or_user);

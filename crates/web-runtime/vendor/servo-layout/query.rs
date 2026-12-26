@@ -37,6 +37,7 @@ use style::selector_parser::PseudoElement;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
+use selectors::Element as _;
 use style::traversal::resolve_style;
 use style::values::computed::transform::Matrix3D;
 use style::values::computed::{Float, Size};
@@ -278,7 +279,13 @@ pub fn process_resolved_style_request(
         .as_element()
         .is_none_or(|element| element.style_data().is_none())
     {
-        return process_resolved_style_request_for_unstyled_node(context, node, pseudo, property);
+        return process_resolved_style_request_for_unstyled_node(
+            layout_thread,
+            context,
+            node,
+            pseudo,
+            property,
+        );
     }
 
     // We call process_resolved_style_request after performing a whole-document
@@ -580,6 +587,7 @@ fn resolve_grid_template(
 
 #[expect(unsafe_code)]
 pub fn process_resolved_style_request_for_unstyled_node(
+    layout_thread: &LayoutThread,
     context: &SharedStyleContext,
     node: ServoLayoutNode<'_>,
     pseudo: &Option<PseudoElement>,
@@ -596,15 +604,20 @@ pub fn process_resolved_style_request_for_unstyled_node(
         thread_local: &mut tlc,
     };
 
-    let element = node.as_element().unwrap();
-    let styles = resolve_style(
-        &mut context,
-        unsafe { element.dangerous_style_element() },
-        RuleInclusion::All,
-        pseudo.as_ref(),
-        None,
-    );
-    let style = styles.primary();
+    let element = unsafe { node.as_element().unwrap().dangerous_style_element() };
+    let mut known_styles = layout_thread.undisplayed_styles();
+    let known_style = known_styles.get(&element.opaque()).cloned();
+    let style = &known_style.unwrap_or_else(|| {
+        resolve_style(
+            &mut context,
+            element,
+            RuleInclusion::All,
+            pseudo.as_ref(),
+            Some(&mut *known_styles),
+        )
+        .primary()
+        .clone()
+    });
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,

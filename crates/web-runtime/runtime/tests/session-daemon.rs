@@ -4220,6 +4220,62 @@ back 10 LONG 10,20,130,50 35,46,20,10 0,500,50,10 6 130 0 95 0 0,300,LONG,95 0";
     assert_eq!(text.trim(), expected.replace("LONG", width.unwrap_or("?")), "{read}");
 }
 
+/// The styles of what is not displayed are kept between two questions, and must
+/// not outlive any change that they depend on.
+#[test]
+fn styles_of_hidden_elements_follow_each_change() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><style id=sheet>.a{color:rgb(1,1,1)}.a b{color:rgb(2,2,2)}\
+         .c b{color:rgb(3,3,3)}b[lang]{color:rgb(4,4,4)}:checked+b{color:rgb(5,5,5)}\
+         .c i+b{color:rgb(6,6,6)}@media(max-width:1px){b{color:red}}</style>\
+         <div style='display:none'><div id=up class=a><input id=box type=checkbox><b id=it>x</b></div></div>\
+         <pre id=out></pre><script>\
+         var at = id => document.getElementById(id), lines = [], it = at('it');\
+         var look = name => { var s = getComputedStyle(it), one = s.color, two = getComputedStyle(it).color;\
+           lines.push(name + ' ' + one.replace(/\\D+/g, '')[0] + (one === two) + s.fontWeight + getComputedStyle(at('up')).color.replace(/\\D+/g, '')[0]); };\
+         look('first'); at('up').className = 'c'; look('class above'); it.lang = 'de'; look('attribute');\
+         it.removeAttribute('lang'); at('box').checked = true; look('state'); at('box').checked = false; look('state back');\
+         var i = document.createElement('i'); at('up').insertBefore(i, it); look('sibling'); i.remove(); look('sibling gone');\
+         it.style.color = 'rgb(7,7,7)'; look('own'); it.removeAttribute('style');\
+         at('sheet').sheet.insertRule('.c b{color:rgb(8,8,8);font-weight:400}', 5); look('rule');\
+         at('sheet').sheet.deleteRule(5); look('rule gone');\
+         at('up').parentNode.style.color = 'rgb(9,9,9)'; look('inherited');\
+         at('sheet').remove(); look('no sheet'); at('up').parentNode.style.display = 'block'; look('shown');\
+         out.textContent = lines.join('\\n');</script>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-hidden-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_hidden", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_hidden", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    let source = "document.getElementById('out').textContent";
+    let read = call("web.evaluate", json!({ "session_id": id, "source": source }));
+    let expected = "\
+first 2true7001
+class above 3true7000
+attribute 4true7000
+state 5true7000
+state back 3true7000
+sibling 6true7000
+sibling gone 3true7000
+own 7true7000
+rule 8true4000
+rule gone 3true7000
+inherited 3true7009
+no sheet 9true7009
+shown 9true7009";
+    assert_eq!(read["value"].as_str().unwrap_or_default(), expected, "{read}");
+}
+
 /// Modules are fetched once and as CORS wants it, scripts and pictures that the
 /// page does not use are not fetched ahead, and what a frame loads is not
 /// taken for the page.

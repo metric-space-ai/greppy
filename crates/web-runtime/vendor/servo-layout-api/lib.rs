@@ -384,6 +384,7 @@ pub trait Layout {
         property_id: PropertyId,
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
+        document_version: u64,
     ) -> String;
     fn query_resolved_font_style(
         &self,
