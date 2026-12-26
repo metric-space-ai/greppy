@@ -4,6 +4,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [0.4.15] — Unreleased
 
+### Added
+
+- `"ends_when_complete": true` in a `--deliver` contract ends the run with the
+  write that completes its files. In 34 of 34 measured researches the agent
+  then only checked the file once more and said that it was done, which was a
+  third of all tokens it read.
+
 ### Fixed
 
 - `greppy web read` on a PDF or another file no longer prints only "Unknown

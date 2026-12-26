@@ -51,6 +51,7 @@ pub use download::{download, download_text};
 pub use env::{ExecutionEnv, ToolOutcome};
 pub use greppy_env::{
     parse_where_am_i_file_count, run_startup_self_check, GreppyEnv, SelfCheckError, SelfCheckOk,
+    WorkNote,
 };
 pub use model::ModelStream;
 #[path = "../../../assets/prompts/contract.rs"]
