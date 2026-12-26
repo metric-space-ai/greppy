@@ -4168,6 +4168,58 @@ fn blend_modes_are_drawn() {
     }
 }
 
+/// Scripts learn the same sizes and places right after a change, scrolled or
+/// not, whether the node is moved by a transform or stays where it was laid out.
+#[test]
+fn scripts_measure_what_they_just_changed() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><style>body{margin:0;height:3000px}div{position:absolute}</style>\
+         <div id=plain style='left:10px;top:20px;width:100px;height:50px'></div>\
+         <div id=moved style='top:0;left:0;transform:translate(30px,40px);width:200px;height:200px'>\
+         <div id=inner style='left:5px;top:6px;width:20px;height:10px'></div></div>\
+         <div style='top:500px;height:900px;width:50px'>\
+         <p id=sticky style='position:sticky;top:0;margin:0;height:10px'></p></div>\
+         <div id=box style='top:300px;left:0;width:60px;height:40px;overflow:auto'>\
+         <p id=long style='margin:0;height:90px'></p></div>\
+         <pre id=out style='margin-top:1000px'></pre><script>\
+         var at = id => document.getElementById(id), lines = [];\
+         var rect = id => { var r = at(id).getBoundingClientRect();\
+           return [r.left, r.top, r.width, r.height].join(','); };\
+         var all = name => { lines.push([name, at('inner').offsetHeight, at('box').scrollWidth, rect('plain'), rect('inner'), rect('sticky'),\
+           at('inner').offsetTop, at('plain').offsetWidth, at('sticky').offsetTop,\
+           at('box').scrollHeight, at('box').scrollTop, rect('long'), scrollY].join(' ')); };\
+         all('first'); at('plain').style.width = '110px'; at('long').style.height = '95px';\
+         all('grown'); scrollTo(0, 600); at('box').scrollTop = 7; all('scrolled');\
+         at('plain').style.width = '120px'; all('again');\
+         scrollTo(0, 0); at('box').scrollTop = 0; at('plain').style.width = '130px'; all('back');\
+         out.textContent = lines.join('\\n');</script>",
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-measure-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_measure", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_measure", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let read = call("web.read", json!({ "session_id": id, "url": page }));
+    let text = read["source"]["text"].as_str().unwrap_or_default();
+    let expected = "\
+first 10 LONG 10,20,100,50 35,46,20,10 0,500,50,10 6 100 0 90 0 0,300,LONG,90 0
+grown 10 LONG 10,20,110,50 35,46,20,10 0,500,50,10 6 110 0 95 0 0,300,LONG,95 0
+scrolled 10 LONG 10,-580,110,50 35,-554,20,10 0,0,50,10 6 110 100 95 7 0,-307,LONG,95 600
+again 10 LONG 10,-580,120,50 35,-554,20,10 0,0,50,10 6 120 100 95 7 0,-307,LONG,95 600
+back 10 LONG 10,20,130,50 35,46,20,10 0,500,50,10 6 130 0 95 0 0,300,LONG,95 0";
+    // How much room a scrollbar takes is not the point here.
+    let width = text.split("90 0 0,300,").nth(1).and_then(|rest| rest.split(',').next());
+    assert_eq!(text.trim(), expected.replace("LONG", width.unwrap_or("?")), "{read}");
+}
+
 /// Modules are fetched once and as CORS wants it, scripts and pictures that the
 /// page does not use are not fetched ahead, and what a frame loads is not
 /// taken for the page.

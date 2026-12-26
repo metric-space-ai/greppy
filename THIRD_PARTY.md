@@ -173,6 +173,8 @@ The web runtime links `swgl`, the software renderer of WebRender (Mozilla Public
 License 2.0, unmodified, from crates.io), and carries a modified copy of
 `servo-fonts` in `crates/web-runtime/vendor/servo-fonts` (MPL-2.0; the change is
 in `platform/freetype/font_list.rs`).
+`servo-layout-api` in `crates/web-runtime/vendor/servo-layout-api` (MPL-2.0) has
+two more queries; the changed places in it carry the word `greppy`.
 
 ### DejaVu fonts
 

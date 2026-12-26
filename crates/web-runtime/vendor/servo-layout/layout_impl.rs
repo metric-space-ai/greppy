@@ -86,13 +86,13 @@ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
 use crate::dom::NodeExt;
 use crate::query::{
-    find_character_offset_in_fragment_descendants, get_the_text_steps, process_box_area_request,
-    process_box_areas_request, process_client_rect_request,
+    find_character_offset_in_fragment_descendants, get_the_text_steps, is_moved_after_layout,
+    is_sticky, process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
-    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
-    process_resolved_font_style_query, process_resolved_style_request,
-    process_scroll_container_query,
+    process_node_scroll_area_request, process_offset_parent_query, process_offset_size_query,
+    process_padding_request, process_resolved_font_style_query, process_resolved_style_request,
+    process_scroll_container_query, process_scrolling_size_query,
 };
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
 use crate::{BoxTree, FragmentTree};
@@ -185,6 +185,9 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// greppy: the viewport of the last reflow.
+    viewport_details: Cell<ViewportDetails>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -406,8 +409,11 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            let places_node =
+                !exclude_transform_and_inline && self.ensure_tree_that_places(node);
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            let stacking_context_tree =
+                stacking_context_tree.as_ref().filter(|_| places_node);
             process_box_area_request(
                 self,
                 stacking_context_tree,
@@ -432,8 +438,10 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            let places_node = self.ensure_tree_that_places(node);
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            let stacking_context_tree =
+                stacking_context_tree.as_ref().filter(|_| places_node);
             Some(process_box_areas_request(
                 self,
                 stacking_context_tree,
@@ -471,11 +479,34 @@ impl Layout for LayoutThread {
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
+            if self.fragment_tree.borrow().is_none() {
+                return None;
+            }
+            // Neither transforms nor what is scrolled count here.
+            let places_node = is_sticky(node) && {
+                if self.stacking_context_tree.borrow().is_none() ||
+                    self.need_new_stacking_context_tree.get()
+                {
+                    self.build_stacking_context_tree(self.viewport_details.get());
+                }
+                true
+            };
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
-            process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
+            let scroll_tree = stacking_context_tree
+                .as_ref()
+                .filter(|_| places_node)
+                .map(|tree| &tree.paint_info.scroll_tree);
+            process_offset_parent_query(self, scroll_tree, node)
         })
         .unwrap_or_default()
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            process_offset_size_query(node)
+        })
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -563,6 +594,14 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
             process_node_scroll_area_request(self, node, self.fragment_tree.borrow().clone())
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_scrolling_size(&self, node: TrustedNodeAddress) -> Size2D<i32, CSSPixel> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            process_scrolling_size_query(node)
         })
     }
 
@@ -844,6 +883,7 @@ impl LayoutThread {
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
+            viewport_details: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -902,7 +942,7 @@ impl LayoutThread {
 
         // If we have a fragment tree and it's up-to-date and this reflow
         // doesn't need more reflow results, we can skip the rest of layout.
-        let necessary_phases = ReflowPhases::necessary(&reflow_request.reflow_goal);
+        let necessary_phases = self.necessary_phases(&reflow_request.reflow_goal);
         if necessary_phases.is_empty() {
             return true;
         }
@@ -1010,6 +1050,7 @@ impl LayoutThread {
     )]
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
+        self.viewport_details.set(reflow_request.viewport_details);
 
         if self.can_skip_reflow_request_entirely(&reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
@@ -1306,6 +1347,8 @@ impl LayoutThread {
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
+            // greppy: a query may want to know places before that tree is built again.
+            self.need_containing_block_calculation.set(true);
         }
         if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
@@ -1394,8 +1437,60 @@ impl LayoutThread {
         )
     }
 
+    /// greppy: scripts ask for sizes and places while they build a page, often
+    /// once for every change they make. Where nothing is scrolled, these answers
+    /// come from the fragment tree, and the tree of stacking contexts, which costs
+    /// more than the layout itself, is only built for a node that is moved after it.
+    fn necessary_phases(&self, reflow_goal: &ReflowGoal) -> ReflowPhases {
+        if matches!(
+            reflow_goal,
+            ReflowGoal::LayoutQuery(
+                QueryMsg::BoxArea |
+                    QueryMsg::BoxAreas |
+                    QueryMsg::ScrollingAreaOrOffsetQuery
+            )
+        ) && !self.is_scrolled() ||
+            matches!(
+                reflow_goal,
+                ReflowGoal::LayoutQuery(QueryMsg::OffsetParentQuery)
+            )
+        {
+            return ReflowPhases::empty();
+        }
+        ReflowPhases::necessary(reflow_goal)
+    }
+
+    fn is_scrolled(&self) -> bool {
+        self.stacking_context_tree
+            .borrow()
+            .as_ref()
+            .is_some_and(|tree| {
+                tree.paint_info
+                    .scroll_tree
+                    .scroll_offsets()
+                    .values()
+                    .any(|offset| *offset != LayoutVector2D::zero())
+            })
+    }
+
+    /// greppy: `false` if the node is where its layout put it, so that no tree
+    /// is needed to say where that is.
+    fn ensure_tree_that_places(&self, node: ServoLayoutNode<'_>) -> bool {
+        let is_current = self.stacking_context_tree.borrow().is_some() &&
+            !self.need_new_stacking_context_tree.get();
+        if is_current {
+            return true;
+        }
+        if !self.is_scrolled() && !is_moved_after_layout(node) {
+            return false;
+        }
+        self.build_stacking_context_tree(self.viewport_details.get());
+        true
+    }
+
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
-        if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+        if !self
+            .necessary_phases(&reflow_request.reflow_goal)
             .contains(ReflowPhases::StackingContextTreeConstruction)
         {
             return false;

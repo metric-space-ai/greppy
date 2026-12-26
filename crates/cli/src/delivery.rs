@@ -158,6 +158,8 @@ impl Contract {
             .filter(|file| file.schema.is_some())
             .cloned()
             .collect();
+        // What is left to do is known when nothing but these files was asked for.
+        let all = self.check.is_none().then(|| self.files.clone());
         let at_start = files.iter().map(|file| state(&worktree.join(&file.path)));
         let seen = std::sync::Mutex::new(at_start.collect::<Vec<_>>());
         (!files.is_empty()).then_some(move |worktree: &Path| {
@@ -171,7 +173,14 @@ impl Contract {
                 }
                 *seen = now;
             }
-            (!notes.is_empty()).then(|| notes.join("\n"))
+            if notes.is_empty() {
+                return None;
+            }
+            let ready = |all: &Vec<Expected>| all.iter().all(|file| file.is_ready(worktree));
+            if all.as_ref().is_some_and(ready) {
+                notes.push("every file to hand in is there and passes these checks".to_owned());
+            }
+            Some(notes.join("\n"))
         })
     }
 
@@ -315,6 +324,21 @@ impl Expected {
                 ),
             },
         }
+    }
+
+    /// Whether nothing is missing from this file as far as it can be checked.
+    fn is_ready(&self, worktree: &Path) -> bool {
+        let place = worktree.join(&self.path);
+        let Ok(entry) = std::fs::symlink_metadata(&place) else {
+            return !self.required;
+        };
+        if self.directory {
+            return std::fs::read_dir(&place).is_ok_and(|mut files| files.next().is_some());
+        }
+        entry.is_file()
+            && self.schema.as_ref().is_none_or(|schema| {
+                read_json(&place).is_ok_and(|data| schema.errors(&data).is_empty())
+            })
     }
 
     fn covers(&self, path: &str) -> bool {

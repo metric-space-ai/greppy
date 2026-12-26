@@ -309,6 +309,25 @@ fn a_written_file_is_answered_with_what_its_schema_says() {
 }
 
 #[test]
+fn the_last_file_to_hand_in_is_named_as_the_last() {
+    let desk = Desk::new(true);
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"grade": 1}"#),
+        write("note.txt", "why"),
+        write("result.json", r#"{"grade": 2}"#),
+        Say::Text("Done\nStatus: done"),
+    ]);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}},
+        "note.txt"]}"#;
+    let (code, _) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(code, 0);
+    let requests = requests.lock().unwrap();
+    let whole = "every file to hand in is there";
+    let told: Vec<bool> = requests[1..4].iter().map(|it| it.contains(whole)).collect();
+    assert_eq!(told, [false, false, true]);
+}
+
+#[test]
 fn what_stays_red_ends_as_partial_with_its_reason() {
     let desk = Desk::new(true);
     let (endpoint, requests) = model(vec![

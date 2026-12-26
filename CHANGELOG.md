@@ -2,6 +2,31 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [0.4.15] — Unreleased
+
+### Fixed
+
+- `greppy web read` on a PDF or another file no longer prints only "Unknown
+  content type" when it is the first page of a session. The document stood
+  before the last bytes of the file were there; now they are waited for.
+- Pages that blend with `screen` or `exclusion` no longer end the browser engine.
+- Scripts of type `module` from another host run. They were fetched ahead
+  without the `Origin` header, and the stored answer then failed the CORS check;
+  the store also returned answers for requests that differ in a header its
+  `Vary` names.
+- What a frame of a page loads by itself no longer counts as the page's own
+  answer, which gave a wrong status or let the page run into the time limit.
+
+### Changed
+
+- Scripts that ask for sizes and places while they build a page get their answer
+  from the layout alone. The tree of painting layers was rebuilt for every such
+  question and took half of the time of such pages.
+- `nomodule` scripts, scripts of other types and pictures with `srcset` are not
+  fetched ahead any more.
+- When the last file of a `--deliver` contract is written, its answer also says
+  that every file to hand in is there.
+
 ## [0.4.14] — 2026-12-26
 
 ### Index

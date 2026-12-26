@@ -51,7 +51,8 @@ use crate::display_list::{StackingContextTree, au_rect_to_length_rect};
 use crate::dom::NodeExt;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo, TextFragment,
+    BoxFragment, ContainingBlockCalculation, Fragment, FragmentFlags, FragmentTree,
+    SpecificLayoutInfo, TextFragment,
 };
 use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
@@ -60,15 +61,50 @@ use crate::taffy::SpecificTaffyGridInfo;
 /// Get a scroll node that would represents this [`ServoLayoutNode`]'s transform and
 /// calculate its cumulative transform from its root scroll node to the scroll node.
 fn root_transform_for_layout_node(
-    scroll_tree: &ScrollTree,
+    stacking_context_tree: Option<&StackingContextTree>,
     node: ServoLayoutNode<'_>,
 ) -> Option<FastLayoutTransform> {
     let fragments = node.fragments_for_pseudo(None);
     let box_fragment = fragments
         .first()
         .and_then(Fragment::retrieve_box_fragment)?;
+    let Some(stacking_context_tree) = stacking_context_tree else {
+        return Some(FastLayoutTransform::identity());
+    };
     let scroll_tree_node_id = box_fragment.spatial_tree_node()?;
-    Some(scroll_tree.cumulative_node_to_root_transform(scroll_tree_node_id))
+    Some(
+        stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .cumulative_node_to_root_transform(scroll_tree_node_id),
+    )
+}
+
+/// greppy: whether something other than its layout can place this node: a
+/// transform or `position: sticky`, on itself or on what it is in.
+pub(crate) fn is_moved_after_layout(node: ServoLayoutNode<'_>) -> bool {
+    is_in_a_box(node, |style| {
+        style.has_transform_or_perspective_style() ||
+            style.get_box().position == Position::Sticky
+    })
+}
+
+pub(crate) fn is_sticky(node: ServoLayoutNode<'_>) -> bool {
+    is_in_a_box(node, |style| style.get_box().position == Position::Sticky)
+}
+
+fn is_in_a_box(node: ServoLayoutNode<'_>, is_such: fn(&ComputedValues) -> bool) -> bool {
+    let mut current = Some(node);
+    while let Some(node) = current {
+        if style_and_flags_for_node(&node).is_some_and(|(style, _)| is_such(&style)) {
+            return true;
+        }
+        #[expect(unsafe_code)]
+        {
+            current = unsafe { node.dangerous_flat_tree_parent() };
+        }
+    }
+    false
 }
 
 pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<PhysicalSides> {
@@ -92,7 +128,7 @@ pub(crate) fn process_padding_request(node: ServoLayoutNode<'_>) -> Option<Physi
 
 pub(crate) fn process_box_area_request(
     layout_thread: &LayoutThread,
-    stacking_context_tree: &StackingContextTree,
+    stacking_context_tree: Option<&StackingContextTree>,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
     exclude_transform_and_inline: bool,
@@ -117,7 +153,7 @@ pub(crate) fn process_box_area_request(
     }
 
     let Some(transform) =
-        root_transform_for_layout_node(&stacking_context_tree.paint_info.scroll_tree, node)
+        root_transform_for_layout_node(stacking_context_tree, node)
     else {
         return Some(Rect::new(rect_union.origin, Size2D::zero()));
     };
@@ -127,7 +163,7 @@ pub(crate) fn process_box_area_request(
 
 pub(crate) fn process_box_areas_request(
     layout_thread: &LayoutThread,
-    stacking_context_tree: &StackingContextTree,
+    stacking_context_tree: Option<&StackingContextTree>,
     node: ServoLayoutNode<'_>,
     area: BoxAreaType,
 ) -> CSSPixelRectVec {
@@ -137,7 +173,7 @@ pub(crate) fn process_box_areas_request(
         .filter_map(move |fragment| fragment.cumulative_box_area_rect(area, layout_thread.into()));
 
     let Some(transform) =
-        root_transform_for_layout_node(&stacking_context_tree.paint_info.scroll_tree, node)
+        root_transform_for_layout_node(stacking_context_tree, node)
     else {
         return fragments
             .map(|rect| Rect::new(rect.origin, Size2D::zero()))
@@ -189,7 +225,7 @@ pub fn process_node_scroll_area_request(
         Some(node) => node
             .fragments_for_pseudo(None)
             .first()
-            .map(|fragment| fragment.scrolling_area(layout_thread))
+            .map(|fragment| fragment.scrolling_area(layout_thread.into()))
             .unwrap_or_default(),
         None => tree
             .scrollable_overflow()
@@ -202,6 +238,31 @@ pub fn process_node_scroll_area_request(
     )
     .round()
     .to_i32()
+}
+
+/// greppy: the size of the first box, as [`process_offset_parent_query`] has it.
+pub(crate) fn process_offset_size_query(node: ServoLayoutNode<'_>) -> Size2D<Au, CSSPixel> {
+    // Only the place in the rectangle needs the calculation that is left out.
+    let without_place = ContainingBlockCalculation::AlreadyDoneWithStackingContextTree;
+    node.fragments_for_pseudo(None)
+        .first()
+        .and_then(|fragment| fragment.cumulative_box_area_rect(BoxAreaType::Border, without_place))
+        .map(|rect| rect.size)
+        .unwrap_or_default()
+}
+
+/// greppy: the size of what [`process_node_scroll_area_request`] finds.
+pub(crate) fn process_scrolling_size_query(node: ServoLayoutNode<'_>) -> Size2D<i32, CSSPixel> {
+    let without_place = ContainingBlockCalculation::AlreadyDoneWithStackingContextTree;
+    node.fragments_for_pseudo(None)
+        .first()
+        .map(|fragment| fragment.scrolling_area(without_place).size)
+        .unwrap_or_default()
+        .to_vector()
+        .map(Au::to_f32_px)
+        .to_size()
+        .round()
+        .to_i32()
 }
 
 /// Return the resolved value of property for a given (pseudo)element.
@@ -671,7 +732,7 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
 #[inline]
 pub fn process_offset_parent_query(
     layout_thread: &LayoutThread,
-    scroll_tree: &ScrollTree,
+    scroll_tree: Option<&ScrollTree>,
     node: ServoLayoutNode<'_>,
 ) -> Option<OffsetParentResponse> {
     // Only consider the first fragment of the node found as per a
@@ -696,7 +757,8 @@ pub fn process_offset_parent_query(
     let cumulative_sticky_offsets = fragment
         .retrieve_box_fragment()
         .and_then(|box_fragment| box_fragment.spatial_tree_node())
-        .map(|node_id| {
+        .zip(scroll_tree)
+        .map(|(node_id, scroll_tree)| {
             scroll_tree
                 .cumulative_sticky_offsets(node_id)
                 .map(Au::from_f32_px)
@@ -755,7 +817,8 @@ pub fn process_offset_parent_query(
     .translate(
         cumulative_sticky_offsets
             .and_then(|_| parent_fragment.spatial_tree_node())
-            .map(|node_id| {
+            .zip(scroll_tree)
+            .map(|(node_id, scroll_tree)| {
                 scroll_tree
                     .cumulative_sticky_offsets(node_id)
                     .map(Au::from_f32_px)

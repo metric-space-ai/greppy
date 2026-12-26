@@ -3018,9 +3018,8 @@ impl Window {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>> {
-        let layout = self.layout.borrow();
-        layout.ensure_stacking_context_tree(self.viewport_details.get());
-        layout.query_box_area(
+        // greppy: the query builds the stacking context tree itself if it needs one.
+        self.layout.borrow().query_box_area(
             node.to_trusted_node_address(),
             area,
             exclude_transform_and_inline,
@@ -3072,6 +3071,20 @@ impl Window {
         self.layout
             .borrow()
             .query_scrolling_area(node.map(Node::to_trusted_node_address))
+    }
+
+    pub(crate) fn scrolling_size_query(&self, node: &Node) -> Size2D<i32, CSSPixel> {
+        self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
+        self.layout
+            .borrow()
+            .query_scrolling_size(node.to_trusted_node_address())
+    }
+
+    pub(crate) fn offset_size_query(&self, node: &Node) -> Size2D<Au, CSSPixel> {
+        self.layout_reflow(QueryMsg::OffsetParentQuery);
+        self.layout
+            .borrow()
+            .query_offset_size(node.to_trusted_node_address())
     }
 
     pub(crate) fn scroll_offset_query(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
