@@ -4220,6 +4220,47 @@ back 10 LONG 10,20,130,50 35,46,20,10 0,500,50,10 6 130 0 95 0 0,300,LONG,95 0";
     assert_eq!(text.trim(), expected.replace("LONG", width.unwrap_or("?")), "{read}");
 }
 
+/// What the parser made of a large script is used again for the next page, which
+/// must get a script of its own.
+#[test]
+fn a_large_script_starts_afresh_on_each_page() {
+    let padding = (0..900).fold(String::new(), |text, i| {
+        text + &format!("function unused{i}(a) {{ return a + {i}; }}\n")
+    });
+    let (_owner, page) = serve_fixture(format!(
+        "<!DOCTYPE html><pre id=out></pre><script>{padding}\
+         var count = (typeof count === 'number' ? count : 0) + 1;\
+         class Box {{ constructor(n) {{ this.n = n; }} twice() {{ return this.n * 2; }} }}\
+         var outer = n => {{ let kept = n; return () => ++kept; }}, next = outer(count);\
+         next(); (async () => {{ await null; let where = '';\
+           try {{ null.x; }} catch (e) {{ where = /:\\d+:\\d+/.exec(e.stack)[0]; }}\
+           out.textContent = [count, next(), new Box(4).twice(), unused7(1), unused899.toString().length,\
+             eval('count + 1'), window.left === undefined, where].join(' '); window.left = 1; }})();</script>"
+    ));
+    let socket = std::env::temp_dir().join(format!("greppy-web-again-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_again", |command| {
+        command.arg("--fixture-url").arg(&page);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_again", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let source = "document.getElementById('out').textContent";
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        call("web.goto", json!({ "session_id": id, "url": page }));
+        let read = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        seen.push(read["value"].as_str().unwrap_or_default().to_owned());
+    }
+    assert!(seen[0].starts_with("1 3 8 8 41 2 true :"), "{seen:?}");
+    assert!(seen.iter().all(|text| *text == seen[0]), "{seen:?}");
+}
+
 /// The styles of what is not displayed are kept between two questions, and must
 /// not outlive any change that they depend on.
 #[test]

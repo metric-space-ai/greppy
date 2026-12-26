@@ -21,6 +21,7 @@ extern crate malloc_size_of_derive;
 extern crate stylo_atoms;
 
 mod animations;
+mod compiled_scripts;
 mod css;
 mod script_window_proxies;
 #[macro_use]

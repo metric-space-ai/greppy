@@ -50,6 +50,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   once and not for each property, and what a request for a font needs is put
   together only for such a request. The two were up to a quarter of the
   processor time of a page.
+- Large scripts that the next page of the same site uses as well are parsed
+  once.
 - When the last file of a `--deliver` contract is written, its answer also says
   that every file to hand in is there.
 

@@ -13,12 +13,10 @@ use js::jsapi::{ExceptionStackBehavior, Heap, JSScript, SetScriptPrivate};
 use js::jsval::{PrivateValue, UndefinedValue};
 use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
-    Compile1, JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
+    JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate,
     JS_IsExceptionPending, JS_SetPendingException,
 };
-use js::rust::{
-    CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
-};
+use js::rust::{CompileOptionsWrapper, HandleValue, MutableHandleValue};
 use script_bindings::cformat;
 use script_bindings::settings_stack::run_a_script;
 use script_bindings::trace::RootedTraceableBox;
@@ -88,7 +86,7 @@ impl GlobalScope {
         line_number: u32,
         external: bool,
     ) -> ClassicScript {
-        let mut source = if self.unminified_js_dir().is_some() {
+        let source = if self.unminified_js_dir().is_some() {
             let mut script_source = ModuleSource {
                 source,
                 unminified_dir: self.unminified_js_dir(),
@@ -96,9 +94,9 @@ impl GlobalScope {
                 url: url.clone(),
             };
             unminify_js(&mut script_source);
-            transform_str_to_source_text(&script_source.source)
+            script_source.source
         } else {
-            transform_str_to_source_text(&source)
+            source
         };
 
         // TODO Step 1. If mutedErrors is true, then set baseURL to about:blank.
@@ -119,7 +117,14 @@ impl GlobalScope {
         );
 
         // Step 10. Let result be ParseScript(source, settings's realm, script).
-        rooted!(&in(cx) let compiled_script = unsafe { Compile1(cx, options.ptr, &mut source) });
+        let described_by = (
+            url.as_str(),
+            introduction_type,
+            matches!(muted_errors, ErrorReporting::Muted),
+            line_number,
+        );
+        rooted!(&in(cx) let compiled_script =
+            crate::compiled_scripts::compile(cx, &source, &options, described_by));
 
         // Step 11. If result is a list of errors, then:
         let record = if compiled_script.get().is_null() {
