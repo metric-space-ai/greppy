@@ -1317,6 +1317,18 @@ impl Pass<'_> {
             .filter(|item| !item.function)
             .map(|item| (item.line, text(&item.name)))
             .collect();
+        // What stands before a name in the tokens of a Rust macro.
+        let mut paths: HashMap<(u32, &str), Option<String>> = HashMap::new();
+        if self.language == "rust" {
+            for item in &uses {
+                let path = rust_path_to(self.source, &item.name);
+                let place = (item.line, text(&item.name));
+                let known = paths.entry(place).or_insert_with(|| path.clone());
+                if *known != path {
+                    *known = None;
+                }
+            }
+        }
         // In these, a method and a variable of one name do not hide each other.
         let apart = matches!(self.language, "java" | "php" | "ruby");
         // `let half = half(2)` still calls the function.
@@ -1412,7 +1424,10 @@ impl Pass<'_> {
             let place = (edge.line, name.unwrap_or(""));
             let alone = names_here.contains(&place) && !members.contains(&place);
             if plain && bare && edge.edge_type == "USAGE" && alone {
-                edge.properties["bare"] = json!(true);
+                match paths.get(&place).cloned().flatten() {
+                    Some(path) => edge.properties["ref_path"] = json!(path),
+                    None => edge.properties["bare"] = json!(true),
+                }
             }
             true
         });
@@ -1456,7 +1471,9 @@ impl Pass<'_> {
             if item.function {
                 properties["ref_function"] = json!(true);
             }
-            if bare && !item.function {
+            if let Some(path) = paths.get(&(item.line, name)).cloned().flatten() {
+                properties["ref_path"] = json!(path);
+            } else if bare && !item.function {
                 properties["bare"] = json!(true);
             }
             // These two languages keep uses of values and of types apart.
@@ -1494,6 +1511,23 @@ pub(crate) fn is_after_name(language: &str, source: &[u8], place: &Range<usize>)
         && before
             .split(|byte| !is_part(byte))
             .any(|word| word == &source[place.clone()])
+}
+
+/// `mpsc::channel` for the `channel` at `name`, and nothing for a name alone or
+/// behind `Vec::<u8>::`.
+fn rust_path_to(source: &[u8], name: &Range<usize>) -> Option<String> {
+    let is_part = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80;
+    let mut start = name.start;
+    while let Some(before) = source[..start].strip_suffix(b"::") {
+        let first = before.iter().rposition(|byte| !is_part(byte));
+        let first = first.map_or(0, |at| at + 1);
+        if first == before.len() {
+            return None;
+        }
+        start = first;
+    }
+    let path = source.get(start..name.end).filter(|_| start < name.start)?;
+    std::str::from_utf8(path).ok().map(str::to_string)
 }
 
 /// The names in `line` that stand behind a dot or an arrow.

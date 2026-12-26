@@ -237,7 +237,7 @@ impl Store {
                 false,
             ),
         };
-        let mut stmt = self.conn().prepare(sql)?;
+        let mut stmt = self.conn().prepare_cached(sql)?;
         let rows = if has_type {
             stmt.query_map(
                 params![source_id, edge_type.unwrap(), limit as i64],
@@ -278,7 +278,7 @@ impl Store {
                 false,
             ),
         };
-        let mut stmt = self.conn().prepare(sql)?;
+        let mut stmt = self.conn().prepare_cached(sql)?;
         let rows = if has_type {
             stmt.query_map(
                 params![target_id, edge_type.unwrap(), limit as i64],

@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 
+use serde_json::Value as Json;
 use tree_sitter::Node;
 
-use crate::extract::{enclosing_impl_type, rust_receiver_type_owner};
+use crate::extract::{enclosing_impl_type, rust_holds_another, rust_receiver_type_owner};
 use crate::up::{by_name, Up};
 
 const MAX_DEPTH: usize = 12;
@@ -38,9 +39,24 @@ pub(crate) fn owner(source: &[u8], value: Node<'_>) -> Option<String> {
         ways: false,
     };
     match pass.value(value, 0)? {
-        Ty::One(ty) => rust_receiver_type_owner(source, ty, value),
+        Ty::One(ty) => rust_receiver_type_owner(source, ty, value).filter(|name| {
+            // `x.as_ref()` of `x: &dyn AsRef<Box>` is a `Box`.
+            value.kind() != "call_expression" || !matches!(&**name, "AsRef" | "AsMut" | "Borrow")
+        }),
         Ty::Named(name) => Some(name),
         Ty::Many(_) | Ty::Option(_) | Ty::Pairs(..) | Ty::Way(_) => None,
+    }
+}
+
+/// The path to [`owner`], where the type is written with one.
+pub(crate) fn owner_path(source: &[u8], value: Node<'_>) -> Option<String> {
+    let pass = Pass {
+        source,
+        ways: false,
+    };
+    match pass.value(value, 0)? {
+        Ty::One(ty) => crate::extract::rust_receiver_type_path(source, ty),
+        _ => None,
     }
 }
 
@@ -53,6 +69,11 @@ pub(crate) fn owner(source: &[u8], value: Node<'_>) -> Option<String> {
 /// - `*` an element of a list, a map or an `Option`; `[]` what an index gives
 /// - `?` what `?`, `Some(…)` and `Ok(…)` take out, `!` what `Err(…)` does
 /// - `+Vec` a list of it, and so on
+/// - `run(#1|0)` what the first parameter of the function gets that the method
+///   `run` takes as its second argument, `self` being the first; `*map(#1|0)`
+///   likewise, or an element of a list, `takes 0 run` the type of the function
+///   that the function `run` takes first and `run(#1)` that of a method, `|0` what the first parameter of a
+///   function gets, `()` what it gives
 /// - `const NAME` what another file declares, `variant Kind::One` the values in
 ///   a variant, and after U+001F the ways to the
 ///   parts of a tuple, or to the other side of `zip()`, as JSON
@@ -556,6 +577,11 @@ impl Pass<'_> {
                 self.result(node, depth + 1)
             }
             "call_expression" => self.way_of_call(node, depth),
+            "closure_expression" => {
+                let ty = field(node, "return_type").map(|ty| self.written(ty));
+                let gives = ty.unwrap_or_else(|| self.result(field(node, "body")?, depth + 1));
+                Some(gives?.then("+Fn"))
+            }
             _ => None,
         }
     }
@@ -610,6 +636,17 @@ impl Pass<'_> {
                 },
                 _ => object()?.then(format!("{method}(|)")),
             });
+        }
+        // `(self.make)(1)`, or `make(1)` where it is a variable.
+        let variable = match function.kind() {
+            "parenthesized_expression" | "call_expression" => {
+                Some(self.value(function, depth + 1)?)
+            }
+            "identifier" if !is_type_name(self.text(function)) => self.binding(function, depth + 1),
+            _ => None,
+        };
+        if let Some(variable) = variable {
+            return Some(variable.then("()"));
         }
         let first = || self.value(*arguments.first()?, depth + 1);
         let path = self.text(function);
@@ -745,6 +782,13 @@ impl Pass<'_> {
             _ => self.value(object, depth + 1)?,
         };
         match (object, method) {
+            // A `RefCell` gives what it holds, which the way to it tells.
+            (Ty::One(ty), "borrow" | "borrow_mut")
+                if rust_receiver_type_owner(self.source, ty, node)
+                    .is_some_and(|owner| rust_holds_another(&owner)) =>
+            {
+                None
+            }
             (ty, "clone" | "as_ref" | "as_mut" | "borrow" | "borrow_mut" | "to_owned") => Some(ty),
             (
                 ty @ (Ty::Many(_) | Ty::Option(_) | Ty::Pairs(..)),
@@ -959,21 +1003,34 @@ impl Pass<'_> {
 
     /// The parameter of a closure that a list or an `Option` calls.
     fn parameter<'t>(&self, closure: Node<'t>, name: &str, depth: usize) -> Option<Option<Ty<'t>>> {
-        let parameters = named(field(closure, "parameters")?);
-        let count = parameters.len();
-        let (at, parameter) = parameters.into_iter().enumerate().find(|(_, parameter)| {
+        let list = field(closure, "parameters")?;
+        let parameter = named(list).into_iter().find(|parameter| {
             let pattern = field(*parameter, "pattern").unwrap_or(*parameter);
             self.bound(pattern, name, || None).is_some()
         })?;
+        // `_` has no node of its own that is named.
+        let commas = around(list).into_iter().filter(|part| part.kind() == ",");
+        let (before, after): (Vec<_>, Vec<_>) =
+            commas.partition(|comma| comma.start_byte() < parameter.start_byte());
+        let (at, is_last) = (before.len(), after.is_empty());
         if let (Some(pattern), Some(ty)) = (field(parameter, "pattern"), field(parameter, "type")) {
             return self.bound(pattern, name, || self.written(ty));
         }
         self.bound(parameter, name, || {
+            if self.ways {
+                if let Some(wanted) = self.wanted(closure, depth) {
+                    return Some(wanted?.then(format!("|{at}")));
+                }
+            }
             let call = closure.up()?.up()?;
             let function = field(call, "function")?;
             let object = field(function, "value")?;
             let method = self.text(field(function, "field")?);
-            let folds = method == "fold" && at + 1 == count;
+            let folds = method == "fold" && is_last;
+            let place = named(closure.up()?)
+                .iter()
+                .position(|one| *one == closure)?
+                + 1;
             let of_error = matches!(
                 method,
                 "map_err" | "unwrap_or_else" | "or_else" | "is_err_and"
@@ -981,14 +1038,95 @@ impl Pass<'_> {
             if self.ways && of_error {
                 return Some(self.value(object, depth + 1)?.then("!"));
             }
-            if self.ways && matches!(method, "then" | "then_some" | "with") {
-                return None;
+            let is_asked = asks_elements(method) || folds;
+            if self.ways {
+                let star = if is_asked { "*" } else { "" };
+                let step = format!("{star}{method}(#{place}|{at})");
+                return Some(self.value(object, depth + 1)?.then(step));
             }
-            if !asks_elements(method) && !folds {
+            if !is_asked {
                 return None;
             }
             self.element(self.value(object, depth + 1)?)
         })
+    }
+
+    /// The type that the place of `closure` asks for, if it is one that says
+    /// so: `let f: Cb = Box::new(|x| …)`, `Shop { on: |x| … }`, `run(|x| …)`.
+    /// `None` is the argument of a method.
+    fn wanted<'t>(&self, closure: Node<'t>, depth: usize) -> Option<Option<Ty<'t>>> {
+        let mut value = closure;
+        let mut around = value.up()?;
+        let mut within = 0;
+        let ty = loop {
+            match around.kind() {
+                "parenthesized_expression" | "reference_expression" => {}
+                "let_declaration" => {
+                    break field(around, "type").and_then(|ty| self.written(ty));
+                }
+                "field_initializer" => {
+                    let name = field(around, "field").map(|name| self.text(name))?;
+                    let ty = field(around.up()?.up()?, "name")?;
+                    break Some(self.of_type(ty, self.text(ty)).then(name));
+                }
+                "assignment_expression" => {
+                    break field(around, "left").and_then(|left| self.value(left, depth + 1));
+                }
+                "block" => {
+                    let function = around.up().filter(|up| up.kind() == "function_item")?;
+                    if named(around).last() != Some(&value) {
+                        return None;
+                    }
+                    let ty = field(function, "return_type");
+                    break ty.and_then(|ty| self.written(ty));
+                }
+                "arguments" => {
+                    let call = around.up()?;
+                    let mut function = field(call, "function")?;
+                    if function.kind() == "generic_function" {
+                        function = field(function, "function")?;
+                    }
+                    let at = named(around).iter().position(|one| *one == value)?;
+                    if function.kind() == "field_expression" {
+                        if value == closure {
+                            return None;
+                        }
+                        // `shop.set(Box::new(|x| …))`
+                        let object = self.value(field(function, "value")?, depth + 1);
+                        let method = self.text(field(function, "field")?);
+                        break object.map(|object| object.then(format!("{method}(#{})", at + 1)));
+                    }
+                    let path = self.text(function);
+                    match path {
+                        "Some" => within += 1,
+                        "Box::new" | "Arc::new" | "Rc::new" => {}
+                        _ => {
+                            let variable = match function.kind() {
+                                "identifier" if !is_type_name(path) => {
+                                    self.binding(function, depth + 1)
+                                }
+                                _ => None,
+                            };
+                            if let Some(variable) = variable {
+                                break Some(variable.then(format!("|{at}")));
+                            }
+                            if path.contains(['<', '(']) {
+                                return Some(None);
+                            }
+                            let path = self.with_self(call, path);
+                            break Some(Ty::Way(vec![format!("takes {at} {path}")]));
+                        }
+                    }
+                    value = call;
+                    around = call.up()?;
+                    continue;
+                }
+                _ => return None,
+            }
+            value = around;
+            around = around.up()?;
+        };
+        Some(ty.map(|ty| (0..within).fold(ty, |ty, _| ty.then("?"))))
     }
 
     /// The type of `name` in `pattern`, if it is there, and `None` in it if
@@ -1121,6 +1259,79 @@ impl Pass<'_> {
     }
 }
 
+/// `text` with `_` for each of the type parameters `open`.
+fn without(text: &str, open: &[&str]) -> String {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let mut known = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(is_part) {
+        let (before, word) = rest.split_at(start);
+        let (word, after) = word.split_at(word.find(|c| !is_part(c)).unwrap_or(word.len()));
+        known.push_str(before);
+        known.push_str(if open.contains(&word) { "_" } else { word });
+        rest = after;
+    }
+    known + rest
+}
+
+/// The types of the functions that `function` takes, by their places with
+/// `self`: `{"1": "Fn(&Box)"}` of `fn run<F: Fn(&Box)>(&self, f: F)`.
+pub(crate) fn takes(source: &[u8], function: Node<'_>) -> serde_json::Map<String, Json> {
+    let pass = Pass { source, ways: true };
+    let is_function = |text: &str| {
+        ["Fn(", "FnMut(", "FnOnce(", "fn("]
+            .iter()
+            .any(|name| text.contains(name))
+    };
+    // `T: Fn(&Box)` of the function and of the `impl` around it.
+    let mut open: Vec<&str> = Vec::new();
+    let mut bounds: Vec<(&str, &str)> = Vec::new();
+    let around = function.up().and_then(|body| body.up());
+    for item in [Some(function), around].into_iter().flatten() {
+        let parameters = field(item, "type_parameters").map(named);
+        let names = parameters.iter().flatten();
+        open.extend(names.filter_map(|one| Some(pass.text(field(*one, "name")?))));
+        let wheres = named(item)
+            .into_iter()
+            .find(|part| part.kind() == "where_clause")
+            .map(named);
+        for part in parameters.into_iter().chain(wheres).flatten() {
+            let name = field(part, "name").or_else(|| field(part, "left"));
+            let (Some(name), Some(all)) = (name, field(part, "bounds")) else {
+                continue;
+            };
+            let mut all = named(all).into_iter().map(|bound| pass.text(bound));
+            if let Some(bound) = all.find(|bound| is_function(bound)) {
+                bounds.push((pass.text(name), bound));
+            }
+        }
+    }
+    let mut found = serde_json::Map::new();
+    let parameters = field(function, "parameters").map(named).unwrap_or_default();
+    let parameters = parameters
+        .into_iter()
+        .filter(|one| matches!(one.kind(), "parameter" | "self_parameter"));
+    for (at, parameter) in parameters.enumerate() {
+        let Some(ty) = field(parameter, "type").map(|ty| pass.text(ty)) else {
+            continue;
+        };
+        let bare = ty.trim_start_matches('&').trim_start_matches("mut ").trim();
+        let bound = bounds.iter().find(|(name, _)| *name == bare);
+        let ty = bound.map_or(ty, |(_, bound)| bound);
+        // `type Cb = Box<dyn Fn(&Box)>;` of this file.
+        let alias = || {
+            let key = format!("type {bare}");
+            let of = by_name(function, &key, |root| items(source, root));
+            let of = of.first().and_then(|alias| field(*alias, "type"))?;
+            Some(pass.text(of))
+        };
+        if is_function(ty) || alias().is_some_and(is_function) {
+            found.insert(at.to_string(), without(ty, &open).into());
+        }
+    }
+    found
+}
+
 /// `struct Name`, `fn Owner::name`, `fn ::name` and, for what the file imports
 /// from the standard library, `std name`, with those of its inline modules.
 fn items<'t>(source: &[u8], root: Node<'t>) -> HashMap<String, Vec<Node<'t>>> {
@@ -1139,6 +1350,7 @@ fn items<'t>(source: &[u8], root: Node<'t>) -> HashMap<String, Vec<Node<'t>>> {
         match item.kind() {
             "mod_item" => all.extend(body),
             "struct_item" => add(format!("struct {name}"), item),
+            "type_item" => add(format!("type {name}"), item),
             "const_item" | "static_item" => add(format!("const {name}"), item),
             "function_item" => add(format!("fn ::{name}"), item),
             "impl_item" => {

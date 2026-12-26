@@ -253,6 +253,114 @@ fn a_rust_name_of_unknown_meaning_is_named_and_nothing_written() {
 }
 
 #[test]
+fn a_rust_name_that_the_standard_library_has_too() {
+    rename(
+        "src/lib.rs::channel",
+        &[
+            MANIFEST,
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\nuse std::sync::mpsc;\npub fn ‹channel›() {}\npub fn f() {\n    let _ = mpsc::channel::<u8>();\n    let _ = std::sync::mpsc::channel::<u8>();\n    let _ = ::std::sync::mpsc::channel::<u8>();\n    drop(vec![mpsc::channel::<u8>()]);\n    ‹channel›();\n}\n",
+            ),
+            (
+                "src/a.rs",
+                "use std::sync::{mpsc::{channel, Sender}, mpsc as pipe};\npub fn g() -> Sender<u8> {\n    let _ = pipe::channel::<u8>();\n    crate::‹channel›();\n    channel().0\n}\n",
+            ),
+            (
+                "src/b.rs",
+                "use super::*;\nmod inner {\n    pub fn h() {\n        use std::sync::mpsc;\n        let _ = mpsc::channel::<u8>();\n    }\n}\npub fn i() { ‹channel›(); }\n",
+            ),
+        ],
+    );
+    // What a glob import brings along may be ours.
+    for source in [
+        "pub fn channel() {}\nmod a {\n    use std::sync::mpsc;\n    fn f() {\n        use ext::*;\n        let _ = mpsc::channel();\n    }\n}\n",
+        "pub fn channel() {}\nmod a {\n    use ext::mpsc;\n    fn f() { let _ = mpsc::channel(); }\n}\n",
+    ] {
+        let said = rename("src/lib.rs::channel", &[MANIFEST, ("src/lib.rs", source)]);
+        assert!(said.contains("nothing written"), "{said}");
+    }
+}
+
+#[test]
+fn a_rust_type_that_paths_begin_with() {
+    let user = |before: &str, after: &str| {
+        format!(
+            "use crate::rt::‹Handle›;\n{before}pub fn spawn() -> u32 {{\n    let handle = ‹Handle›::new();\n    let all = Vec::<‹Handle›>::new();\n    let one = <‹Handle› as Default>::default();\n    all.len() as u32 + one.run() + handle.run() + Some(1).map(‹Handle›::of).unwrap().run()\n}}\n{after}"
+        )
+    };
+    let rt = "#[derive(Default)]\npub struct ‹Handle› {\n    size: u32,\n}\nimpl ‹Handle› {\n    pub fn new() -> Self {\n        ‹Handle› { size: 1 }\n    }\n    pub fn of(size: u32) -> Self {\n        Self { size }\n    }\n    pub fn run(&self) -> u32 {\n        self.size\n    }\n}\n";
+    let other = "pub struct Handle;\nimpl Handle {\n    pub fn new() -> Self {\n        Handle\n    }\n}\npub fn f<Handle: Default>() -> Handle {\n    Handle::default()\n}\npub fn g() {\n    Handle::new();\n    super::other::Handle::new();\n}\n";
+    for (before, after) in [("", ""), ("cfg_rt! {\n", "}\n")] {
+        rename(
+            "src/rt.rs::Handle",
+            &[
+                MANIFEST,
+                (
+                    "src/lib.rs",
+                    "pub mod rt;\npub mod task;\npub mod other;\npub fn start() -> u32 {\n    crate::rt::‹Handle›::new().run()\n}\n",
+                ),
+                ("src/rt.rs", rt),
+                ("src/task.rs", &user(before, after)),
+                ("src/other.rs", other),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_rust_name_that_other_crates_have_too() {
+    let manifest = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfutures-util = \"0.3\"\n[dev-dependencies]\nother = { version = \"1\" }\n";
+    let user = "use crate::task::{\n    all,\n    ‹spawn›,\n};\nuse crate::worker::{\n    one,\n    Kind,\n};\nuse other::thread;\npub fn start(mut command: std::process::Command) -> u32 {\n    futures_util::spawn();\n    thread::spawn();\n    command.spawn().unwrap();\n    match Kind::spawn {\n        Kind::spawn => all() + one(),\n        kind if ‹spawn›() == 1 => ‹spawn›(),\n    }\n}\n";
+    let worker = "#[allow(non_camel_case_types)]\npub enum Kind {\n    spawn,\n}\npub fn one() -> u32 {\n    1\n}\npub fn spawn() {}\n";
+    let third = "use crate::worker::{\n    one,\n    spawn,\n};\npub fn both() {\n    spawn();\n    crate::task::‹spawn›();\n    one();\n}\n";
+    rename(
+        "src/task.rs::spawn",
+        &[
+            ("Cargo.toml", manifest),
+            (
+                "src/lib.rs",
+                "pub mod task;\npub mod third;\npub mod user;\npub mod worker;\n",
+            ),
+            (
+                "src/task.rs",
+                "pub fn ‹spawn›() -> u32 {\n    1\n}\npub fn all() -> u32 {\n    ‹spawn›()\n}\n",
+            ),
+            ("src/user.rs", user),
+            ("src/worker.rs", worker),
+            ("src/third.rs", third),
+        ],
+    );
+}
+
+#[test]
+fn rust_items_within_a_macro() {
+    let lib = "#[macro_use]\nmod macros;\npub mod task;\ncfg_rt! {\n    pub mod rt;\n    pub use task::spawn;\n}\npub fn start() -> u32 {\n    task::spawn(1) + spawn(2)\n}\n";
+    let macros = "macro_rules! cfg_rt {\n    ($($item:item)*) => { $($item)* }\n}\n";
+    let task = "cfg_rt! {\n    pub fn spawn(size: u32) -> u32 {\n        inner(size)\n    }\n    fn inner(size: u32) -> u32 {\n        size\n    }\n}\n";
+    let rt = "pub struct Sleep {\n    size: u32,\n}\nimpl Sleep {\n    cfg_rt! {\n        pub fn size(&self) -> u32 {\n            self.size\n        }\n    }\n}\n";
+    let named = |text: &str, name: &str| text.replace(name, &format!("‹{name}›"));
+    for (symbol, name) in [
+        ("src/task.rs::spawn", "spawn"),
+        ("inner", "inner"),
+        ("cfg_rt", "cfg_rt"),
+    ] {
+        let texts = [lib, macros, task, rt].map(|text| named(text, name));
+        let [lib, macros, task, rt] = &texts;
+        rename(
+            symbol,
+            &[
+                MANIFEST,
+                ("src/lib.rs", lib),
+                ("src/macros.rs", macros),
+                ("src/task.rs", task),
+                ("src/rt.rs", rt),
+            ],
+        );
+    }
+}
+
+#[test]
 fn a_member_that_the_parser_saw_no_call_of_is_reported() {
     let said = rename(
         "A.scala::Item::total",

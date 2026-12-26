@@ -1157,6 +1157,9 @@ pub(crate) fn dispatch_impact(
     } else {
         starts
     };
+    if let Some(code) = refuse_several(&store, symbol, &starts, json)? {
+        return Ok(code);
+    }
     // A trait-impl method is reached through every call of the trait method.
     if matches!(dir, greppy_search::ReachDirection::Incoming) {
         let dispatch = trait_dispatch_declarations(&store, &project, &starts)?;
@@ -2643,7 +2646,8 @@ impl<'a> BriefRender<'a> {
 
     /// The expand offer: the same sketch for every function this one calls,
     /// recursively, each once. Worth its line only when the follow-up would be
-    /// more than a single `brief` call.
+    /// more than a single `brief` call. The sketches are made when they are
+    /// asked for, by [`brief_tree`]: they take far longer than the brief.
     fn expand_offer(
         &mut self,
         root: Option<&str>,
@@ -2688,22 +2692,11 @@ impl<'a> BriefRender<'a> {
         if order.len() < 2 {
             return Ok(None);
         }
-        let with_hints = std::mem::replace(&mut self.with_hints, false);
-        let mut payload = String::new();
-        for (index, target) in order.iter().enumerate() {
-            if index > 0 {
-                payload.push('\n');
-            }
-            payload.push_str(&self.render_block(target));
-        }
-        self.with_hints = with_hints;
-        let functions = order.len();
-        let lines = payload.lines().count();
+        let names: Vec<_> = order.iter().map(|target| &target.qualified_name).collect();
         let offer = format!(
-            "the call tree below {} sketched, {} functions, {} lines",
+            "the call tree below {} sketched, {} functions",
             nav_short_name(node),
-            functions,
-            lines
+            names.len()
         );
         let handle = insert_expand_pack_best_effort(
             self.store,
@@ -2712,11 +2705,39 @@ impl<'a> BriefRender<'a> {
             query,
             current_graph_generation_or_zero(self.store, root),
             serde_json::json!({"text": offer}),
-            payload,
-            None,
+            offer.clone(),
+            Some(serde_json::json!({ BRIEF_TREE: names })),
         );
         Ok(handle.map(|handle| format!("expand {} — {offer}", handle.id)))
     }
+}
+
+/// The functions of a [`BriefRender::expand_offer`] in its pack.
+const BRIEF_TREE: &str = "sketch";
+
+/// What the offer of a `brief` promised, for the source as it is now. `None`
+/// is a pack that has its text.
+pub(crate) fn brief_tree(
+    store: &greppy_store::Store,
+    root: &std::path::Path,
+    project: &str,
+    pack: Option<&serde_json::Value>,
+) -> Result<Option<String>> {
+    let Some(names) = pack.and_then(|pack| pack.get(BRIEF_TREE)?.as_array()) else {
+        return Ok(None);
+    };
+    let mut brief = BriefRender::new(store, root);
+    brief.with_hints = false;
+    let mut blocks = Vec::new();
+    for name in names.iter().filter_map(|name| name.as_str()) {
+        if let Some(node) = store.get_node_by_qname(project, name)? {
+            blocks.push(brief.render_block(&node));
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push("the index has none of these functions any more".to_string());
+    }
+    Ok(Some(blocks.join("\n")))
 }
 
 impl BriefRustOutline {
@@ -3294,6 +3315,21 @@ pub(crate) fn nav_refuse_ambiguous(
         println!("{file}:{line}  {address}");
     }
     Ok(Some(1))
+}
+
+/// [`nav_refuse_ambiguous`], or an error with the same names where the answer
+/// is to be JSON.
+pub(crate) fn refuse_several(
+    store: &greppy_store::Store,
+    target: Option<&str>,
+    ids: &[i64],
+    json: bool,
+) -> Result<Option<i32>> {
+    match target {
+        Some(target) if json => ensure_unambiguous_target(store, target, ids).map(|()| None),
+        Some(target) => nav_refuse_ambiguous(store, target, ids),
+        None => Ok(None),
+    }
 }
 
 /// True when the definitions belong to different owners in their files.

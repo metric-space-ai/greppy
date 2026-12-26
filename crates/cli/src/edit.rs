@@ -4185,7 +4185,8 @@ fn rust_local_free_function_owns_site(
     site: (usize, usize),
     glob_import_shadows: bool,
 ) -> bool {
-    let Ok(tree) = greppy_parser::parse(greppy_parser::Language::Rust, content) else {
+    let rust = greppy_parser::Language::Rust;
+    let Some((_, tree)) = greppy_parser::script::code_tree(rust, content) else {
         return false;
     };
     let Some(reference) = tree
@@ -4966,7 +4967,8 @@ fn rust_selected_local_free_function_owns_site(
     if !rust_local_free_function_owns_site(content, short_name, reference_site, false) {
         return false;
     }
-    let Ok(tree) = greppy_parser::parse(greppy_parser::Language::Rust, content) else {
+    let rust = greppy_parser::Language::Rust;
+    let Some((_, tree)) = greppy_parser::script::code_tree(rust, content) else {
         return false;
     };
     let node_at = |site: (usize, usize)| {
@@ -5127,7 +5129,8 @@ fn edit_rust_attribute_replacement_range(
     if !supplies_attributes {
         return range;
     }
-    let Ok(tree) = greppy_parser::parse(greppy_edit::Language::Rust, content) else {
+    let rust = greppy_edit::Language::Rust;
+    let Some((_, tree)) = greppy_parser::script::code_tree(rust, content) else {
         return range;
     };
     let Some(offset) = content

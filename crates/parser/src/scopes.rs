@@ -188,11 +188,32 @@ fn paths_from_file(result: &mut ExtractionResult) {
             "ref_path",
             "rust_local_callee_path",
             "receiver_owner",
+            "receiver_path",
         ] {
             let path = edge.properties.get(key).and_then(Value::as_str);
             if let Some(path) = path.and_then(|path| from_file(path, line)) {
                 edge.properties[key] = json!(path);
             }
+        }
+        // `mod futures { pub use super::notify::Notified; }`
+        let items = edge.properties.get_mut("imported_items");
+        let Some(items) = items.and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items {
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+            let all = item.get("glob").and_then(Value::as_bool) == Some(true);
+            let path = match all {
+                true => from_file(&format!("{path}::*"), line),
+                false => from_file(path, line),
+            };
+            if let Some(path) = path {
+                item["path"] = json!(path.trim_end_matches("::*"));
+            }
+        }
+        let module = path_at(line, line).join("::");
+        if !module.is_empty() {
+            edge.properties["rust_inline_module"] = json!(module);
         }
     }
 }

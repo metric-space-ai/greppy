@@ -109,6 +109,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod embedding;
+pub mod foreign;
 mod globals;
 mod modules;
 mod named;
@@ -3925,6 +3926,8 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             WHEN label = 'Field' AND json_extract(properties, '$.generic_payload') = 1 THEN NULL
             WHEN label = 'Field' OR (label IN ('Variable', 'EnumVariant') AND file_path LIKE '%.rs')
                 THEN json_extract(properties, '$.return_type')
+            WHEN label = 'Type' AND file_path LIKE '%.rs'
+                THEN json_extract(properties, '$.stands_for')
         END,
         CASE WHEN label = 'Method' AND name = 'as_ref'
             THEN json_extract(properties, '$.params[0].type') END,
@@ -3944,7 +3947,9 @@ const NODE_FACTS: &str = "SELECT id, name, qualified_name, label, file_path,
             THEN json_extract(properties, '$.rust_trait_impl') END,
         CASE WHEN label IN ('Method', 'Function') AND file_path LIKE '%.rs'
             THEN json_extract(properties, '$.return_type') END,
-        CASE WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface', 'Module') THEN NULL
+        CASE WHEN file_path LIKE '%.rs' AND label IN ('Method', 'Function')
+                THEN json_extract(properties, '$.takes')
+            WHEN file_path LIKE '%.rs' AND label NOT IN ('Type', 'Interface', 'Module') THEN NULL
             WHEN label IN ('Method', 'Function', 'Variable')
                 THEN json_extract(properties, '$.returns')
             WHEN label IN ('Class', 'Interface', 'Enum', 'Struct', 'Trait', 'Type')
@@ -5567,6 +5572,9 @@ struct GraphIndex {
     subtypes: Map<String, Vec<i64>>,
     /// Declared return types of Rust functions and methods, by node id.
     rust_return_types: Map<i64, String>,
+    /// The types of the functions that a Rust function takes, by their places,
+    /// as JSON.
+    rust_takes: Map<i64, String>,
     /// Rust fields by name, and by (owner type, name).
     rust_fields_by_name: Map<String, Vec<i64>>,
     rust_fields_by_owner: Map<(String, String), Vec<i64>>,
@@ -5574,6 +5582,12 @@ struct GraphIndex {
     std_imported_names_by_file: Map<String, std::collections::HashSet<String>>,
     /// Every name a Rust file imports by `use`, with its path.
     rust_imported_paths_by_file: Map<String, Map<String, String>>,
+    /// The file of `#[path = "unix/wire.rs"] mod wire;`, by the file that says
+    /// so and the name.
+    rust_modules_elsewhere: Map<String, Map<String, String>>,
+    /// What `mod futures { pub use super::notify::Notified; }` gives on: the path
+    /// and the name there, by the file, the module in it and the name here.
+    rust_inline_imports: Map<(String, String), Map<String, (String, String)>>,
     /// The repository root, to read the project's own Cargo manifests.
     repo_root: Option<std::path::PathBuf>,
     /// `resolve_return_owner` answers by (file, deferred owner): every
@@ -5584,6 +5598,7 @@ struct GraphIndex {
     /// Package and library names (`_` for `-`) of every `Cargo.toml` in the
     /// project, with the package directory; read on first use.
     project_crates: std::sync::OnceLock<Map<String, String>>,
+    foreign_crates: std::sync::OnceLock<foreign::ForeignCrates>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6581,6 +6596,9 @@ fn rust_module_files_below_alias(
     if segments.last().copied() != Some(name) {
         return Vec::new();
     }
+    if nested.is_empty() {
+        return alias_files.to_vec();
+    }
     alias_files
         .iter()
         .flat_map(|module_file| {
@@ -6610,6 +6628,9 @@ impl GraphIndex {
     fn import_target(&self, file: &str, edge: &ExtractedEdge) -> Option<i64> {
         let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
         let name = text("imported_name").filter(|name| !name.is_empty())?;
+        if text("module_file").is_some() {
+            return None;
+        }
         let path = text("path").unwrap_or("");
         // `export { a as b } from "./a"` binds no name here.
         if edge.properties.get("reexport").is_some() && modules::is_js(file) {
@@ -6705,6 +6726,65 @@ impl GraphIndex {
         }
     }
 
+    /// The files that may hold the module before `name` in the `path` that
+    /// `file` writes.
+    fn rust_module_files(&self, file: &str, path: &str, name: &str) -> Vec<String> {
+        let first = path.split("::").next().unwrap_or("");
+        let aliases = self.rust_namespaces_by_file.get(file);
+        let files = match aliases.and_then(|aliases| aliases.get(first)) {
+            Some(files) => {
+                rust_module_files_below_alias(files, path, name, self.rust_crate_roots.as_ref())
+            }
+            None => self.rust_module_files_for_path(file, path, name),
+        };
+        if files.iter().any(|file| self.known_files.contains(file)) {
+            return files;
+        }
+        let module = path.strip_suffix(name);
+        let module = module.and_then(|path| path.strip_suffix("::"));
+        let module = module.filter(|module| !module.is_empty());
+        match module.and_then(|module| self.rust_module_handed_on(file, module, 0)) {
+            Some(handed_on) => handed_on,
+            None => files,
+        }
+    }
+
+    /// The files of `scheduler::driver`, where `scheduler` only has a
+    /// `pub use crate::runtime::driver;`.
+    fn rust_module_handed_on(&self, file: &str, module: &str, depth: usize) -> Option<Vec<String>> {
+        if depth > 6 {
+            return None;
+        }
+        let known = |files: Vec<String>| {
+            let known = files
+                .into_iter()
+                .filter(|file| self.known_files.contains(file));
+            Some(known.collect::<Vec<_>>()).filter(|files| !files.is_empty())
+        };
+        let named_in = |file: &str, name: &str| {
+            let aliases = self.rust_namespaces_by_file.get(file);
+            if let Some(files) = aliases.and_then(|aliases| aliases.get(name)) {
+                return Some(files.clone());
+            }
+            let sources = self.import_alias_sources_by_file.get(file)?.get(name)?;
+            sources.iter().find_map(|(path, _)| {
+                let is_itself = path == name;
+                let further = || self.rust_module_handed_on(file, path, depth + 1);
+                (!is_itself).then(further).flatten()
+            })
+        };
+        let Some((outer, last)) = module.rsplit_once("::") else {
+            return named_in(file, module);
+        };
+        let around = known(self.rust_module_files_for_module_path(file, outer))
+            .or_else(|| self.rust_module_handed_on(file, outer, depth + 1))?;
+        around.iter().find_map(|around| {
+            let path = format!("self::{last}");
+            known(self.rust_module_files_for_module_path(around, &path))
+                .or_else(|| named_in(around, last))
+        })
+    }
+
     fn rust_module_files_for_path(&self, file: &str, path: &str, name: &str) -> Vec<String> {
         let Some(module) = path
             .strip_suffix(name)
@@ -6716,6 +6796,19 @@ impl GraphIndex {
     }
 
     fn rust_module_files_for_module_path(&self, file: &str, module: &str) -> Vec<String> {
+        if module == "self" {
+            return vec![file.to_string()];
+        }
+        if let Some(names) = self.rust_modules_elsewhere.get(file) {
+            let module = module.strip_prefix("self::").unwrap_or(module);
+            let (first, rest) = module.split_once("::").unwrap_or((module, ""));
+            if let Some(there) = names.get(first) {
+                return match rest {
+                    "" => vec![there.clone()],
+                    rest => self.rust_module_files_for_module_path(there, &format!("self::{rest}")),
+                };
+            }
+        }
         let normalized = module.trim_start_matches("::");
         let mut segments = normalized.split("::");
         let first = segments.next().unwrap_or("");
@@ -6790,6 +6883,7 @@ impl GraphIndex {
         let mut rust_trait_impl_methods = Map::default();
         let mut rust_impls: Map<String, Vec<(String, String)>> = Map::default();
         let mut rust_return_types = Map::default();
+        let mut rust_takes = Map::default();
         let mut type_facts = Map::default();
         let mut imports = Map::default();
         let mut seen = Map::default();
@@ -6909,7 +7003,10 @@ impl GraphIndex {
                     }
                 } else if matches!(label.as_str(), "Method" | "Function" | "Variable") {
                     if let Some(result) = result_or_bases {
-                        result_types.insert(id, result);
+                        match file_path.ends_with(".rs") {
+                            true => rust_takes.insert(id, result),
+                            false => result_types.insert(id, result),
+                        };
                     }
                     if label == "Variable" {
                         if extended_or_members.is_some() {
@@ -7237,14 +7334,18 @@ impl GraphIndex {
             extensions,
             subtypes,
             rust_return_types,
+            rust_takes,
             rust_fields_by_name,
             rust_fields_by_owner,
             std_imported_names_by_file: Map::default(),
             rust_imported_paths_by_file: Map::default(),
+            rust_modules_elsewhere: Map::default(),
+            rust_inline_imports: Map::default(),
             repo_root,
             return_owner_memo: std::sync::Mutex::new(Map::default()),
             rust_module_names: std::sync::OnceLock::new(),
             project_crates: std::sync::OnceLock::new(),
+            foreign_crates: std::sync::OnceLock::new(),
         };
         index.bind_imports();
         Ok(index)
@@ -7280,6 +7381,14 @@ impl GraphIndex {
 
     fn record_import_items(&mut self, edge: &ExtractedEdge, file: &str) {
         if file.ends_with(".rs") {
+            let text = |key: &str| edge.properties.get(key).and_then(|value| value.as_str());
+            if let (Some(there), Some(name)) = (text("module_file"), text("imported_name")) {
+                self.rust_modules_elsewhere
+                    .entry(file.to_string())
+                    .or_default()
+                    .insert(name.to_string(), there.to_string());
+                return;
+            }
             // `use std::path::Path;` binds `Path` to the standard library in
             // this file: a project type of the same name is not the receiver.
             let items = edge
@@ -7309,6 +7418,15 @@ impl GraphIndex {
                         .insert(name.to_string());
                 }
                 let glob = item.get("glob").and_then(|v| v.as_bool()) == Some(true);
+                let original = item.get("original_name").and_then(|v| v.as_str());
+                if let (Some(module), Some(original), false) =
+                    (text("rust_inline_module"), original, glob)
+                {
+                    self.rust_inline_imports
+                        .entry((file.to_string(), module.to_string()))
+                        .or_default()
+                        .insert(name.to_string(), (path.to_string(), original.to_string()));
+                }
                 if !glob && !name.is_empty() && !path.is_empty() {
                     self.rust_imported_paths_by_file
                         .entry(file.to_string())
@@ -7399,6 +7517,18 @@ impl GraphIndex {
                 .filter(|candidate| module_files.contains(&candidate.file_path))
                 .map(|candidate| candidate.id)
                 .collect::<Vec<_>>();
+            let mut exact = exact;
+            // `use crate::hash::digest;` with `mod hash { .. }` in `lib.rs`.
+            if exact.is_empty()
+                && !module_files
+                    .iter()
+                    .any(|file| self.known_files.contains(file))
+                && file.ends_with(".rs")
+                && path.contains("::")
+            {
+                let labels = &greppy_resolver::IMPORTABLE_LABELS;
+                exact.extend(self.in_rust_inline_module(file, path, name, labels));
+            }
             if let [target] = exact.as_slice() {
                 self.record_import(file, *target);
                 self.import_aliases_by_file
@@ -7514,6 +7644,9 @@ impl GraphIndex {
             }
             return;
         }
+        if edge.properties.get("module_file").is_some() {
+            return;
+        }
         let items = edge.properties.get("imported_items");
         let first = text(&edge.properties, "imported_name");
         let mut targets = Vec::new();
@@ -7528,7 +7661,7 @@ impl GraphIndex {
             if glob || name.is_empty() || path.is_empty() {
                 continue;
             }
-            let files = self.rust_module_files_for_path(file, &path, &name);
+            let files = self.rust_module_files(file, &path, &name);
             let labels = &greppy_resolver::IMPORTABLE_LABELS;
             if let [target] = *self.rust_module_export_targets(&files, &name, labels) {
                 if !targets.contains(&target) {
@@ -7641,9 +7774,25 @@ impl GraphIndex {
                 &mut targets,
             );
         }
+        if targets.is_empty() {
+            // A type within a function, for the methods that it has there.
+            let there = self.defs_named(labels, name).into_iter().filter(|node| {
+                node.is_local
+                    && TYPE_LABELS.contains(&&*node.label)
+                    && module_files.contains(&node.file_path)
+            });
+            targets.extend(there.map(|node| node.id));
+        }
         targets.sort_unstable();
         targets.dedup();
         targets
+    }
+
+    /// Whether the Rust file `file` imports `name`, by that name or with others.
+    fn gives_on(&self, file: &str, name: &str) -> bool {
+        let named = self.import_alias_sources_by_file.get(file);
+        named.is_some_and(|names| names.contains_key(name))
+            || self.import_globs_by_file.contains_key(file)
     }
 
     fn rust_module_export_targets_from_file(
@@ -7658,14 +7807,27 @@ impl GraphIndex {
             return;
         }
         let initial_count = targets.len();
-        targets.extend(
-            self.defs_named(labels, name)
-                .into_iter()
-                .filter(|node| node.file_path == module_file)
-                .map(|node| node.id),
-        );
+        // A path to a module reaches neither the methods of its types nor what
+        // a function defines for itself.
+        let there = self.defs_named(labels, name).into_iter().filter(|node| {
+            node.file_path == module_file
+                && !node.is_local
+                && !matches!(&*node.label, "Method" | "Field" | "AssocConst")
+        });
+        // Those of a `mod` within the file count if it makes them its own by
+        // `pub use inner::run;`.
+        let (inner, own): (Vec<_>, Vec<_>) = there.partition(|node| {
+            node.label == "EnumVariant" || self.rust_inline_scopes.contains_key(&node.id)
+        });
+        targets.extend(own.iter().map(|node| node.id));
         if targets.len() > initial_count {
             return;
+        }
+        if self.gives_on(module_file, name) {
+            targets.extend(inner.iter().map(|node| node.id));
+            if targets.len() > initial_count {
+                return;
+            }
         }
         if let Some(aliases) = self
             .import_aliases_by_file
@@ -7905,6 +8067,107 @@ impl GraphIndex {
         self.id_to_file.get(&id).map(|s| s.as_str())
     }
 
+    /// The files and the modules in them that `ref_path` of `referrer_file` may
+    /// name, where these have no file of their own.
+    fn rust_inline_sites(
+        &self,
+        referrer_file: &str,
+        ref_path: &str,
+        name: &str,
+    ) -> Vec<(String, String)> {
+        let first_segment = ref_path.split("::").next().unwrap_or("");
+        let aliases = self.rust_namespaces_by_file.get(referrer_file);
+        if let Some(alias_files) = aliases.and_then(|aliases| aliases.get(first_segment)) {
+            return rust_inline_sites_below_alias(
+                alias_files,
+                ref_path,
+                name,
+                &self.known_files,
+                self.rust_crate_roots.as_ref(),
+            );
+        }
+        if !matches!(first_segment, "" | "crate" | "self" | "super") {
+            let mut files = self.rust_module_files_for_module_path(referrer_file, first_segment);
+            files.retain(|file| self.known_files.contains(file));
+            if !files.is_empty() {
+                return rust_inline_sites_below_alias(
+                    &files,
+                    ref_path,
+                    name,
+                    &self.known_files,
+                    self.rust_crate_roots.as_ref(),
+                );
+            }
+        }
+        let module = ref_path
+            .strip_suffix(name)
+            .and_then(|path| path.strip_suffix("::"))
+            .unwrap_or("");
+        rust_inline_module_sites(
+            referrer_file,
+            module,
+            &self.known_files,
+            self.rust_crate_roots.as_ref(),
+        )
+    }
+
+    /// `python::CALLS`, a type or a value of `mod python { … }`.
+    fn in_rust_inline_module(
+        &self,
+        referrer_file: &str,
+        ref_path: &str,
+        name: &str,
+        labels: &[&str],
+    ) -> Option<i64> {
+        let sites = self.rust_inline_sites(referrer_file, ref_path, name);
+        if sites.is_empty() {
+            return None;
+        }
+        let nodes = self.defs_named(labels, name);
+        let mut there = Vec::new();
+        for (file, module) in &sites {
+            let of_file = nodes.iter().filter(|node| node.file_path == *file);
+            for node in of_file.filter(|node| node.label != "Method") {
+                let scope = self.rust_inline_scopes.get(&node.id);
+                // Of the constants of one name in several modules of a file the
+                // last one stands for all.
+                let is_it =
+                    scope.is_some_and(|scope| scope.module == *module || node.label == "Variable");
+                there.extend(is_it.then_some(node.id));
+            }
+        }
+        there.sort_unstable();
+        there.dedup();
+        match there.as_slice() {
+            [id] => Some(*id),
+            _ => self.given_on_inline(&sites, name, labels),
+        }
+    }
+
+    /// `Notified` of `mod futures { pub use super::notify::Notified; }`.
+    fn given_on_inline(
+        &self,
+        sites: &[(String, String)],
+        name: &str,
+        labels: &[&str],
+    ) -> Option<i64> {
+        let mut targets = Vec::new();
+        for site in sites {
+            let named = self.rust_inline_imports.get(site);
+            let Some((path, original)) = named.and_then(|named| named.get(name)) else {
+                continue;
+            };
+            let files = self.rust_module_files(&site.0, path, original);
+            targets.extend(self.rust_module_export_targets(&files, original, labels));
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        match targets.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Resolve `crate::trace::name` when `trace` is an inline module in the crate
     /// root file rather than `trace.rs` / `trace/mod.rs`. Exactly one visible
     /// callable wins. A miss falls through to associated-item resolution.
@@ -7991,20 +8254,7 @@ impl GraphIndex {
                 .unique_id();
         }
         let referrer_file = self.file_of(src_id)?;
-        let first_segment = path.split("::").next().unwrap_or("");
-        let module_files = self
-            .rust_namespaces_by_file
-            .get(referrer_file)
-            .and_then(|aliases| aliases.get(first_segment))
-            .map(|alias_files| {
-                rust_module_files_below_alias(
-                    alias_files,
-                    path,
-                    name,
-                    self.rust_crate_roots.as_ref(),
-                )
-            })
-            .unwrap_or_else(|| self.rust_module_files_for_path(referrer_file, path, name));
+        let module_files = self.rust_module_files(referrer_file, path, name);
         let targets = self.rust_module_export_targets(&module_files, name, &CALLABLE_LABELS);
         match targets.as_slice() {
             [id] => Some(*id),
@@ -8351,6 +8601,22 @@ impl GraphIndex {
                     })
                     .flatten()
                 })?;
+            // `arg: &crate::Arg` or `value: &serde_json::Value`
+            let path = edge.properties.get("receiver_path");
+            if let Some(path) = path.and_then(|path| path.as_str()) {
+                let file = &edge.file_path;
+                let types = ["Class", "Struct", "Enum"];
+                let of_type = self
+                    .resolve_rust_type_path(file, path)
+                    .or_else(|| self.in_rust_inline_module(file, path, owner, &types));
+                if let Some(id) = of_type.and_then(|id| self.method_of_rust_type(id, name)) {
+                    return Some(id);
+                }
+                let first = path.split("::").next().unwrap_or("");
+                if of_type.is_none() && self.foreign_crates().has(first, false) {
+                    return None;
+                }
+            }
             if edge
                 .properties
                 .get("receiver_option_pattern")
@@ -8358,16 +8624,15 @@ impl GraphIndex {
                 == Some(true)
             {
                 if let Some((there, same)) = self.rust_type_alias(&edge.file_path, owner) {
-                    return self.resolve_receiver_method(there, same, name);
+                    return rust_types::behind_alias(|| {
+                        self.resolve_receiver_method(there, same, name)
+                    });
                 }
                 if let Some(id) = self.rust_trait_item(&edge.file_path, owner, name) {
                     return Some(id);
                 }
                 let id = self.resolve_rust_type_path(&edge.file_path, owner)?;
-                let owner_file = self.file_of(id)?;
-                let owner_name = self.qname_for_id(id)?.rsplit("::").next()?;
-                let method = self.by_qname(&format!("{owner_file}::{owner_name}::{name}"))?;
-                return (method.label == "Method").then_some(method.id);
+                return self.method_of_rust_type(id, name);
             }
             // `t: T` has what the traits of `T` ask for, not what a type `T` has.
             if edge.properties.get("receiver_bounds").is_some() {
@@ -8392,50 +8657,17 @@ impl GraphIndex {
             .filter(|_| edge.file_path.ends_with(".rs"));
         if let Some(ref_path) = rust_qualified_path {
             let referrer_file = self.file_of(src_id)?;
-            let first_segment = ref_path.split("::").next().unwrap_or("");
-            let module_files = self
-                .rust_namespaces_by_file
-                .get(referrer_file)
-                .and_then(|aliases| aliases.get(first_segment))
-                .map(|alias_files| {
-                    rust_module_files_below_alias(
-                        alias_files,
-                        ref_path,
-                        name,
-                        self.rust_crate_roots.as_ref(),
-                    )
-                })
-                .unwrap_or_else(|| self.rust_module_files_for_path(referrer_file, ref_path, name));
+            let module_files = self.rust_module_files(referrer_file, ref_path, name);
             let module_exists = module_files
                 .iter()
                 .any(|module_file| self.known_files.contains(module_file));
             if !module_exists {
-                let sites = if let Some(alias_files) = self
-                    .rust_namespaces_by_file
-                    .get(referrer_file)
-                    .and_then(|aliases| aliases.get(first_segment))
-                {
-                    rust_inline_sites_below_alias(
-                        alias_files,
-                        ref_path,
-                        name,
-                        &self.known_files,
-                        self.rust_crate_roots.as_ref(),
-                    )
-                } else {
-                    let module = ref_path
-                        .strip_suffix(name)
-                        .and_then(|path| path.strip_suffix("::"))
-                        .unwrap_or("");
-                    rust_inline_module_sites(
-                        referrer_file,
-                        module,
-                        &self.known_files,
-                        self.rust_crate_roots.as_ref(),
-                    )
-                };
-                if let Some(id) = self.resolve_rust_inline_module_call(src_id, name, &sites) {
-                    return Some(id);
+                let sites = self.rust_inline_sites(referrer_file, ref_path, name);
+                let there = self
+                    .resolve_rust_inline_module_call(src_id, name, &sites)
+                    .or_else(|| self.given_on_inline(&sites, name, &CALLABLE_LABELS));
+                if there.is_some() {
+                    return there;
                 }
                 let member = self.resolve_associated_member(
                     src_id,
@@ -8921,8 +9153,10 @@ impl GraphIndex {
                 }
                 // `self.size` where each subclass has a `size` of its own.
                 let below = self.members_below(owner, name, file, true);
+                // `o.size` with `o: { size: number }`, which the file knows.
+                let is_unnamed = owner == "{}" && member.get("path").is_none();
                 return match below.len() {
-                    _ if is_foreign => MemberCall::Outside,
+                    _ if is_foreign || is_unnamed => MemberCall::Outside,
                     1..=MAX_POSSIBLE => MemberCall::Possible(below),
                     _ => MemberCall::ByName,
                 };
@@ -9844,22 +10078,7 @@ impl GraphIndex {
                 }
             }
         } else {
-            let first_segment = owner_path.split("::").next().unwrap_or("");
-            let module_files = self
-                .rust_namespaces_by_file
-                .get(referrer_file)
-                .and_then(|aliases| aliases.get(first_segment))
-                .map(|alias_files| {
-                    rust_module_files_below_alias(
-                        alias_files,
-                        owner_path,
-                        owner,
-                        self.rust_crate_roots.as_ref(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    self.rust_module_files_for_path(referrer_file, owner_path, owner)
-                });
+            let module_files = self.rust_module_files(referrer_file, owner_path, owner);
             let owners = self
                 .defs_named(&CONSTRUCTABLE_LABELS, owner)
                 .into_iter()
@@ -9972,21 +10191,29 @@ impl GraphIndex {
         if !path.contains("::") {
             return self.resolve_bare_rust_type_name(file, name);
         }
-        let files = {
-            let first = path.split("::").next()?;
-            self.rust_namespaces_by_file
-                .get(file)
-                .and_then(|aliases| aliases.get(first))
-                .map(|files| {
-                    rust_module_files_below_alias(files, path, name, self.rust_crate_roots.as_ref())
-                })
-                .unwrap_or_else(|| self.rust_module_files_for_path(file, path, name))
-        };
+        let files = self.rust_module_files(file, path, name);
         let owners = self.rust_module_export_targets(&files, name, &["Class", "Struct", "Enum"]);
         match owners.as_slice() {
             [id] => Some(*id),
             _ => None,
         }
+    }
+
+    /// `name` of the type `id`, whose `impl` may stand in another file.
+    fn method_of_rust_type(&self, id: i64, name: &str) -> Option<i64> {
+        let file = self.file_of(id)?;
+        let owner = self.qname_for_id(id)?.rsplit("::").next()?;
+        self.resolve_receiver_method(file, owner, name)
+    }
+
+    /// The crates that this project uses and does not have.
+    fn foreign_crates(&self) -> &foreign::ForeignCrates {
+        self.foreign_crates.get_or_init(|| {
+            let files = self.known_files.iter().map(String::as_str);
+            let root = self.repo_root.as_deref();
+            root.map(|root| foreign::foreign_crates(root, files))
+                .unwrap_or_default()
+        })
     }
 
     /// Both the field owner and its payload must identify one C/C++ class.
@@ -10346,29 +10573,39 @@ impl GraphIndex {
                 // Above the root of a crate there is nothing: `use super::*` in
                 // `lib.rs` stands in `mod tests { .. }` and means the file, whose
                 // own bindings were asked before.
-                if modules.is_empty() && glob.split("::").next() == Some("super") {
+                // `self::tests` is one of the modules within the file.
+                let first = glob.split("::").next();
+                if modules.is_empty() && matches!(first, Some("super" | "self")) {
                     continue;
                 }
-                let [module] = modules.as_slice() else {
+                // `use rayon::prelude::*;`: whatever a crate that the manifest
+                // names calls `assert`, it takes values as the usual one does.
+                if first.is_some_and(|first| self.foreign_crates().has(first, true)) {
+                    continue;
+                }
+                if modules.is_empty() {
                     return None;
-                };
+                }
                 // A glob shadows the prelude macro only if its module imports
                 // that name: `use super::*;` in a test module leaves
                 // `assert!` the standard macro, even when the parent module
                 // itself re-exports a glob of unrelated items.
-                let binds = self
-                    .import_alias_sources_by_file
-                    .get(module.as_str())
-                    .is_some_and(|aliases| aliases.contains_key(path));
-                if !binds {
-                    continue;
+                // `crate` has a `lib.rs` and a `main.rs`.
+                for module in &modules {
+                    let binds = self
+                        .import_alias_sources_by_file
+                        .get(module.as_str())
+                        .is_some_and(|aliases| aliases.contains_key(path));
+                    if !binds {
+                        continue;
+                    }
+                    identities.insert(self.rust_expression_macro_identity(
+                        module,
+                        path,
+                        false,
+                        &mut seen.clone(),
+                    )?);
                 }
-                identities.insert(self.rust_expression_macro_identity(
-                    module,
-                    path,
-                    false,
-                    &mut seen.clone(),
-                )?);
             }
             if identities.len() > 1 {
                 return None;
@@ -10560,20 +10797,7 @@ impl GraphIndex {
             .and_then(|value| value.as_str())
         {
             let referrer_file = self.file_of(src_id)?;
-            let first_segment = ref_path.split("::").next().unwrap_or("");
-            let module_files = self
-                .rust_namespaces_by_file
-                .get(referrer_file)
-                .and_then(|aliases| aliases.get(first_segment))
-                .map(|alias_files| {
-                    rust_module_files_below_alias(
-                        alias_files,
-                        ref_path,
-                        name,
-                        self.rust_crate_roots.as_ref(),
-                    )
-                })
-                .unwrap_or_else(|| self.rust_module_files_for_path(referrer_file, ref_path, name));
+            let module_files = self.rust_module_files(referrer_file, ref_path, name);
             let imported = self.rust_module_export_targets(&module_files, name, labels);
             if let [id] = imported.as_slice() {
                 return Some(*id);
@@ -10582,8 +10806,13 @@ impl GraphIndex {
                 .iter()
                 .any(|file| self.known_files.contains(file))
             {
+                let item = self.in_rust_inline_module(referrer_file, ref_path, name, labels);
+                if item.is_some() {
+                    return item;
+                }
                 let labels: &[&str] = match labels.contains(&"Variable") {
-                    true => &["EnumVariant", "AssocConst"],
+                    // `map(Handle::of)` hands a method on.
+                    true => &["EnumVariant", "AssocConst", "Method"],
                     false => &["AssocType"],
                 };
                 let member = self.resolve_associated_member(src_id, ref_path, name, labels);
@@ -11108,7 +11337,9 @@ impl GraphIndex {
         match matches.as_slice() {
             [] => {
                 let (there, same) = self.rust_type_alias(file_path, owner)?;
-                return self.resolve_receiver_method(there, same, name);
+                return rust_types::behind_alias(|| {
+                    self.resolve_receiver_method(there, same, name)
+                });
             }
             [(id, _)] => return Some(*id),
             _ => {}
@@ -14337,6 +14568,8 @@ fn variant_shadow<Response>() { let _ = Response::Ready; let _ = Response::Tuple
                         "variant_local",
                         "variant_tuple",
                         "variant_struct",
+                        // The type is named, whether it has the variant or not.
+                        "variant_wrong",
                     ],
                 ),
                 (
@@ -14379,7 +14612,6 @@ fn variant_shadow<Response>() { let _ = Response::Ready; let _ = Response::Tuple
                 "generic_shadow",
                 "value_shadow",
                 "variant_missing",
-                "variant_wrong",
                 "variant_shadow",
             ] {
                 let caller = store

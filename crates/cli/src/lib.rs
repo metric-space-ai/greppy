@@ -95,6 +95,7 @@ use edit::*;
 mod member_rename;
 mod open_reads;
 mod overloads;
+mod rust_foreign;
 mod search;
 use search::*;
 mod read;
@@ -7446,6 +7447,10 @@ fn dispatch_trace(
         println!("(symbol not found)");
         return Ok(1);
     };
+    let same = resolve_related_nodes(&store, symbol)?;
+    if let Some(code) = nav::refuse_several(&store, symbol, &same, json)? {
+        return Ok(code);
+    }
     let steps = greppy_search::trace_path(&store, start, dir, edge_filter, depth)?;
     let shown = steps.len().min(cli_result_limit(NAV_LIMIT));
     let shown_steps = &steps[..shown];
@@ -8098,6 +8103,14 @@ fn dispatch_expand(id: Option<&str>, json: bool, root: Option<&str>) -> Result<i
                 println!("{message}");
                 return Ok(1);
             }
+        }
+    }
+    if pack.command == "brief" {
+        let repo = resolve_root(root)?;
+        let tree = nav::brief_tree(&store, &repo, &pack.project, payload_json.as_ref())?;
+        if let Some(tree) = tree {
+            payload_text = tree;
+            payload_json = None;
         }
     }
     if json {

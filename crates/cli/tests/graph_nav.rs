@@ -2978,8 +2978,8 @@ fn brief_offers_the_call_tree_below_as_an_expand_pack() {
         .find(|line| line.starts_with("expand "))
         .unwrap_or_else(|| panic!("brief must offer the call tree pack; got: {out}"));
     assert!(
-        offer.contains("the call tree below hub sketched, 2 functions,"),
-        "the offer must state the function and line counts; got: {offer}"
+        offer.ends_with("the call tree below hub sketched, 2 functions"),
+        "the offer must state the function count; got: {offer}"
     );
     let id = offer
         .split_whitespace()
@@ -2991,6 +2991,21 @@ fn brief_offers_the_call_tree_below_as_an_expand_pack() {
         out.contains("fn a() {}") && out.contains("fn b() {}"),
         "the pack must sketch every function below hub; got: {out}"
     );
+
+    // The sketches are of the source as it is when they are asked for.
+    std::fs::write(
+        src.join("lib.rs"),
+        "fn hub() { a(); b(); }\nfn a() -> u8 { 1 }\nfn b() {}\n",
+    )
+    .unwrap();
+    let (code, out, err) = run(&["expand", id], &repo, &store);
+    assert_eq!(code, 0, "expand after an edit; stderr={err}");
+    assert!(out.contains("fn a() -> u8") && out.contains("fn b() {}"));
+    let (code, out, _) = run(&["expand", id, "--json"], &repo, &store);
+    assert_eq!(code, 0);
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let text = json["payload_text"].as_str().unwrap();
+    assert!(text.contains("fn a() -> u8") && json["payload_json"].is_null());
 }
 
 #[test]

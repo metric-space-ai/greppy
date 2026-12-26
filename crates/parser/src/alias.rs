@@ -55,6 +55,17 @@ pub(crate) fn of<'t>(language: &str, node: Node<'t>) -> Option<(Node<'t>, Node<'
             field("left")?.named_child(0)?,
             field("right")?.named_child(0)?,
         )),
+        // `Rows = list[Box]`, `Rows: TypeAlias = "list[Box]"`
+        ("python", "assignment") => {
+            let (name, ty) = (field("left")?, field("right")?);
+            let is_name = |node: &Node<'_>| node.kind() == "identifier";
+            let is_outside = node.up()?.up()?.kind() == "module";
+            let holds = ty.child_by_field_name("value").filter(|_| is_outside)?;
+            (is_name(&name)
+                && ty.kind() == "subscript"
+                && (is_name(&holds) || holds.kind() == "attribute"))
+                .then_some((name, ty))
+        }
         _ => None,
     }
 }

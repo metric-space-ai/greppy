@@ -2,7 +2,9 @@
 //! gives. Both this crate, within a file, and the indexer, across files, ask
 //! here, so that `shop.items.first()` means the same in either place.
 //!
-//! A type is written `Box`, one with what it holds `[]{Box}`, `Map{[]{Box}}`.
+//! A type is written `Box`, one with what it holds `[]{Box}`, `Map{[]{Box}}`,
+//! and one of several parts `(){,Box}` for `(int, Box)`, `(){n ,box Box}` where
+//! these have names. Nothing is said about a part that is of no project.
 //! Beside the names of members there are steps that no source can hold:
 //!
 //! - `[]`: what a loop over the value gives;
@@ -16,6 +18,9 @@ use crate::receivers::Lang;
 
 /// The name of the type of one entry of a map.
 pub(crate) const ENTRY: &str = "[=]";
+
+/// The name of a type of several parts that has none: `(Box, int)`.
+pub(crate) const PARTS: &str = "()";
 
 /// The first type parameter of the type around.
 pub(crate) const OPEN: &str = "$";
@@ -32,6 +37,8 @@ pub const AT_LEAST: &str = "~";
 pub(crate) struct Ty {
     pub name: String,
     pub arg: Option<Box<Ty>>,
+    /// Those of `(Box, int)` or `Pair<Box, Int>`, in place of `arg`.
+    pub parts: Vec<Part>,
     /// The module before the name in Python and JavaScript: `shapes.Box`.
     pub of: Option<String>,
     /// All that is known is the bound of a type parameter: `~Base`. The value
@@ -39,7 +46,44 @@ pub(crate) struct Ty {
     pub at_least: bool,
 }
 
+/// One of the values that a tuple has, with its name if it has one.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Part {
+    pub name: String,
+    pub ty: Option<Ty>,
+}
+
 impl Ty {
+    /// `name` with these in it, if anything is known of any.
+    pub fn of_parts(name: &str, parts: Vec<Part>) -> Option<Self> {
+        let is_known = parts.len() > 1 && parts.iter().any(|part| part.ty.is_some());
+        is_known.then(|| Self {
+            parts,
+            ..Self::plain(name)
+        })
+    }
+
+    /// Whether it says what is in it.
+    pub fn holds(&self) -> bool {
+        self.arg.is_some() || !self.parts.is_empty()
+    }
+
+    fn inner(&self) -> impl Iterator<Item = &Ty> {
+        let parts = self.parts.iter().filter_map(|part| part.ty.as_ref());
+        self.arg.as_deref().into_iter().chain(parts)
+    }
+
+    /// The same with `change` made to all that is in it.
+    fn with_inner(self, change: &dyn Fn(Ty) -> Option<Ty>) -> Self {
+        let arg = self.arg.and_then(|arg| change(*arg)).map(Box::new);
+        let parts = self.parts.into_iter().map(|part| Part {
+            ty: part.ty.and_then(change),
+            ..part
+        });
+        let parts = parts.collect();
+        Self { arg, parts, ..self }
+    }
+
     pub fn plain(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -58,6 +102,10 @@ impl Ty {
     /// The name with the module, for those who look it up in other files.
     pub fn full(&self) -> String {
         let mark = if self.at_least { AT_LEAST } else { "" };
+        // No other file knows what `{ box: Box }` of this one is.
+        if self.name.starts_with("{}") {
+            return format!("{mark}{{}}");
+        }
         match &self.of {
             Some(module) => format!("{mark}{module}.{}", self.name),
             None => format!("{mark}{}", self.name),
@@ -66,6 +114,20 @@ impl Ty {
 
     /// The full name and what it holds, where that may be of a project.
     pub fn written(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for part in &self.parts {
+            let ty = part.ty.as_ref().and_then(|ty| ty.written());
+            let name = Some(part.name.as_str()).filter(|name| !name.is_empty());
+            let name = name.map(|name| format!("{name} ")).unwrap_or_default();
+            parts.push((name, ty));
+        }
+        if parts.iter().any(|(_, ty)| ty.is_some()) {
+            let parts = parts
+                .into_iter()
+                .map(|(name, ty)| name + &ty.unwrap_or_default());
+            let parts: Vec<_> = parts.collect();
+            return Some(format!("{}{{{}}}", self.full(), parts.join(",")));
+        }
         match self.arg.as_ref().and_then(|arg| arg.written()) {
             Some(arg) => Some(format!("{}{{{arg}}}", self.full())),
             None => is_project_name(&self.name).then(|| self.full()),
@@ -77,6 +139,23 @@ impl Ty {
             return Self::read(text).into_bound();
         }
         match split(text) {
+            (name, Some(held)) if parts_of(held).len() > 1 => {
+                let parts = parts_of(held).into_iter().map(|part| {
+                    let end = part.find('{').unwrap_or(part.len());
+                    let (name, ty) = match part[..end].find(' ') {
+                        Some(at) => (&part[..at], &part[at + 1..]),
+                        None => ("", part),
+                    };
+                    Part {
+                        name: name.into(),
+                        ty: Some(ty).filter(|ty| !ty.is_empty()).map(Self::read),
+                    }
+                });
+                Self {
+                    parts: parts.collect(),
+                    ..Self::plain(name)
+                }
+            }
             (name, Some(arg)) => Self::with(name, Some(Box::new(Self::read(arg)))),
             (name, None) => Self::plain(name),
         }
@@ -93,14 +172,12 @@ impl Ty {
 
     pub fn is_map(&self) -> bool {
         self.name.contains("Map")
+            || self.name.ends_with("Dictionary")
             || matches!(
                 self.name.as_str(),
                 "[:]"
                     | "dict"
                     | "Dict"
-                    | "Dictionary"
-                    | "IDictionary"
-                    | "IReadOnlyDictionary"
                     | "defaultdict"
                     | "OrderedDict"
                     | "Mapping"
@@ -111,19 +188,22 @@ impl Ty {
             )
     }
 
-    fn is_entry(&self) -> bool {
-        matches!(&*self.name, ENTRY | "Entry" | "Map.Entry" | "KeyValuePair")
+    pub fn is_entry(&self) -> bool {
+        matches!(
+            &*self.name,
+            ENTRY | "Entry" | "Map.Entry" | "KeyValuePair" | "MapEntry"
+        )
     }
 
     /// Whether what it is depends on the type that has it, as `T[]` of a
     /// `Page<T>` does. That `T` is `$`, and holds its bound.
     pub fn is_open(&self) -> bool {
-        self.name == OPEN || self.arg.as_ref().is_some_and(|arg| arg.is_open())
+        self.name == OPEN || self.inner().any(Ty::is_open)
     }
 
     /// Whether it says less within the type that has it than elsewhere.
     pub fn is_partly(&self) -> bool {
-        self.at_least || self.is_open() || self.arg.as_ref().is_some_and(|arg| arg.is_partly())
+        self.at_least || self.is_open() || self.inner().any(Ty::is_partly)
     }
 
     /// `Box[]` for `$[]` of a `Page<Box>`.
@@ -135,8 +215,7 @@ impl Ty {
                 None => self.element().map(Ty::into_bound),
             };
         }
-        let arg = self.arg.and_then(|arg| arg.filled(with)).map(Box::new);
-        Some(Ty { arg, ..self })
+        Some(self.with_inner(&|ty| ty.filled(with)))
     }
 
     pub fn into_bound(self) -> Ty {
@@ -151,8 +230,7 @@ impl Ty {
         if self.name == OPEN {
             return self.element();
         }
-        let arg = self.arg.and_then(|arg| arg.bounded()).map(Box::new);
-        Some(Ty { arg, ..self })
+        Some(self.with_inner(&Ty::bounded))
     }
 
     /// `Caught<Box>` for the `Caught<this>` that a `Box` gives.
@@ -161,13 +239,65 @@ impl Ty {
         if self.name == SELF {
             return this.clone();
         }
-        let arg = self.arg.map(|arg| arg.of_self(this));
-        let arg = arg.filter(|arg| arg.depth() < DEEPEST).map(Box::new);
-        Ty { arg, ..self }
+        self.with_inner(&|ty| Some(ty.of_self(this)).filter(|ty| ty.depth() < DEEPEST))
     }
 
     fn depth(&self) -> usize {
-        self.arg.as_ref().map_or(0, |arg| 1 + arg.depth())
+        self.inner().map(|ty| 1 + ty.depth()).max().unwrap_or(0)
+    }
+
+    /// What `step` takes out of a type of several parts.
+    fn part(&self, lang: Lang, step: &str) -> Held {
+        let count = self.parts.len();
+        let name = step.strip_suffix("()").unwrap_or(step);
+        let number = |text: &str| text.parse::<usize>().ok();
+        let place = match name {
+            "{}" | "(1/2)" => Some(1),
+            // A loop over them gives any of them.
+            "[]" | "[k]" | "(0/1)" | "(0/2)" => {
+                let first = &self.parts[0].ty;
+                let is_same = self.parts.iter().all(|part| part.ty == *first);
+                return match first.clone().filter(|_| is_same) {
+                    Some(ty) => Held::Type(ty),
+                    None => Held::Nothing,
+                };
+            }
+            _ if self.parts.iter().any(|part| part.name == name) => {
+                self.parts.iter().position(|part| part.name == name)
+            }
+            "first" | "component1" => Some(0),
+            "second" | "component2" => Some(1),
+            "third" | "component3" => Some(2),
+            _ if name.starts_with('[') => {
+                let index = name.trim_matches(['[', ']']);
+                match index.strip_prefix('-').and_then(number) {
+                    Some(back) => count.checked_sub(back),
+                    None => number(index)
+                        .or_else(|| self.parts.iter().position(|part| part.name == index)),
+                }
+            }
+            _ => match lang {
+                Lang::Swift => number(name),
+                Lang::Dart => number(name).and_then(|number| number.checked_sub(1)),
+                Lang::Scala => name
+                    .strip_prefix('_')
+                    .and_then(number)
+                    .map(|n| n.max(1) - 1),
+                Lang::CSharp => name
+                    .strip_prefix("Item")
+                    .and_then(number)
+                    .map(|n| n.max(1) - 1),
+                _ => None,
+            },
+        };
+        match place {
+            Some(place) => match self.parts.get(place).and_then(|part| part.ty.clone()) {
+                Some(ty) => Held::Type(ty),
+                None => Held::Nothing,
+            },
+            None if takes_out(name) => Held::Nothing,
+            None => Held::Unknown,
+        }
     }
 
     /// One that is waited for.
@@ -214,11 +344,33 @@ pub fn split(ty: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// `n int` and `Box` of what `(){n int,Box}` holds.
+fn parts_of(held: &str) -> Vec<&str> {
+    let (mut depth, mut from) = (0usize, 0);
+    let mut parts = Vec::new();
+    for (at, letter) in held.char_indices() {
+        match letter {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&held[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&held[from..]);
+    parts
+}
+
 /// `[]{Box}` for the `[]{$}` of a type that holds `Box`.
 pub fn fill(ty: String, held: Option<&str>) -> Option<String> {
     if !ty.contains(OPEN) {
         return Some(ty);
     }
+    // `$` is the first parameter of a `Pair<A, B>` of the project, too.
+    let held = held.map(|held| parts_of(held)[0]);
+    let held = held.filter(|held| !held.is_empty());
     Ty::read(&ty).filled(held.map(Ty::read).as_ref())?.written()
 }
 
@@ -271,6 +423,9 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
         }
         _ => {}
     }
+    if !ty.parts.is_empty() {
+        return ty.part(lang, step);
+    }
     let Some(element) = ty.element() else {
         return Held::Unknown;
     };
@@ -306,6 +461,7 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
             ("{}", false) if element.is_entry() => {
                 element.element().map_or(Held::Nothing, Held::Type)
             }
+            ("{}", false) if !element.parts.is_empty() => element.part(lang, step),
             ("{}", false) => Held::Nothing,
             (_, false) if step.starts_with('(') && !step.starts_with("(0/") => Held::Nothing,
             _ => Held::Type(element),
@@ -324,7 +480,9 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
             "values" | "Values" => return list(),
             // `for (var entry : boxes.entrySet()) entry.getValue().area();`
             "entrySet" => return Held::Type(Ty::list(entry())),
-            "entries" if lang == Lang::Js => return Held::Type(Ty::list(entry())),
+            "entries" if matches!(lang, Lang::Js | Lang::Dart) => {
+                return Held::Type(Ty::list(entry()))
+            }
             "items" | "entries" | "iteritems" => return same(),
             "find" | "begin" if lang == Lang::Cpp => return Held::Type(entry()),
             "keys" | "Keys" | "keySet" | "first" | "last" | "find" | "single" => {
@@ -338,6 +496,8 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
             "first" | "last" | "head" | "single" | "firstOrNull" | "lastOrNull" | "min" | "max" => {
                 Held::Type(element)
             }
+            // Scala's `found.get.area()`
+            "get" if lang == Lang::Scala => Held::Type(element),
             "tail" | "init" | "reversed" | "lazy" | "reverse" | "sorted" | "indexed" => same(),
             // `useRef<Box>()`, `ref(box)`, `Task<Box>`
             "current" | "value" | "Value" if ty.name.contains("Ref") || is_cell(&ty.name) => {
@@ -349,6 +509,11 @@ fn step_of_known(lang: Lang, ty: &Ty, step: &str) -> Held {
     }
     let optional = || Held::Type(Ty::with("Optional", ty.arg.clone()));
     match name {
+        "value" | "value_or" if lang == Lang::Cpp && ty.name == "optional" => Held::Type(element),
+        "get" if lang == Lang::Cpp && ty.name.ends_with("_ptr") => Held::Type(element),
+        "get" if lang == Lang::Scala && ty.is_map() => {
+            Held::Type(Ty::with("Option", ty.arg.clone()))
+        }
         // Java's `Stream` answers with an `Optional`.
         "findFirst" | "findAny" if lang == Lang::Java => optional(),
         "max" | "min" | "reduce" if lang == Lang::Java => optional(),
@@ -416,6 +581,7 @@ fn is_cell(name: &str) -> bool {
 pub(crate) fn is_project_name(name: &str) -> bool {
     // `make(Box)().area()`
     !name.contains(['(', ' '])
+        && !name.starts_with("{}")
         && !matches!(
             name,
             "[]" | "{}"
@@ -495,6 +661,31 @@ mod tests {
         assert_eq!(of_self("Self"), "Box");
         assert_eq!(of_self("Caught{Self}"), "Caught{Box}");
         assert_eq!(of_self("Other"), "Other");
+    }
+
+    #[test]
+    fn a_tuple_has_parts() {
+        assert_eq!(step("a.py", "(){,Box}", "[1]"), "Box");
+        assert_eq!(step("a.py", "(){,Box}", "[-1]"), "Box");
+        assert_eq!(step("a.py", "(){,Box}", "[0]"), "");
+        assert_eq!(step("a.py", "[]{(){,Box}}", "{}"), "Box");
+        assert_eq!(step("a.py", "[]{(){,Box}}", "[]"), "(){,Box}");
+        assert_eq!(step("a.py", "(){Box,Box}", "[]"), "Box");
+        assert_eq!(step("a.py", "(){Cup,Box}", "[]"), "");
+        assert_eq!(step("a.cs", "(){n ,box []{Box}}", "box"), "[]{Box}");
+        assert_eq!(step("a.cs", "(){n ,box Box}", "Item2"), "Box");
+        assert_eq!(
+            step("a.kt", "Pair{,Map{(){Box,}}}", "second"),
+            "Map{(){Box,}}"
+        );
+        assert_eq!(step("a.scala", "(){,Box}", "_2"), "Box");
+        assert_eq!(step("a.swift", "(){,Box}", "1"), "Box");
+        assert_eq!(step("a.dart", "(){,Box}", "2"), "Box");
+        assert_eq!(step("a.kt", "Pair{,Box}", "area()"), "");
+        // A `Pair<Box, Cup>` of the project gives its first for `$`.
+        let filled = |held| fill("[]{$}".into(), Some(held)).unwrap_or_default();
+        assert_eq!(filled("Box,Cup"), "[]{Box}");
+        assert_eq!(filled(",Cup"), "");
     }
 
     #[test]

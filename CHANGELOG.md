@@ -4,6 +4,96 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.4.13] — 2026-12-25
+
+### Index
+
+- Rust aliases that stand for each other, `type A = B; type B = A;`, ended the
+  whole index with a stack overflow.
+
+### Navigation
+
+- `who-calls` finds the calls on a value that was taken out of a container into a
+  variable in Rust: `let s = items.first().unwrap()`, `let s = found?`,
+  `lock.lock().unwrap()` and `cell.borrow()`. It said `no callers`, as it did
+  for `await` on a `System.Threading.Tasks.Task<Box>` in C#, for `box->open()`
+  on a `std::optional` and for a Python parameter of the type `Union[Box, None]`.
+- Types that only a comment tells count, too: `@param`, `@var` and `@return` in
+  PHP, `@param`, `@type` and `@returns` in JavaScript. Those calls were
+  `possible`.
+- So do types without a name: `tests := []struct{ in *Box }{ .. }` in Go and
+  `({ box }: { box: Box })` in TypeScript. What is read of them is no longer a
+  `possible use` of all fields with that name.
+- And these: a type in a string (`"list[Box] | None"`), `Rows = list[Box]`,
+  `cast(Box, x)`, `*boxes: Box`, `**boxes: Box`, `type[Box]`,
+  `Callable[[], Box]`, `(x := boxes[0])` and `x, *rest = boxes` in Python;
+  `TryGetValue(key, out var box)` and `from box in boxes` in C#; `make([]Box, 3)`
+  and `...Box` in Go; `by lazy` in Kotlin; `boxes(0)`, `found.get` and
+  `case Some(box)` in Scala; `as! Box` and `case let box as Box` in Swift;
+  `(x as Box)` in Dart; `Box{}`, `optional.value()` and `(*box)` in C++; `tap`
+  and `for` in Ruby; `Pick<Shop, "boxes">`, `[first, ...rest]` and
+  `boxes.map(({ size }) => size)` in TypeScript.
+- The parts of a tuple are known, also those that another file gives:
+  `for name, box in pairs()`, `pair[1]` and `(k, (n, box))` in Python,
+  `[string, Box]` in TypeScript, `(int n, Box box)` and `Tuple` in C#, `Pair` in
+  Kotlin, `std::pair` and `std::get<1>(pair)` in C++, records in Dart, tuples in
+  Swift and Scala, and `array{n: int, box: Box}` in the comments of PHP.
+- So is what a function without types gets where a type tells it:
+  `run(box => box.open())` with `run(cb: (box: Box) => void)`, `Action<Box>` in
+  C#, `Consumer<Box>` and interfaces of one method in Java, and the like in
+  Kotlin, Swift, Scala and Dart. `boxes.each(&:open)` in Ruby counts, too.
+- In Rust, too: `shop.run(|box| box.open())` with `F: Fn(&Box)`, a field
+  `on: Box<dyn Fn(&Box)>`, what `make()(1)` gives, and `type Rows = Vec<(u8, Box)>`
+  of any file.
+- What a pattern leaves out counts: `|_, _, box|` in Rust took the type of the
+  second place, and `const [, box] = pair` in TypeScript had none.
+- Scala's functions with several parameters are read, `(name, box) => ...` and
+  `boxes.foldLeft(0)((sum, box) => ...)`, and from the right the element comes first.
+- `for i, (name, box) in enumerate(pairs)` in Python took `name` for the box.
+- `box..open()` in Dart is a call and no use.
+- `impact` and `trace` name the definitions if a name stands for several, as
+  `who-calls` and `brief` do. `impact` answered for all of them at once and
+  `trace` for the first, and neither said so.
+- `brief` answers in a fraction of a second. In a large Rust repository it took
+  2 to 10 seconds, as it sketched the whole call tree below the function for the
+  offer to expand it, and looked up `String` once for every `new`. The tree is
+  now sketched when it is expanded, from the source as it then is.
+- `isolate` says why there is no answer for a name that is unknown or stands for
+  several definitions. It listed `direct callers and usages: 0` first.
+- `options.setdefault()` with `**options` in Python calls no `setdefault` of the
+  project.
+- In Rust, `who-calls` finds the calls in `assert_eq!(..)`, `println!(..)` and
+  `format!(..)` of files that say `use crate::*;` in a crate with a `lib.rs` and
+  a `main.rs`, or `use rayon::prelude::*;`. There it had none of them.
+- Functions and types within a macro are known: `cfg_rt! { pub fn spawn() .. }`,
+  `pin_project! { .. }`, `cfg_if! { .. }` and `lazy_static! { .. }`.
+- Paths of Rust lead to what they name: into `mod hash { .. }` of a file, to what
+  a module only hands on with `pub use`, to the file of `#[path = ".."] mod a;`,
+  and with `use a::{self, ..}` into the crate `a`. `other::open()` is no longer
+  taken for the method `open` of a type in `other`.
+- A type counts where a path begins with it, `Handle::new()` and
+  `Vec::<Handle>::new()`, and a method where it is handed on, `map(Handle::of)`.
+- Rust types that are written with a path have the methods of that very type:
+  `table.len()` with `table: &dense::Table` was taken for the `Table` of the same
+  file, and `value.as_array()` with `value: &serde_json::Value` for that of a
+  `Value` in the project.
+- `if is_open(door)` behind the pattern of a `match` arm and `Poll::Ready` in it
+  bind no names. Calls of `is_open` or `Ready` in the arm were lost.
+
+### Search
+
+- `search-pattern` reads only files that can have a match, and is 30 to 100 times
+  as fast in large repositories. It names the function around a match, and no
+  longer the `static` within it.
+
+### Rename
+
+- `rename` is 2 to 20 times as fast.
+- Rust functions, methods and types are renamed where it refused before: if the
+  name is also one of the standard library or of another crate, a variant of an
+  enum, a type parameter or a method that is called on a value, if
+  `Handle::new()` occurs, and if an import of several lines has the name.
+
 ## [0.4.12] — 2026-12-24
 
 ### Speed

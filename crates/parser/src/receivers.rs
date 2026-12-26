@@ -24,7 +24,7 @@
 //! (field types), functions and methods `returns`, so that the index can
 //! follow a path.
 
-use crate::held::{is_project_name, step_in, takes_out, Held, Ty, OPEN, SELF};
+use crate::held::{is_project_name, step_in, takes_out, Held, Ty, OPEN, PARTS, SELF};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -34,6 +34,8 @@ use serde_json::{json, Value as Json};
 use tree_sitter::Node;
 
 use crate::{ExtractionResult, Language};
+
+mod apart;
 
 /// How deep a value is followed: `a = b`, `b = c`, `c = d()` and so on.
 const MAX_DEPTH: usize = 14;
@@ -155,14 +157,24 @@ enum From<'t> {
     Result(usize),
     /// What stands there: `b` in `const [a, b] = shapes` is 1.
     Item(usize),
+    /// The same for `a, *rest = shapes`, where `shapes` is a list for sure.
+    Part(usize),
     /// The parameter of a function that is called with each: `(shape, index) =>`
     /// has two, and `shape` is 0.
     Argument(usize, usize),
     /// `box` in `load().then(box => ..)`
     Awaited,
+    /// `box` in `for await (const box of boxes)`
+    Settled,
+    /// The parameter of a function, as the type tells that it must have. The
+    /// value is the function.
+    Given(usize),
     /// `box` in `const { box } = shapes`
     Member(Node<'t>),
 }
+
+/// The name that a loop gives, its type, and what it goes over.
+type Loop<'t> = (Option<Node<'t>>, Option<Node<'t>>, Option<Node<'t>>);
 
 struct Binding<'t> {
     scope: usize,
@@ -175,6 +187,8 @@ struct Binding<'t> {
     array: bool,
     /// The parameter of a test, which the fixture of its name gives.
     fixture: bool,
+    /// The type that a comment tells: `/** @param Box[] $boxes */`.
+    said: Option<Ty>,
 }
 
 #[derive(Default)]
@@ -219,6 +233,8 @@ struct Returns<'t> {
     ty: Option<Node<'t>>,
     /// The types of several results in Go.
     several: Vec<Node<'t>>,
+    /// The type that a comment tells.
+    said: Option<Ty>,
     /// Without a written type: what its `return` statements give.
     made: Vec<(Node<'t>, usize)>,
     /// It gives several, one after the other.
@@ -246,7 +262,12 @@ enum Receiver<'t> {
     None,
     This,
     Super,
-    Value { node: Node<'t>, arrow: bool },
+    Value {
+        node: Node<'t>,
+        arrow: bool,
+    },
+    /// Each of what `boxes.map(&:area)` goes through.
+    Each(Node<'t>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -313,11 +334,15 @@ struct Pass<'t, 's> {
     required: HashSet<String>,
     /// Extension functions: name, row, extended type.
     extensions: Vec<(String, usize, Node<'t>)>,
+    /// (owner or "", name) → each function of that name, and its scope.
+    takers: HashMap<(String, String), Vec<(Node<'t>, usize)>>,
     /// `using Fast = Table<int>`: another name of a type, its row and that type.
     /// The line, the type, and the scope of the parameters of `using List = Vec<T>`.
     same: HashMap<String, Vec<(usize, Node<'t>, usize)>>,
     /// What tests such as `isinstance(x, Box)` tell of `x`, and their scopes.
     told: HashMap<String, Vec<(Told<'t>, usize)>>,
+    /// Whether comments of this file tell types.
+    has_docs: bool,
 }
 
 /// Write what is known about receivers to the call edges and definitions of
@@ -348,8 +373,10 @@ pub(crate) fn annotate(
         aliases: HashMap::new(),
         required: HashSet::new(),
         extensions: Vec::new(),
+        takers: HashMap::new(),
         same: HashMap::new(),
         told: HashMap::new(),
+        has_docs: matches!(language.name(), "php" | "javascript") && crate::doc::is_in(source),
     };
     // A Zig file with fields is a struct itself.
     let is_struct = lang == Lang::Zig && crate::extract::zig_file_is_struct(root);
@@ -402,9 +429,12 @@ impl<'t> Pass<'t, '_> {
             }
             if let Some((name, ty)) = crate::alias::of(self.language, node) {
                 let (name, row) = (self.text(name).to_string(), name.start_position().row);
-                let scope = self.open(Some(outer), Kind::Type, Some(name.clone()));
-                self.name_generics(node, scope);
-                self.same.entry(name).or_default().push((row, ty, scope));
+                // `first = boxes[0]` of Python is no type.
+                if node.kind() != "assignment" || name.starts_with(char::is_uppercase) {
+                    let scope = self.open(Some(outer), Kind::Type, Some(name.clone()));
+                    self.name_generics(node, scope);
+                    self.same.entry(name).or_default().push((row, ty, scope));
+                }
             }
             // `import shop.cart`: `shop.cart.total()` is a function of `cart`.
             if self.lang == Lang::Python
@@ -442,6 +472,19 @@ impl<'t> Pass<'t, '_> {
                     scope: inner,
                 });
             }
+            // `boxes.each(&:area)`
+            if self.lang == Lang::Ruby && node.kind() == "block_argument" {
+                let name = node.named_child(0);
+                if let Some(name) = name.filter(|name| name.kind() == "simple_symbol") {
+                    self.calls.push(Call {
+                        name: self.text(name).trim_start_matches(':').to_string(),
+                        at: [name.start_byte() + 1, name.end_byte()],
+                        line: name.start_position().row as u32 + 1,
+                        receiver: Receiver::Each(node),
+                        scope: inner,
+                    });
+                }
+            }
             // `new z.Box()`, where `z` is a module.
             if self.lang == Lang::Js && node.kind() == "new_expression" {
                 let made = node.child_by_field_name("constructor");
@@ -473,6 +516,24 @@ impl<'t> Pass<'t, '_> {
                 let value = around
                     .filter(|around| is_open && around.kind() == "variable_declarator")
                     .and_then(|around| around.child_by_field_name("value"))
+                    // `boxes.map(({ size }) => size)`
+                    .or_else(|| {
+                        let list = around.filter(|around| {
+                            is_open
+                                && matches!(
+                                    around.kind(),
+                                    "required_parameter" | "formal_parameters"
+                                )
+                        })?;
+                        let list = match list.kind() {
+                            "formal_parameters" => list,
+                            _ => list.up()?,
+                        };
+                        let lambda = list.up().filter(|lambda| is_lambda(*lambda))?;
+                        let taken =
+                            self.lambda_argument(lambda, inner, 0, list.named_child_count());
+                        taken.map(|_| node)
+                    })
                     // `const box: Box = { size: 1 };`
                     .or_else(|| self.object_of(node, inner, 0).map(|_| node));
                 let names = named(node)
@@ -872,6 +933,27 @@ impl<'t> Pass<'t, '_> {
                 self.enter_type(node, outer)
             }
             "extension_declaration" | "extension_type_declaration" => self.enter_type(node, outer),
+            // `[]struct{ name string; box Box }`
+            "struct_type" if self.lang == Lang::Go && !is_of_type_spec(node) => {
+                let inner = self.open(Some(outer), Kind::Type, None);
+                let facts = self.types.entry(unnamed(node)).or_default();
+                facts.scopes.push(inner);
+                inner
+            }
+            // `(props: { box: Box })`
+            "object_type"
+                if named(node).iter().any(|part| {
+                    part.kind() == "property_signature" && !is_of_named_type(*part)
+                }) =>
+            {
+                let inner = self.open(Some(outer), Kind::Type, None);
+                self.types
+                    .entry(unnamed(node))
+                    .or_default()
+                    .scopes
+                    .push(inner);
+                inner
+            }
             // An object literal: `this` in its methods is the object.
             "object" if self.lang == Lang::Js => self.open(Some(outer), Kind::Type, None),
             "object_literal" | "anonymous_class" | "anonymous_object_creation_expression" => {
@@ -1428,6 +1510,13 @@ impl<'t> Pass<'t, '_> {
         if let Some(extended) = self.extended_type(node, name) {
             self.extensions.push((text.clone(), row, extended));
         }
+        let key = (owner.clone().unwrap_or_default(), text.clone());
+        let takers = self.takers.entry(key).or_default();
+        // Dart has the signature within the function.
+        let is_same = |(other, _): &(Node<'t>, usize)| other.start_byte() == node.start_byte();
+        if !takers.last().is_some_and(is_same) {
+            takers.push((node, inner));
+        }
         let ty = ["return_type", "returns", "result", "type"]
             .into_iter()
             .find_map(|field| node.child_by_field_name(field))
@@ -1503,6 +1592,7 @@ impl<'t> Pass<'t, '_> {
             row,
             ty,
             several: Vec::new(),
+            said: self.said_of(node, "return", ""),
             made,
             yields: false,
             called: None,
@@ -1659,6 +1749,7 @@ impl<'t> Pass<'t, '_> {
             called: None,
             takes,
             several: Vec::new(),
+            said: None,
             scope,
         });
     }
@@ -1690,6 +1781,7 @@ impl<'t> Pass<'t, '_> {
             called: Some(value),
             takes: Vec::new(),
             several: Vec::new(),
+            said: None,
             scope,
         });
     }
@@ -1771,6 +1863,7 @@ impl<'t> Pass<'t, '_> {
                 container: false,
                 array: false,
                 fixture: false,
+                said: None,
             });
         if binding.declared.is_none() {
             binding.declared = declared;
@@ -1780,6 +1873,118 @@ impl<'t> Pass<'t, '_> {
             None if declared.is_none() => binding.opaque = true,
             None => {}
         }
+    }
+
+    /// Write down what a comment tells about a name that was just declared.
+    fn say(&mut self, scope: usize, name: &str, said: Option<Ty>) {
+        let binding = self.scopes[scope].names.get_mut(name);
+        if let (Some(binding), Some(said)) = (binding, said) {
+            binding.said = Some(said);
+        }
+    }
+
+    /// What the comment before `node` says of its parameter `name`, or of what
+    /// it returns.
+    fn said_of(&self, node: Node<'t>, tag: &str, name: &str) -> Option<Ty> {
+        if !self.has_docs {
+            return None;
+        }
+        let text = self.text(crate::doc::before(node)?);
+        crate::doc::told(text, tag, name).and_then(|ty| self.told_in_text(ty, 0))
+    }
+
+    /// What a comment says, unless the source says more.
+    fn better(&self, said: Option<&Ty>, ty: Option<Node<'t>>, scope: usize) -> Option<Ty> {
+        let said = said?;
+        let written = ty.and_then(|ty| self.type_of(ty, scope));
+        let says_more = written.is_some_and(|ty| {
+            let is_open = matches!(&*ty.name, "array" | "iterable" | "callable" | "Closure");
+            !is_open && ty.name != "{}" && said.arg.is_none()
+        });
+        (!says_more).then(|| said.clone())
+    }
+
+    /// The type in a text: `"list[Box] | None"` in Python, `Box[]|null` in the
+    /// comments of PHP, `Array.<Box>` in those of JavaScript.
+    fn told_in_text(&self, text: &str, depth: usize) -> Option<Ty> {
+        if depth > 6 {
+            return None;
+        }
+        let deeper = |text| self.told_in_text(text, depth + 1);
+        let text = text.trim().trim_start_matches(['?', '!']);
+        let mut parts = crate::doc::parts(text, '|');
+        parts.retain(|part| {
+            !matches!(
+                *part,
+                "null" | "None" | "undefined" | "void" | "false" | "none"
+            )
+        });
+        let [text] = parts.as_slice() else {
+            return None;
+        };
+        let inner = text
+            .strip_prefix('(')
+            .and_then(|text| text.strip_suffix(')'));
+        if let Some(inner) = inner {
+            return deeper(inner);
+        }
+        if let Some(ty) = self.told_parts(text, depth) {
+            return Some(ty);
+        }
+        if let Some(element) = text.strip_suffix("[]") {
+            return Some(Ty::with("[]", deeper(element).map(Box::new)));
+        }
+        let end = text.find(['[', '<', '{', '(']).unwrap_or(text.len());
+        let (name, rest) = text.split_at(end);
+        let name = name
+            .trim_end_matches('.')
+            .rsplit(['\\', '.'])
+            .next()?
+            .trim();
+        if !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "_-$".contains(c))
+        {
+            return None;
+        }
+        // `T`, `TValue`: whatever the caller says.
+        let mut letters = name.chars();
+        let is_upper = |letter: Option<char>| letter.is_some_and(char::is_uppercase);
+        if is_upper(letters.next())
+            && (name.len() == 1 || name.starts_with('T') && is_upper(letters.next()))
+        {
+            return None;
+        }
+        let rest = rest.get(1..rest.len().saturating_sub(1)).unwrap_or("");
+        let given = crate::doc::parts(rest, ',');
+        if self.lang == Lang::Python {
+            match name {
+                "Optional" | "Annotated" | "Final" | "ClassVar" => return deeper(given.first()?),
+                "Union" => return deeper(&given.join("|")),
+                "tuple" | "Tuple" if given.len() > 1 && given[1] != "..." => {
+                    return Some(Ty::plain(name));
+                }
+                _ => {}
+            }
+        }
+        let is_list = matches!(
+            name,
+            "array" | "Array" | "list" | "iterable" | "non-empty-array"
+        ) && self.lang != Lang::Python;
+        let mut ty = match (is_list, name) {
+            (true, _) => Ty::plain("[]"),
+            (_, "$this") => Ty::plain(SELF),
+            (_, "Object") if given.len() == 2 => Ty::plain("Record"),
+            _ => self.type_name(name)?,
+        };
+        let is_php = self.lang == Lang::Php;
+        let given = if ty.is_map() || is_php {
+            given.last()
+        } else {
+            given.first()
+        };
+        ty.arg = given.and_then(|given| deeper(given)).map(Box::new);
+        Some(ty)
     }
 
     /// A parameter of a lambda, the `index`th of `count`.
@@ -1793,12 +1998,29 @@ impl<'t> Pass<'t, '_> {
         let text = self.text(name).to_string();
         let value = self.lambda_argument(lambda, scope, index, count);
         self.declare(scope, &text, None, value);
+        let said = self.said_of(lambda, "param", text.trim_start_matches('$'));
+        self.say(scope, &text, said);
     }
 
-    /// What the parameter `index` of a lambda is taken of: of the list whose
-    /// `map` or `forEach` it is passed to, or of the value itself for Kotlin's
-    /// `let`.
+    /// What the parameter `index` of a lambda is taken of, else the lambda, whose
+    /// type may tell.
     fn lambda_argument(
+        &self,
+        lambda: Node<'t>,
+        scope: usize,
+        index: usize,
+        count: usize,
+    ) -> Option<(Node<'t>, usize, From<'t>)> {
+        self.listed_argument(lambda, scope, index, count).or(Some((
+            lambda,
+            scope,
+            From::Given(index),
+        )))
+    }
+
+    /// The same for the list whose `map` or `forEach` it is passed to, or for the
+    /// value itself with Kotlin's `let`.
+    fn listed_argument(
         &self,
         lambda: Node<'t>,
         scope: usize,
@@ -1817,6 +2039,12 @@ impl<'t> Pass<'t, '_> {
         let outer = self.scopes[scope].parent.unwrap_or(scope);
         let mut call = lambda.up()?;
         for _ in 0..5 {
+            // Scala's `boxes.foldLeft(0)((sum, box) => ..)`
+            let first = call.child_by_field_name("function");
+            let first = first.filter(|first| first.kind() == "call_expression");
+            if let Some(first) = first.filter(|_| self.lang == Lang::Scala) {
+                call = first;
+            }
             let is_order = self.callee(call).is_some_and(|(name, before)| {
                 // `sorted(Comparator.comparing(box -> box.size()))`
                 self.text(name).starts_with("comparing")
@@ -1867,6 +2095,7 @@ impl<'t> Pass<'t, '_> {
                 let list = call.child_by_field_name("arguments")?.named_child(0)?;
                 return (index == 0).then_some((list, outer, From::Element));
             }
+            "tap" | "yield_self" | "then" if self.lang == Lang::Ruby => From::Value,
             // Both are of the list.
             "sort" | "sorted" | "sort!" | "toSorted" | "sortWith" | "sortedWith" | "max"
             | "min"
@@ -1878,7 +2107,9 @@ impl<'t> Pass<'t, '_> {
             | "Aggregate"
                 if count > 1 =>
             {
-                (index == 1).then_some(From::Element)?
+                // The element comes first from the right, but in JavaScript.
+                let is_first = name.ends_with("Right") && self.lang != Lang::Js;
+                (index == usize::from(!is_first)).then_some(From::Element)?
             }
             "then" | "thenAccept" | "thenApply" | "thenCompose" | "andThen" if index == 0 => {
                 From::Awaited
@@ -1925,6 +2156,11 @@ impl<'t> Pass<'t, '_> {
             (part, around) = (around, around.up()?);
         }
         match around.kind() {
+            // `const [first, ...rest] = boxes`
+            "rest_pattern" => {
+                let list = around.up().filter(|up| up.kind() == "array_pattern")?;
+                Some((list, scope, From::Value))
+            }
             "object_pattern" => Some((around, scope, From::Member(name))),
             "pair_pattern" => {
                 let key = around.child_by_field_name("key")?;
@@ -1932,11 +2168,9 @@ impl<'t> Pass<'t, '_> {
                 Some((around.up()?, scope, From::Member(key)))
             }
             "array_pattern" => {
-                let index = named(around).iter().position(|other| *other == part)?;
                 // `[, second]` has no node for what it leaves out.
-                let text = &self.source[around.start_byte()..part.start_byte()];
-                let commas = text.iter().filter(|byte| **byte == b',').count();
-                (commas == index).then_some((around, scope, From::Item(index)))
+                let index = apart::commas_before(around, part);
+                Some((around, scope, From::Item(index)))
             }
             _ => None,
         }
@@ -1974,8 +2208,7 @@ impl<'t> Pass<'t, '_> {
             }
             _ => self.part_of_pattern(pattern, scope)?,
         };
-        let of = self.infer(value, outer, depth + 1)?;
-        self.taken(of, from, depth + 1)
+        self.got(value, outer, from, depth + 1)
     }
 
     /// A list of `Box` for `useState<Box>(..)`, whose first one is the state.
@@ -2006,7 +2239,10 @@ impl<'t> Pass<'t, '_> {
             ) {
                 let name = self.text(node).to_string();
                 let is_js = self.lang == Lang::Js;
-                let value = is_js.then(|| self.part_of_pattern(node, scope)).flatten();
+                let value = match is_js {
+                    true => self.part_of_pattern(node, scope),
+                    false => self.place_of(node, scope),
+                };
                 self.declare(scope, &name, None, value);
             } else if node.kind() == "pair_pattern" {
                 stack.extend(node.child_by_field_name("value"));
@@ -2091,6 +2327,31 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// `n, self.box = 1, make()`, `n, self.box = pair`
+    fn bind_parts(&mut self, scope: usize, left: Node<'t>, right: Option<Node<'t>>) {
+        let parts = named(left);
+        let values = right.and_then(|right| self.values_of(right));
+        let values = values.filter(|values| values.len() == parts.len());
+        for (index, part) in parts.into_iter().enumerate() {
+            let is_name = matches!(part.kind(), "identifier" | "variable_name");
+            match (&values, self.access(part)) {
+                (Some(values), access) if is_name || access.is_some() => {
+                    self.assign(scope, part, values[index], None);
+                }
+                (None, Some((object, name))) => {
+                    let is_own = matches!(object, Receiver::This)
+                        || matches!(object, Receiver::Value { node, .. } if self.is_this(node));
+                    if let Some(owner) = self.this_scope(scope).filter(|_| is_own) {
+                        let name = self.text(name).to_string();
+                        let value = Some((left, scope, From::Item(index)));
+                        self.declare(owner, &name, None, value);
+                    }
+                }
+                _ => self.declare_pattern(scope, part),
+            }
+        }
+    }
+
     fn bind(&mut self, node: Node<'t>, outer: usize, inner: usize) {
         let field = |name: &str| node.child_by_field_name(name);
         let text = |pass: &Self, node: Node<'t>| pass.text(node).to_string();
@@ -2101,6 +2362,24 @@ impl<'t> Pass<'t, '_> {
                 self.name_generic(node, outer);
             }
             // ---- parameters
+            // `*boxes: Box`, `**boxes: Box`
+            "typed_parameter"
+                if node
+                    .named_child(0)
+                    .is_some_and(|name| name.kind().ends_with("_splat_pattern")) =>
+            {
+                let splat = node.named_child(0);
+                if let Some(name) = splat.and_then(|splat| splat.named_child(0)) {
+                    let holder = match splat.map(|splat| splat.kind()) {
+                        Some("list_splat_pattern") => "[]",
+                        _ => "[:]",
+                    };
+                    let held = field("type").and_then(|ty| self.type_of(ty, outer));
+                    let name = text(self, name);
+                    self.declare(outer, &name, None, None);
+                    self.say(outer, &name, Some(Ty::with(holder, held.map(Box::new))));
+                }
+            }
             "typed_parameter" => {
                 if let Some(name) = node.named_child(0) {
                     let name = text(self, name);
@@ -2147,9 +2426,10 @@ impl<'t> Pass<'t, '_> {
                                 let Some(name) = part.named_child(0) else {
                                     continue;
                                 };
-                                let of = self.lambda_argument(lambda, outer, 0, 1);
+                                let of = self.listed_argument(lambda, outer, 0, 1);
                                 let of = of.filter(|_| (index, parts.len()) == (1, 2));
                                 let of = of.map(|(list, scope, _)| (list, scope, From::Entry));
+                                let of = of.or_else(|| self.place_of(name, outer));
                                 let name = text(self, name);
                                 self.declare(outer, &name, part.named_child(1), of);
                             }
@@ -2166,7 +2446,15 @@ impl<'t> Pass<'t, '_> {
                         | "splat_parameter"
                         | "block_parameter"
                         | "hash_splat_parameter"
-                        | "destructured_parameter" => self.declare_pattern(outer, child),
+                        | "destructured_parameter" => {
+                            self.declare_pattern(outer, child);
+                            let function = node.up().filter(|_| child.kind() == "identifier");
+                            if let Some(function) = function {
+                                let name = text(self, child);
+                                let said = self.said_of(function, "param", &name);
+                                self.say(outer, &name, said);
+                            }
+                        }
                         "list_splat_pattern" | "dictionary_splat_pattern" => {
                             if let Some(name) = child.named_child(0) {
                                 let name = text(self, name);
@@ -2197,6 +2485,26 @@ impl<'t> Pass<'t, '_> {
                         self.declare_lambda_parameter(inner, parameter, node, (0, 1));
                     } else {
                         self.declare_pattern(inner, parameter);
+                    }
+                }
+            }
+            // Scala's `(name, box) => ..`
+            "bindings" => {
+                let children = named(node);
+                let lambda = node.up().filter(|up| is_lambda(*up));
+                for (place, child) in children.iter().enumerate() {
+                    let Some(name) = child.child_by_field_name("name") else {
+                        continue;
+                    };
+                    match (child.child_by_field_name("type"), lambda) {
+                        (None, Some(lambda)) => {
+                            let place = (place, children.len());
+                            self.declare_lambda_parameter(outer, name, lambda, place);
+                        }
+                        (ty, _) => {
+                            let name = text(self, name);
+                            self.declare(outer, &name, ty, None);
+                        }
                     }
                 }
             }
@@ -2264,8 +2572,34 @@ impl<'t> Pass<'t, '_> {
             | "variadic_parameter"
             | "property_promotion_parameter"
             | "lambda_parameter"
-            | "catch_declaration"
-            | "declaration_expression" => self.bind_parameter(node, outer),
+            | "catch_declaration" => self.bind_parameter(node, outer),
+            // `if (boxes.TryGetValue(key, out var box)) box.Area();`
+            "declaration_expression" => {
+                let call = node.up().and_then(|argument| argument.up()?.up());
+                let callee = call.and_then(|call| self.callee(call));
+                let value = callee.and_then(|(name, on)| match on {
+                    Receiver::Value { node, .. } if self.text(name) == "TryGetValue" => {
+                        Some((node, outer, From::Entry))
+                    }
+                    _ => None,
+                });
+                let declared = field("type").filter(|ty| ty.kind() != "implicit_type");
+                if let Some(name) = field("name").filter(|name| name.kind() == "identifier") {
+                    let name = text(self, name);
+                    self.declare(outer, &name, declared, value);
+                    // It is known below `if (!boxes.TryGetValue(..)) return;`, too.
+                    let mut around = node.up();
+                    while let Some(of) = around.filter(|of| {
+                        of.kind().ends_with("expression") || of.kind().starts_with("argument")
+                    }) {
+                        around = of.up();
+                    }
+                    let is_test = around.is_some_and(|of| of.kind() == "if_statement");
+                    if let Some(parent) = self.scopes[outer].parent.filter(|_| is_test) {
+                        self.declare(parent, &name, declared, value);
+                    }
+                }
+            }
             // `x is Box box`, `case Box box -> ..`, `case Pair(Box first, ..) -> ..`
             "declaration_pattern"
             | "recursive_pattern"
@@ -2285,12 +2619,14 @@ impl<'t> Pass<'t, '_> {
             | "optional_parameter_declaration"
             | "variadic_parameter_declaration" => {
                 if self.lang == Lang::Go {
-                    let ty = field("type").filter(|_| node.kind() == "parameter_declaration");
                     let mut cursor = node.walk();
                     let names: Vec<_> = node.children_by_field_name("name", &mut cursor).collect();
                     for name in names {
                         let name = text(self, name);
-                        self.declare(outer, &name, ty, None);
+                        self.declare(outer, &name, field("type"), None);
+                        if let Some(binding) = self.scopes[outer].names.get_mut(&name) {
+                            binding.array = node.kind() == "variadic_parameter_declaration";
+                        }
                     }
                 } else {
                     self.bind_declarators(node, outer, field("type"));
@@ -2384,7 +2720,27 @@ impl<'t> Pass<'t, '_> {
                     left.kind(),
                     "pattern_list" | "tuple_pattern" | "left_assignment_list" | "list_literal"
                 ) {
-                    self.declare_pattern(inner, left);
+                    let parts = named(left);
+                    let rest = parts
+                        .iter()
+                        .position(|part| part.kind() == "list_splat_pattern");
+                    match (rest, right) {
+                        (Some(rest), Some(right)) => {
+                            for part in &parts[rest..] {
+                                self.declare_pattern(inner, *part);
+                            }
+                            for (index, part) in parts[..rest].iter().enumerate() {
+                                if part.kind() != "identifier" {
+                                    self.declare_pattern(inner, *part);
+                                    continue;
+                                }
+                                let name = text(self, *part);
+                                let value = Some((right, inner, From::Part(index)));
+                                self.declare(inner, &name, None, value);
+                            }
+                        }
+                        _ => self.bind_parts(inner, left, right),
+                    }
                 }
             }
             "named_expression" => {
@@ -2452,6 +2808,29 @@ impl<'t> Pass<'t, '_> {
                     }
                 }
             }
+            // `var (n, box) = pair;`
+            "variable_declarator"
+                if node
+                    .named_child(0)
+                    .is_some_and(|name| name.kind() == "tuple_pattern") =>
+            {
+                if let Some(pattern) = node.named_child(0) {
+                    self.declare_pattern(outer, pattern);
+                }
+            }
+            // Dart's `final (n, box) = pair;`
+            "pattern_variable_declaration" => {
+                if let Some(pattern) = node.named_child(0) {
+                    self.declare_pattern(outer, pattern);
+                }
+            }
+            // Scala's `case (n, box) =>`
+            "case_clause" if self.lang == Lang::Scala => {
+                let pattern = field("pattern").filter(|part| part.kind() == "tuple_pattern");
+                if let Some(pattern) = pattern {
+                    self.declare_pattern(inner, pattern);
+                }
+            }
             "variable_declarator" => {
                 let Some(name) = field("name") else { return };
                 if self.lang == Lang::Js && self.required(node).is_some() {
@@ -2469,16 +2848,18 @@ impl<'t> Pass<'t, '_> {
                 if name.kind() == "identifier" {
                     let name = text(self, name);
                     self.declare(outer, &name, declared, value(found));
+                    let said = self.said_of(node, "type", "");
+                    self.say(outer, &name, said);
                 } else {
                     self.declare_pattern(outer, name);
                 }
             }
-            // `seen: { box: Box }` has a `box`, the class around it has none.
-            "property_signature" if !is_of_named_type(node) => {}
             "public_field_definition" | "field_definition" | "property_signature" => {
                 if let Some(name) = field("name").or_else(|| field("property")) {
                     let name = text(self, name);
                     self.declare(outer, &name, field("type"), value(field("value")));
+                    let said = self.said_of(node, "type", "");
+                    self.say(outer, &name, said);
                 }
             }
             "property_declaration" => self.bind_property(node, outer),
@@ -2590,6 +2971,51 @@ impl<'t> Pass<'t, '_> {
                     self.declare_pattern(outer, alias);
                 }
             }
+            // `/** @var Box $box */`
+            "comment" if self.lang == Lang::Php && self.has_docs => {
+                let told = crate::doc::told_with_name(self.text(node), "var");
+                if let Some((name, ty)) = told {
+                    let said = self.told_in_text(ty, 0);
+                    let name = format!("${name}");
+                    self.declare(outer, &name, None, None);
+                    self.say(outer, &name, said);
+                }
+            }
+            // `case let box as Box:`, `guard case let box as Box = any`
+            "pattern" if self.lang == Lang::Swift => {
+                let sign = node.next_sibling().filter(|sign| self.text(*sign) == "as");
+                let ty = sign.and_then(|sign| sign.next_sibling()).filter(is_type);
+                if let (Some(name), Some(ty)) = (field("bound_identifier"), ty) {
+                    let name = text(self, name);
+                    self.declare(outer, &name, Some(ty), None);
+                }
+            }
+            // `case Some(box) => box.area()`
+            "case_class_pattern" if self.lang == Lang::Scala => {
+                let ty = field("type").map_or("", |ty| self.text(ty));
+                let matched = node.up().and_then(|clause| clause.up()?.up());
+                let value = matched
+                    .filter(|matched| matched.kind() == "match_expression" && ty == "Some")
+                    .and_then(|matched| matched.child_by_field_name("value"));
+                if let Some(name) = field("pattern").filter(|name| name.kind() == "identifier") {
+                    let name = text(self, name);
+                    let value = value.map(|value| (value, outer, From::Element));
+                    self.declare(outer, &name, None, value);
+                }
+            }
+            // `from box in boxes select box.Area()`
+            "from_clause" if self.lang == Lang::CSharp => {
+                let parts = named(node);
+                if let (Some(name), Some(list)) = (field("name"), parts.last()) {
+                    let name = text(self, name);
+                    self.declare(
+                        outer,
+                        &name,
+                        field("type"),
+                        Some((*list, outer, From::Element)),
+                    );
+                }
+            }
             "instanceof_expression" => {
                 if let (Some(name), Some(ty)) = (field("name"), field("right")) {
                     self.bind_tested(node, outer, name, ty);
@@ -2630,7 +3056,8 @@ impl<'t> Pass<'t, '_> {
                 (both.next(), both.next())
             }
             Lang::Dart => (
-                node.child_by_field_name("name"),
+                node.child_by_field_name("name")
+                    .or_else(|| children.iter().copied().find(is_name)),
                 children.iter().copied().find(|c| c.kind() == "type"),
             ),
             _ => (
@@ -2657,11 +3084,22 @@ impl<'t> Pass<'t, '_> {
             }
         }
         // `Shape... shapes` is an array.
-        let ty = ty.filter(|_| !matches!(node.kind(), "spread_parameter" | "variadic_parameter"));
+        let is_several = matches!(node.kind(), "spread_parameter" | "variadic_parameter");
         self.declare(scope, &text, ty, None);
+        if is_several && ty.is_some() {
+            if let Some(binding) = self.scopes[scope].names.get_mut(&text) {
+                binding.array = true;
+            }
+        }
+        let function = node.up().and_then(|list| list.up());
+        let bare = text.trim_start_matches('$');
+        let said = function.and_then(|function| self.said_of(function, "param", bare));
+        self.say(scope, &text, said.clone());
         if node.kind() == "property_promotion_parameter" {
             if let Some(owner) = self.this_scope(scope) {
-                self.declare(owner, text.trim_start_matches('$'), ty, None);
+                self.declare(owner, bare, ty, None);
+                let said = self.said_of(node, "var", "").or(said);
+                self.say(owner, bare, said);
             }
         }
     }
@@ -2739,8 +3177,7 @@ impl<'t> Pass<'t, '_> {
                 (
                     variable.named_child(0),
                     named(variable).into_iter().find(is_type),
-                    // `by lazy { … }`: the type is that of the delegate's value.
-                    value.filter(|v| v.kind() != "property_delegate"),
+                    value,
                 )
             }
             Lang::Swift => (
@@ -2764,6 +3201,8 @@ impl<'t> Pass<'t, '_> {
                                 .child_by_field_name("default_value")
                                 .map(|value| (value, scope, From::Value));
                             self.declare(scope, &name, node.child_by_field_name("type"), value);
+                            let said = self.said_of(node, "var", "");
+                            self.say(scope, &name, said);
                         }
                     }
                 }
@@ -2775,15 +3214,22 @@ impl<'t> Pass<'t, '_> {
                 node.child_by_field_name("value"),
             ),
         };
+        // Swift's `let (n, box) = pair`
+        if let (None, Lang::Swift, Some(pattern)) =
+            (name, self.lang, node.child_by_field_name("name"))
+        {
+            return self.declare_pattern(scope, pattern);
+        }
         if let Some(name) = name {
             let name = self.text(name).to_string();
             self.declare(scope, &name, ty, value.map(|v| (v, scope, From::Value)));
         }
     }
 
-    fn bind_loop(&mut self, node: Node<'t>, scope: usize) {
+    /// The name that a loop gives, its type, and what it goes over.
+    fn loop_of(&self, node: Node<'t>) -> Option<Loop<'t>> {
         let field = |name: &str| node.child_by_field_name(name);
-        let (name, ty, over) = match (self.lang, node.kind()) {
+        Some(match (self.lang, node.kind()) {
             (Lang::Python, _) => (field("left"), None, field("right")),
             (Lang::Js, "for_in_statement") => {
                 let of = field("operator").is_none_or(|operator| self.text(operator) == "of");
@@ -2794,9 +3240,6 @@ impl<'t> Pass<'t, '_> {
             }
             (Lang::CSharp, "foreach_statement") => (field("left"), field("type"), field("right")),
             (Lang::Cpp, "for_range_loop") => {
-                if field("type").is_some_and(|ty| ty.kind() != "placeholder_type_specifier") {
-                    return self.bind_declarators(node, scope, field("type"));
-                }
                 let mut name = field("declarator");
                 while let Some(inner) = name.filter(|n| n.kind() == "reference_declarator") {
                     name = inner.named_child(0);
@@ -2827,9 +3270,7 @@ impl<'t> Pass<'t, '_> {
                         "variable_declaration" | "multi_variable_declaration"
                     )
                 };
-                let Some(at) = children.iter().position(is_name) else {
-                    return;
-                };
+                let at = children.iter().position(is_name)?;
                 let one = Some(children[at]).filter(|c| c.kind() == "variable_declaration");
                 (
                     one.map_or(Some(children[at]), |one| one.named_child(0)),
@@ -2847,10 +3288,33 @@ impl<'t> Pass<'t, '_> {
             }
             (Lang::Php, "foreach_statement") => {
                 let children = named(node);
-                (children.get(1).copied(), None, children.first().copied())
+                let name = children.get(1).copied();
+                // `foreach ($boxes as $name => $box)`
+                let pair = name.filter(|name| name.kind() == "pair");
+                let value = pair.and_then(|pair| pair.named_child(1));
+                (value.or(name), None, children.first().copied())
             }
-            (Lang::Ruby, "for") => (field("pattern"), None, field("value")),
-            _ => return,
+            // The value stands in an `in` of its own.
+            (Lang::Ruby, "for") => {
+                let list = field("value").map(|list| match list.kind() {
+                    "in" => list.named_child(0).unwrap_or(list),
+                    _ => list,
+                });
+                (field("pattern"), None, list)
+            }
+            _ => return None,
+        })
+    }
+
+    fn bind_loop(&mut self, node: Node<'t>, scope: usize) {
+        let ty = node.child_by_field_name("type");
+        if node.kind() == "for_range_loop"
+            && ty.is_some_and(|ty| ty.kind() != "placeholder_type_specifier")
+        {
+            return self.bind_declarators(node, scope, ty);
+        }
+        let Some((name, ty, over)) = self.loop_of(node) else {
+            return;
         };
         // Scala's `for (a <- as; b <- a.items)` binds for all that follows.
         let scope = if node.kind() == "enumerator" {
@@ -2885,21 +3349,32 @@ impl<'t> Pass<'t, '_> {
             "identifier" | "simple_identifier" | "variable_name"
         ) {
             let name = self.text(name).to_string();
-            let element = over.map(|over| (over, scope, From::Element));
-            self.declare(scope, &name, ty, element);
+            let mut cursor = node.walk();
+            let waits = node
+                .children(&mut cursor)
+                .any(|part| part.kind() == "await");
+            let from = match waits {
+                true => From::Settled,
+                false => From::Element,
+            };
+            self.declare(scope, &name, ty, over.map(|over| (over, scope, from)));
         } else if let ([key, value], true) = (
             &*named(name),
             matches!(
                 name.kind(),
                 "pattern_list"
                     | "tuple_pattern"
+                    | "list_literal"
                     | "array_pattern"
                     | "structured_binding_declarator"
                     | "multi_variable_declaration"
             ) || self.lang == Lang::Swift && name.kind() == "pattern",
         ) {
             self.declare_pattern(scope, *key);
-            let inner = value.named_child(0).unwrap_or(*value);
+            let inner = value
+                .named_child(0)
+                .filter(|_| value.named_child_count() == 1);
+            let inner = inner.unwrap_or(*value);
             if matches!(inner.kind(), "identifier" | "simple_identifier") {
                 let name = self.text(inner).to_string();
                 let entry = over.map(|over| (over, scope, From::Entry));
@@ -3217,6 +3692,9 @@ impl<'t> Pass<'t, '_> {
         if binding.container {
             return Some(Of::ty(Ty::plain("{}")));
         }
+        if let Some(said) = self.better(binding.said.as_ref(), binding.declared, binding.scope) {
+            return Some(Of::ty(said));
+        }
         if let Some(declared) = binding.declared {
             if let Some(ty) = self.type_of(declared, binding.scope) {
                 if binding.array {
@@ -3249,10 +3727,7 @@ impl<'t> Pass<'t, '_> {
             if is_null(value.kind()) || self.text(*value) == "null" || self.text(*value) == "nil" {
                 continue;
             }
-            let of = match from {
-                From::Result(index) => self.result_at(*value, *scope, *index, depth + 1)?,
-                _ => self.taken(self.infer(*value, *scope, depth + 1)?, *from, depth + 1)?,
-            };
+            let of = self.got(*value, *scope, *from, depth + 1)?;
             match &found {
                 Some(before) if *before != of => return None,
                 _ => found = Some(of),
@@ -3267,13 +3742,36 @@ impl<'t> Pass<'t, '_> {
         found.map(|(name, _)| name.as_str())
     }
 
+    /// What `value` gives where a name gets something `from` it.
+    fn got(&self, value: Node<'t>, scope: usize, from: From<'t>, depth: usize) -> Option<Of> {
+        match from {
+            From::Result(index) => self.result_at(value, scope, index, depth),
+            From::Given(index) => self.given(value, scope, index, depth),
+            From::Item(index) if self.is_apart(value) => self.item_of(value, scope, index, depth),
+            _ => self.taken(self.infer(value, scope, depth)?, from, depth),
+        }
+    }
+
     /// The value itself or something in it.
     fn taken(&self, of: Of, from: From<'t>, depth: usize) -> Option<Of> {
         let step = match from {
-            From::Value | From::Result(_) => return Some(Of { named: false, ..of }),
+            From::Value | From::Result(_) | From::Given(_) => {
+                return Some(Of { named: false, ..of })
+            }
+            From::Settled => {
+                let of = self.step(of, "[]".to_string(), depth)?;
+                return match of.known().is_some_and(Ty::is_awaited) {
+                    true => self.step(of, "await".to_string(), depth),
+                    false => Some(of),
+                };
+            }
             From::Element => "[]".to_string(),
             From::Entry => "{}".to_string(),
             From::Item(index) => format!("[{index}]"),
+            From::Part(index) => {
+                of.known().and_then(Ty::element)?;
+                format!("[{index}]")
+            }
             From::Argument(index, count) => format!("({index}/{count})"),
             From::Awaited => "await".to_string(),
             From::Member(name) => self.text(name).to_string(),
@@ -3411,6 +3909,16 @@ impl<'t> Pass<'t, '_> {
         while matches!(ty.kind(), "type_annotation" | "parenthesized_type") {
             ty = ty.named_child(0)?;
         }
+        // `Callable[[int], Box]`
+        if self.lang == Lang::Python {
+            let given = self
+                .text(ty)
+                .rsplit_once("Callable[")?
+                .1
+                .strip_suffix(']')?;
+            let result = *crate::doc::parts(given, ',').last()?;
+            return self.told_in_text(result, 0);
+        }
         if ty.kind() != "function_type" {
             return None;
         }
@@ -3467,9 +3975,11 @@ impl<'t> Pass<'t, '_> {
 
     fn returned(&self, index: usize, receiver: Option<&Ty>, depth: usize) -> Option<Of> {
         let returns = &self.returns[index];
-        let of = match returns.ty {
-            Some(ty) => Of::ty(self.open_type_of(ty, returns.scope)?),
-            None => self.made(index, depth)?,
+        let said = self.better(returns.said.as_ref(), returns.ty, returns.scope);
+        let of = match (said, returns.ty) {
+            (Some(said), _) => Of::ty(said),
+            (None, Some(ty)) => Of::ty(self.open_type_of(ty, returns.scope)?),
+            (None, None) => self.made(index, depth)?,
         };
         let of = filled(of, receiver)?;
         match (of.start, receiver) {
@@ -3623,6 +4133,58 @@ impl<'t> Pass<'t, '_> {
             "struct_initializer" => {
                 let ty = self.type_of(node.named_child(0)?, scope)?;
                 Some(Of::ty(ty))
+            }
+            // `by lazy { Box() }`
+            "property_delegate" => {
+                let call = node.named_child(0)?;
+                let is_lazy = call.kind() == "call_expression"
+                    && call
+                        .named_child(0)
+                        .is_some_and(|name| self.text(name) == "lazy");
+                self.result_of_lambda(lambda_of(call).filter(|_| is_lazy)?, depth)
+            }
+            // `Box{}.area()`
+            "compound_literal_expression" => self.type_of(field("type")?, scope).map(Of::ty),
+            // `(x := boxes[0]).area()`
+            "named_expression" => self.infer(field("value")?, scope, depth + 1),
+            "tuple" | "expression_list" | "tuple_expression" | "record_literal"
+                if node.named_child_count() > 1 && self.values_of(node).is_some() =>
+            {
+                let values = self.values_of(node)?;
+                self.of_values(PARTS, &values, scope, depth)
+                    .or_else(|| Some(Of::ty(Ty::plain("{}"))))
+            }
+            // `1 to box`, `1 -> box`
+            "infix_expression" if matches!(self.lang, Lang::Kotlin | Lang::Scala) => {
+                let parts = named(node);
+                let [first, sign, second] = parts.as_slice() else {
+                    return None;
+                };
+                matches!(self.text(*sign), "to" | "->")
+                    .then(|| self.of_values(PARTS, &[*first, *second], scope, depth))?
+            }
+            "tuple_expression" if self.lang == Lang::Swift && node.named_child_count() == 1 => {
+                self.infer(node.named_child(0)?, scope, depth + 1)
+            }
+            // `(o as Box).area()` in Dart
+            "type_cast_expression" => {
+                let ty = node.named_child(1)?.named_child(0)?;
+                self.type_of(ty, scope).map(Of::ty)
+            }
+            // `(*box).area()` on a smart pointer
+            "pointer_expression"
+                if self.lang == Lang::Cpp
+                    && field("operator").is_some_and(|sign| self.text(sign) == "*") =>
+            {
+                let of = self.infer(field("argument")?, scope, depth + 1)?;
+                match of
+                    .known()
+                    .filter(|ty| is_pointer(&ty.name))
+                    .and_then(Ty::element)
+                {
+                    Some(held) => Some(Of::ty(held)),
+                    None => Some(of),
+                }
             }
             "dereference_expression" | "catch_expression" => {
                 self.infer(node.named_child(0)?, scope, depth + 1)
@@ -3815,6 +4377,13 @@ impl<'t> Pass<'t, '_> {
                     Some(ty) => Some(Box::new(ty)),
                     None => self.common_type(self.elements(node), scope, depth),
                 };
+                // `[1, new Box()]` is most likely taken apart.
+                let is_loose = matches!(self.lang, Lang::Js | Lang::Php | Lang::Ruby);
+                if is_loose && arg.is_none() && !self.has_names(node) {
+                    if let Some(of) = self.of_values(PARTS, &all, scope, depth) {
+                        return Some(of);
+                    }
+                }
                 let name = "[]";
                 Some(Of::ty(Ty {
                     arg,
@@ -3825,19 +4394,17 @@ impl<'t> Pass<'t, '_> {
             "function_expression" if self.lang == Lang::Dart => {
                 let around = node.up().filter(|up| up.start_byte() == node.start_byte());
                 around.filter(|around| around.kind() == "member_expression")?;
-                let list = field("parameters").filter(|list| list.named_child_count() == 1)?;
-                let name = self.text(list.named_child(0)?);
+                let names = named(field("parameters")?);
                 let body = field("body")?.named_child(0)?;
-                (self.text(body) == name).then_some(())?;
-                let (list, _, from) = self.lambda_argument(node, scope, 0, 1)?;
-                let of = self.infer(list, scope, depth + 1)?;
-                self.taken(of, from, depth + 1)
+                let body = self.text(body);
+                let place = names.iter().position(|name| self.text(*name) == body)?;
+                let (list, _, from) = self.lambda_argument(node, scope, place, names.len())?;
+                self.got(list, scope, from, depth + 1)
             }
             // Scala's `boxes.map(_.area())`
             "wildcard" if self.lang == Lang::Scala => {
                 let (list, _, from) = self.lambda_argument(node, scope, 0, 1)?;
-                let of = self.infer(list, scope, depth + 1)?;
-                self.taken(of, from, depth + 1)
+                self.got(list, scope, from, depth + 1)
             }
             // `{"a": Box()}`
             "dictionary" | "hash" | "dictionary_comprehension"
@@ -3905,9 +4472,17 @@ impl<'t> Pass<'t, '_> {
                 if is_part {
                     return Some(of);
                 }
-                let number = index.map(|index| self.text(index).trim_matches(['[', ']']));
-                let number = number.and_then(|number| number.parse::<usize>().ok());
-                let step = number.map_or("[k]".to_string(), |number| format!("[{number}]"));
+                let index = index.map_or("", |index| self.text(index).trim_matches(['[', ']']));
+                // `$pair['box']`
+                let key = index.trim_matches('\'');
+                let is_key = self.lang == Lang::Php
+                    && key.len() + 2 == index.len()
+                    && key.chars().all(|c| c.is_alphanumeric() || c == '_');
+                let step = match index.parse::<i32>() {
+                    Ok(number) => format!("[{number}]"),
+                    Err(_) if is_key => format!("[{key}]"),
+                    Err(_) => "[k]".to_string(),
+                };
                 self.step(of, step, depth)
             }
             "slice_expression" => self.infer(field("operand")?, scope, depth + 1),
@@ -3961,6 +4536,9 @@ impl<'t> Pass<'t, '_> {
             let ty = of.known().filter(|_| !of.named)?;
             let common = common.get_or_insert_with(|| ty.clone());
             if common.name != ty.name {
+                return None;
+            }
+            if common.parts != ty.parts {
                 return None;
             }
             if common.arg != ty.arg {
@@ -4079,6 +4657,9 @@ impl<'t> Pass<'t, '_> {
             }
         }
         let name = self.real_name(self.text(callee));
+        if let Some(of) = self.made_parts(node, name, scope, depth) {
+            return Some(of);
+        }
         if let Some(list) = self.list_of(node, name, receiver, scope, depth) {
             return Some(list);
         }
@@ -4087,12 +4668,45 @@ impl<'t> Pass<'t, '_> {
                 let list = node.child_by_field_name("arguments")?.named_child(0)?;
                 return self.infer(list, scope, depth + 1);
             }
-            // `new(Shape)`
-            if self.lang == Lang::Go && name == "new" {
+            // `new(Shape)`, `make([]Shape, 3)`
+            let is_known = self.functions.contains(name) || self.lookup(name, scope).is_some();
+            if self.lang == Lang::Go && matches!(name, "new" | "make") && !is_known {
                 let ty = node.child_by_field_name("arguments")?.named_child(0)?;
                 return self.type_of(ty, scope).map(Of::ty);
             }
             if let Some(binding) = self.lookup(name, scope) {
+                // `make().Area()` with `make func() *Box`
+                if let Some(given) = self.given_by(binding) {
+                    return Some(Of::ty(given));
+                }
+                // `make := func() *Box { .. }`
+                if let ([(value, inner, From::Value)], Lang::Go) =
+                    (binding.values.as_slice(), self.lang)
+                {
+                    let result = Some(value).filter(|value| value.kind() == "func_literal");
+                    let result = result.and_then(|value| value.child_by_field_name("result"));
+                    if let Some(ty) = result {
+                        let first = Some(ty).filter(|ty| ty.kind() == "parameter_list");
+                        let first = first.and_then(|ty| result_types(ty).first().copied());
+                        return self.type_of(first.unwrap_or(ty), *inner).map(Of::ty);
+                    }
+                }
+                // `kind()` with `kind: type[Box]`
+                if self.lang == Lang::Python {
+                    let of = self.binding_type(binding, depth + 1);
+                    let ty = of.as_ref().and_then(Of::known);
+                    if let Some(ty) = ty.filter(|ty| matches!(&*ty.name, "type" | "Type")) {
+                        return ty.element().map(Of::ty);
+                    }
+                }
+                // `boxes(0).area()`
+                if self.lang == Lang::Scala {
+                    let of = self.binding_type(binding, depth + 1);
+                    let of = of.filter(|of| of.known().is_some_and(|ty| ty.arg.is_some()));
+                    if let Some(of) = of {
+                        return self.step(of, "[k]".to_string(), depth);
+                    }
+                }
                 let [(value, _, From::Value)] = binding.values.as_slice() else {
                     return None;
                 };
@@ -4169,6 +4783,9 @@ impl<'t> Pass<'t, '_> {
                 && !self.text(object).starts_with(char::is_uppercase)
                 && !self.types.contains_key(self.text(object))
             {
+                if (self.lang, name) == (Lang::Python, "cast") {
+                    return self.taken_by_function(node, name, scope, depth);
+                }
                 if self.lang.call_constructs() && name.starts_with(char::is_uppercase) {
                     let of = self.module_named(object);
                     return Some(Of::ty(Ty {
@@ -4231,6 +4848,10 @@ impl<'t> Pass<'t, '_> {
                 self.step(of(0)?, "[]".to_string(), depth)
             }
             (Lang::Python, "filter") => of(1),
+            (Lang::Python, "cast") => {
+                let ty = self.type_of(self.argument(call, 0)?, scope)?;
+                Some(Of::ty(ty))
+            }
             (Lang::Php, "array_filter" | "array_values" | "array_reverse" | "array_slice") => of(0),
             (Lang::Php, "end" | "reset" | "current" | "array_pop" | "array_shift") => {
                 self.step(of(0)?, "[]".to_string(), depth)
@@ -4457,15 +5078,30 @@ impl<'t> Pass<'t, '_> {
             Receiver::None => None,
             Receiver::This => self.this_type(scope),
             Receiver::Super => self.super_type(scope),
+            Receiver::Each(block) => {
+                let (list, _, from) = self.listed_argument(block, scope, 0, 1)?;
+                self.got(list, scope, from, depth + 1)
+            }
             Receiver::Value { node, arrow } => {
                 let of = self.infer(node, scope, depth)?;
                 match of.known() {
+                    // `kind.make()` with `kind: type[Box]`
+                    Some(Ty {
+                        name,
+                        arg: Some(arg),
+                        ..
+                    }) if self.lang == Lang::Python && matches!(&**name, "type" | "Type") => {
+                        Some(Of {
+                            named: true,
+                            ..Of::ty(Ty::clone(arg))
+                        })
+                    }
                     // `p->area()` on a smart pointer is a call on what it holds.
                     Some(Ty {
                         name,
                         arg: Some(arg),
                         ..
-                    }) if arrow && name.ends_with("_ptr") => Some(Of::ty(Ty::clone(arg))),
+                    }) if arrow && is_pointer(name) => Some(Of::ty(Ty::clone(arg))),
                     _ => Some(of),
                 }
             }
@@ -4529,12 +5165,19 @@ impl<'t> Pass<'t, '_> {
         ty.arg = held
             .and_then(|held| self.of_parameters(*held, scope, is_open))
             .map(Box::new);
+        for part in &mut ty.parts {
+            let held = part.ty.take();
+            part.ty = held.and_then(|held| self.of_parameters(held, scope, is_open));
+        }
         Some(ty)
     }
 
     fn written_type(&self, node: Node<'t>, depth: usize) -> Option<Ty> {
         if depth > 6 {
             return None;
+        }
+        if let Some(ty) = self.written_parts(node, depth) {
+            return Some(ty);
         }
         let field = |name: &str| node.child_by_field_name(name);
         if self.lang == Lang::Zig {
@@ -4630,6 +5273,10 @@ impl<'t> Pass<'t, '_> {
                     .or_else(|| field("value"))
                     .or_else(|| node.named_child(0))?;
                 let mut ty = self.written_type(base, depth + 1)?;
+                // `Union[Box, None]`
+                if self.lang == Lang::Python && ty.name == "Union" {
+                    return self.told_in_text(self.text(node), depth);
+                }
                 ty.arg = self.first_argument(node, depth);
                 let transparent = match self.lang {
                     Lang::Python => matches!(
@@ -4638,7 +5285,7 @@ impl<'t> Pass<'t, '_> {
                     ),
                     Lang::Js => matches!(
                         ty.name.as_str(),
-                        "Readonly" | "Partial" | "Required" | "NonNullable"
+                        "Readonly" | "Partial" | "Required" | "NonNullable" | "Pick" | "Omit"
                     ),
                     _ => false,
                 };
@@ -4693,6 +5340,7 @@ impl<'t> Pass<'t, '_> {
                     outer.starts_with(char::is_uppercase)
                         && outer.chars().all(|c| c.is_alphanumeric() || c == '_')
                         && ty.name.starts_with(char::is_uppercase)
+                        && !(ty.arg.is_some() && (ty.is_awaited() || ty.is_map()))
                         && !self.is_one(&ty.name)
                 }) {
                     ty.name = format!("{}.{}", self.real_name(outer), ty.name);
@@ -4720,14 +5368,16 @@ impl<'t> Pass<'t, '_> {
                     ..Ty::plain("[:]")
                 })
             }
+            // `{ box: Box }` has members, see `enter`.
+            "object_type" | "struct_type" if self.types.contains_key(&unnamed(node)) => {
+                Some(Ty::plain(unnamed(node)))
+            }
             "map_type" | "dictionary_type" | "tuple_type" | "function_type" | "channel_type"
             | "object_type" => Some(Ty::plain("{}")),
             // A forward reference: `def copy(self) -> "Shape"`.
             "string" if self.lang == Lang::Python => {
                 let text = self.text(node).trim_matches(|c| c == '"' || c == '\'');
-                let last = text.rsplit('.').next()?;
-                let is_name = last.chars().all(|c| c.is_alphanumeric() || c == '_');
-                is_name.then(|| self.type_name(last)).flatten()
+                self.told_in_text(text, 0)
             }
             "implicit_type"
             | "placeholder_type_specifier"
@@ -4751,7 +5401,8 @@ impl<'t> Pass<'t, '_> {
 
     /// The first type argument, or the last one of a map.
     fn first_argument(&self, node: Node<'t>, depth: usize) -> Option<Box<Ty>> {
-        let is_map = Ty::plain(self.text(node).split(['<', '[']).next()?.trim()).is_map();
+        let name = Ty::plain(self.text(node).split(['<', '[']).next()?.trim());
+        let is_map = name.is_map() || name.is_entry();
         let argument = named(node)
             .into_iter()
             .find(|child| {
@@ -4895,6 +5546,10 @@ impl<'t> Pass<'t, '_> {
                     }
                 }
             }
+            Receiver::Each(_) => match self.receiver_type(call.receiver, call.scope, 0) {
+                Some(of) => of,
+                None => return Some(json!({})),
+            },
             Receiver::Super => {
                 let this = self.this_type(call.scope)?;
                 return Some(json!({ "of": this.known()?.name, "super": true }));
@@ -4917,7 +5572,7 @@ impl<'t> Pass<'t, '_> {
         };
         let mut member = serde_json::Map::new();
         // What a method of a `Stream<Box>` gives may be a `Box`.
-        let holds = matches!(&of.start, Start::Type(ty) if ty.arg.is_some());
+        let holds = matches!(&of.start, Start::Type(ty) if ty.holds());
         if !of.path.is_empty() && (holds || of.told) {
             member.insert("holds".into(), json!(true));
         }
@@ -5006,7 +5661,10 @@ impl<'t> Pass<'t, '_> {
                 // where a name alone counts as a member.
                 Some(owner) => {
                     let is_static = member.get("static").is_some();
-                    has_path || is_project_name(owner) || is_static && self.lang.implicit_this()
+                    has_path
+                        || is_project_name(owner)
+                        || is_static && self.lang.implicit_this()
+                        || owner == "{}" && self.is_of_unnamed(read)
                 }
                 None => ["fn", "fixture", "value"]
                     .iter()
@@ -5026,12 +5684,24 @@ impl<'t> Pass<'t, '_> {
         }
     }
 
+    /// `test.size` with `tests := []struct{ size int }{ .. }`, which is no
+    /// `size` of the project.
+    fn is_of_unnamed(&self, read: &Call<'t>) -> bool {
+        let of = self.receiver_type(read.receiver, read.scope, 0);
+        let ty = of.as_ref().and_then(Of::known);
+        ty.is_some_and(|ty| self.member(&ty.name, &read.name).is_some())
+    }
+
     fn write_definitions(&self, result: &mut ExtractionResult) {
         let mut returns: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
         for (index, found) in self.returns.iter().enumerate() {
-            let of = match found.ty {
-                Some(ty) => self.open_type_of(ty, found.scope).map(Of::ty),
-                None => self.made(index, 0),
+            let of = match (
+                self.better(found.said.as_ref(), found.ty, found.scope),
+                found.ty,
+            ) {
+                (Some(said), _) => Some(Of::ty(said)),
+                (None, Some(ty)) => self.open_type_of(ty, found.scope).map(Of::ty),
+                (None, None) => self.made(index, 0),
             };
             let mut result = of.and_then(written).unwrap_or_default();
             // `Box|error`
@@ -5063,7 +5733,7 @@ impl<'t> Pass<'t, '_> {
         // `type Rows = Box[]`
         for (name, all) in &self.same {
             for (row, ty, scope) in all {
-                let ty = self.open_type_of(*ty, *scope).filter(|ty| ty.arg.is_some());
+                let ty = self.open_type_of(*ty, *scope).filter(Ty::holds);
                 if let Some(ty) = ty.and_then(|ty| ty.written()) {
                     result.held.push((name.clone(), *row as u32 + 1, ty));
                 }
@@ -5208,6 +5878,11 @@ fn before_cascade(section: Node<'_>) -> Option<Node<'_>> {
     Some(before)
 }
 
+/// Types of C++ that give what they hold by `->` and `*`.
+fn is_pointer(name: &str) -> bool {
+    name.ends_with("_ptr") || name == "optional"
+}
+
 /// The value of `const Box = struct { … }`.
 fn is_zig_type(node: Node<'_>) -> bool {
     matches!(
@@ -5283,6 +5958,16 @@ fn filled(of: Of, receiver: Option<&Ty>) -> Option<Of> {
         }
         _ => Some(of),
     }
+}
+
+/// The `struct` of `type Box struct { .. }`.
+fn is_of_type_spec(ty: Node<'_>) -> bool {
+    ty.up().is_some_and(|around| around.kind() == "type_spec")
+}
+
+/// What `{ box: Box }` is called, which has no name in the source.
+fn unnamed(ty: Node<'_>) -> String {
+    format!("{{}}{}", ty.start_byte())
 }
 
 /// Whether a member that TypeScript declares is one of an interface or of
