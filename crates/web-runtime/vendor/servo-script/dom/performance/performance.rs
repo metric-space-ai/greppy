@@ -23,8 +23,8 @@ use super::performanceentry::{EntryType, PerformanceEntry};
 use super::performancemark::PerformanceMark;
 use super::performancemeasure::PerformanceMeasure;
 use super::performancenavigation::PerformanceNavigation;
-use super::performancenavigationtiming::PerformanceNavigationTiming;
 use super::performanceobserver::PerformanceObserver as DOMPerformanceObserver;
+use super::performancetiming::PerformanceTiming;
 use crate::dom::PERFORMANCE_TIMING_ATTRIBUTES;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::{
     DOMHighResTimeStamp, PerformanceMethods,
@@ -35,7 +35,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::RootedTraceableBox;
@@ -128,6 +128,10 @@ pub(crate) struct Performance {
     /// The `timeOrigin` as described in
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-time-origin>.
     time_origin: CrossProcessInstant,
+    /// The time of day at the time origin, in nanoseconds since the Unix epoch.
+    /// A [`CrossProcessInstant`] counts from somewhere else, such as the start
+    /// of the machine.
+    time_origin_since_unix_epoch: u64,
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-buffer-size-limit>
     /// The max-size of the buffer, set to 0 once the pipeline exits.
     /// TODO: have one max-size per entry type.
@@ -138,20 +142,29 @@ pub(crate) struct Performance {
     resource_timing_buffer_pending_full_event: Cell<bool>,
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-secondary-buffer>
     resource_timing_secondary_entries: DomRefCell<VecDeque<Dom<PerformanceEntry>>>,
+    timing: MutNullableDom<PerformanceTiming>,
 }
 
 impl Performance {
     fn new_inherited(time_origin: CrossProcessInstant) -> Performance {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let age = (CrossProcessInstant::now() - time_origin).whole_nanoseconds();
+        let time_origin_since_unix_epoch =
+            u64::try_from(now.as_nanos() as i128 - age).unwrap_or(0);
         Performance {
             eventtarget: EventTarget::new_inherited(),
             buffer: DomRefCell::new(PerformanceEntryList::new(Vec::new())),
             observers: DomRefCell::new(Vec::new()),
             pending_notification_observers_task: Cell::new(false),
             time_origin,
+            time_origin_since_unix_epoch,
             resource_timing_buffer_size_limit: Cell::new(250),
             resource_timing_buffer_current_size: Cell::new(0),
             resource_timing_buffer_pending_full_event: Cell::new(false),
             resource_timing_secondary_entries: DomRefCell::new(VecDeque::new()),
+            timing: Default::default(),
         }
     }
 
@@ -520,16 +533,21 @@ impl Performance {
 
 impl PerformanceMethods<crate::DomTypeHolder> for Performance {
     /// <https://w3c.github.io/navigation-timing/#dom-performance-timing>
-    fn Timing(&self) -> DomRoot<PerformanceNavigationTiming> {
-        let entries = self.GetEntriesByType(DOMString::from("navigation"));
-        if !entries.is_empty() {
-            return DomRoot::from_ref(
-                entries[0]
-                    .downcast::<PerformanceNavigationTiming>()
-                    .unwrap(),
-            );
+    fn Timing(&self, cx: &mut JSContext) -> DomRoot<PerformanceTiming> {
+        if let Some(timing) = self.timing.get() {
+            return timing;
         }
-        unreachable!("Are we trying to expose Performance.timing in workers?");
+        let global = self.global();
+        let document = global.as_window().Document();
+        let timing = PerformanceTiming::new(
+            cx,
+            &global,
+            &document,
+            self.time_origin,
+            self.time_origin_since_unix_epoch,
+        );
+        self.timing.set(Some(&timing));
+        timing
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performance-navigation>
@@ -544,7 +562,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
 
     /// <https://www.w3.org/TR/hr-time-2/#dom-performance-timeorigin>
     fn TimeOrigin(&self) -> DOMHighResTimeStamp {
-        (self.time_origin - CrossProcessInstant::epoch()).to_dom_high_res_time_stamp()
+        Duration::nanoseconds(self.time_origin_since_unix_epoch as i64).to_dom_high_res_time_stamp()
     }
 
     /// <https://www.w3.org/TR/performance-timeline-2/#dom-performance-getentries>

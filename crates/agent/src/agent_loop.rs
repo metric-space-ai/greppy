@@ -648,6 +648,10 @@ verifiable and report the rest."
                     last_stop = LoopStop::Cancelled;
                     break;
                 }
+                if env.is_finished() {
+                    last_stop = LoopStop::EndTurn;
+                    break;
+                }
 
                 // Enabling web or desktop returns the manual as the tool result.
                 // The system prompt stays byte-identical so its cache is kept.

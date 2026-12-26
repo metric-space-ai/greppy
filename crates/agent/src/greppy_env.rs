@@ -13,7 +13,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,7 +69,15 @@ pub fn agent_runtime_dir(run_id: &str) -> PathBuf {
 /// The subprocess byte streams and its exit status remain unchanged.
 pub type ContextStatusHook = fn(&Path, &[String], &str) -> Option<String>;
 
-type LooksAtWork = dyn Fn(&Path) -> Option<String> + Send + Sync;
+type LooksAtWork = dyn Fn(&Path) -> Option<WorkNote> + Send + Sync;
+
+/// What is to say about the work after a command.
+#[derive(Debug)]
+pub struct WorkNote {
+    pub text: String,
+    /// The caller has all it asked for, and the run can end.
+    pub finished: bool,
+}
 
 /// Looks at the worktree after a command that may have changed it. What it
 /// returns is added to the answer of that command.
@@ -119,6 +127,7 @@ pub struct GreppyEnv {
     sandbox: SandboxMode,
     context_status: Option<(String, ContextStatusHook)>,
     after_work: Option<WorkHook>,
+    finished: Arc<AtomicBool>,
     /// When the answer arrived whose calls are running, in Unix milliseconds.
     answered_ms: Option<u128>,
     /// Web and desktop manuals enabled for this run. Shared so `&self` tool
@@ -160,6 +169,7 @@ impl GreppyEnv {
             sandbox: SandboxMode::Off,
             context_status: None,
             after_work: None,
+            finished: Arc::new(AtomicBool::new(false)),
             answered_ms: None,
             capabilities: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prompted: 0,
@@ -245,7 +255,7 @@ impl GreppyEnv {
     /// Attach the host contextual status engine for this agent session.
     pub fn set_work_hook(
         &mut self,
-        look: impl Fn(&Path) -> Option<String> + Send + Sync + 'static,
+        look: impl Fn(&Path) -> Option<WorkNote> + Send + Sync + 'static,
     ) {
         self.after_work = Some(WorkHook(Arc::new(look)));
     }
@@ -605,7 +615,14 @@ impl GreppyEnv {
                         if !outcome.content.is_empty() && !outcome.content.ends_with('\n') {
                             outcome.content.push('\n');
                         }
-                        outcome.content.push_str(&notice);
+                        // `write` has named what a JSON file holds.
+                        let news = notice.text.lines().filter(|line| {
+                            !(line.starts_with("- ")
+                                && outcome.content.lines().any(|said| said == *line))
+                        });
+                        let news = news.collect::<Vec<_>>().join("\n");
+                        outcome.content.push_str(&news);
+                        self.finished.store(notice.finished, Ordering::Relaxed);
                     }
                 }
                 if actual_success {
@@ -932,6 +949,11 @@ impl ExecutionEnv for GreppyEnv {
     fn answer_received(&mut self) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         self.answered_ms = now.ok().map(|time| time.as_millis());
+        self.finished.store(false, Ordering::Relaxed);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
     }
 
     fn tool_definitions(&self) -> Vec<ToolDefinition> {

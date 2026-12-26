@@ -80,6 +80,7 @@ mod freshness;
 mod index_admission;
 mod isolate;
 mod query_progress;
+mod scan;
 mod sibling_seed;
 mod source_text;
 mod spellings;
@@ -10070,7 +10071,7 @@ fn live_grep_code_hits_pattern_scoped(
     if let Some(progress) = progress {
         progress.phase("scanning_files", paths.len(), "files");
     }
-    live_grep_search_code_paths_pattern(query, root_path, &paths, fixed, ignore_case, progress)
+    scan::lines(query, root_path, &paths, fixed, ignore_case, progress)
 }
 
 fn source_code_hits_ranked(
@@ -10094,175 +10095,6 @@ fn source_code_hits_ranked(
             relevance: 1.0,
         })
         .collect())
-}
-
-fn live_grep_search_code_paths_pattern(
-    query: &str,
-    root_path: &std::path::Path,
-    paths: &[String],
-    fixed: bool,
-    ignore_case: bool,
-    progress: Option<&query_progress::LocalQueryProgress>,
-) -> Result<Vec<greppy_search::CodeHit>> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let grep_args = match (fixed, ignore_case) {
-        (true, false) => ["-HnF", "--", query],
-        (true, true) => ["-HnFi", "--", query],
-        (false, false) => ["-HnE", "--", query],
-        (false, true) => ["-HnEi", "--", query],
-    };
-    let mut hits = Vec::new();
-    let mut completed = 0;
-    for chunk in paths.chunks(128) {
-        let out = std::process::Command::new("grep")
-            .args(grep_args)
-            .args(chunk)
-            .current_dir(root_path)
-            .output();
-        let out = match out {
-            Ok(out) => out,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && fixed && !ignore_case => {
-                return internal_literal_search_code_paths(query, root_path, paths, progress);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Invalid(
-                    "search-code regex mode requires `grep`; retry with --fixed on this host"
-                        .into(),
-                ));
-            }
-            Err(error) => {
-                return Err(Error::io("spawn grep for search-code source scan", error));
-            }
-        };
-        if !out.status.success() && out.status.code() != Some(1) {
-            return Err(Error::Invalid(format!(
-                "grep source scan failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let as_text = match (fixed, ignore_case) {
-            (true, false) => "-HnaF",
-            (true, true) => "-HnaFi",
-            (false, false) => "-HnaE",
-            (false, true) => "-HnaEi",
-        };
-        hits.extend(grep_code_hits(root_path, out, [as_text, "--", query]));
-        completed += chunk.len();
-        if let Some(progress) = progress {
-            progress.completed(completed);
-        }
-    }
-    Ok(hits)
-}
-
-/// Portable fallback for clean Windows hosts where the product extensions
-/// must work even though no system grep is installed. Ordinary grep-compatible
-/// invocations still require and byte-forward the real grep process; only the
-/// `search-code` extension uses this conservative literal fallback.
-fn internal_literal_search_code_paths(
-    query: &str,
-    root_path: &std::path::Path,
-    paths: &[String],
-    progress: Option<&query_progress::LocalQueryProgress>,
-) -> Result<Vec<greppy_search::CodeHit>> {
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut hits = Vec::new();
-    for (index, path) in paths.iter().enumerate() {
-        if let Some(progress) = progress {
-            progress.completed(index);
-        }
-        let absolute = root_path.join(path);
-        let bytes = match std::fs::read(&absolute) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(Error::io(format!("read source file {path}"), error)),
-        };
-        let Ok(text) = source_text::decode_text(bytes) else {
-            continue;
-        };
-        for (index, line) in text.lines().enumerate() {
-            if line.contains(query) {
-                hits.push(greppy_search::CodeHit {
-                    location: format!("{path}:{}", index + 1),
-                    snippet: line.to_string(),
-                    rank: 0.0,
-                });
-            }
-        }
-    }
-    if let Some(progress) = progress {
-        progress.completed(paths.len());
-    }
-    Ok(hits)
-}
-
-/// The hits in what `grep` said. It stops at the first byte of a file that is
-/// not UTF-8 and only says that something matches; such a file is searched
-/// again as text unless it is a binary.
-fn grep_code_hits(
-    root_path: &std::path::Path,
-    said: std::process::Output,
-    as_text: [&str; 3],
-) -> Vec<greppy_search::CodeHit> {
-    // Which of the two it says that on depends on the version.
-    let found = source_text::decode(said.stdout);
-    let notes = source_text::decode(said.stderr);
-    let mut again = Vec::new();
-    let mut hits = Vec::new();
-    for line in found.lines().chain(notes.lines()) {
-        let named = line
-            .strip_prefix("grep: ")
-            .and_then(|rest| rest.strip_suffix(": binary file matches"))
-            .or_else(|| {
-                let rest = line.strip_prefix("Binary file ")?;
-                rest.strip_suffix(" matches")
-            });
-        match named {
-            Some(path) if source_text::read(&root_path.join(path)).is_ok() => again.push(path),
-            Some(_) => {}
-            None => hits.extend(parse_grep_code_hit(line)),
-        }
-    }
-    if again.is_empty() {
-        return hits;
-    }
-    let is_again = |hit: &greppy_search::CodeHit| {
-        let file = hit.location.rsplit_once(':').map(|(file, _)| file);
-        file.is_some_and(|file| again.contains(&file))
-    };
-    hits.retain(|hit| !is_again(hit));
-    // In the C locale every byte is a character.
-    let output = std::process::Command::new("grep")
-        .args(as_text)
-        .args(&again)
-        .env("LC_ALL", "C")
-        .current_dir(root_path)
-        .output();
-    if let Ok(output) = output {
-        let text = source_text::decode(output.stdout);
-        hits.extend(text.lines().filter_map(parse_grep_code_hit));
-    }
-    hits
-}
-
-fn parse_grep_code_hit(line: &str) -> Option<greppy_search::CodeHit> {
-    let cleaned = line.strip_prefix("./").unwrap_or(line);
-    cleaned
-        .split_once(':')
-        .and_then(|(file, rest)| {
-            rest.split_once(':')
-                .map(|(line_no, content)| (file, line_no, content))
-        })
-        .map(|(file, line_no, content)| greppy_search::CodeHit {
-            location: format!("{file}:{line_no}"),
-            snippet: content.to_string(),
-            rank: 0.0,
-        })
 }
 
 const SEMANTIC_VECTOR_DISPLAY_LIMIT: usize = 3;
@@ -10720,9 +10552,11 @@ mod embedded_web_runtime {
 
     fn unpack(packed: &Packed) -> std::io::Result<PathBuf> {
         let model_root = Path::new(NAME);
-        let ready = greppy_core::cache::ensure_model_entry(NAME, packed.sha256)?.join(NAME);
+        let entry = greppy_core::cache::ensure_model_entry(NAME, packed.sha256)?;
+        let ready = entry.join(NAME);
         let marker = ready.with_extension("sha256");
         if super::embedded_asset_marker_matches(&ready, &marker, packed.sha256, packed.length) {
+            greppy_core::cache::touch_last_used_dir(&entry);
             return Ok(ready);
         }
         let mut bytes = Vec::with_capacity(packed.length);
@@ -12718,6 +12552,34 @@ fn try_clone_store_file(_source: &std::path::Path, _target: &std::path::Path) ->
     Ok(false)
 }
 
+/// What may still be written to the volume of `folder`.
+#[cfg(unix)]
+fn free_bytes(folder: &std::path::Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let failed = |error| Error::io(format!("free space of {}", folder.display()), error);
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes())
+        .map_err(|error| failed(std::io::Error::other(error)))?;
+    let mut volume = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: the path ends with a zero byte and `volume` has room for the answer.
+    if unsafe { libc::statvfs(path.as_ptr(), volume.as_mut_ptr()) } != 0 {
+        return Err(failed(std::io::Error::last_os_error()));
+    }
+    // SAFETY: all of it was zeroed, and the call has succeeded.
+    let volume = unsafe { volume.assume_init() };
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the width of both differs by platform"
+    )]
+    let free = (volume.f_bavail as u64).saturating_mul(volume.f_frsize as u64);
+    Ok(free)
+}
+
+/// Not known here, and then no reason to refuse.
+#[cfg(not(unix))]
+fn free_bytes(_folder: &std::path::Path) -> Result<u64> {
+    Ok(u64::MAX)
+}
+
 /// Refuse a byte copy of `source` next to `target` that would leave the
 /// target's volume without a reserve.
 fn ensure_copy_headroom(source: &std::path::Path, target: &std::path::Path) -> Result<()> {
@@ -12727,26 +12589,7 @@ fn ensure_copy_headroom(source: &std::path::Path, target: &std::path::Path) -> R
     let reserve = (active_bytes / 4).max(256 * 1024 * 1024);
     let required = active_bytes.saturating_add(reserve);
     let parent = target.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let output = std::process::Command::new("df")
-        .args(["-Pk"])
-        .arg(parent)
-        .output()
-        .map_err(|error| Error::io("run df for snapshot capacity check", error))?;
-    if !output.status.success() {
-        return Err(Error::Store(format!(
-            "cannot verify free space before copying {}",
-            source.display()
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let available_kib = stdout
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_whitespace().nth(3))
-        .filter_map(|value| value.parse::<u64>().ok())
-        .last()
-        .ok_or_else(|| Error::Store("cannot parse free-space result from df".into()))?;
-    let available = available_kib.saturating_mul(1024);
+    let available = free_bytes(parent)?;
     if available < required {
         return Err(Error::Store(format!(
             "insufficient free space for atomic index snapshot: need {} bytes, have {} bytes",

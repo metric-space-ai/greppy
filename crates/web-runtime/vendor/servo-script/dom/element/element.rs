@@ -3533,12 +3533,12 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>
     fn ScrollWidth(&self) -> i32 {
-        self.upcast::<Node>().scroll_area().size.width
+        self.upcast::<Node>().scroll_size().width
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollheight>
     fn ScrollHeight(&self) -> i32 {
-        self.upcast::<Node>().scroll_area().size.height
+        self.upcast::<Node>().scroll_size().height
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-clienttop>

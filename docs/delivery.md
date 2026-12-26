@@ -47,11 +47,17 @@ Every field is optional. `--deliver` takes the JSON itself or a file.
 - `check`: a command line that has to succeed. It runs in the agent's sandbox.
 - `attempts`: how often the agent may hand in. After a failed check it receives
   the failures and continues.
+- `ends_when_complete`: `true` ends the run with the command that makes the last
+  required file match its schema. The agent then writes no closing answer, so
+  `description` holds what it said with that command. Use it when the files are
+  the whole result; a file that is written in several steps must not match its
+  schema before the last one.
 
 Greppy does the checking, not the model. Without `--deliver` nothing is checked.
 The agent does not see the contract, so say in the task which files you want.
 Once it writes one of them, Greppy adds to the answer whether the file matches
-its schema; the other checks it sees only when they fail.
+its schema, and with the last one that all are there; the other checks it sees
+only when they fail.
 
 ## Read the result
 

@@ -21,6 +21,7 @@ extern crate malloc_size_of_derive;
 extern crate stylo_atoms;
 
 mod animations;
+mod compiled_scripts;
 mod css;
 mod script_window_proxies;
 #[macro_use]
@@ -56,6 +57,7 @@ mod script_mutation_observers;
 pub(crate) mod script_runtime;
 #[expect(unsafe_code)]
 pub(crate) mod script_thread;
+mod script_time_limit;
 pub(crate) mod serviceworker_manager;
 mod stylesheet_loader;
 mod stylesheet_set;

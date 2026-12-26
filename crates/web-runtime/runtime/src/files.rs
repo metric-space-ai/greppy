@@ -1,6 +1,6 @@
 //! What a reader sees at an address that is a file instead of a page.
-//! A PDF shows its text page by page, text files their text, and everything
-//! else its name and size. The file itself is stored for other programs.
+//! A PDF shows its text page by page, an office file its text and tables, text
+//! files their text, and everything else its name and size. The file itself is stored for other programs.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -13,12 +13,17 @@ pub(crate) struct Shown {
     /// What the reader should know about the text, or in place of one.
     pub note: String,
     pub pages: Vec<String>,
+    /// What to write over each page; for none, their numbers.
+    pub headings: Vec<String>,
 }
 
 pub(crate) fn shown(name: &str, bytes: &[u8]) -> Shown {
     let size = readable_size(bytes.len());
     if is_pdf(bytes) {
         return pdf(name, &size, bytes.to_vec());
+    }
+    if let Some(office) = crate::office::read(bytes) {
+        return office_file(name, &size, office);
     }
     let text = std::str::from_utf8(bytes).ok();
     if let Some(text) = text.filter(|text| !text.contains('\0')) {
@@ -27,11 +32,37 @@ pub(crate) fn shown(name: &str, bytes: &[u8]) -> Shown {
         return Shown {
             note: format!("Text file {name}, {size}{more}"),
             pages,
+            headings: Vec::new(),
         };
     }
     Shown {
         note: format!("File {name}, {size}. A browser cannot show this kind of file."),
         pages: Vec::new(),
+        headings: Vec::new(),
+    }
+}
+
+fn office_file(name: &str, size: &str, office: crate::office::Office) -> Shown {
+    let kind = office.kind;
+    let (headings, pages): (Vec<_>, Vec<_>) = office
+        .parts
+        .into_iter()
+        .map(|(heading, text)| (heading, tidy(&text)))
+        .filter(|(_, text)| !text.is_empty())
+        .unzip();
+    if pages.is_empty() {
+        return Shown {
+            note: format!("{kind} {name}, {size}. It contains no text."),
+            pages,
+            headings,
+        };
+    }
+    let (pages, cut) = fitted(pages);
+    let more = if cut { "; its beginning" } else { "" };
+    Shown {
+        note: format!("{kind} {name}, {size}{more}"),
+        pages,
+        headings,
     }
 }
 
@@ -55,6 +86,7 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
     let failed = |why: &str| Shown {
         note: format!("PDF {name}, {size}. {why}"),
         pages: Vec::new(),
+        headings: Vec::new(),
     };
     let pages = match receive.recv_timeout(EXTRACTION_TIME) {
         Ok(Ok(pages)) => pages,
@@ -84,6 +116,7 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
     Shown {
         note: format!("PDF {name}, {size}, {count} page(s){shown}"),
         pages,
+        headings: Vec::new(),
     }
 }
 

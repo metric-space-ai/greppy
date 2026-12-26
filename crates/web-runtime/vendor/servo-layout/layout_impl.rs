@@ -4,7 +4,7 @@
 
 #![expect(unsafe_code)]
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fmt::Debug;
@@ -69,7 +69,7 @@ use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
 use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
 use style::stylist::Stylist;
-use style::traversal::DomTraversal;
+use style::traversal::{DomTraversal, UndisplayedStyleCache};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, FontSize, Length, NonNegativeLength};
@@ -86,13 +86,13 @@ use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
 use crate::dom::NodeExt;
 use crate::query::{
-    find_character_offset_in_fragment_descendants, get_the_text_steps, process_box_area_request,
-    process_box_areas_request, process_client_rect_request,
+    find_character_offset_in_fragment_descendants, get_the_text_steps, is_moved_after_layout,
+    is_sticky, process_box_area_request, process_box_areas_request, process_client_rect_request,
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
-    process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
-    process_resolved_font_style_query, process_resolved_style_request,
-    process_scroll_container_query,
+    process_node_scroll_area_request, process_offset_parent_query, process_offset_size_query,
+    process_padding_request, process_resolved_font_style_query, process_resolved_style_request,
+    process_scroll_container_query, process_scrolling_size_query,
 };
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
 use crate::{BoxTree, FragmentTree};
@@ -167,6 +167,11 @@ pub struct LayoutThread {
     /// Whether the last display list we sent was effectively empty.
     last_display_list_was_empty: Cell<bool>,
 
+    /// The styles scripts asked for of elements that are not displayed, and the
+    /// version of the document they are from. Layout has none for these, and to
+    /// resolve one again for each property asked for is costly.
+    undisplayed_styles: RefCell<(u64, UndisplayedStyleCache)>,
+
     /// Whether a new display list is necessary due to changes to layout or stacking
     /// contexts. This is set to true every time layout changes, even when a display list
     /// isn't requested for this layout, such as for layout queries. The next time a
@@ -185,6 +190,9 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// greppy: the viewport of the last reflow.
+    viewport_details: Cell<ViewportDetails>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -406,8 +414,11 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            let places_node =
+                !exclude_transform_and_inline && self.ensure_tree_that_places(node);
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            let stacking_context_tree =
+                stacking_context_tree.as_ref().filter(|_| places_node);
             process_box_area_request(
                 self,
                 stacking_context_tree,
@@ -432,8 +443,10 @@ impl Layout for LayoutThread {
             }
 
             let node = unsafe { ServoLayoutNode::new(&node) };
+            let places_node = self.ensure_tree_that_places(node);
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            let stacking_context_tree =
+                stacking_context_tree.as_ref().filter(|_| places_node);
             Some(process_box_areas_request(
                 self,
                 stacking_context_tree,
@@ -471,11 +484,34 @@ impl Layout for LayoutThread {
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
+            if self.fragment_tree.borrow().is_none() {
+                return None;
+            }
+            // Neither transforms nor what is scrolled count here.
+            let places_node = is_sticky(node) && {
+                if self.stacking_context_tree.borrow().is_none() ||
+                    self.need_new_stacking_context_tree.get()
+                {
+                    self.build_stacking_context_tree(self.viewport_details.get());
+                }
+                true
+            };
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
-            process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
+            let scroll_tree = stacking_context_tree
+                .as_ref()
+                .filter(|_| places_node)
+                .map(|tree| &tree.paint_info.scroll_tree);
+            process_offset_parent_query(self, scroll_tree, node)
         })
         .unwrap_or_default()
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_offset_size(&self, node: TrustedNodeAddress) -> Size2D<Au, CSSPixel> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            process_offset_size_query(node)
+        })
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -499,8 +535,10 @@ impl Layout for LayoutThread {
         property_id: PropertyId,
         animations: DocumentAnimationSet,
         animation_timeline_value: f64,
+        document_version: u64,
     ) -> String {
         with_layout_state(|| {
+            self.forget_undisplayed_styles_before(document_version);
             let node = unsafe { ServoLayoutNode::new(&node) };
             let document = unsafe { node.dangerous_style_node() }.owner_doc();
             let shared_locks = document.shared_style_locks();
@@ -563,6 +601,14 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let node = node.map(|node| unsafe { ServoLayoutNode::new(&node) });
             process_node_scroll_area_request(self, node, self.fragment_tree.borrow().clone())
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_scrolling_size(&self, node: TrustedNodeAddress) -> Size2D<i32, CSSPixel> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            process_scrolling_size_query(node)
         })
     }
 
@@ -669,13 +715,7 @@ impl Layout for LayoutThread {
             self.profiler_metadata(),
             self.time_profiler_chan.clone(),
             || {
-                with_layout_state(|| {
-                    let document = reflow_request.document;
-                    let document_context = reflow_request.document_context.clone();
-                    let result = self.handle_reflow(reflow_request);
-                    self.load_wanted_web_fonts(&document, &document_context);
-                    result
-                })
+                with_layout_state(|| self.handle_reflow(reflow_request))
             },
         )
     }
@@ -761,33 +801,42 @@ impl Layout for LayoutThread {
     fn set_needs_accessibility_update(&self) {
         self.needs_accessibility_update.set(true);
     }
-}
 
-impl LayoutThread {
-    /// Load the web fonts that this layout found text for.
     fn load_wanted_web_fonts(
         &self,
         document: &TrustedNodeAddress,
         document_context: &WebFontDocumentContext,
     ) {
-        if !self.font_context.some_web_fonts_are_wanted() {
-            return;
+        with_layout_state(|| {
+            let document = unsafe { ServoLayoutNode::new(document) };
+            let document = unsafe { document.dangerous_style_node() }
+                .as_document()
+                .unwrap();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            self.font_context.load_wanted_web_fonts(
+                self.webview_id,
+                &guards,
+                self.web_font_finished_loading_callback.clone(),
+                document_context,
+            );
+        })
+    }
+}
+
+impl LayoutThread {
+    fn forget_undisplayed_styles_before(&self, document_version: u64) {
+        let mut styles = self.undisplayed_styles.borrow_mut();
+        if styles.0 != document_version {
+            *styles = (document_version, Default::default());
         }
-        let document = unsafe { ServoLayoutNode::new(document) };
-        let document = unsafe { document.dangerous_style_node() }
-            .as_document()
-            .unwrap();
-        let shared_locks = document.shared_style_locks();
-        let guards = StylesheetGuards {
-            author: &shared_locks.author.read(),
-            ua_or_user: &shared_locks.ua_or_user.read(),
-        };
-        self.font_context.load_wanted_web_fonts(
-            self.webview_id,
-            &guards,
-            self.web_font_finished_loading_callback.clone(),
-            document_context,
-        );
+    }
+
+    pub(crate) fn undisplayed_styles(&self) -> RefMut<'_, UndisplayedStyleCache> {
+        RefMut::map(self.undisplayed_styles.borrow_mut(), |styles| &mut styles.1)
     }
 
     fn new(config: LayoutConfig) -> LayoutThread {
@@ -840,10 +889,12 @@ impl LayoutThread {
             have_added_user_agent_stylesheets: false,
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
+            undisplayed_styles: Default::default(),
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
+            viewport_details: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -902,7 +953,7 @@ impl LayoutThread {
 
         // If we have a fragment tree and it's up-to-date and this reflow
         // doesn't need more reflow results, we can skip the rest of layout.
-        let necessary_phases = ReflowPhases::necessary(&reflow_request.reflow_goal);
+        let necessary_phases = self.necessary_phases(&reflow_request.reflow_goal);
         if necessary_phases.is_empty() {
             return true;
         }
@@ -1010,6 +1061,7 @@ impl LayoutThread {
     )]
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
+        self.viewport_details.set(reflow_request.viewport_details);
 
         if self.can_skip_reflow_request_entirely(&reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
@@ -1179,6 +1231,7 @@ impl LayoutThread {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
             None => return Default::default(),
         };
+        self.undisplayed_styles.borrow_mut().1.clear();
 
         let shared_locks = document.shared_style_locks();
         let user_agent_stylesheets = get_ua_stylesheets(&shared_locks.ua_or_user);
@@ -1306,6 +1359,8 @@ impl LayoutThread {
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
+            // greppy: a query may want to know places before that tree is built again.
+            self.need_containing_block_calculation.set(true);
         }
         if damage.contains(LayoutDamage::Repaint) {
             self.need_new_display_list.set(true);
@@ -1394,8 +1449,56 @@ impl LayoutThread {
         )
     }
 
+    /// greppy: scripts ask for sizes and places while they build a page, often
+    /// once for every change they make. Where nothing is scrolled, these answers
+    /// come from the fragment tree, and the tree of stacking contexts, which costs
+    /// more than the layout itself, is only built for a node that is moved after it.
+    fn necessary_phases(&self, reflow_goal: &ReflowGoal) -> ReflowPhases {
+        if matches!(
+            reflow_goal,
+            ReflowGoal::LayoutQuery(
+                QueryMsg::BoxArea |
+                    QueryMsg::BoxAreas |
+                    QueryMsg::ScrollingAreaOrOffsetQuery
+            )
+        ) && !self.is_scrolled()
+        {
+            return ReflowPhases::empty();
+        }
+        ReflowPhases::necessary(reflow_goal)
+    }
+
+    fn is_scrolled(&self) -> bool {
+        self.stacking_context_tree
+            .borrow()
+            .as_ref()
+            .is_some_and(|tree| {
+                tree.paint_info
+                    .scroll_tree
+                    .scroll_offsets()
+                    .values()
+                    .any(|offset| *offset != LayoutVector2D::zero())
+            })
+    }
+
+    /// greppy: `false` if the node is where its layout put it, so that no tree
+    /// is needed to say where that is.
+    fn ensure_tree_that_places(&self, node: ServoLayoutNode<'_>) -> bool {
+        let is_current = self.stacking_context_tree.borrow().is_some() &&
+            !self.need_new_stacking_context_tree.get();
+        if is_current {
+            return true;
+        }
+        if !self.is_scrolled() && !is_moved_after_layout(node) {
+            return false;
+        }
+        self.build_stacking_context_tree(self.viewport_details.get());
+        true
+    }
+
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
-        if !ReflowPhases::necessary(&reflow_request.reflow_goal)
+        if !self
+            .necessary_phases(&reflow_request.reflow_goal)
             .contains(ReflowPhases::StackingContextTreeConstruction)
         {
             return false;
@@ -1946,9 +2049,10 @@ impl ReflowPhases {
                 QueryMsg::BoxAreas |
                 QueryMsg::ElementsFromPoint |
                 QueryMsg::FlushForUpdateTheRenderingQuery |
-                QueryMsg::OffsetParentQuery |
                 QueryMsg::ScrollingAreaOrOffsetQuery |
                 QueryMsg::TextIndexQuery => Self::StackingContextTreeConstruction,
+                // greppy: builds what it needs, which is mostly nothing.
+                QueryMsg::OffsetParentQuery |
                 QueryMsg::ClientRectQuery |
                 QueryMsg::CurrentCSSZoomQuery |
                 QueryMsg::EffectiveOverflow |

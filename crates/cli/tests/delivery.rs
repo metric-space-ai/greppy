@@ -309,6 +309,51 @@ fn a_written_file_is_answered_with_what_its_schema_says() {
 }
 
 #[test]
+fn the_last_file_to_hand_in_is_named_as_the_last() {
+    let desk = Desk::new(true);
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"grade": 1}"#),
+        write("note.txt", "why"),
+        write("result.json", r#"{"grade": 2}"#),
+        Say::Text("Done\nStatus: done"),
+    ]);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}},
+        "note.txt"]}"#;
+    let (code, _) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(code, 0);
+    let requests = requests.lock().unwrap();
+    let whole = "every file to hand in is there";
+    let told: Vec<bool> = requests[1..4].iter().map(|it| it.contains(whole)).collect();
+    assert_eq!(told, [false, true, true]);
+}
+
+#[test]
+fn a_run_can_end_with_its_last_file() {
+    let desk = Desk::new(true);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}},
+        "note.txt"], "check": "grep -q 2 result.json", "ends_when_complete": true}"#;
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"other": 1}"#),
+        write("result.json", r#"{"grade": 1}"#),
+        write("note.txt", "why"),
+        // All are there, and the check says no: the run goes on.
+        write("result.json", r#"{"grade": 1, "and": 1}"#),
+        write("result.json", r#"{"grade": 2}"#),
+        Say::Text("never asked for\nStatus: done"),
+    ]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+    assert_eq!(delivery["attempts"], 3);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].contains("Delivery checks failed"));
+}
+
+#[test]
 fn what_stays_red_ends_as_partial_with_its_reason() {
     let desk = Desk::new(true);
     let (endpoint, requests) = model(vec![
@@ -523,18 +568,27 @@ fn research_without_a_repository_is_handed_in_the_same_way() {
 fn a_wrong_contract_ends_the_run_before_it_starts() {
     let desk = Desk::new(true);
     let (endpoint, requests) = model(vec![Say::Text("no")]);
-    let output = desk.greppy(&[
-        "-p",
-        "do it",
-        "--model",
-        "test",
-        "--endpoint",
-        &endpoint,
-        "--deliver",
-        r#"{"files": [{"path": "a", "schema": "none.json"}]}"#,
-    ]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("none.json"));
+    let wrong = [
+        (
+            r#"{"files": [{"path": "a", "schema": "none.json"}]}"#,
+            "none.json",
+        ),
+        (r#"{"files": ["a"], "ends_when_complete": true}"#, "schema"),
+    ];
+    for (contract, why) in wrong {
+        let output = desk.greppy(&[
+            "-p",
+            "do it",
+            "--model",
+            "test",
+            "--endpoint",
+            &endpoint,
+            "--deliver",
+            contract,
+        ]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(why));
+    }
     assert!(requests.lock().unwrap().is_empty());
 }
 

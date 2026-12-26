@@ -1155,6 +1155,12 @@ const CLICKED_DIALOG: Duration = Duration::from_millis(1_500);
 /// How long a refused question about cookies may take to go away.
 const REFUSED_CONSENT: Duration = Duration::from_secs(3);
 
+/// After this long the click that refuses is repeated once.
+const DEAF_BUTTON: Duration = Duration::from_millis(900);
+
+/// How long a page that shows nothing may take until its scripts have built it.
+const NOTHING_YET: Duration = Duration::from_secs(5);
+
 /// The same for a question on a page of its own: the page behind it loads then.
 const REFUSED_ON_ITS_OWN_PAGE: Duration = Duration::from_secs(15);
 
@@ -2938,6 +2944,9 @@ impl Daemon {
             let mut state = self
                 .observe_page(session_id, page)
                 .map(|state| self.observe_past_waiting(session_id, page, state))?;
+            if goes {
+                state = self.observe_past_nothing(session_id, page, state);
+            }
             if acted {
                 state = self.observe_past_clicked_dialog(session_id, page, state, before.1);
             }
@@ -3008,6 +3017,35 @@ impl Daemon {
         let mut state = state;
         let began = Instant::now();
         while is_waiting_dialog(&state) && began.elapsed() < WAITING_DIALOG {
+            self.settle(page, 250, SETTLE_MS);
+            match self.observe_page(session_id, page) {
+                Ok(next) => state = next,
+                Err(_) => break,
+            }
+        }
+        state
+    }
+
+    /// The page shows nothing at all yet. Many pages are built by their scripts
+    /// only after they have loaded.
+    fn observe_past_nothing(&mut self, session_id: &str, page: &str, mut state: Value) -> Value {
+        let began = Instant::now();
+        let shows_nothing = |state: &Value| {
+            state["url"].as_str().is_some_and(|url| url.starts_with("http"))
+                && state["text"].as_str().is_some_and(|text| text.trim().is_empty())
+                && state["actionables"].as_array().is_some_and(Vec::is_empty)
+        };
+        if !shows_nothing(&state)
+            || !self
+                .engine_call(
+                    "page.evaluate",
+                    json!({ "page": page, "source": "document.scripts.length > 0" }),
+                )
+                .is_ok_and(|answer| answer["serialized"]["b"] == true)
+        {
+            return state;
+        }
+        while shows_nothing(&state) && began.elapsed() < NOTHING_YET {
             self.settle(page, 250, SETTLE_MS);
             match self.observe_page(session_id, page) {
                 Ok(next) => state = next,
@@ -3093,6 +3131,7 @@ impl Daemon {
         };
         self.settle(page, FIRST_REQUEST_MS, SETTLE_MS);
         let began = Instant::now();
+        let mut once_more = clicked && !on_its_own_page;
         loop {
             // A page about to be replaced may not answer.
             if let Ok(next) = self.observe_page(session_id, page) {
@@ -3103,6 +3142,20 @@ impl Daemon {
                         session.refusing_hosts.extend(crate::consent::host(&state));
                     }
                     return (state, Some(name));
+                }
+                // The button was there before the script that answers for it.
+                if once_more && began.elapsed() >= DEAF_BUTTON {
+                    once_more = false;
+                    let same = crate::consent::refusal(&state).filter(|(_, now)| *now == name);
+                    let button = same.and_then(|(reference, _)| {
+                        self.observed_selector(session_id, page, reference)
+                    });
+                    if let Some(selector) = button {
+                        let click = json!({
+                            "page": page, "selector": selector, "absentMs": 200, "timeout": 2_000,
+                        });
+                        let _ = self.engine_call("locator.click", click);
+                    }
                 }
             }
             if !clicked && began.elapsed() >= REFUSED_CONSENT {
@@ -5773,6 +5826,7 @@ impl Daemon {
                 "reason": if degraded { Some(reason_code) } else { None },
                 "partial": degraded,
                 "partial_reason": partial_reason,
+                "content_refused": tree.get("content_refused"),
                 "session_id": session_id,
                 "operation_id": request.request_id,
                 "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
@@ -7883,16 +7937,14 @@ fn apply_record_limits(
     session.limits.check_download_bytes(0, download_bytes)?;
     session.console_bytes = console_bytes;
     session.download_bytes = download_bytes;
-    // `network_bytes` is the current document's retained total (main's
-    // payload-free record usage). The navigation counter is a high-water
-    // mark that `begin_navigation` clears, so the next page gets a new
-    // budget. The session total only grows, for metrics.
+    // `network_bytes` is what the current document has loaded. Less than last
+    // time means that a click or a script led to another one, which has its own
+    // budget, as after `begin_navigation`. The session total only grows.
     let snapshot = records.network_bytes;
-    if snapshot > session.navigation_network_bytes {
-        let delta = snapshot - session.navigation_network_bytes;
-        session.navigation_network_bytes = snapshot;
-        session.network_bytes = session.network_bytes.saturating_add(delta);
-    }
+    let known = session.navigation_network_bytes;
+    let new = if snapshot < known { snapshot } else { snapshot - known };
+    session.navigation_network_bytes = snapshot;
+    session.network_bytes = session.network_bytes.saturating_add(new);
     session
         .limits
         .check_network_bytes(0, session.navigation_network_bytes)?;

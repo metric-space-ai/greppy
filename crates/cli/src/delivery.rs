@@ -36,6 +36,9 @@ pub struct Contract {
     pub check_timeout: Duration,
     /// How often the agent may hand in, the first time included.
     pub attempts: u64,
+    /// The run ends with the write that completes the files, without the
+    /// answer in which the agent would say so.
+    ends_when_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +100,7 @@ impl Contract {
             "check",
             "check_timeout_secs",
             "attempts",
+            "ends_when_complete",
         ];
         if let Some(name) = contract.keys().find(|name| !known.contains(&name.as_str())) {
             return Err(format!("unknown field \"{name}\""));
@@ -130,9 +134,18 @@ impl Contract {
                     .to_owned(),
             ),
         };
+        let ends_when_complete = match contract.get("ends_when_complete") {
+            None => false,
+            Some(Value::Bool(ends)) => *ends,
+            Some(_) => return Err("\"ends_when_complete\" must be true or false".into()),
+        };
+        if ends_when_complete && files.iter().all(|file| file.schema.is_none()) {
+            return Err("\"ends_when_complete\" needs a file with a \"schema\"".into());
+        }
         Ok(Self {
             files,
             check,
+            ends_when_complete,
             check_timeout: Duration::from_secs(number("check_timeout_secs", 600, 86_400)?),
             attempts: number("attempts", 3, 10)?,
         })
@@ -144,7 +157,7 @@ impl Contract {
     pub fn watch(
         &self,
         worktree: &Path,
-    ) -> Option<impl Fn(&Path) -> Option<String> + Send + Sync + 'static> {
+    ) -> Option<impl Fn(&Path) -> Option<greppy_agent::WorkNote> + Send + Sync + 'static> {
         // A link is refused when the work is handed in.
         let state = |place: &Path| {
             std::fs::symlink_metadata(place)
@@ -152,26 +165,33 @@ impl Contract {
                 .filter(std::fs::Metadata::is_file)
                 .map(|entry| (entry.len(), entry.modified().ok()))
         };
-        let files: Vec<Expected> = self
-            .files
-            .iter()
-            .filter(|file| file.schema.is_some())
-            .cloned()
-            .collect();
+        let files = self.files.clone();
+        let checked_later = self.check.is_some();
+        let ends_when_complete = self.ends_when_complete;
         let at_start = files.iter().map(|file| state(&worktree.join(&file.path)));
         let seen = std::sync::Mutex::new(at_start.collect::<Vec<_>>());
-        (!files.is_empty()).then_some(move |worktree: &Path| {
+        let has_schema = files.iter().any(|file| file.schema.is_some());
+        has_schema.then_some(move |worktree: &Path| {
             let mut seen = seen.lock().ok()?;
             let mut notes = Vec::new();
+            let mut changed = false;
             for (file, seen) in files.iter().zip(seen.iter_mut()) {
                 let place = worktree.join(&file.path);
                 let now = state(&place);
                 if now.is_some() && *seen != now {
-                    notes.push(file.note(&place));
+                    changed = true;
+                    notes.extend(file.note(&place));
                 }
                 *seen = now;
             }
-            (!notes.is_empty()).then(|| notes.join("\n"))
+            let complete = changed && files.iter().all(|file| file.is_ready(worktree));
+            if complete && !checked_later {
+                notes.push("every file to hand in is there and passes these checks".to_owned());
+            }
+            (complete || !notes.is_empty()).then(|| greppy_agent::WorkNote {
+                text: notes.join("\n"),
+                finished: complete && ends_when_complete,
+            })
         })
     }
 
@@ -297,10 +317,10 @@ impl Expected {
         })
     }
 
-    fn note(&self, place: &Path) -> String {
-        let schema = self.schema.as_ref().expect("only files with a schema");
+    fn note(&self, place: &Path) -> Option<String> {
+        let schema = self.schema.as_ref()?;
         let path = &self.path;
-        match read_json(place) {
+        Some(match read_json(place) {
             Err(error) => format!("{path}: {error}"),
             Ok(data) => match schema.errors(&data) {
                 errors if errors.is_empty() => {
@@ -314,7 +334,22 @@ impl Expected {
                     clip(&errors.join("\n"))
                 ),
             },
+        })
+    }
+
+    /// Whether nothing is missing from this file as far as it can be checked.
+    fn is_ready(&self, worktree: &Path) -> bool {
+        let place = worktree.join(&self.path);
+        let Ok(entry) = std::fs::symlink_metadata(&place) else {
+            return !self.required;
+        };
+        if self.directory {
+            return std::fs::read_dir(&place).is_ok_and(|mut files| files.next().is_some());
         }
+        entry.is_file()
+            && self.schema.as_ref().is_none_or(|schema| {
+                read_json(&place).is_ok_and(|data| schema.errors(&data).is_empty())
+            })
     }
 
     fn covers(&self, path: &str) -> bool {
@@ -364,6 +399,15 @@ impl Expected {
             ));
         }
     }
+}
+
+/// The same for a JSON file that was just written; nothing for any other text.
+pub(crate) fn json_outline(content: &[u8]) -> Option<String> {
+    if content.len() as u64 > MAX_JSON_BYTES {
+        return None;
+    }
+    let data = serde_json::from_slice(content).ok()?;
+    Some(outline(&data))
 }
 
 /// What the lists in a file hold: how many entries, and the short text that

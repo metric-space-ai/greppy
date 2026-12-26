@@ -419,27 +419,41 @@ fn ancestor_lease_witness(owner: u64, record: &serde_json::Value, metadata: &fs:
         && reply.get("ino").and_then(serde_json::Value::as_u64) == Some(metadata.ino())
 }
 
-#[cfg(unix)]
-fn ancestor_contains(owner: u64) -> bool {
-    let Ok(output) = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid="])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
+/// Tells the parent of a process.
+#[cfg(target_os = "linux")]
+fn parents() -> impl Fn(u64) -> Option<u64> {
+    |pid| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The name before it may have spaces and brackets of its own.
+        let (_, rest) = status.rsplit_once(')')?;
+        rest.split_whitespace().nth(1)?.parse().ok()
     }
-    let parents: std::collections::HashMap<u64, u64> = String::from_utf8_lossy(&output.stdout)
+}
+
+/// Tells the parent of a process.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parents() -> impl Fn(u64) -> Option<u64> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid="])
+        .output();
+    let all: std::collections::HashMap<u64, u64> = output
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default()
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
         })
         .collect();
+    move |pid| all.get(&pid).copied()
+}
+
+#[cfg(unix)]
+fn ancestor_contains(owner: u64) -> bool {
+    let parent_of = parents();
     let mut pid = u64::from(std::process::id());
     for _ in 0..32 {
-        let Some(parent) = parents.get(&pid).copied() else {
+        let Some(parent) = parent_of(pid) else {
             return false;
         };
         if parent == owner {

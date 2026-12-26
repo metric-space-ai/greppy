@@ -35,7 +35,14 @@ const SILENT_RESOURCE: Duration = Duration::from_secs(8);
 /// The same for a parsed page that lacks only its `load` event: a tracker that
 /// never answers.
 const SILENT_AFTER_PARSING: Duration = Duration::from_secs(2);
+/// After this long a page that already has [`ENOUGH_TEXT`] is shown, whatever its
+/// scripts still do and whatever else still arrives.
+const LONG_ENOUGH: Duration = Duration::from_secs(12);
+const ENOUGH_TEXT: &str =
+    "!!document.body && document.body.innerText.trim().length >= 400";
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a file at the address of a page may take to be read with it.
+const FILE_ARRIVAL: Duration = Duration::from_secs(20);
 const CONTENT_CONFIG_DIR_ENV: &str = "GREPPY_WEB_CONTENT_CONFIG_DIR";
 const PERSISTENT_PROFILE_ROOT_ENV: &str = "GREPPY_WEB_PERSISTENT_PROFILE_ROOT";
 const FIELD_RUNTIME: &str = include_str!("../js/field-runtime.js");
@@ -51,6 +58,23 @@ const MAX_NETWORK_RECORDS_PER_PAGE: usize = 2_000;
 use crate::retained_records::{RecordBudget, RetainedRecords};
 #[cfg(debug_assertions)]
 static LIVE_DELEGATES: AtomicU64 = AtomicU64::new(0);
+
+/// How many threads that run the scripts of pages have panicked. Nobody else
+/// hears of it: the page just never answers again.
+static LOST_SCRIPT_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a page may take to show that the lost thread was not its own.
+const LOST_PAGE: Duration = Duration::from_secs(1);
+
+fn count_lost_script_threads() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if std::thread::current().name().is_some_and(|name| name.starts_with("Script#")) {
+            LOST_SCRIPT_THREADS.fetch_add(1, Ordering::Relaxed);
+        }
+        report(panic);
+    }));
+}
 
 struct SlowOp<'a> {
     method: &'a str,
@@ -568,6 +592,19 @@ impl Delegate {
         }
     }
 
+    /// Adds what the site refused to the scripts of its own page, which then
+    /// lacks that part and does not say so itself.
+    fn with_refused_content(&self, mut state: serde_json::Value) -> serde_json::Value {
+        let requests = self.requests.borrow();
+        let responses = self.last_responses.borrow();
+        if let (Ok(requests), Ok(responses)) = (requests.snapshot(), responses.snapshot()) {
+            if let Some(refused) = refused_content(requests, responses, state["url"].as_str()) {
+                state["content_refused"] = json!(refused);
+            }
+        }
+        state
+    }
+
     fn record_main_frame_failure(&self, request_id: &str, url: &str, error_text: &str, kind: &str) {
         if self.current_main_frame_request.borrow().as_deref() == Some(request_id) {
             let preserve_specific_failure = kind == "transport"
@@ -859,6 +896,9 @@ impl WebViewDelegate for Delegate {
             if !load.request.is_redirect && !promoted {
                 self.main_frame_navigation_epoch
                     .set(self.main_frame_navigation_epoch.get().wrapping_add(1));
+                // Also when a click or a script leads there.
+                self.observed_network.set(0);
+                self.budget_exhausted.set(false);
             }
             if promoted {
                 self.promoted_navigation_url.replace(None);
@@ -880,12 +920,16 @@ impl WebViewDelegate for Delegate {
                 );
             }
         }
+        // What scripts fetch has no destination.
+        let kind = format!("{:?}", load.request.destination).to_ascii_lowercase();
+        let by_script = !load.request.is_for_main_frame && matches!(kind.as_str(), "none" | "");
         requests.push(json!({
             "requestId": request_id,
             "url": url,
             "method": load.request.method.to_string(),
             "main_frame": load.request.is_for_main_frame,
             "redirect": load.request.is_redirect,
+            "by_script": by_script,
             "headers": headers,
             "failure": failure.as_ref().map(|error_text| json!({ "errorText": error_text })),
         }));
@@ -916,7 +960,6 @@ impl WebViewDelegate for Delegate {
                     rule.continue_headers.clone(),
                 )
             });
-        let kind = format!("{:?}", load.request.destination).to_ascii_lowercase();
         if crate::text_mode::cancel_subresource(
             load.request.is_for_main_frame,
             self.text_only.get(),
@@ -929,8 +972,7 @@ impl WebViewDelegate for Delegate {
                 .cancel();
             return;
         }
-        // What scripts fetch has no destination.
-        if load.request.is_for_main_frame || matches!(kind.as_str(), "none" | "") {
+        if load.request.is_for_main_frame || by_script {
             let fetch = load.request.id.fetch_id.to_string();
             let mut awaited = self.awaited_answers.borrow_mut();
             let since = awaited
@@ -3337,10 +3379,19 @@ impl ContentEngine {
                 let stuck = Cell::new(false);
                 let mut asked = Instant::now();
                 let mut answered = asked;
+                let mut lost_threads = LOST_SCRIPT_THREADS.load(Ordering::Relaxed);
                 let mut scripts_hang = || {
                     let Some(limit) = stuck_after else {
                         return false;
                     };
+                    let lost_now = LOST_SCRIPT_THREADS.load(Ordering::Relaxed);
+                    if std::mem::replace(&mut lost_threads, lost_now) != lost_now {
+                        // A frame has a thread of its own, unless it is of the same site.
+                        let answer = engine.evaluate_until(loading.clone(), "1", LOST_PAGE);
+                        if answer.is_err() && !engine.parent_dead() {
+                            stuck.set(true);
+                        }
+                    }
                     if asked.elapsed() >= limit / 5 {
                         if engine
                             .evaluate_until(loading.clone(), "1", limit / 10)
@@ -3359,6 +3410,7 @@ impl ContentEngine {
                 let traffic = json!({ "page": page_id });
                 let mut received = engine.network_bytes_for(&traffic);
                 let mut quiet_since = Instant::now();
+                let mut looked_at = None;
                 let mut waits_for_silence = || {
                     let has_document = || {
                         denied.document_generation.get() != document_generation_before
@@ -3368,6 +3420,15 @@ impl ContentEngine {
                             )
                             .is_some_and(|row| row["status"].is_u64())
                     };
+                    if looked_at.is_none() && has_document() {
+                        looked_at = Some(Instant::now() + LONG_ENOUGH);
+                    }
+                    if looked_at.is_some_and(|due| due <= Instant::now()) {
+                        let wait = Duration::from_millis(500);
+                        let text = engine.evaluate_until(loading.clone(), ENOUGH_TEXT, wait);
+                        stalled.set(matches!(text, Ok(JSValue::Boolean(true))));
+                        looked_at = Some(Instant::now() + Duration::from_secs(1));
+                    }
                     if quiet_since.elapsed() < Duration::from_secs(1) || !has_document() {
                         return stalled.get();
                     }
@@ -4016,6 +4077,7 @@ impl ContentEngine {
                         "JSON.stringify({url: document.URL, title: document.title})",
                     )? {
                         JSValue::String(encoded) => serde_json::from_str(&encoded)
+                            .map(|state| delegate.with_refused_content(state))
                             .map_err(|error| io::Error::other(format!("page metadata json: {error}"))),
                         other => Err(io::Error::other(format!("page metadata returned {other:?}"))),
                     };
@@ -4030,6 +4092,7 @@ impl ContentEngine {
                     &observe_script(snapshot, first, last, query, include_html, expected_snapshot),
                 )? {
                     JSValue::String(text) => serde_json::from_str(&text)
+                        .map(|state| delegate.with_refused_content(state))
                         .map_err(|error| io::Error::other(format!("observe json: {error}"))),
                     JSValue::Object(values) => Ok(jsvalue_to_json(JSValue::Object(values))),
                     other => Err(io::Error::other(format!("observe returned {other:?}"))),
@@ -4620,6 +4683,9 @@ impl ContentEngine {
                     &delegate.downloads.borrow(),
                     &delegate.last_responses.borrow(),
                 );
+                // The log keeps the answers of every page before; the limit is
+                // one for each page.
+                usage.network_bytes = delegate.observed_network.get();
                 if delegate.last_console.borrow().overflowed() ||
                     delegate.downloads.borrow().overflowed() ||
                     delegate.requests.borrow().overflowed() ||
@@ -5407,7 +5473,27 @@ impl ContentEngine {
     /// the engine makes for it.
     fn show_file(&self, page_id: &str) -> io::Result<()> {
         let (webview, delegate) = self.page(page_id)?.clone();
-        if delegate.download_files.borrow().is_empty() {
+        // The document stands as soon as the first bytes of the file are here.
+        let arriving = || {
+            let current = delegate.current_main_frame_request.borrow();
+            let fetch = current.as_deref().and_then(|id| id.split(':').next());
+            delegate.awaited_answers.borrow().iter().any(|(known, _)| Some(known.as_str()) == fetch)
+        };
+        if delegate.download_files.borrow().is_empty() && !arriving() {
+            return Ok(());
+        }
+        let is_placeholder = "!!document.body && document.body.children.length === 1 && \
+             /^(Unknown content type \\(.*\\)\\.|This file is still arriving.*)$/.test(document.body.textContent.trim())";
+        if !matches!(self.evaluate(webview.clone(), is_placeholder)?, JSValue::Boolean(true)) {
+            return Ok(());
+        }
+        let wake = self.wake_for_webview(&webview);
+        if !self.spin_until_on(&wake, FILE_ARRIVAL, || !arriving())? {
+            self.evaluate(
+                webview,
+                "document.body.children[0].textContent = 'This file is still arriving; \
+                 it is large or its server is slow. Read this page again to see it.'; true",
+            )?;
             return Ok(());
         }
         let current = delegate.current_main_frame_request.borrow().clone();
@@ -5427,11 +5513,6 @@ impl ContentEngine {
         if delegate.shown_files.borrow().contains(&id) {
             return Ok(());
         }
-        let is_placeholder = "!!document.body && document.body.children.length === 1 && \
-             /^Unknown content type \\(.*\\)\\.$/.test(document.body.textContent.trim())";
-        if !matches!(self.evaluate(webview.clone(), is_placeholder)?, JSValue::Boolean(true)) {
-            return Ok(());
-        }
         delegate.shown_files.borrow_mut().insert(id.clone());
         let name = row["suggestedFilename"].as_str().unwrap_or("download");
         let path = delegate
@@ -5447,6 +5528,7 @@ impl ContentEngine {
                     row["failure"].as_str().unwrap_or("no copy was kept")
                 ),
                 pages: Vec::new(),
+                headings: Vec::new(),
             },
         };
         let start = format!(
@@ -5458,13 +5540,18 @@ impl ContentEngine {
         self.evaluate(webview.clone(), &start)?;
         let numbered = shown.pages.len() > 1;
         for (index, page) in shown.pages.iter().enumerate() {
-            let heading = if numbered {
-                format!(
-                    "document.body.appendChild(document.createElement('h2')).textContent = 'Page {}';",
-                    index + 1
-                )
+            let heading = match shown.headings.get(index) {
+                Some(heading) => heading.clone(),
+                None if numbered => format!("Page {}", index + 1),
+                None => String::new(),
+            };
+            let heading = if heading.is_empty() {
+                heading
             } else {
-                String::new()
+                format!(
+                    "document.body.appendChild(document.createElement('h2')).textContent = {};",
+                    js_text(&heading)?
+                )
             };
             let add = format!(
                 "{heading} var part = document.body.appendChild(document.createElement('div')); \
@@ -6437,6 +6524,56 @@ fn navigation_failure_matches_after(
     current_epoch > baseline_epoch
         && failure.get("kind").and_then(serde_json::Value::as_str) == Some(kind)
         && navigation_failure_belongs_to_epoch(Some(failure), current_epoch)
+}
+
+/// The hosts of this site that refused what the scripts of the page asked for,
+/// with the status each gave last. That one is not signed in is no refusal.
+fn refused_content(
+    requests: &[serde_json::Value],
+    responses: &[serde_json::Value],
+    page: Option<&str>,
+) -> Option<String> {
+    let site = |url: &str| {
+        let url = url::Url::parse(url).ok()?;
+        let host = url.host_str()?.to_owned();
+        let labels: Vec<&str> = host.rsplit('.').collect();
+        // co.uk and its like are no site of their own.
+        let its = if labels.len() > 2 && labels[0].len() == 2 && labels[1].len() <= 3 { 3 } else { 2 };
+        let site = labels[..its.min(labels.len())].join(".");
+        Some((site, host))
+    };
+    let (own, _) = site(page?)?;
+    let from = requests
+        .iter()
+        .rposition(|row| row["main_frame"] == true && row["redirect"] != true)
+        .unwrap_or(0);
+    let mut refused: Vec<(String, u64)> = Vec::new();
+    for row in requests[from..].iter().filter(|row| row["by_script"] == true) {
+        let Some((its, host)) = row["url"].as_str().and_then(site) else {
+            continue;
+        };
+        if its != own {
+            continue;
+        }
+        let status = match row.pointer("/failure/errorText").and_then(|text| text.as_str()) {
+            Some(text) => text
+                .split_once("the server answered ")
+                .and_then(|(_, status)| status.parse().ok()),
+            None => response_for_request(responses, row["requestId"].as_str())
+                .and_then(|response| response["status"].as_u64()),
+        };
+        if let Some(status @ (403 | 429 | 500..=599)) = status {
+            match refused.iter_mut().find(|(known, _)| *known == host) {
+                Some((_, last)) => *last = status,
+                None => refused.push((host, status)),
+            }
+        }
+    }
+    let named: Vec<String> = refused
+        .iter()
+        .map(|(host, status)| format!("{host} ({status})"))
+        .collect();
+    (!named.is_empty()).then(|| named.join(", "))
 }
 
 fn response_for_request<'a>(
@@ -7771,6 +7908,7 @@ pub fn run() -> io::Result<()> {
     trace_startup("protocol-channel");
     let (mut protocol_in, mut protocol_out) = crate::worker::take_protocol_channel()?;
     let parent_alive = Arc::new(AtomicBool::new(true));
+    count_lost_script_threads();
     let mut engine = ContentEngine::new(Arc::clone(&parent_alive), capability.clone())?;
     trace_startup("read-hello");
     match read_message(&mut protocol_in)? {

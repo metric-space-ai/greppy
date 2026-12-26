@@ -16,6 +16,8 @@ servo-embedder-traits = { path = "vendor/servo-embedder-traits" }
 # whole token slice per line (Θ(N²) over a large document); the fork walks
 # ancestors instead. See vendor/servo-layout/flow/inline/inline_box.rs.
 servo-layout = { path = "vendor/servo-layout" }
+# Asks for a size without the place it is at.
+servo-layout-api = { path = "vendor/servo-layout-api" }
 # Reads the font directories itself instead of asking libfontconfig.
 servo-fonts = { path = "vendor/servo-fonts" }
 servo-net = { path = "vendor/servo-net" }

@@ -31,6 +31,8 @@ mod heartbeat_inbox;
 mod fork_exec_window;
 #[cfg(any(feature = "content-runtime", test))]
 mod files;
+#[cfg(any(feature = "content-runtime", test))]
+mod office;
 mod locator_diagnostics;
 mod wait_contract;
 #[cfg(any(feature = "content-runtime", test))]
