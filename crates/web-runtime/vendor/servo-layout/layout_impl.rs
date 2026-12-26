@@ -708,13 +708,7 @@ impl Layout for LayoutThread {
             self.profiler_metadata(),
             self.time_profiler_chan.clone(),
             || {
-                with_layout_state(|| {
-                    let document = reflow_request.document;
-                    let document_context = reflow_request.document_context.clone();
-                    let result = self.handle_reflow(reflow_request);
-                    self.load_wanted_web_fonts(&document, &document_context);
-                    result
-                })
+                with_layout_state(|| self.handle_reflow(reflow_request))
             },
         )
     }
@@ -800,35 +794,33 @@ impl Layout for LayoutThread {
     fn set_needs_accessibility_update(&self) {
         self.needs_accessibility_update.set(true);
     }
-}
 
-impl LayoutThread {
-    /// Load the web fonts that this layout found text for.
     fn load_wanted_web_fonts(
         &self,
         document: &TrustedNodeAddress,
         document_context: &WebFontDocumentContext,
     ) {
-        if !self.font_context.some_web_fonts_are_wanted() {
-            return;
-        }
-        let document = unsafe { ServoLayoutNode::new(document) };
-        let document = unsafe { document.dangerous_style_node() }
-            .as_document()
-            .unwrap();
-        let shared_locks = document.shared_style_locks();
-        let guards = StylesheetGuards {
-            author: &shared_locks.author.read(),
-            ua_or_user: &shared_locks.ua_or_user.read(),
-        };
-        self.font_context.load_wanted_web_fonts(
-            self.webview_id,
-            &guards,
-            self.web_font_finished_loading_callback.clone(),
-            document_context,
-        );
+        with_layout_state(|| {
+            let document = unsafe { ServoLayoutNode::new(document) };
+            let document = unsafe { document.dangerous_style_node() }
+                .as_document()
+                .unwrap();
+            let shared_locks = document.shared_style_locks();
+            let guards = StylesheetGuards {
+                author: &shared_locks.author.read(),
+                ua_or_user: &shared_locks.ua_or_user.read(),
+            };
+            self.font_context.load_wanted_web_fonts(
+                self.webview_id,
+                &guards,
+                self.web_font_finished_loading_callback.clone(),
+                document_context,
+            );
+        })
     }
+}
 
+impl LayoutThread {
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
         config

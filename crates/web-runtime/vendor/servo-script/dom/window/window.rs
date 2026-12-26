@@ -2712,8 +2712,6 @@ impl Window {
         // layout runs, so that the map can gather their elements in DOM order.
         document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
-        let document_context = self.web_font_context(cx.no_gc());
-
         let rooted_nodes_for_accessibility_integrity_check =
             document.rooted_nodes_for_accessibility_integrity_check();
         let mut accessibility_damage: Option<Vec<(TrustedNodeAddress, AccessibilityDamage)>> = None;
@@ -2734,12 +2732,19 @@ impl Window {
             animations: document.animations().sets.clone(),
             animating_images: document.image_animation_manager().animating_images(),
             highlighted_dom_node: document.highlighted_dom_node().map(|node| node.to_opaque()),
-            document_context,
             accessibility_damage,
             rooted_nodes_for_accessibility_integrity_check,
         };
 
-        let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+        let reflow_result = self.layout.borrow_mut().reflow(reflow);
+        if self.font_context().some_web_fonts_are_wanted() {
+            let document_context = self.web_font_context(cx.no_gc());
+            self.layout().load_wanted_web_fonts(
+                &document.upcast::<Node>().to_trusted_node_address(),
+                &document_context,
+            );
+        }
+        let Some(reflow_result) = reflow_result else {
             return Default::default();
         };
 

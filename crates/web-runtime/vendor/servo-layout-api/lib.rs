@@ -426,6 +426,14 @@ pub trait Layout {
 
     /// See [Self::needs_accessibility_update()].
     fn set_needs_accessibility_update(&self);
+
+    /// Load the web fonts that layout found text for. What a request for them
+    /// needs is costly to put together, so this is not part of each reflow.
+    fn load_wanted_web_fonts(
+        &self,
+        document: &TrustedNodeAddress,
+        document_context: &WebFontDocumentContext,
+    );
 }
 
 /// This trait is part of `layout_api` because it depends on both `script_traits`
@@ -720,8 +728,6 @@ pub struct ReflowRequest {
     pub animating_images: Arc<RwLock<AnimatingImages>>,
     /// The node highlighted by the devtools, if any
     pub highlighted_dom_node: Option<OpaqueNode>,
-    /// The current font context.
-    pub document_context: WebFontDocumentContext,
     /// Damage to the accessibility tree from DOM mutations.
     pub accessibility_damage: Option<Vec<(TrustedNodeAddress, AccessibilityDamage)>>,
     /// Nodes which were removed from the DOM tree since the last reflow, which were rooted in
