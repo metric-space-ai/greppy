@@ -2,39 +2,53 @@
 //! `.pptx`): a zip archive with XML in it. Only what a reader sees of them is
 //! taken; how it is laid out is not.
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::Read;
 
-/// A part larger than this once unpacked is no document for a reader.
-const PART_BYTES: u64 = 64 * 1024 * 1024;
+// A few packed kilobytes can stand for gigabytes, by accident or on purpose.
+/// What is unpacked of one part, and of all parts together.
+const PART_BYTES: usize = 32 * 1024 * 1024;
+const ALL_BYTES: usize = 96 * 1024 * 1024;
+/// Every part that is opened costs at least this much of them.
+const LEAST_BYTES: usize = 4 * 1024;
+/// Excel allows no longer text in a cell.
+const CELL_BYTES: usize = 4 * 32_767;
 
 pub(crate) struct Office {
     pub kind: &'static str,
+    /// Whether something was left out for its size.
+    pub cut: bool,
     /// Heading and text of each part: a sheet, a slide, or the whole document.
     pub parts: Vec<(String, String)>,
 }
 
-/// Nothing for a file of another kind.
-pub(crate) fn read(bytes: &[u8]) -> Option<Office> {
+/// Nothing for a file of another kind. No more parts are read once there are
+/// `enough` bytes of text.
+pub(crate) fn read(bytes: &[u8], enough: usize) -> Option<Office> {
     let archive = Archive::open(bytes)?;
     let (kind, parts) = if archive.has("word/document.xml") {
-        ("Word document", word(&archive))
+        ("Word document", word(&archive, enough))
     } else if archive.has("xl/workbook.xml") {
-        ("Excel workbook", excel(&archive))
+        ("Excel workbook", excel(&archive, enough))
     } else if archive.has("ppt/presentation.xml") {
-        ("PowerPoint presentation", powerpoint(&archive))
+        ("PowerPoint presentation", powerpoint(&archive, enough))
     } else {
         return None;
     };
-    Some(Office { kind, parts })
+    let cut = archive.cut.get();
+    Some(Office { kind, cut, parts })
 }
 
 struct Archive<'a> {
     bytes: &'a [u8],
-    entries: Vec<Entry>,
+    entries: HashMap<String, Entry>,
+    /// Bytes that may still be unpacked.
+    left: Cell<usize>,
+    cut: Cell<bool>,
 }
 
 struct Entry {
-    name: String,
     method: u16,
     packed: usize,
     header: usize,
@@ -53,26 +67,32 @@ impl<'a> Archive<'a> {
                 .rposition(|at| at == b"PK\x05\x06")?;
         let count = number(bytes, end + 10, 2)?;
         let mut at = number(bytes, end + 16, 4)?;
-        let mut entries = Vec::new();
+        let mut entries = HashMap::new();
         for _ in 0..count {
             if bytes.get(at..at + 4)? != b"PK\x01\x02" {
                 return None;
             }
             let name = number(bytes, at + 28, 2)?;
             let next = at + 46 + name + number(bytes, at + 30, 2)? + number(bytes, at + 32, 2)?;
-            entries.push(Entry {
-                name: String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name)?).into_owned(),
+            let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name)?).into_owned();
+            let entry = Entry {
                 method: number(bytes, at + 10, 2)? as u16,
                 packed: number(bytes, at + 20, 4)?,
                 header: number(bytes, at + 42, 4)?,
-            });
+            };
+            entries.entry(name).or_insert(entry);
             at = next;
         }
-        Some(Self { bytes, entries })
+        Some(Self {
+            bytes,
+            entries,
+            left: Cell::new(ALL_BYTES),
+            cut: Cell::new(false),
+        })
     }
 
     fn has(&self, name: &str) -> bool {
-        self.entries.iter().any(|entry| entry.name == name)
+        self.entries.contains_key(name)
     }
 
     /// The XML of one file in it; empty when it is missing or damaged.
@@ -81,21 +101,28 @@ impl<'a> Archive<'a> {
     }
 
     fn unpacked(&self, name: &str) -> Option<String> {
-        let entry = self.entries.iter().find(|entry| entry.name == name)?;
+        let entry = self.entries.get(name)?;
         let from = entry.header
             + 30
             + number(self.bytes, entry.header + 26, 2)?
             + number(self.bytes, entry.header + 28, 2)?;
         let packed = self.bytes.get(from..from.checked_add(entry.packed)?)?;
+        let most = PART_BYTES.min(self.left.get());
         let mut out = Vec::new();
         match entry.method {
-            0 => out.extend_from_slice(packed),
+            0 => out.extend_from_slice(&packed[..packed.len().min(most + 1)]),
             8 => {
-                let mut data = flate2::read::DeflateDecoder::new(packed).take(PART_BYTES);
+                let mut data = flate2::read::DeflateDecoder::new(packed).take(most as u64 + 1);
                 data.read_to_end(&mut out).ok()?;
             }
             _ => return None,
         }
+        if out.len() > most {
+            out.truncate(most);
+            self.cut.set(true);
+        }
+        let used = out.len().max(LEAST_BYTES);
+        self.left.set(self.left.get().saturating_sub(used));
         Some(String::from_utf8_lossy(&out).into_owned())
     }
 
@@ -103,16 +130,16 @@ impl<'a> Archive<'a> {
     fn numbered(&self, start: &str) -> Vec<&str> {
         let mut found: Vec<(u32, &str)> = self
             .entries
-            .iter()
-            .filter_map(|entry| {
-                let number = entry.name.strip_prefix(start)?.strip_suffix(".xml")?;
+            .keys()
+            .filter_map(|name| {
+                let number = name.strip_prefix(start)?.strip_suffix(".xml")?;
                 Some((
                     if number.is_empty() {
                         0
                     } else {
                         number.parse().ok()?
                     },
-                    entry.name.as_str(),
+                    name.as_str(),
                 ))
             })
             .collect();
@@ -189,14 +216,16 @@ fn unescaped(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let known = rest[1..].split_once(';').and_then(|(name, after)| {
-            let letter = match name {
+        // No name is longer; the next semicolon may be megabytes away.
+        let end = rest.bytes().take(12).position(|byte| byte == b';');
+        let known = end.and_then(|end| {
+            let letter = match &rest[1..end] {
                 "amp" => '&',
                 "lt" => '<',
                 "gt" => '>',
                 "quot" => '"',
                 "apos" => '\'',
-                _ => {
+                name => {
                     let code = name.strip_prefix('#')?;
                     let code = match code.strip_prefix(['x', 'X']) {
                         Some(hex) => u32::from_str_radix(hex, 16).ok()?,
@@ -205,7 +234,7 @@ fn unescaped(text: &str) -> String {
                     char::from_u32(code)?
                 }
             };
-            Some((letter, after))
+            Some((letter, &rest[end + 1..]))
         });
         match known {
             Some((letter, after)) => {
@@ -265,9 +294,10 @@ fn flowing(xml: &str) -> String {
     out
 }
 
-fn word(archive: &Archive) -> Vec<(String, String)> {
+fn word(archive: &Archive, enough: usize) -> Vec<(String, String)> {
     let mut parts = vec![(String::new(), flowing(&archive.text("word/document.xml")))];
     let mut seen = Vec::new();
+    let mut length = parts[0].1.len();
     for (heading, start) in [
         ("Footnotes", "word/footnotes"),
         ("Endnotes", "word/endnotes"),
@@ -275,8 +305,12 @@ fn word(archive: &Archive) -> Vec<(String, String)> {
         ("Page footer", "word/footer"),
     ] {
         for name in archive.numbered(start) {
+            if length > enough {
+                break;
+            }
             let text = flowing(&archive.text(name)).trim().to_owned();
             if !text.is_empty() && !seen.contains(&text) {
+                length += text.len();
                 parts.push((heading.to_owned(), text.clone()));
                 seen.push(text);
             }
@@ -285,13 +319,34 @@ fn word(archive: &Archive) -> Vec<(String, String)> {
     parts
 }
 
-fn powerpoint(archive: &Archive) -> Vec<(String, String)> {
+fn powerpoint(archive: &Archive, enough: usize) -> Vec<(String, String)> {
     let slides = archive.numbered("ppt/slides/slide");
-    slides
+    let named = slides
         .iter()
         .enumerate()
-        .map(|(index, name)| (format!("Slide {}", index + 1), flowing(&archive.text(name))))
-        .collect()
+        .map(|(index, name)| (format!("Slide {}", index + 1), *name));
+    until_enough(archive, enough, named, |name| flowing(&archive.text(name)))
+}
+
+/// The parts up to the one with which there are more than `enough` bytes.
+fn until_enough<T>(
+    archive: &Archive,
+    enough: usize,
+    named: impl Iterator<Item = (String, T)>,
+    text_of: impl Fn(T) -> String,
+) -> Vec<(String, String)> {
+    let mut parts = Vec::new();
+    let mut length = 0;
+    for (heading, part) in named {
+        if length > enough || archive.left.get() == 0 {
+            archive.cut.set(true);
+            break;
+        }
+        let text = text_of(part);
+        length += text.len();
+        parts.push((heading, text));
+    }
+    parts
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -301,11 +356,13 @@ enum Format {
     Percent,
 }
 
-fn excel(archive: &Archive) -> Vec<(String, String)> {
-    let mut targets = Vec::new();
+fn excel(archive: &Archive, enough: usize) -> Vec<(String, String)> {
+    let mut targets = HashMap::new();
     walk(&archive.text("xl/_rels/workbook.xml.rels"), |piece| {
         if let Piece::Start("Relationship", its, _) = piece {
-            targets.extend(attribute(its, "Id").zip(attribute(its, "Target")));
+            if let (Some(id), Some(target)) = (attribute(its, "Id"), attribute(its, "Target")) {
+                targets.entry(id).or_insert(target);
+            }
         }
     });
     let mut sheets = Vec::new();
@@ -322,8 +379,8 @@ fn excel(archive: &Archive) -> Vec<(String, String)> {
                         .split(['"', '\''])
                         .next()
                 })
-                .and_then(|id| targets.iter().find(|(known, _)| known == id));
-            if let (Some(name), Some((_, target))) = (attribute(its, "name"), target) {
+                .and_then(|id| targets.get(id));
+            if let (Some(name), Some(target)) = (attribute(its, "name"), target) {
                 let path = match target.strip_prefix('/') {
                     Some(path) => path.to_owned(),
                     None => format!("xl/{target}"),
@@ -338,14 +395,13 @@ fn excel(archive: &Archive) -> Vec<(String, String)> {
     });
     let shared = shared_texts(&archive.text("xl/sharedStrings.xml"));
     let formats = formats(&archive.text("xl/styles.xml"));
-    sheets
-        .into_iter()
-        .map(|(name, path, hidden)| {
-            let hidden = if hidden { " (hidden)" } else { "" };
-            let rows = sheet(&archive.text(&path), &shared, &formats, from_1904);
-            (format!("Sheet {name}{hidden}"), rows)
-        })
-        .collect()
+    let named = sheets.into_iter().map(|(name, path, hidden)| {
+        let hidden = if hidden { " (hidden)" } else { "" };
+        (format!("Sheet {name}{hidden}"), path)
+    });
+    until_enough(archive, enough, named, |path| {
+        sheet(&archive.text(&path), &shared, &formats, from_1904, enough)
+    })
 }
 
 fn shared_texts(xml: &str) -> Vec<String> {
@@ -370,7 +426,7 @@ fn shared_texts(xml: &str) -> Vec<String> {
 
 /// How the cells of each style show their numbers.
 fn formats(xml: &str) -> Vec<Format> {
-    let mut own = Vec::new();
+    let mut own = HashMap::new();
     let mut styles = Vec::new();
     let mut in_cells = false;
     walk(xml, |piece| match piece {
@@ -378,7 +434,7 @@ fn formats(xml: &str) -> Vec<Format> {
             if let (Some(id), Some(code)) =
                 (attribute(its, "numFmtId"), attribute(its, "formatCode"))
             {
-                own.push((id, format_of(&code)));
+                own.entry(id).or_insert_with(|| format_of(&code));
             }
         }
         Piece::Start("cellXfs", _, _) => in_cells = true,
@@ -389,10 +445,7 @@ fn formats(xml: &str) -> Vec<Format> {
                 "9" | "10" => Format::Percent,
                 "14" | "15" | "16" | "17" | "18" | "19" | "20" | "21" | "22" | "45" | "46"
                 | "47" => Format::Date,
-                _ => own
-                    .iter()
-                    .find(|(known, _)| *known == id)
-                    .map_or(Format::Plain, |(_, format)| *format),
+                _ => own.get(&id).copied().unwrap_or(Format::Plain),
             });
         }
         _ => {}
@@ -425,16 +478,26 @@ fn format_of(code: &str) -> Format {
 }
 
 /// Rows as lines and cells as `a | b`, each in its column. Rows without
-/// content are left out.
-fn sheet(xml: &str, shared: &[String], formats: &[Format], from_1904: bool) -> String {
+/// content are left out, and so is what follows the first `enough` bytes.
+fn sheet(
+    xml: &str,
+    shared: &[String],
+    formats: &[Format],
+    from_1904: bool,
+    enough: usize,
+) -> String {
     let mut out = String::new();
     let mut row: Vec<String> = Vec::new();
+    // Of the row. Many cells may show one long text.
+    let mut length = 0;
     let (mut kind, mut style, mut column) = (String::new(), 0, 0);
     let mut value = String::new();
     let mut in_value = false;
     walk(xml, |piece| match piece {
+        _ if out.len() > enough => {}
         Piece::Start("row", _, _) => {
             row.clear();
+            length = 0;
             column = 0;
         }
         Piece::Start("c", its, _) => {
@@ -459,7 +522,7 @@ fn sheet(xml: &str, shared: &[String], formats: &[Format], from_1904: bool) -> S
                     .parse()
                     .ok()
                     .and_then(|at: usize| shared.get(at))
-                    .cloned(),
+                    .map(|text| beginning(text, CELL_BYTES).to_owned()),
                 "b" => Some(if value == "1" { "TRUE" } else { "FALSE" }.to_owned()),
                 "" | "n" => {
                     let format = formats.get(style).copied().unwrap_or(Format::Plain);
@@ -469,7 +532,8 @@ fn sheet(xml: &str, shared: &[String], formats: &[Format], from_1904: bool) -> S
             };
             let shown = shown.unwrap_or_default();
             let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !shown.is_empty() {
+            if !shown.is_empty() && length <= enough {
+                length += shown.len();
                 row.resize(row.len().max(column), String::new());
                 row[column - 1] = shown;
             }
@@ -481,6 +545,14 @@ fn sheet(xml: &str, shared: &[String], formats: &[Format], from_1904: bool) -> S
         _ => {}
     });
     out
+}
+
+fn beginning(text: &str, most: usize) -> &str {
+    let mut end = text.len().min(most);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// `AB12` is in column 28.
@@ -607,7 +679,7 @@ mod tests {
             ("word/footer1.xml", "<w:ftr><w:p><w:r><w:t>HRB 123</w:t></w:r></w:p></w:ftr>"),
             ("word/footer2.xml", "<w:ftr><w:p><w:r><w:t>HRB 123</w:t></w:r></w:p></w:ftr>"),
         ]);
-        let office = read(&file).unwrap();
+        let office = read(&file, 1 << 20).unwrap();
         assert_eq!(office.kind, "Word document");
         assert_eq!(
             office.parts,
@@ -656,7 +728,7 @@ mod tests {
             ),
             ("xl/worksheets/sheet2.xml", "<worksheet><sheetData><row><c><v>1</v></c><c><v>2</v></c></row></sheetData></worksheet>"),
         ]);
-        let office = read(&file).unwrap();
+        let office = read(&file, 1 << 20).unwrap();
         assert_eq!(office.kind, "Excel workbook");
         assert_eq!(
             office.parts,
@@ -694,16 +766,59 @@ mod tests {
             ("ppt/slides/slide10.xml", &ten),
             ("ppt/slides/slide2.xml", &two),
         ]);
-        let parts = read(&file).unwrap().parts;
+        let parts = read(&file, 1 << 20).unwrap().parts;
         assert_eq!(parts[0], ("Slide 1".to_owned(), "two\n".to_owned()));
         assert_eq!(parts[1].1, "ten\n");
-        assert!(read(&archive(&[("a.txt", "a")])).is_none());
+        assert!(read(&archive(&[("a.txt", "a")]), 1 << 20).is_none());
         // Damaged at any place, it is refused or read in part, never a crash.
         for end in 0..file.len() {
-            let _ = read(&file[..end]);
+            let _ = read(&file[..end], 1 << 20);
             let mut damaged = file.clone();
             damaged[end] ^= 0xff;
-            let _ = read(&damaged);
+            let _ = read(&damaged, 1 << 20);
+        }
+    }
+
+    /// A small file that stands for a very large one costs neither the memory
+    /// nor the time of the large one.
+    #[test]
+    fn a_small_file_cannot_grow_without_end() {
+        let enough = 100_000;
+        let timed = |files: &[(&str, &str)]| {
+            let file = archive(files);
+            let start = std::time::Instant::now();
+            let office = read(&file, enough).unwrap();
+            assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+            let length: usize = office.parts.iter().map(|(_, text)| text.len()).sum();
+            (office, length)
+        };
+        let signs = "&".repeat(4 * 1024 * 1024);
+        let document = format!("<w:p><w:t>{signs}</w:t></w:p>");
+        let (office, _) = timed(&[("word/document.xml", &document)]);
+        assert!(office.parts[0].1.starts_with("&&&"));
+
+        let list: String = (0..5000)
+            .map(|at| format!("<sheet name=\"S{at}\" r:id=\"r{at}\"/>"))
+            .collect();
+        let targets: String = (0..5000)
+            .map(|at| format!("<Relationship Id=\"r{at}\" Target=\"s.xml\"/>"))
+            .collect();
+        let long = format!("<si><t>{}</t></si>", "word ".repeat(200_000));
+        for rows in [
+            // One long text shown by many cells, of one row and of many.
+            format!("<row>{}</row>", "<c t=\"s\"><v>0</v></c>".repeat(16_000)),
+            "<row><c t=\"s\"><v>0</v></c></row>".repeat(50_000),
+            // A cell in the last column of many rows.
+            "<row><c r=\"XFD1\"><v>1</v></c></row>".repeat(50_000),
+        ] {
+            let (office, length) = timed(&[
+                ("xl/workbook.xml", &list),
+                ("xl/_rels/workbook.xml.rels", &targets),
+                ("xl/sharedStrings.xml", &long),
+                ("xl/s.xml", &rows),
+            ]);
+            assert!(office.cut);
+            assert!(length < 400_000, "{length}");
         }
     }
 }

@@ -2,12 +2,17 @@
 //! A PDF shows its text page by page, an office file its text and tables, text
 //! files their text, and everything else its name and size. The file itself is stored for other programs.
 
+use std::io::Read;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Text beyond this is left to the stored file.
 const SHOWN_BYTES: usize = 2 * 1024 * 1024;
 const EXTRACTION_TIME: Duration = Duration::from_secs(20);
+/// What a page of a PDF is drawn with, unpacked. Reading it takes about seventy
+/// times as much memory.
+const PDF_PAGE_BYTES: u64 = 8 * 1024 * 1024;
+const UNREADABLE_PAGE: &str = "(The text of this page cannot be read.)";
 
 pub(crate) struct Shown {
     /// What the reader should know about the text, or in place of one.
@@ -22,7 +27,7 @@ pub(crate) fn shown(name: &str, bytes: &[u8]) -> Shown {
     if is_pdf(bytes) {
         return pdf(name, &size, bytes.to_vec());
     }
-    if let Some(office) = crate::office::read(bytes) {
+    if let Some(office) = crate::office::read(bytes, SHOWN_BYTES) {
         return office_file(name, &size, office);
     }
     let text = std::str::from_utf8(bytes).ok();
@@ -44,6 +49,7 @@ pub(crate) fn shown(name: &str, bytes: &[u8]) -> Shown {
 
 fn office_file(name: &str, size: &str, office: crate::office::Office) -> Shown {
     let kind = office.kind;
+    let left_out = office.cut;
     let (headings, pages): (Vec<_>, Vec<_>) = office
         .parts
         .into_iter()
@@ -58,7 +64,11 @@ fn office_file(name: &str, size: &str, office: crate::office::Office) -> Shown {
         };
     }
     let (pages, cut) = fitted(pages);
-    let more = if cut { "; its beginning" } else { "" };
+    let more = if cut || left_out {
+        "; its beginning"
+    } else {
+        ""
+    };
     Shown {
         note: format!("{kind} {name}, {size}{more}"),
         pages,
@@ -74,41 +84,64 @@ fn is_pdf(bytes: &[u8]) -> bool {
 }
 
 fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
-    let (send, receive) = mpsc::channel();
+    let (send, receive) = mpsc::sync_channel(1);
     // Deeply nested files need a deep stack, and a malformed one may panic.
     let _ = std::thread::Builder::new()
         .name("pdf-text".into())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            let pages = pdf_extract::extract_text_from_mem_by_pages(&bytes);
-            let _ = send.send(pages.map_err(|error| error.to_string()));
-        });
+        .spawn(move || pdf_pages(&bytes, &send));
     let failed = |why: &str| Shown {
         note: format!("PDF {name}, {size}. {why}"),
         pages: Vec::new(),
         headings: Vec::new(),
     };
-    let pages = match receive.recv_timeout(EXTRACTION_TIME) {
-        Ok(Ok(pages)) => pages,
-        Ok(Err(error)) if error.to_lowercase().contains("crypt") => {
+    let damaged = "Its text cannot be read; the file is damaged or unusual.";
+    let until = Instant::now() + EXTRACTION_TIME;
+    let next = || receive.recv_timeout(until.saturating_duration_since(Instant::now()));
+    let count = match next() {
+        Ok(PdfPart::Count(count)) => count,
+        Ok(PdfPart::Encrypted) => {
             return failed("It is encrypted, so its text cannot be read.");
-        }
-        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return failed("Its text cannot be read; the file is damaged or unusual.");
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return failed("Reading its text took too long.");
         }
+        _ => return failed(damaged),
     };
-    let count = pages.len();
-    let pages: Vec<String> = pages.iter().map(|page| tidy(page)).collect();
-    if pages.iter().all(|page| page.is_empty()) {
+    let mut pages = Vec::new();
+    let mut length = 0;
+    let (mut readable, mut in_time) = (false, true);
+    while pages.len() < count && length <= SHOWN_BYTES {
+        let page = match next() {
+            Ok(PdfPart::Page(Some(page))) => {
+                readable = true;
+                tidy(&page)
+            }
+            Ok(_) => UNREADABLE_PAGE.to_owned(),
+            Err(why) => {
+                in_time = why != mpsc::RecvTimeoutError::Timeout;
+                break;
+            }
+        };
+        length += page.len();
+        pages.push(page);
+    }
+    // Whoever still reads finds nobody listening and stops.
+    drop(receive);
+    if !readable {
+        return failed(if in_time {
+            damaged
+        } else {
+            "Reading its text took too long."
+        });
+    }
+    if pages.len() == count && pages.iter().all(|page| page.is_empty()) {
         return failed(&format!(
             "Its {count} page(s) contain no text, only pictures such as a scan."
         ));
     }
     let (pages, cut) = fitted(pages);
-    let shown = if cut {
+    let shown = if cut || pages.len() < count {
         format!(", the first {} here", pages.len())
     } else {
         String::new()
@@ -117,6 +150,98 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
         note: format!("PDF {name}, {size}, {count} page(s){shown}"),
         pages,
         headings: Vec::new(),
+    }
+}
+
+enum PdfPart {
+    Encrypted,
+    Count(usize),
+    /// Nothing for a page that cannot be read.
+    Page(Option<String>),
+}
+
+/// Sends the number of pages and then their texts, until nobody listens.
+fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
+    let Ok(mut document) = pdf_extract::Document::load_mem(bytes) else {
+        return;
+    };
+    if document.is_encrypted() && document.decrypt("").is_err() {
+        let _ = send.send(PdfPart::Encrypted);
+        return;
+    }
+    let pages = document.get_pages();
+    if pages.is_empty() || send.send(PdfPart::Count(pages.len())).is_err() {
+        return;
+    }
+    for (number, id) in pages {
+        let read = || {
+            let mut text = String::new();
+            let mut output = pdf_extract::PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(&document, &mut output, number).ok()?;
+            Some(text)
+        };
+        let text = if pdf_page_fits(&document, id) {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or(None)
+        } else {
+            None
+        };
+        if send.send(PdfPart::Page(text)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Whether what the page is drawn with has a size that can be read. A few
+/// packed kilobytes can stand for gigabytes.
+fn pdf_page_fits(document: &pdf_extract::Document, page: pdf_extract::ObjectId) -> bool {
+    let mut left = PDF_PAGE_BYTES;
+    document.get_page_contents(page).into_iter().all(|id| {
+        let Ok(stream) = document
+            .get_object(id)
+            .and_then(|object| object.as_stream())
+        else {
+            return true;
+        };
+        let packed = stream.content.as_slice();
+        let filters = stream.filters().unwrap_or_default();
+        let growing = |name: &&&[u8]| matches!(**name, b"FlateDecode" | b"LZWDecode");
+        let size = match filters.iter().filter(growing).count() {
+            0 => packed.len() as u64,
+            1 if filters[0] == b"FlateDecode" => {
+                match unpacked_size(flate2::read::ZlibDecoder::new(packed), left) {
+                    // Read without its header then.
+                    0 => {
+                        let bare = packed.get(2..).unwrap_or_default();
+                        unpacked_size(flate2::read::DeflateDecoder::new(bare), left)
+                    }
+                    size => size,
+                }
+            }
+            // Rare, and not measured: taken only when it is small.
+            _ => packed.len() as u64 * 16,
+        };
+        let fits = size <= left;
+        left = left.saturating_sub(size);
+        fits
+    })
+}
+
+/// Counted up to a little more than `most`.
+fn unpacked_size(packed: impl Read, most: u64) -> u64 {
+    let mut counted = Counted(0);
+    let _ = std::io::copy(&mut packed.take(most + 1), &mut counted);
+    counted.0
+}
+
+struct Counted(u64);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -243,6 +368,30 @@ mod tests {
         let broken = shown("x.pdf", b"%PDF-1.7 nothing of the kind");
         assert!(broken.pages.is_empty(), "{:?}", broken.pages);
         assert!(broken.note.contains("cannot be read"), "{}", broken.note);
+    }
+
+    #[test]
+    fn one_bad_page_does_not_hide_the_others() {
+        let file = pdf_of(&["Anfang", "ohne Rahmen", "Ende"]);
+        let at = file
+            .windows(9)
+            .enumerate()
+            .filter(|(_, part)| part == b"/MediaBox")
+            .nth(1)
+            .unwrap()
+            .0;
+        let mut file = file;
+        file[at + 1] = b'X';
+        let shown = shown("a.pdf", &file);
+        assert!(shown.note.contains("3 page(s)"), "{}", shown.note);
+        assert_eq!(shown.pages, ["Anfang", UNREADABLE_PAGE, "Ende"]);
+    }
+
+    #[test]
+    fn a_page_too_large_to_read_is_left_out() {
+        let large = "x".repeat(PDF_PAGE_BYTES as usize + 1);
+        let shown = shown("a.pdf", &pdf_of(&["Anfang", &large, "Ende"]));
+        assert_eq!(shown.pages, ["Anfang", UNREADABLE_PAGE, "Ende"]);
     }
 
     #[test]
