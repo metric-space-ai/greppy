@@ -5351,6 +5351,57 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
     assert!(covered(&friends) && friends["cookies"].is_null(), "{friends}");
 }
 
+/// Only the last answer of an address that must be asked again is kept.
+#[test]
+fn answers_that_were_replaced_do_not_pile_up() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let large = vec![b'x'; 8 * 1024 * 1024];
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let body: &[u8] = if request[..read].starts_with(b"GET /large") {
+                &large
+            } else {
+                b"<!DOCTYPE html><title>Large</title><p>text</p>"
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-rp-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_replaced", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_replaced", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer
+    };
+    let session = call("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.unwrap()["session_id"].clone();
+    let fetch = "(async () => (await (await fetch('/large')).blob()).size)()";
+    let rss = || {
+        call("web.goto", json!({ "session_id": id, "url": site }));
+        let answer = call("web.evaluate", json!({ "session_id": id, "source": fetch }));
+        assert!(format!("{:?}", answer.result).contains("8388608"), "{answer:?}");
+        answer.metrics.peak_rss_bytes >> 20
+    };
+    let first = rss();
+    let last = (0..30).map(|_| rss()).last().unwrap();
+    eprintln!("memory: {first} MB, then {last} MB");
+    assert!(last < first + 120, "{first} MB, then {last} MB");
+}
+
 /// The status is that of the document, whatever else its address answers.
 #[test]
 fn the_status_is_that_of_the_document_after_a_question() {

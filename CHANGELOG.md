@@ -23,6 +23,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   was emptied, or holds only what Git leaves out, passed.
 - A look at a page that has little time does not wait for a file to be read for
   longer than that.
+- Of a file that has to be asked for again each time, the browser keeps the last
+  answer. It kept all of them.
 - A click on a page that is still being built is repeated for up to four seconds.
   Its eight tries could be over in a tenth of a second.
 

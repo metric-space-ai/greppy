@@ -936,6 +936,22 @@ impl HttpCache {
     }
 }
 
+/// greppy: whether a stored answer is complete and was given to a request that
+/// the newer one is also an answer to.
+fn is_replaced_by(stored: &CachedResource, newer: &CachedResource) -> bool {
+    if stored.status == StatusCode::PARTIAL_CONTENT ||
+        !matches!(*stored.body.lock(), ResponseBody::Done(_))
+    {
+        return false;
+    }
+    let Some(vary) = stored.metadata.headers.lock().typed_get::<Vary>() else {
+        return true;
+    };
+    let before = stored.request_headers.lock();
+    let now = newer.request_headers.lock();
+    vary.is_any() || vary.iter_strs().all(|name| before.get(name) == now.get(name))
+}
+
 /// Returns an writeable entry into the cache or a guard for insertint an entry
 /// The guard will block other queries to the cache entry in both cases.
 pub enum CachedResourcesOrGuard<'a> {
@@ -1002,6 +1018,12 @@ impl<'a> CachedResourcesOrGuard<'a> {
 
         match self {
             CachedResourcesOrGuard::Value(mut owned_rw_lock_write_guard) => {
+                // greppy: the newest answer that fits is taken, so one before
+                // it for the same request is never read again.
+                if entry_resource.status != StatusCode::PARTIAL_CONTENT {
+                    owned_rw_lock_write_guard
+                        .retain(|stored| !is_replaced_by(stored, &entry_resource));
+                }
                 owned_rw_lock_write_guard.push(entry_resource);
             },
             CachedResourcesOrGuard::Guard(placeholder_guard) => {
