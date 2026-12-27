@@ -4981,20 +4981,24 @@ impl ContentEngine {
                     "retention": network_retention_metadata(retained, dropped)
                 }))
             }
-            // Of the last answer for this address; others belong to pictures
-            // and frames.
+            // What the document at this address was answered with. A script may
+            // ask for the same address and be refused.
             "page.statusOf" => {
                 let page_id = required_str(&params, "page")?;
                 let url = required_str(&params, "url")?;
                 let address = |url: &str| url.split('#').next().unwrap_or_default().to_owned();
                 let wanted = address(&url);
-                let responses = self.page(&page_id)?.1.last_responses.borrow();
-                let status = responses
-                    .snapshot()?
-                    .iter()
-                    .filter(|row| row["url"].as_str().is_some_and(|url| address(url) == wanted))
-                    .filter_map(|row| row["status"].as_u64())
-                    .last();
+                let delegate = &self.page(&page_id)?.1;
+                let requests = delegate.requests.borrow();
+                let document = requests.snapshot()?.iter().rev().find(|row| {
+                    row["main_frame"] == true
+                        && row["url"].as_str().is_some_and(|url| address(url) == wanted)
+                });
+                let responses = delegate.last_responses.borrow();
+                let status = document.and_then(|document| {
+                    let mut answers = responses.snapshot().ok()?.iter().rev();
+                    answers.find(|row| row["requestId"] == document["requestId"])?["status"].as_u64()
+                });
                 Ok(json!({ "status": status }))
             }
             "page.responses" => {

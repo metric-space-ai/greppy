@@ -5319,6 +5319,68 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
     assert!(covered(&friends) && friends["cookies"].is_null(), "{friends}");
 }
 
+/// The status is that of the document, whatever else its address answers.
+#[test]
+fn the_status_is_that_of_the_document_after_a_question() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut asked = false;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+            let question = |then: &str| format!(
+                "<!DOCTYPE html><title>Ask</title><div role=dialog aria-modal=true>\
+                 <p>We use cookies.</p><button>Alle akzeptieren</button>\
+                 <button onclick=\"{then}\">Alles ablehnen</button></div>"
+            );
+            let (status, body) = match line.split_whitespace().nth(1).unwrap_or("/") {
+                "/" => ("200 OK", question("location.href='/imprint'")),
+                "/imprint" if line.contains("x-script") => ("403 Forbidden", "no".to_owned()),
+                "/imprint" => ("200 OK", "<!DOCTYPE html><title>Firm</title><p>Main Street 1</p>\
+                    <script>const ask = new XMLHttpRequest(); ask.open('GET', location.href, false);\
+                    ask.setRequestHeader('X-Script', '1'); ask.send();\
+                    document.title = 'asked ' + ask.status</script>".to_owned()),
+                "/again" if !asked => {
+                    asked = true;
+                    ("200 OK", question("location.reload()"))
+                }
+                _ => ("404 Not Found", "<!DOCTYPE html><title>Gone</title><p>Not here</p>".to_owned()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-ds-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_status", |command| {
+        command.arg("--fixture-url").arg(format!("{site}/"));
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_status", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let open = |path: &str| {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}{path}") }))
+    };
+    let imprint = open("/");
+    assert_eq!(imprint["page_state"]["snapshot"]["title"], "asked 403", "{imprint}");
+    assert_eq!((&imprint["status"], &imprint["ok"]), (&json!(200), &json!(true)), "{imprint}");
+    let gone = open("/again");
+    assert_eq!(gone["page_state"]["snapshot"]["title"], "Gone", "{gone}");
+    assert_eq!((&gone["status"], &gone["ok"]), (&json!(404), &json!(false)), "{gone}");
+}
+
 /// Answers every path but those with "silent" in them, which it accepts and
 /// then leaves without a byte, and those with "drip" in them, which take minutes.
 fn serve_with_silent_paths(html: &'static str) -> String {

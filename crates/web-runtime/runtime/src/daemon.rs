@@ -2958,9 +2958,10 @@ impl Daemon {
                     if result["url"].is_string() && state["url"].is_string() {
                         let same = without_fragment(&result["url"]) == without_fragment(&state["url"]);
                         result["url"] = state["url"].clone();
-                        if !same && result["status"].is_number() {
-                            // The first answer was that of the question's own page.
-                            let status = self.http_status_of(page, &state["url"]);
+                        // The first answer was that of the question's own page,
+                        // which may be followed by another at its address.
+                        let status = self.http_status_of(page, &state["url"]);
+                        if (!same || status.is_some()) && result["status"].is_number() {
                             result["status"] = json!(status);
                             if result["ok"].is_boolean() {
                                 let ok = status.is_none_or(|status| (200..300).contains(&status));
@@ -3089,7 +3090,7 @@ impl Daemon {
         state
     }
 
-    /// The last answer for this address; others belong to pictures and frames.
+    /// What the document at this address was answered with.
     fn http_status_of(&mut self, page: &str, url: &Value) -> Option<u64> {
         let asked = json!({ "page": page, "url": url.as_str()? });
         self.engine_call("page.statusOf", asked).ok()?["status"].as_u64()
@@ -6097,23 +6098,32 @@ impl Daemon {
         if !matches!(method, "page.observe" | "page.textToFile") {
             return self.engine_call_once(method, params, timeout, recover_worker);
         }
+        let end = Instant::now() + timeout;
         let mut result = self.engine_call_once(method, params.clone(), timeout, recover_worker)?;
         for _ in 0..3 {
             let file = &result["unread_file"];
             if file.is_null() {
                 return Ok(result);
             }
+            let patience = end.saturating_duration_since(Instant::now());
+            let shown = self.read_file(file, patience);
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Not shown as unreadable: the next call may take its time.
+                return Err("timeout: a file came in place of the page, and there was no time left to read it".to_owned());
+            }
             let show = json!({
                 "page": params["page"], "id": file["id"], "name": file["name"],
-                "shown": self.read_file(file),
+                "shown": shown,
             });
-            self.engine_call_once("page.showFile", show, timeout, recover_worker)?;
-            result = self.engine_call_once(method, params.clone(), timeout, recover_worker)?;
+            self.engine_call_once("page.showFile", show, left, recover_worker)?;
+            let left = end.saturating_duration_since(Instant::now());
+            result = self.engine_call_once(method, params.clone(), left, recover_worker)?;
         }
         Err("the page is replaced by one file after the other".to_owned())
     }
 
-    fn read_file(&self, file: &Value) -> crate::files::Shown {
+    fn read_file(&self, file: &Value, patience: Duration) -> crate::files::Shown {
         let name = file["name"].as_str().unwrap_or("download");
         let read = || -> io::Result<crate::files::Shown> {
             use std::os::unix::fs::OpenOptionsExt;
@@ -6133,8 +6143,8 @@ impl Daemon {
             if !path.starts_with(folder.canonicalize()?) || !opened.metadata()?.is_file() {
                 return Err(io::Error::other("it is not where files are kept"));
             }
-            let patience = self.workflow_deadline.map_or(Duration::from_secs(60), |deadline| {
-                deadline.saturating_duration_since(Instant::now())
+            let patience = self.workflow_deadline.map_or(patience, |deadline| {
+                patience.min(deadline.saturating_duration_since(Instant::now()))
             });
             crate::file_reader::read(name, opened, patience)
         };
