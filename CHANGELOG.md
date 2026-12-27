@@ -60,6 +60,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - A page whose scripts were refused their content says so and names the server,
   for example `api.example.com (403)`. Such pages looked merely empty.
 
+### Security
+
+- One D-Bus message with a header field or a flag that `greppy desktop` did not
+  know cut it off from the desktop on Linux (RUSTSEC-2026-0724). Such fields and
+  flags are ignored now.
+
 ### Fixed
 
 - PDF and office files are read in a process of their own with a limit on time

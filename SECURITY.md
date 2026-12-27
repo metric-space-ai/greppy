@@ -132,6 +132,11 @@ dependencies of `agent-desktop-linux`; the pin and the per-OS compile rule
 are in THIRD_PARTY.md. Remove the exceptions when that pin no longer depends
 on the unmaintained zbus line.
 
+`RUSTSEC-2026-0724` (`zbus`) is corrected and not excepted: the build uses
+`third_party/zbus`, the release 5.19.0 with the upstream correction, until
+agent-desktop accepts a corrected release. A test of `greppy-desktop` sends the
+messages that the advisory describes.
+
 `RUSTSEC-2023-0071` is a temporary, capability-disabled exception for the
 embedded Servo 0.5.0 dependency line. Servo pins `rsa 0.10.0-rc.18` and no
 fixed upgrade is available. Greppy ships that engine with
