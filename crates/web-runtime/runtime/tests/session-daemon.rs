@@ -5226,6 +5226,14 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
             let pay = if line.starts_with("GET /pay") {
                 "<button onclick=\"said.textContent='paid'\">Alles ablehnen und bezahlen</button>"
             } else { "" };
+            // Of two buttons only one is shown, and of one the word is a part.
+            let pay = match line.split_whitespace().nth(1).unwrap_or("/") {
+                "/part" => "<button onclick=\"said.textContent='paid'\"><span>ablehnen</span> und bezahlen</button>",
+                "/twin" => "<button onclick=\"said.textContent='declined'\">Alle ablehnen</button>\
+                    <button hidden onclick=\"said.textContent='paid'\">Ablehnen und bezahlen</button>",
+                _ => pay,
+            };
+            let hidden = if line.starts_with("GET /part") || line.starts_with("GET /twin") { "hidden" } else { hidden };
             let body = format!(
                 "<!DOCTYPE html><title>Firm</title><p>Main Street 1</p>\
                  <a href='/other'>Other</a><p id=said>nothing</p>{pay}\
@@ -5257,6 +5265,8 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
         answer.result.expect("result")
     };
     let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    // It has refused nothing before.
+    let other_id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
     let open = |path: &str, cookies: serde_json::Value| {
         let url = format!("{site}{path}");
         call("web.goto", json!({ "session_id": id, "url": url, "cookies": cookies }))
@@ -5313,6 +5323,28 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
     let clicked = call("web.click", json!({ "session_id": id, "selector": words }));
     assert_eq!(clicked["cookies"], "already refused when the page was opened", "{clicked}");
     assert!(!clicked["page_state"]["snapshot"]["text"].to_string().contains("paid"), "{clicked}");
+
+    let decline = |value: &str, flags: serde_json::Value| {
+        let selector = json!({ "type": "text", "value": value, "flags": flags });
+        let payload = json!({ "session_id": other_id, "selector": selector, "timeout": 30_000 });
+        let started = std::time::Instant::now();
+        let request = Request::new("run_cookies", "web.click", payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        (json!(answer).to_string(), started.elapsed())
+    };
+    let go = |path: &str| {
+        let url = format!("{site}{path}");
+        call("web.goto", json!({ "session_id": other_id, "url": url, "cookies": "keep" }))
+    };
+    go("/part");
+    for (value, flags) in [("ablehnen", json!(null)), ("^ablehnen$", json!("i"))] {
+        let (answer, _) = decline(value, flags);
+        assert!(answer.contains("NO_MATCH") && !answer.contains("paid"), "{answer}");
+    }
+    go("/twin");
+    let (answer, took) = decline("ablehnen", json!(null));
+    assert!(answer.contains("declined"), "{answer}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
 
     // Another dialog with the same buttons is not answered.
     let friends = open("/friends", json!(null));

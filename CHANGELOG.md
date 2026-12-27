@@ -15,6 +15,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   `web tab select` shows the page at once.
 - An answer of the model that has arrived whole is used, however the connection
   ends. It was thrown away and asked for again.
+- The status of a page is that of its document. After a refused question about
+  cookies it could be that of a script which asked for the same address.
+- A click on "ablehnen" takes no button on which that is only a part, such as
+  "ablehnen und bezahlen", and a hidden button no longer delays it by seconds.
+- A folder counts as handed in only with a file that the commit holds. One that
+  was emptied, or holds only what Git leaves out, passed.
+- A look at a page that has little time does not wait for a file to be read for
+  longer than that.
 - A click on a page that is still being built is repeated for up to four seconds.
   Its eight tries could be over in a tenth of a second.
 

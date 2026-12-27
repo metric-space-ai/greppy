@@ -4374,8 +4374,11 @@ impl ContentEngine {
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 let (webview, _) = self.page(&page_id)?.clone();
+                // Those that a click would take, or all.
+                let clicked = params.get("clicked").and_then(|value| value.as_bool()) == Some(true);
+                let nodes = if clicked { "greppyResolveOne(selector)" } else { "greppyResolveNodes(selector)" };
                 let source = format!(
-                    "(function(selector) {{ {SELECTOR_RUNTIME} return greppyResolveNodes(selector).map(function(el) {{ return ((el.innerText || el.textContent || '') + '').trim(); }}); }})({selector})"
+                    "(function(selector) {{ {SELECTOR_RUNTIME} return ({nodes}).map(function(el) {{ return ((el.innerText || el.textContent || '') + '').trim(); }}); }})({selector})"
                 );
                 Ok(json!({ "values": jsvalue_to_json(self.evaluate(webview, &source)?) }))
             }

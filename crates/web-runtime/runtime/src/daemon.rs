@@ -4819,6 +4819,8 @@ impl Daemon {
         looser: serde_json::Value,
     ) -> (Result<serde_json::Value, String>, bool) {
         let click = "locator.click";
+        // Who wants to refuse must not get "Reject and subscribe".
+        let is_refusal = crate::consent::is_refusal_target(&params["selector"]);
         let patience = params["absentMs"].as_u64().unwrap_or(ABSENT_TARGET_MS);
         let mut attempt = params.clone();
         attempt["absentMs"] = json!(WHOLE_TEXT_FIRST_MS.min(patience));
@@ -4826,11 +4828,10 @@ impl Daemon {
             Err(error) if is_no_match(&error) => error,
             outcome => return (outcome, false),
         };
-        // Who wants to refuse must not get "Reject and subscribe".
-        let is_refusal = crate::consent::is_refusal_target(&params["selector"]);
         attempt["selector"] = looser;
         if is_refusal {
-            let named = json!({ "page": params["page"], "selector": attempt["selector"] });
+            let selector = &attempt["selector"];
+            let named = json!({ "page": params["page"], "selector": selector, "clicked": true });
             let says = self.engine_call("locator.allTextContents", named).ok();
             let says = says.as_ref().and_then(|it| it["values"].as_array());
             let refuses = |text: &Value| text.as_str().is_some_and(crate::consent::is_refusal);
@@ -4894,8 +4895,9 @@ impl Daemon {
                     .and_then(|value| value.as_u64())
                     .unwrap_or(30_000);
                 // `open` has done already what this click is for.
-                let is_done = method == "locator.click"
-                    && crate::consent::is_refusal_target(&selector)
+                let refuses = method == "locator.click"
+                    && crate::consent::is_refusal_target(&selector);
+                let is_done = refuses
                     && self
                         .sessions
                         .get(&session_id)
@@ -4913,6 +4915,9 @@ impl Daemon {
                             dst.insert(key.clone(), value.clone());
                         }
                     }
+                }
+                if refuses && params["selector"]["type"] == "text" {
+                    params["selector"]["whole_control"] = json!(true);
                 }
                 let looser = (method == "locator.click")
                     .then(|| within_a_longer_text(&params["selector"]))
