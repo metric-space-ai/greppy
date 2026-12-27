@@ -19,7 +19,14 @@ fn verify(
         .verify(
             worktree,
             &changes,
-            &|path| baseline.contains(&path),
+            &|path| {
+                let below = format!("{path}/");
+                let files = baseline.iter();
+                files
+                    .filter(|file| **file == path || file.starts_with(&below))
+                    .map(|file| (*file).to_owned())
+                    .collect()
+            },
             &mut |command| CommandResult {
                 exit_code: Some(i32::from(command != "true")),
                 ok: command == "true",
@@ -95,7 +102,7 @@ fn a_file_git_would_leave_out_does_not_count() {
     let checks = contract.verify(
         folder.path(),
         &[('A', "b.txt".into())],
-        &|_| false,
+        &|_| Vec::new(),
         &mut |_| unreachable!(),
     );
     let text = feedback(&checks);
@@ -111,6 +118,30 @@ fn a_link_is_not_a_delivered_file() {
     let contract = contract(json!({"files": ["result.json"]}));
     let checks = verify(&contract, folder.path(), &[('A', "result.json")], &[]);
     assert_eq!(checks[0], ("exists", "result.json".into(), false));
+}
+
+/// Folders are no part of a commit, only the files in them.
+#[test]
+fn a_folder_counts_only_with_a_file_that_is_handed_in() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    std::fs::create_dir_all(root.join("notes/more")).unwrap();
+    std::fs::write(root.join("notes/debug.log"), "left out by Git").unwrap();
+    let contract = contract(json!({"files": ["notes/"]}));
+    let ok = |changes: &[(char, &str)], baseline: &[&str]| {
+        verify(&contract, root, changes, baseline)[0].2
+    };
+    assert!(!ok(&[('D', "notes/old.txt")], &["notes/old.txt"]));
+    assert!(!ok(&[('A', "else.txt")], &[]));
+    std::fs::write(root.join("notes/more/new.txt"), "new").unwrap();
+    assert!(ok(&[('A', "notes/more/new.txt")], &[]));
+    // Unchanged from before.
+    assert!(ok(&[], &["notes/more/new.txt"]));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", root.join("notes/link")).unwrap();
+        assert!(!ok(&[('A', "notes/link")], &[]));
+    }
 }
 
 #[test]

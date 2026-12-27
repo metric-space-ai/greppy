@@ -419,6 +419,38 @@ fn a_run_ends_with_a_folder_and_not_with_a_failure() {
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
+/// What Git leaves out fills no folder, though there was one before.
+#[test]
+fn an_emptied_folder_is_not_handed_in() {
+    let desk = Desk::new(true);
+    std::fs::create_dir(desk.folder.join("notes")).unwrap();
+    std::fs::write(desk.folder.join("notes/old.txt"), "old").unwrap();
+    std::fs::write(desk.folder.join(".gitignore"), "*.log\n").unwrap();
+    desk.git(&desk.folder, &["add", "-A"]);
+    desk.git(&desk.folder, &["commit", "-q", "-m", "notes"]);
+    let contract = r#"{"files": ["result.json", "notes/"], "attempts": 1}"#;
+    let shell = |line: &str| Say::Do(["bash-smart", "--", line].map(str::to_owned).to_vec());
+    let result = || write("result.json", r#"{"grade": 1}"#);
+
+    let empty = shell("rm notes/old.txt; echo x > notes/debug.log");
+    let (endpoint, _) = model(vec![empty, result(), Say::Text("Status: done")]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (5, &json!("partial")),
+        "{delivery:#}"
+    );
+
+    // Left as it was, it is there.
+    let (endpoint, _) = model(vec![result(), Say::Text("Status: done")]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+}
+
 #[test]
 fn what_stays_red_ends_as_partial_with_its_reason() {
     let desk = Desk::new(true);

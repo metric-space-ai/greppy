@@ -3226,16 +3226,23 @@ fn verify_delivery(
         Ok(changes) => changes,
         Err(error) => return vec![crate::delivery::Check::unreadable(&error.to_string())],
     };
-    let in_baseline = |path: &str| {
-        greppy_git::command()
-            .args(["cat-file", "-e"])
-            .arg(format!("{}:{path}", workspace.baseline_view_commit()))
+    let baseline_files = |path: &str| {
+        let listed = greppy_git::command()
+            .args(["--literal-pathspecs", "ls-tree", "-r", "-z"])
+            .args(["--full-tree", "--name-only"])
+            .arg(workspace.baseline_view_commit())
+            .args(["--", path])
             .current_dir(worktree)
             .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .output();
+        let listed = listed.map(|listed| listed.stdout).unwrap_or_default();
+        let names = listed.split(|byte| *byte == 0);
+        names
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
     };
-    contract.verify(worktree, &changes, &in_baseline, &mut |command| {
+    contract.verify(worktree, &changes, &baseline_files, &mut |command| {
         let usual = env.set_bash_timeout(contract.check_timeout);
         let call = serde_json::json!({"args": ["bash-smart", "--", command]});
         let result = greppy_agent::ExecutionEnv::call_tool(env, "greppy", &call);

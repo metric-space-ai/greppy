@@ -201,16 +201,17 @@ impl Contract {
 
     /// Compare the work with what was asked for. `run` executes the check
     /// command where the agent's own commands run, with the same limits.
+    /// `baseline_files` names the files there were at a path before the work.
     pub fn verify(
         &self,
         worktree: &Path,
         changes: &[(char, String)],
-        in_baseline: &dyn Fn(&str) -> bool,
+        baseline_files: &dyn Fn(&str) -> Vec<String>,
         run: &mut dyn FnMut(&str) -> CommandResult,
     ) -> Vec<Check> {
         let mut checks = Vec::new();
         for expected in &self.files {
-            expected.verify(worktree, changes, in_baseline, &mut checks);
+            expected.verify(worktree, changes, baseline_files, &mut checks);
         }
         if !self.files.is_empty() {
             if changes.is_empty() {
@@ -271,7 +272,7 @@ fn holds_a_file(folder: &Path) -> bool {
     std::fs::read_dir(folder).is_ok_and(|entries| {
         entries.flatten().any(|entry| match entry.file_type() {
             Ok(kind) if kind.is_dir() => holds_a_file(&entry.path()),
-            kind => kind.is_ok(),
+            kind => kind.is_ok_and(|kind| kind.is_file()),
         })
     })
 }
@@ -375,16 +376,22 @@ impl Expected {
         &self,
         worktree: &Path,
         changes: &[(char, String)],
-        in_baseline: &dyn Fn(&str) -> bool,
+        baseline_files: &dyn Fn(&str) -> Vec<String>,
         checks: &mut Vec<Check>,
     ) {
-        let changed = changes
-            .iter()
-            .any(|(status, path)| *status != 'D' && self.covers(path));
         let place = worktree.join(&self.path);
         // Links are not followed: they could point out of the delivery.
         let there = std::fs::symlink_metadata(&place).ok();
-        let delivered = changed || (there.is_some() && in_baseline(&self.path));
+        let is_file = |path: &str| {
+            std::fs::symlink_metadata(worktree.join(path)).is_ok_and(|entry| entry.is_file())
+        };
+        let changed = changes
+            .iter()
+            .any(|(status, path)| *status != 'D' && self.covers(path) && is_file(path));
+        // What was there before is handed in as long as it is still there. A
+        // folder alone may hold only what Git leaves out.
+        let delivered = changed
+            || (there.is_some() && baseline_files(&self.path).iter().any(|path| is_file(path)));
         let found = match &there {
             _ if delivered && self.directory => Ok(String::new()),
             Some(entry) if delivered && entry.is_file() => Ok(String::new()),
