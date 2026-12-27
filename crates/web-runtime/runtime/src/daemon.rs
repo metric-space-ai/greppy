@@ -3091,14 +3091,8 @@ impl Daemon {
 
     /// The last answer for this address; others belong to pictures and frames.
     fn http_status_of(&mut self, page: &str, url: &Value) -> Option<u64> {
-        let address = |url: &Value| Some(url.as_str()?.split('#').next()?.to_owned());
-        let wanted = address(url)?;
-        let recorded = self
-            .engine_call("page.responses", json!({ "page": page }))
-            .ok()?;
-        let rows = recorded["responses"].as_array()?.iter().rev();
-        rows.filter(|row| address(&row["url"]).as_ref() == Some(&wanted))
-            .find_map(|row| row["status"].as_u64())
+        let asked = json!({ "page": page, "url": url.as_str()? });
+        self.engine_call("page.statusOf", asked).ok()?["status"].as_u64()
     }
 
     /// The button that saves a choice refuses only while nothing is chosen.
@@ -5824,7 +5818,7 @@ impl Daemon {
             )
             .map_err(|error| engine_error(request, error, 34))?;
         let recorded = self
-            .engine_call("page.requests", json!({ "page": page }))
+            .engine_call("page.requests", json!({ "page": page, "documents_only": true }))
             .unwrap_or_else(|_| json!({ "requests": [] }));
         let http_status = self.http_status_of(page, &tree["url"]).or(arrival_status);
         if text.trim().is_empty() {

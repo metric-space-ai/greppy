@@ -4967,10 +4967,35 @@ impl ContentEngine {
                 let delegate = &self.page(&page_id)?.1;
                 let retained = delegate.requests.borrow().len();
                 let dropped = delegate.dropped_requests.get();
+                if params.get("documents_only").and_then(|value| value.as_bool()) == Some(true) {
+                    // The log is that of every page before as well.
+                    let requests = delegate.requests.borrow();
+                    let documents = requests.snapshot()?.iter().filter(|row| row["main_frame"] == true);
+                    let documents: Vec<_> = documents
+                        .map(|row| json!({ "url": row["url"], "main_frame": true }))
+                        .collect();
+                    return Ok(json!({ "requests": crate::daemon::redact_json(json!(documents)) }));
+                }
                 Ok(json!({
                     "requests": crate::daemon::redact_json(json!(delegate.requests.borrow().snapshot()?)),
                     "retention": network_retention_metadata(retained, dropped)
                 }))
+            }
+            // Of the last answer for this address; others belong to pictures
+            // and frames.
+            "page.statusOf" => {
+                let page_id = required_str(&params, "page")?;
+                let url = required_str(&params, "url")?;
+                let address = |url: &str| url.split('#').next().unwrap_or_default().to_owned();
+                let wanted = address(&url);
+                let responses = self.page(&page_id)?.1.last_responses.borrow();
+                let status = responses
+                    .snapshot()?
+                    .iter()
+                    .filter(|row| row["url"].as_str().is_some_and(|url| address(url) == wanted))
+                    .filter_map(|row| row["status"].as_u64())
+                    .last();
+                Ok(json!({ "status": status }))
             }
             "page.responses" => {
                 let page_id = required_str(&params, "page")?;
