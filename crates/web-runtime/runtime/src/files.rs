@@ -207,8 +207,20 @@ fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
     if count == 0 || send.send(PdfPart::Count(count, whole)).is_err() {
         return;
     }
+    // Reading a page looks it up in the list of all, which is made anew for
+    // each: so that list holds only the page whose turn it is.
+    let list = document.new_object_id();
+    let Ok(catalog) = document.catalog_mut() else {
+        return;
+    };
+    catalog.set("Pages", list);
     let mut known = HashMap::new();
-    for (number, id) in pages {
+    for id in pages.into_values() {
+        let mut only = Dictionary::new();
+        only.set("Type", "Pages");
+        only.set("Kids", vec![id.into()]);
+        only.set("Count", 1);
+        document.objects.insert(list, only.into());
         let before = left_out.len();
         let mut sizes = Sizes {
             document: &document,
@@ -224,7 +236,7 @@ fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
         let read = || {
             let mut text = String::new();
             let mut output = pdf_extract::PlainTextOutput::new(&mut text);
-            pdf_extract::output_doc_page(&document, &mut output, number).ok()?;
+            pdf_extract::output_doc_page(&document, &mut output, 1).ok()?;
             Some(text)
         };
         let text = page.and_then(|page| {

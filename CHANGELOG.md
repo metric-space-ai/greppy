@@ -31,6 +31,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - In `greppy web do "click @1" :: observe` the page is shown once and not twice.
   In measured researches this was 8 % of all new input. What was there only right
   after the step is still named. Steps are reported in a line each.
+- A long PDF is read without listing all of its pages again for every page.
 - A page lists only those links that its controls do not show already, and not
   all of them again because of one.
 
