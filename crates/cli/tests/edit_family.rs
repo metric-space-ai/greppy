@@ -2999,3 +2999,28 @@ fn a_key_follows_the_function_when_its_readers_do() {
         .replace("{ load }", "{ load: fetchAll }");
     assert!(after == same || after == kept, "{after}");
 }
+
+/// Agents used to run a script over a file they had just written for this.
+#[test]
+fn write_says_what_a_json_file_holds() {
+    let fixture = Fixture::new("json-outline");
+    let written = fixture.run(&[
+        "write",
+        "result.json",
+        r#"{"fields":[{"field":"name","value":1},{"field":"place","value":1}],"n":1}"#,
+    ]);
+    assert!(written.status.success(), "{}", combined(&written));
+    let said = combined(&written);
+    assert!(
+        said.contains("valid JSON\n- fields: 2 (name, place)"),
+        "{said}"
+    );
+    let other = fixture.run(&["write", "result.txt", "{}"]);
+    assert!(!combined(&other).contains("valid JSON"));
+    let broken = fixture.run(&["write", "other.json", "{\"a\": ["]);
+    assert!(
+        !combined(&broken).contains("valid JSON"),
+        "{}",
+        combined(&broken)
+    );
+}

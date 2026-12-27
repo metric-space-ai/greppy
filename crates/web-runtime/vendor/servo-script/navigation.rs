@@ -16,7 +16,7 @@ use http::header;
 use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
-    CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
+    CredentialsMode, Destination, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
     RequestBuilder, RequestClient, RequestMode,
 };
 use net_traits::response::ResponseInit;
@@ -364,6 +364,11 @@ pub(crate) fn navigate(
     mut load_data: LoadData,
 ) {
     let doc = window.Document();
+
+    // greppy: what a frame loads next is not the document of the page.
+    if !window.is_top_level() && load_data.destination == Destination::Document {
+        load_data.destination = Destination::IFrame;
+    }
 
     // <https://html.spec.whatwg.org/multipage/#process-a-navigate-fetch>
     if force_reload {

@@ -36,6 +36,9 @@ pub struct Contract {
     pub check_timeout: Duration,
     /// How often the agent may hand in, the first time included.
     pub attempts: u64,
+    /// The run ends with the write that completes the files, without the
+    /// answer in which the agent would say so.
+    ends_when_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +100,7 @@ impl Contract {
             "check",
             "check_timeout_secs",
             "attempts",
+            "ends_when_complete",
         ];
         if let Some(name) = contract.keys().find(|name| !known.contains(&name.as_str())) {
             return Err(format!("unknown field \"{name}\""));
@@ -130,9 +134,18 @@ impl Contract {
                     .to_owned(),
             ),
         };
+        let ends_when_complete = match contract.get("ends_when_complete") {
+            None => false,
+            Some(Value::Bool(ends)) => *ends,
+            Some(_) => return Err("\"ends_when_complete\" must be true or false".into()),
+        };
+        if ends_when_complete && files.iter().all(|file| file.schema.is_none()) {
+            return Err("\"ends_when_complete\" needs a file with a \"schema\"".into());
+        }
         Ok(Self {
             files,
             check,
+            ends_when_complete,
             check_timeout: Duration::from_secs(number("check_timeout_secs", 600, 86_400)?),
             attempts: number("attempts", 3, 10)?,
         })
@@ -144,59 +157,75 @@ impl Contract {
     pub fn watch(
         &self,
         worktree: &Path,
-    ) -> Option<impl Fn(&Path) -> Option<String> + Send + Sync + 'static> {
-        // A link is refused when the work is handed in.
+    ) -> Option<impl Fn(&Path) -> Option<greppy_agent::WorkNote> + Send + Sync + 'static> {
+        // A link is refused when the work is handed in. Of a folder it matters
+        // that there is something in it.
         let state = |place: &Path| {
-            std::fs::symlink_metadata(place)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|entry| (entry.len(), entry.modified().ok()))
+            let entry = std::fs::symlink_metadata(place).ok()?;
+            if entry.is_dir() {
+                return holds_a_file(place).then_some((0, None));
+            }
+            entry
+                .is_file()
+                .then(|| (entry.len(), entry.modified().ok()))
         };
-        let files: Vec<Expected> = self
-            .files
-            .iter()
-            .filter(|file| file.schema.is_some())
-            .cloned()
-            .collect();
+        let files = self.files.clone();
+        let checked_later = self.check.is_some();
+        let ends_when_complete = self.ends_when_complete;
         let at_start = files.iter().map(|file| state(&worktree.join(&file.path)));
         let seen = std::sync::Mutex::new(at_start.collect::<Vec<_>>());
-        (!files.is_empty()).then_some(move |worktree: &Path| {
+        let has_schema = files.iter().any(|file| file.schema.is_some());
+        has_schema.then_some(move |worktree: &Path| {
             let mut seen = seen.lock().ok()?;
             let mut notes = Vec::new();
+            let mut changed = false;
             for (file, seen) in files.iter().zip(seen.iter_mut()) {
                 let place = worktree.join(&file.path);
                 let now = state(&place);
                 if now.is_some() && *seen != now {
-                    notes.push(file.note(&place));
+                    changed = true;
+                    notes.extend(file.note(&place));
                 }
                 *seen = now;
             }
-            (!notes.is_empty()).then(|| notes.join("\n"))
+            let complete = changed && files.iter().all(|file| file.is_ready(worktree));
+            if complete && !checked_later {
+                notes.push("every file to hand in is there and passes these checks".to_owned());
+            }
+            (complete || !notes.is_empty()).then(|| greppy_agent::WorkNote {
+                text: notes.join("\n"),
+                finished: complete && ends_when_complete,
+            })
         })
     }
 
     /// Compare the work with what was asked for. `run` executes the check
     /// command where the agent's own commands run, with the same limits.
+    /// `baseline_files` names the files there were at a path before the work.
     pub fn verify(
         &self,
         worktree: &Path,
-        changes: &[(char, String)],
-        in_baseline: &dyn Fn(&str) -> bool,
+        changes: &dyn Fn() -> std::result::Result<Vec<(char, String)>, String>,
+        baseline_files: &dyn Fn(&str) -> Vec<String>,
         run: &mut dyn FnMut(&str) -> CommandResult,
     ) -> Vec<Check> {
+        let before = match changes() {
+            Ok(changes) => changes,
+            Err(error) => return vec![Check::unreadable(&error)],
+        };
         let mut checks = Vec::new();
         for expected in &self.files {
-            expected.verify(worktree, changes, in_baseline, &mut checks);
+            expected.verify(worktree, &before, baseline_files, &mut checks);
         }
         if !self.files.is_empty() {
-            if changes.is_empty() {
+            if before.is_empty() {
                 checks.push(Check::new(
                     "exists",
                     "any file",
                     Err("nothing was changed".into()),
                 ));
             }
-            let outside: Vec<&str> = changes
+            let outside: Vec<&str> = before
                 .iter()
                 .map(|(_, path)| path.as_str())
                 .filter(|path| !self.files.iter().any(|expected| expected.covers(path)))
@@ -220,7 +249,8 @@ impl Contract {
             let blocker = checks
                 .iter()
                 .find(|check| !check.ok && matches!(check.kind, "scope" | "exists"));
-            checks.push(match blocker {
+            let mut after = Vec::new();
+            let outcome = match blocker {
                 Some(_) => Check::new(
                     "command",
                     command,
@@ -228,6 +258,15 @@ impl Contract {
                 ),
                 None => {
                     let result = run(command);
+                    // The command may have rewritten what it was to look at.
+                    match changes() {
+                        Ok(now) => {
+                            for expected in &self.files {
+                                expected.verify(worktree, &now, baseline_files, &mut after);
+                            }
+                        }
+                        Err(error) => after.push(Check::unreadable(&error)),
+                    }
                     Check {
                         kind: "command",
                         subject: command.clone(),
@@ -236,10 +275,29 @@ impl Contract {
                         output: clip(&result.output),
                     }
                 }
-            });
+            };
+            checks.push(outcome);
+            for check in after.into_iter().filter(|check| !check.ok) {
+                let is_known = |known: &Check| {
+                    !known.ok && known.kind == check.kind && known.subject == check.subject
+                };
+                if !checks.iter().any(is_known) {
+                    checks.push(check);
+                }
+            }
         }
         checks
     }
+}
+
+/// Folders alone are not handed in.
+fn holds_a_file(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|entries| {
+        entries.flatten().any(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => holds_a_file(&entry.path()),
+            kind => kind.is_ok_and(|kind| kind.is_file()),
+        })
+    })
 }
 
 impl Expected {
@@ -297,10 +355,10 @@ impl Expected {
         })
     }
 
-    fn note(&self, place: &Path) -> String {
-        let schema = self.schema.as_ref().expect("only files with a schema");
+    fn note(&self, place: &Path) -> Option<String> {
+        let schema = self.schema.as_ref()?;
         let path = &self.path;
-        match read_json(place) {
+        Some(match read_json(place) {
             Err(error) => format!("{path}: {error}"),
             Ok(data) => match schema.errors(&data) {
                 errors if errors.is_empty() => {
@@ -314,7 +372,22 @@ impl Expected {
                     clip(&errors.join("\n"))
                 ),
             },
+        })
+    }
+
+    /// Whether nothing is missing from this file as far as it can be checked.
+    fn is_ready(&self, worktree: &Path) -> bool {
+        let place = worktree.join(&self.path);
+        let Ok(entry) = std::fs::symlink_metadata(&place) else {
+            return !self.required;
+        };
+        if self.directory {
+            return holds_a_file(&place);
         }
+        entry.is_file()
+            && self.schema.as_ref().is_none_or(|schema| {
+                read_json(&place).is_ok_and(|data| schema.errors(&data).is_empty())
+            })
     }
 
     fn covers(&self, path: &str) -> bool {
@@ -326,16 +399,22 @@ impl Expected {
         &self,
         worktree: &Path,
         changes: &[(char, String)],
-        in_baseline: &dyn Fn(&str) -> bool,
+        baseline_files: &dyn Fn(&str) -> Vec<String>,
         checks: &mut Vec<Check>,
     ) {
-        let changed = changes
-            .iter()
-            .any(|(status, path)| *status != 'D' && self.covers(path));
         let place = worktree.join(&self.path);
         // Links are not followed: they could point out of the delivery.
         let there = std::fs::symlink_metadata(&place).ok();
-        let delivered = changed || (there.is_some() && in_baseline(&self.path));
+        let is_file = |path: &str| {
+            std::fs::symlink_metadata(worktree.join(path)).is_ok_and(|entry| entry.is_file())
+        };
+        let changed = changes
+            .iter()
+            .any(|(status, path)| *status != 'D' && self.covers(path) && is_file(path));
+        // What was there before is handed in as long as it is still there. A
+        // folder alone may hold only what Git leaves out.
+        let delivered = changed
+            || (there.is_some() && baseline_files(&self.path).iter().any(|path| is_file(path)));
         let found = match &there {
             _ if delivered && self.directory => Ok(String::new()),
             Some(entry) if delivered && entry.is_file() => Ok(String::new()),
@@ -364,6 +443,15 @@ impl Expected {
             ));
         }
     }
+}
+
+/// The same for a JSON file that was just written; nothing for any other text.
+pub(crate) fn json_outline(content: &[u8]) -> Option<String> {
+    if content.len() as u64 > MAX_JSON_BYTES {
+        return None;
+    }
+    let data = serde_json::from_slice(content).ok()?;
+    Some(outline(&data))
 }
 
 /// What the lists in a file hold: how many entries, and the short text that

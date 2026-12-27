@@ -25,7 +25,7 @@ use servo_url::ServoUrl;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
-use crate::dom::html::htmlscriptelement::script_fetch_request;
+use crate::dom::html::htmlscriptelement::{SCRIPT_JS_MIMES, script_fetch_request};
 use crate::dom::processingoptions::determine_cors_settings_for_token;
 use crate::fetch::create_a_potential_cors_request;
 use crate::script_module::ScriptFetchOptions;
@@ -121,9 +121,16 @@ impl TokenSink for PrefetchSink {
         };
         match (tag.kind, &tag.name) {
             (TagKind::StartTag, &local_name!("script")) if self.prefetching.get() => {
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+                if let Some((url, is_module)) = self
+                    .get_url(tag, local_name!("src"))
+                    .zip(self.script_is_module(tag))
+                {
                     debug!("Prefetch script {}", url);
-                    let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                    // greppy: modules are always fetched with CORS; asked for otherwise,
+                    // the answer is of no use to them and they are fetched again.
+                    let cors_setting = self
+                        .get_cors_settings(tag, local_name!("crossorigin"))
+                        .or(is_module.then_some(CorsSettings::Anonymous));
                     let integrity_metadata = self
                         .get_attr(tag, local_name!("integrity"))
                         .map(|attr| String::from(&attr.value))
@@ -154,8 +161,13 @@ impl TokenSink for PrefetchSink {
                 }
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
+            // greppy: which of its files a picture with `srcset` needs is not known yet,
+            // and one that loads lazily may need none.
             (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
-                if let Some(url) = self.get_url(tag, local_name!("src")) {
+                let undecided = self.get_attr(tag, local_name!("srcset")).is_some() ||
+                    self.get_attr(tag, local_name!("loading"))
+                        .is_some_and(|attr| attr.value.eq_ignore_ascii_case("lazy"));
+                if !undecided && let Some(url) = self.get_url(tag, local_name!("src")) {
                     debug!("Prefetch {} {}", tag.name, url);
                     let request = create_a_potential_cors_request(
                         Some(self.webview_id),
@@ -234,6 +246,20 @@ impl TokenSink for PrefetchSink {
 impl PrefetchSink {
     fn get_attr<'a>(&'a self, tag: &'a Tag, name: LocalName) -> Option<&'a Attribute> {
         tag.attrs.iter().find(|attr| attr.name.local == name)
+    }
+
+    /// greppy: whether a script is a module, or `None` for one that will not run.
+    fn script_is_module(&self, tag: &Tag) -> Option<bool> {
+        let kind = self
+            .get_attr(tag, local_name!("type"))
+            .map(|attr| attr.value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if kind == "module" {
+            return Some(true);
+        }
+        let runs = (kind.is_empty() || SCRIPT_JS_MIMES.contains(&kind.as_str())) &&
+            self.get_attr(tag, local_name!("nomodule")).is_none();
+        runs.then_some(false)
     }
 
     fn get_url(&self, tag: &Tag, name: LocalName) -> Option<ServoUrl> {

@@ -178,13 +178,16 @@ impl Fragment {
         }
     }
 
-    pub(crate) fn scrolling_area(&self, layout_thread: &LayoutThread) -> PhysicalRect<Au> {
+    pub(crate) fn scrolling_area(
+        &self,
+        containing_block_computation: ContainingBlockCalculation<'_>,
+    ) -> PhysicalRect<Au> {
         self.retrieve_box_fragment().map_or_else(
             || self.scrollable_overflow_for_parent(),
             |box_fragment| {
                 box_fragment.offset_by_containing_block(
                     &box_fragment.with_style().scrollable_overflow(),
-                    layout_thread.into(),
+                    containing_block_computation,
                 )
             },
         )

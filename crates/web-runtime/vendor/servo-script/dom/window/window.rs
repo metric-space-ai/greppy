@@ -2712,8 +2712,6 @@ impl Window {
         // layout runs, so that the map can gather their elements in DOM order.
         document.id_map().resolve_all(cx.no_gc(), document.upcast());
 
-        let document_context = self.web_font_context(cx.no_gc());
-
         let rooted_nodes_for_accessibility_integrity_check =
             document.rooted_nodes_for_accessibility_integrity_check();
         let mut accessibility_damage: Option<Vec<(TrustedNodeAddress, AccessibilityDamage)>> = None;
@@ -2734,12 +2732,19 @@ impl Window {
             animations: document.animations().sets.clone(),
             animating_images: document.image_animation_manager().animating_images(),
             highlighted_dom_node: document.highlighted_dom_node().map(|node| node.to_opaque()),
-            document_context,
             accessibility_damage,
             rooted_nodes_for_accessibility_integrity_check,
         };
 
-        let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+        let reflow_result = self.layout.borrow_mut().reflow(reflow);
+        if self.font_context().some_web_fonts_are_wanted() {
+            let document_context = self.web_font_context(cx.no_gc());
+            self.layout().load_wanted_web_fonts(
+                &document.upcast::<Node>().to_trusted_node_address(),
+                &document_context,
+            );
+        }
+        let Some(reflow_result) = reflow_result else {
             return Default::default();
         };
 
@@ -3018,9 +3023,8 @@ impl Window {
         area: BoxAreaType,
         exclude_transform_and_inline: bool,
     ) -> Option<Rect<Au, CSSPixel>> {
-        let layout = self.layout.borrow();
-        layout.ensure_stacking_context_tree(self.viewport_details.get());
-        layout.query_box_area(
+        // greppy: the query builds the stacking context tree itself if it needs one.
+        self.layout.borrow().query_box_area(
             node.to_trusted_node_address(),
             area,
             exclude_transform_and_inline,
@@ -3074,6 +3078,21 @@ impl Window {
             .query_scrolling_area(node.map(Node::to_trusted_node_address))
     }
 
+    pub(crate) fn scrolling_size_query(&self, node: &Node) -> Size2D<i32, CSSPixel> {
+        // As for the size of the client area, the layout is enough.
+        self.layout_reflow(QueryMsg::ClientRectQuery);
+        self.layout
+            .borrow()
+            .query_scrolling_size(node.to_trusted_node_address())
+    }
+
+    pub(crate) fn offset_size_query(&self, node: &Node) -> Size2D<Au, CSSPixel> {
+        self.layout_reflow(QueryMsg::ClientRectQuery);
+        self.layout
+            .borrow()
+            .query_offset_size(node.to_trusted_node_address())
+    }
+
     pub(crate) fn scroll_offset_query(&self, node: &Node) -> Vector2D<f32, LayoutPixel> {
         let external_scroll_id = ExternalScrollId(
             combine_id_with_fragment_type(node.to_opaque().id(), FragmentType::FragmentBody),
@@ -3086,6 +3105,14 @@ impl Window {
         &self,
         external_scroll_id: ExternalScrollId,
     ) -> Vector2D<f32, LayoutPixel> {
+        // greppy: what is not scrolled stays so, whatever its layout has become. A
+        // box that is scrolled may have shrunk, and the tree of stacking contexts
+        // says how far it is scrolled now.
+        self.layout_reflow(QueryMsg::ClientRectQuery);
+        let offset = self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id);
+        if offset == Vector2D::zero() {
+            return offset;
+        }
         self.layout_reflow(QueryMsg::ScrollingAreaOrOffsetQuery);
         self.scroll_offset_query_with_external_scroll_id_no_reflow(external_scroll_id)
     }
@@ -3140,6 +3167,7 @@ impl Window {
             property,
             animations,
             document.current_animation_timeline_value(),
+            document.upcast::<Node>().inclusive_descendants_version(),
         ))
     }
 

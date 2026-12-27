@@ -3209,10 +3209,12 @@ fn internal_source_search_is_literal_line_numbered_and_binary_safe() {
     std::fs::write(root.join("source.rs"), "first\nneedle.*literal\nneedle\n").unwrap();
     std::fs::write(root.join("binary.bin"), b"needle\0hidden\n").unwrap();
 
-    let hits = internal_literal_search_code_paths(
+    let hits = scan::lines(
         "needle.*literal",
         &root,
-        &["source.rs".into(), "binary.bin".into()],
+        &["source.rs".into(), "binary.bin".into(), "gone.rs".into()],
+        true,
+        false,
         None,
     )
     .unwrap();

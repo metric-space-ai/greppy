@@ -167,7 +167,7 @@ pub fn connection_was_stale(message: &str) -> bool {
 
 /// Why a page is read before it finished loading. "timed out" names the kind.
 pub const SILENT_PART: &str =
-    "timed out waiting for a file this page loads; its server sends nothing, so this is the page without it";
+    "timed out waiting for the rest of this page: a file whose server sends nothing, or scripts that go on; this is what is there without it";
 
 pub fn page_is_stuck(message: &str) -> bool {
     message.ends_with(STUCK_PAGE)

@@ -2,6 +2,128 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [0.4.15] — 2026-12-27
+
+### Added
+
+- `"ends_when_complete": true` in a `--deliver` contract ends the run with the
+  write that completes its files. In 34 of 34 measured researches the agent
+  then only checked the file once more and said that it was done, which was a
+  third of all tokens it read.
+- `greppy web read` and `web open` show the text and tables of Word, Excel and
+  PowerPoint files, as they do for PDF files.
+- `greppy write` on a `.json` file says that it is valid JSON and what its lists
+  hold.
+- A page whose scripts were refused their content says so and names the server,
+  for example `api.example.com (403)`. Such pages looked merely empty.
+
+### Security
+
+- One D-Bus message with a header field or a flag that `greppy desktop` did not
+  know cut it off from the desktop on Linux (RUSTSEC-2026-0724). Such fields and
+  flags are ignored now.
+
+### Fixed
+
+- PDF and office files are read in a process of their own with a limit on time
+  and memory. A small file could fill the memory, or end the browser together
+  with the pages that were open. What is too large to read is left out, and
+  says so; one damaged page no longer hides the pages of a PDF after it.
+- "Reject non-essential cookies" and its like are recognised as a refusal, and
+  so is saving a selection in which nothing optional is chosen. The window
+  stayed over the page before.
+- A header that is made `position: fixed` or floats only after the page was laid
+  out, as many do once it is scrolled, is shown again. It had vanished, and asking
+  for a place in it ended the page's scripts: the page then took 15 to 25 seconds.
+- A frame that may run no scripts no longer ends the scripts of the page it is in.
+- Should a page's script thread be lost after all, the page is opened again at once
+  instead of after 15 seconds.
+- A cookie question whose button was not ready for the first click is clicked
+  once more instead of staying over the page.
+- A page that shows nothing yet because its scripts still build it is waited for
+  up to five seconds instead of being handed over empty.
+- `performance.timing` and `performance.timeOrigin` hold times of the day. They
+  counted from the start of the page and of the machine, and the measuring script
+  "boomerang" of many sites then counted up from minus the current time: the page
+  kept a processor busy until the browser ended, which made every page read after
+  it take twice as long.
+- A script that computes for more than 30 seconds without a break is ended; the
+  page and the session stay usable.
+- `greppy web read` on a PDF or another file no longer prints only "Unknown
+  content type" when it is the first page of a session. The document stood
+  before the last bytes of the file were there; now they are waited for.
+- Pages that blend with `screen` or `exclusion` no longer end the browser engine.
+- Scripts of type `module` from another host run. They were fetched ahead
+  without the `Origin` header, and the stored answer then failed the CORS check;
+  the store also returned answers for requests that differ in a header its
+  `Vary` names.
+- A page that already has its text is shown after twelve seconds, even if its
+  scripts still work and files still arrive. `greppy web open` used to end with
+  an error after thirty, and `web read` took as long.
+- The answer to a `HEAD` request over HTTP/2 is no longer taken for a broken
+  gzip file, which left pages without what their scripts asked for.
+- The network budget is one for each page again. It counted what the whole
+  session had read, so that after some fifteen pages every further one was
+  called incomplete, and pages reached by a click could lose their scripts.
+- What a frame of a page loads by itself no longer counts as the page's own
+  answer, which gave a wrong status or let the page run into the time limit.
+- `greppy web read` without an address never replaces the browser process first.
+  With much memory in use it did, and then found no page to read.
+- When the browser process is replaced for its memory, the other open tabs, also
+  those of other sessions, are put aside and come back when they are asked for.
+  They were lost.
+- A tab that comes back is loaded under the network rules of its session, and
+  `web tab select` shows the page at once.
+- An answer of the model that has arrived whole is used, however the connection
+  ends. It was thrown away and asked for again.
+- The status of a page is that of its document. After a refused question about
+  cookies it could be that of a script which asked for the same address.
+- A click on "ablehnen" takes no button on which that is only a part, such as
+  "ablehnen und bezahlen", and a hidden button no longer delays it by seconds.
+- A folder counts as handed in only with a file that the commit holds. One that
+  was emptied, or holds only what Git leaves out, passed.
+- A run that the model breaks off reports the turns and tokens it has used. It
+  reported none.
+- After the check command of `--deliver` the files are looked at once more. The
+  command could spoil them, and the result was still "done".
+- How much of a long PDF is read depends on the work it takes and no longer on
+  what else the machine does. A busy one could show 388 of 449 pages.
+- A look at a page that has little time does not wait for a file to be read for
+  longer than that.
+- Of a file that has to be asked for again each time, the browser keeps the last
+  answer. It kept all of them.
+- A click on a page that is still being built is repeated for up to four seconds.
+  Its eight tries could be over in a tenth of a second.
+
+### Changed
+
+- Scripts that ask for sizes and places while they build a page get their answer
+  from the layout alone. The tree of painting layers was rebuilt for every such
+  question and took half of the time of such pages.
+- `nomodule` scripts, scripts of other types and pictures with `srcset` are not
+  fetched ahead any more.
+- Styles that scripts ask for of elements that are not displayed are resolved
+  once and not for each property, and what a request for a font needs is put
+  together only for such a request. The two were up to a quarter of the
+  processor time of a page.
+- Large scripts that the next page of the same site uses as well are parsed
+  once.
+- `search-code` and `search-pattern` search with greppy's own engine and need no
+  `grep` on the machine; only back references such as `\1` still do. Free disk
+  space and parent processes are read without `df` and `ps`.
+- The browser that an earlier version of greppy unpacked is removed a day after
+  its last use. Each update left 180 MB behind for two weeks.
+- When the last file of a `--deliver` contract is written, its answer also says
+  that every file to hand in is there.
+- In `greppy web do "click @1" :: observe` the page is shown once and not twice.
+  In measured researches this was 8 % of all new input. What was there only right
+  after the step is still named. Steps are reported in a line each.
+- A long PDF is read without listing all of its pages again for every page.
+- The pages of a file are put into the browser at once. They were laid out and
+  drawn anew after each one, which took most of the time of a long catalogue.
+- A page lists only those links that its controls do not show already, and not
+  all of them again because of one.
+
 ## [0.4.14] — 2026-12-26
 
 ### Index

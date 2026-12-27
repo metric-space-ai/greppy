@@ -319,6 +319,11 @@ impl Stream for BodyStream {
                 let Ok(bytes) = bytes.into_data() else {
                     return Poll::Ready(None);
                 };
+                // greppy: HTTP/2 may end a response without a body, such as the
+                // answer to HEAD, with an empty frame. That is no gzip file cut short.
+                if bytes.is_empty() {
+                    return self.poll_next(cx);
+                }
                 self.total_read += bytes.len() as u64;
                 Poll::Ready(Some(Ok(bytes)))
             },

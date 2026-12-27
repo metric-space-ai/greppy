@@ -141,6 +141,12 @@ function greppyInnermost(nodes) {
   });
   return Array.from(new Set(chosen));
 }
+function greppyControlAround(node) {
+  for (let up = node; up; up = greppyAbove(up)) {
+    if (up.matches && up.matches('a[href],button,summary,label,[role="button"],[role="link"]')) return up;
+  }
+  return node;
+}
 // innerText lays the page out; textContent rules nearly every element out first.
 function greppyWithText(pool, wanted) {
   const squash = (text) => String(text || '').replace(/\s+/g, '').toLowerCase();
@@ -158,14 +164,18 @@ function greppyResolveAmong(pool, selector) {
       return greppyAccessibleName(el) === selector.name;
     });
   }
+  // Who clicks a word clicks the button around it, so all of that has to say it.
+  const meant = (nodes, says) => selector.whole_control
+    ? nodes.filter((node) => says(greppyControlAround(node))) : nodes;
   if (selector.type === 'text' && selector.flags != null) {
     const wanted = new RegExp(selector.value, selector.flags);
     const says = (el) => !el.closest('head,script,style,template,noscript')
       && wanted.test(String(el.textContent || '').replace(/\s+/g, ' ').trim());
-    return greppyInnermost(pool.filter(says));
+    return meant(greppyInnermost(pool.filter(says)), says);
   }
   if (selector.type === 'text') {
-    return greppyInnermost(greppyWithText(pool, selector.value));
+    return meant(greppyInnermost(greppyWithText(pool, selector.value)),
+      (el) => greppyWithText([el], selector.value).length > 0);
   }
   if (selector.type === 'placeholder') {
     return pool.filter((el) => (el.getAttribute('placeholder') || '') === selector.name);

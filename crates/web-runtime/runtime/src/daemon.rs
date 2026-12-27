@@ -36,8 +36,28 @@ fn isolated_id(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+/// The tabs, the active one among them. What is put aside twice is lost, as
+/// the second time nothing is left of it.
+fn each_tab_once<'a>(
+    tabs: &'a [String],
+    active: Option<&'a String>,
+) -> impl Iterator<Item = &'a String> {
+    let unlisted = active.filter(|active| !tabs.contains(active));
+    tabs.iter().chain(unlisted)
+}
+
 #[cfg(test)]
 mod network_record_tests {
+    #[test]
+    fn the_active_tab_is_put_aside_once() {
+        let tabs = ["a".to_owned(), "b".to_owned()];
+        for active in &tabs {
+            assert!(super::each_tab_once(&tabs, Some(active)).eq(&tabs));
+        }
+        let other = "c".to_owned();
+        assert!(super::each_tab_once(&tabs, Some(&other)).eq(["a", "b", "c"]));
+    }
+
     use super::*;
 
     #[test]
@@ -1154,6 +1174,12 @@ const CLICKED_DIALOG: Duration = Duration::from_millis(1_500);
 
 /// How long a refused question about cookies may take to go away.
 const REFUSED_CONSENT: Duration = Duration::from_secs(3);
+
+/// After this long the click that refuses is repeated once.
+const DEAF_BUTTON: Duration = Duration::from_millis(900);
+
+/// How long a page that shows nothing may take until its scripts have built it.
+const NOTHING_YET: Duration = Duration::from_secs(5);
 
 /// The same for a question on a page of its own: the page behind it loads then.
 const REFUSED_ON_ITS_OWN_PAGE: Duration = Duration::from_secs(15);
@@ -2938,6 +2964,9 @@ impl Daemon {
             let mut state = self
                 .observe_page(session_id, page)
                 .map(|state| self.observe_past_waiting(session_id, page, state))?;
+            if goes {
+                state = self.observe_past_nothing(session_id, page, state);
+            }
             if acted {
                 state = self.observe_past_clicked_dialog(session_id, page, state, before.1);
             }
@@ -2947,7 +2976,18 @@ impl Daemon {
                 if let Some(name) = refused {
                     result["cookies"] = json!(format!("refused: {name}"));
                     if result["url"].is_string() && state["url"].is_string() {
+                        let same = without_fragment(&result["url"]) == without_fragment(&state["url"]);
                         result["url"] = state["url"].clone();
+                        // The first answer was that of the question's own page,
+                        // which may be followed by another at its address.
+                        let status = self.http_status_of(page, &state["url"]);
+                        if (!same || status.is_some()) && result["status"].is_number() {
+                            result["status"] = json!(status);
+                            if result["ok"].is_boolean() {
+                                let ok = status.is_none_or(|status| (200..300).contains(&status));
+                                result["ok"] = json!(ok);
+                            }
+                        }
                     }
                 }
             }
@@ -3017,6 +3057,35 @@ impl Daemon {
         state
     }
 
+    /// The page shows nothing at all yet. Many pages are built by their scripts
+    /// only after they have loaded.
+    fn observe_past_nothing(&mut self, session_id: &str, page: &str, mut state: Value) -> Value {
+        let began = Instant::now();
+        let shows_nothing = |state: &Value| {
+            state["url"].as_str().is_some_and(|url| url.starts_with("http"))
+                && state["text"].as_str().is_some_and(|text| text.trim().is_empty())
+                && state["actionables"].as_array().is_some_and(Vec::is_empty)
+        };
+        if !shows_nothing(&state)
+            || !self
+                .engine_call(
+                    "page.evaluate",
+                    json!({ "page": page, "source": "document.scripts.length > 0" }),
+                )
+                .is_ok_and(|answer| answer["serialized"]["b"] == true)
+        {
+            return state;
+        }
+        while shows_nothing(&state) && began.elapsed() < NOTHING_YET {
+            self.settle(page, 250, SETTLE_MS);
+            match self.observe_page(session_id, page) {
+                Ok(next) => state = next,
+                Err(_) => break,
+            }
+        }
+        state
+    }
+
     /// The dialog in which was clicked is still there as it was. Pages let it
     /// fade out, or close it when the server has answered; shown too early, it
     /// looks as if the click had missed.
@@ -3039,6 +3108,22 @@ impl Daemon {
             }
         }
         state
+    }
+
+    /// What the document at this address was answered with.
+    fn http_status_of(&mut self, page: &str, url: &Value) -> Option<u64> {
+        let asked = json!({ "page": page, "url": url.as_str()? });
+        self.engine_call("page.statusOf", asked).ok()?["status"].as_u64()
+    }
+
+    /// The button that saves a choice refuses only while nothing is chosen.
+    fn is_still_refusal(&mut self, page: &str, selector: &Value, name: &str) -> bool {
+        if crate::consent::is_refusal(name) {
+            return true;
+        }
+        let asked = json!({ "page": page, "selector": selector });
+        let nothing = self.engine_call("locator.nothingChosen", asked);
+        nothing.is_ok_and(|answer| answer["nothing"] == true)
     }
 
     /// A question about cookies over a page just opened is refused, as many
@@ -3071,6 +3156,9 @@ impl Daemon {
         let Some(selector) = self.observed_selector(session_id, page, reference) else {
             return (state, None);
         };
+        if !self.is_still_refusal(page, &selector, &name) {
+            return (state, None);
+        }
         // Such a page is left with the click, which may take that long to say so
         // or not say it at all.
         let on_its_own_page = crate::consent::is_consent_page(&state);
@@ -3093,6 +3181,7 @@ impl Daemon {
         };
         self.settle(page, FIRST_REQUEST_MS, SETTLE_MS);
         let began = Instant::now();
+        let mut once_more = clicked && !on_its_own_page;
         loop {
             // A page about to be replaced may not answer.
             if let Ok(next) = self.observe_page(session_id, page) {
@@ -3103,6 +3192,22 @@ impl Daemon {
                         session.refusing_hosts.extend(crate::consent::host(&state));
                     }
                     return (state, Some(name));
+                }
+                // The button was there before the script that answers for it.
+                if once_more && began.elapsed() >= DEAF_BUTTON {
+                    once_more = false;
+                    let same = crate::consent::refusal(&state).filter(|(_, now)| *now == name);
+                    let button = same.and_then(|(reference, _)| {
+                        self.observed_selector(session_id, page, reference)
+                    });
+                    let button = button
+                        .filter(|selector| self.is_still_refusal(page, selector, &name));
+                    if let Some(selector) = button {
+                        let click = json!({
+                            "page": page, "selector": selector, "absentMs": 200, "timeout": 2_000,
+                        });
+                        let _ = self.engine_call("locator.click", click);
+                    }
                 }
             }
             if !clicked && began.elapsed() >= REFUSED_CONSENT {
@@ -4208,15 +4313,28 @@ impl Daemon {
                         Ok(json!({ "tabs": rows, "count": rows.len() }))
                     }
                 };
-                self.finish_session(&session_id);
                 match result {
                     Ok(mut value) => {
                         if let Some(object) = value.as_object_mut() {
                             object.insert("session_id".into(), json!(session_id));
                         }
+                        // It was loaded anew: what was known of it is outdated.
+                        if value["restored"] == true {
+                            let page = value["tab"].as_str().unwrap_or_default().to_owned();
+                            return self.finish_action_with_page_state(
+                                request,
+                                &session_id,
+                                &page,
+                                value,
+                            );
+                        }
+                        self.finish_session(&session_id);
                         Response::ok(request, value)
                     }
-                    Err(message) => engine_error(request, message, 34),
+                    Err(message) => {
+                        self.finish_session(&session_id);
+                        engine_error(request, message, 34)
+                    }
                 }
             }
         }
@@ -4721,6 +4839,8 @@ impl Daemon {
         looser: serde_json::Value,
     ) -> (Result<serde_json::Value, String>, bool) {
         let click = "locator.click";
+        // Who wants to refuse must not get "Reject and subscribe".
+        let is_refusal = crate::consent::is_refusal_target(&params["selector"]);
         let patience = params["absentMs"].as_u64().unwrap_or(ABSENT_TARGET_MS);
         let mut attempt = params.clone();
         attempt["absentMs"] = json!(WHOLE_TEXT_FIRST_MS.min(patience));
@@ -4729,6 +4849,19 @@ impl Daemon {
             outcome => return (outcome, false),
         };
         attempt["selector"] = looser;
+        if is_refusal {
+            let selector = &attempt["selector"];
+            let named = json!({ "page": params["page"], "selector": selector, "clicked": true });
+            let says = self.engine_call("locator.allTextContents", named).ok();
+            let says = says.as_ref().and_then(|it| it["values"].as_array());
+            let refuses = |text: &Value| text.as_str().is_some_and(crate::consent::is_refusal);
+            if !says.is_some_and(|texts| texts.iter().all(refuses)) {
+                attempt["selector"] = Value::Null;
+            }
+        }
+        if attempt["selector"].is_null() {
+            return (self.engine_call(click, params), false);
+        }
         attempt["absentMs"] = json!(0);
         let unclear = match self.engine_call(click, attempt) {
             Err(error) => error,
@@ -4782,8 +4915,9 @@ impl Daemon {
                     .and_then(|value| value.as_u64())
                     .unwrap_or(30_000);
                 // `open` has done already what this click is for.
-                let is_done = method == "locator.click"
-                    && crate::consent::is_refusal_target(&selector)
+                let refuses = method == "locator.click"
+                    && crate::consent::is_refusal_target(&selector);
+                let is_done = refuses
                     && self
                         .sessions
                         .get(&session_id)
@@ -4801,6 +4935,9 @@ impl Daemon {
                             dst.insert(key.clone(), value.clone());
                         }
                     }
+                }
+                if refuses && params["selector"]["type"] == "text" {
+                    params["selector"]["whole_control"] = json!(true);
                 }
                 let looser = (method == "locator.click")
                     .then(|| within_a_longer_text(&params["selector"]))
@@ -5219,14 +5356,22 @@ impl Daemon {
             crate::limits::effective_cpu_count(),
             crate::limits::max_ram_bytes(),
         ) && matches!(operation, "web.read" | "web.search" | "web.goto")
+            // Without an address it is the open page that is to be read.
+            && (operation != "web.read"
+                || request.payload.get("url").is_some_and(Value::is_string))
         {
             let limit = crate::limits::content_rss_recycle_bytes(
                 crate::limits::effective_cpu_count(),
                 crate::limits::max_ram_bytes(),
             )
             .unwrap_or(content_rss);
+            // The page that makes way for the one asked for.
+            let leaving = requested_page.clone().or_else(|| {
+                let session = self.sessions.get(&session_id)?;
+                session.page_id.clone()
+            });
             if let Err(error) =
-                self.recycle_content_keeping_session(&session_id, content_rss, limit)
+                self.recycle_content_keeping_session(&session_id, &leaving, content_rss, limit)
             {
                 self.finish_session(&session_id);
                 return Err(engine_error(request, error, 34));
@@ -5699,22 +5844,9 @@ impl Daemon {
             )
             .map_err(|error| engine_error(request, error, 34))?;
         let recorded = self
-            .engine_call("page.requests", json!({ "page": page }))
+            .engine_call("page.requests", json!({ "page": page, "documents_only": true }))
             .unwrap_or_else(|_| json!({ "requests": [] }));
-        let responses = self
-            .engine_call("page.responses", json!({ "page": page }))
-            .ok()
-            .and_then(|value| value.get("responses").cloned())
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        // The page's own answer; the last one may belong to one of its pictures.
-        let shown_url = tree["url"].as_str().and_then(|url| url.split('#').next());
-        let http_status = responses
-            .iter()
-            .rev()
-            .filter(|row| row["url"].as_str().and_then(|url| url.split('#').next()) == shown_url)
-            .find_map(|row| row["status"].as_u64())
-            .or(arrival_status);
+        let http_status = self.http_status_of(page, &tree["url"]).or(arrival_status);
         if text.trim().is_empty() {
             if let Some(reason) = &partial_reason {
                 if crate::text_mode::degrade_reason(reason).is_none() {
@@ -5773,6 +5905,7 @@ impl Daemon {
                 "reason": if degraded { Some(reason_code) } else { None },
                 "partial": degraded,
                 "partial_reason": partial_reason,
+                "content_refused": tree.get("content_refused"),
                 "session_id": session_id,
                 "operation_id": request.request_id,
                 "untrusted_content_boundary": "UNTRUSTED_PAGE_CONTENT",
@@ -5979,7 +6112,75 @@ impl Daemon {
         self.engine_call_timed_with_recovery(method, params, timeout, true)
     }
 
+    /// The call, once more after a file that came in place of a page is shown.
     fn engine_call_timed_with_recovery(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        recover_worker: bool,
+    ) -> Result<serde_json::Value, String> {
+        if !matches!(method, "page.observe" | "page.textToFile") {
+            return self.engine_call_once(method, params, timeout, recover_worker);
+        }
+        let end = Instant::now() + timeout;
+        let mut result = self.engine_call_once(method, params.clone(), timeout, recover_worker)?;
+        for _ in 0..3 {
+            let file = &result["unread_file"];
+            if file.is_null() {
+                return Ok(result);
+            }
+            let patience = end.saturating_duration_since(Instant::now());
+            let shown = self.read_file(file, patience);
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Not shown as unreadable: the next call may take its time.
+                return Err("timeout: a file came in place of the page, and there was no time left to read it".to_owned());
+            }
+            let show = json!({
+                "page": params["page"], "id": file["id"], "name": file["name"],
+                "shown": shown,
+            });
+            self.engine_call_once("page.showFile", show, left, recover_worker)?;
+            let left = end.saturating_duration_since(Instant::now());
+            result = self.engine_call_once(method, params.clone(), left, recover_worker)?;
+        }
+        Err("the page is replaced by one file after the other".to_owned())
+    }
+
+    fn read_file(&self, file: &Value, patience: Duration) -> crate::files::Shown {
+        let name = file["name"].as_str().unwrap_or("download");
+        let read = || -> io::Result<crate::files::Shown> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let folder = self
+                .content
+                .temp_dir()
+                .ok_or_else(|| io::Error::other("no copy was kept"))?;
+            let path = file["path"].as_str().ok_or_else(|| {
+                io::Error::other(file["failure"].as_str().unwrap_or("no copy was kept").to_owned())
+            })?;
+            // Only what this browser has stored itself.
+            let path = std::path::Path::new(path).canonicalize()?;
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            if !path.starts_with(folder.canonicalize()?) || !opened.metadata()?.is_file() {
+                return Err(io::Error::other("it is not where files are kept"));
+            }
+            let patience = self.workflow_deadline.map_or(patience, |deadline| {
+                patience.min(deadline.saturating_duration_since(Instant::now()))
+            });
+            crate::file_reader::read(name, opened, patience)
+        };
+        read().unwrap_or_else(|error| crate::files::Shown {
+            note: format!("File {name}. It was not stored: {error}"),
+            pages: Vec::new(),
+            headings: Vec::new(),
+        })
+    }
+
+    fn engine_call_once(
         &mut self,
         method: &str,
         params: serde_json::Value,
@@ -6296,25 +6497,46 @@ impl Daemon {
         Ok(())
     }
 
+    /// Every open page but `leaving` is put aside first and comes back when it
+    /// is asked for.
     fn recycle_content_keeping_session(
         &mut self,
         session_id: &str,
+        leaving: &Option<String>,
         rss: u64,
         limit: u64,
     ) -> Result<(), String> {
         let reason = format!(
             "content rss {rss} exceeded recycle budget {limit}; replacing the content worker before the next navigation"
         );
+        let mut open = Vec::new();
+        for (id, session) in &self.sessions {
+            let tabs = each_tab_once(&session.tabs, session.page_id.as_ref())
+                .filter(|tab| id != session_id || Some(*tab) != leaving.as_ref())
+                .filter(|tab| !session.swapped_tabs.contains(tab))
+                .cloned()
+                .collect::<Vec<_>>();
+            open.push((id.clone(), session.page_id.clone(), tabs));
+        }
+        for (id, _, tabs) in &open {
+            for tab in tabs {
+                let _ = self.swap_live_page(id, tab);
+            }
+        }
         self.carry_replaced_content_cpu();
         self.replace_content_worker(&reason)?;
         self.arm_content_cpu_baseline();
-        for session in self.sessions.values_mut() {
-            session.page_id = None;
+        for (id, active, _) in open {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            session.page_id = active.filter(|tab| session.swapped_tabs.contains(tab));
             session.engine_context_id = None;
             session.tabs.clear();
-            session.tab_aliases.clear();
+            let kept = &session.swapped_tabs;
+            session.tab_aliases.retain(|_, tab| kept.contains(tab));
             session.locator_snapshots.clear();
-            session.pages = 0;
+            crate::object_usage::reset(session);
         }
         self.journal(
             session_id,
@@ -6532,7 +6754,10 @@ impl Daemon {
                 .unwrap_or("")
                 .to_string();
         }
-        if let Ok(value) = self.engine_call("page.content", json!({ "page": page_id })) {
+        // An address is opened again; only what has none is kept as it stands.
+        let content = (!crate::tab_swap::restore_via_navigation(&snapshot.url))
+            .then(|| self.engine_call("page.content", json!({ "page": page_id })));
+        if let Some(Ok(value)) = content {
             if let Some(html) = value.get("html").and_then(|html| html.as_str()) {
                 let (html, truncated) = crate::tab_swap::cap_html(html.to_string());
                 snapshot.html = html;
@@ -6623,6 +6848,8 @@ impl Daemon {
             .and_then(|value| value.as_str())
             .ok_or_else(|| "engine returned no page id".to_owned())?
             .to_string();
+        // What may be loaded is known to the new page before anything is.
+        self.apply_session_profile(session_id, &new_page)?;
         if crate::tab_swap::restore_via_navigation(&snapshot.url) {
             let _ = self.engine_call(
                 "page.goto",
@@ -7883,16 +8110,14 @@ fn apply_record_limits(
     session.limits.check_download_bytes(0, download_bytes)?;
     session.console_bytes = console_bytes;
     session.download_bytes = download_bytes;
-    // `network_bytes` is the current document's retained total (main's
-    // payload-free record usage). The navigation counter is a high-water
-    // mark that `begin_navigation` clears, so the next page gets a new
-    // budget. The session total only grows, for metrics.
+    // `network_bytes` is what the current document has loaded. Less than last
+    // time means that a click or a script led to another one, which has its own
+    // budget, as after `begin_navigation`. The session total only grows.
     let snapshot = records.network_bytes;
-    if snapshot > session.navigation_network_bytes {
-        let delta = snapshot - session.navigation_network_bytes;
-        session.navigation_network_bytes = snapshot;
-        session.network_bytes = session.network_bytes.saturating_add(delta);
-    }
+    let known = session.navigation_network_bytes;
+    let new = if snapshot < known { snapshot } else { snapshot - known };
+    session.navigation_network_bytes = snapshot;
+    session.network_bytes = session.network_bytes.saturating_add(new);
     session
         .limits
         .check_network_bytes(0, session.navigation_network_bytes)?;

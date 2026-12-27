@@ -182,8 +182,8 @@ fn a_slow_model_list_is_not_an_absent_gateway() {
     let result = client.models_body(Duration::from_millis(200));
     assert!(matches!(result, Err(ProbeError::TimedOut(_))), "{result:?}");
 
-    drop(listener);
-    let result = client.probe();
+    // Nobody has this port, while one just closed may be another test's by now.
+    let result = Client::new("http://127.0.0.1:1", "fixture-model").probe();
     assert!(
         matches!(result, Err(ProbeError::Unreachable(ref cause)) if cause.contains("refused")),
         "{result:?}"

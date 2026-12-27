@@ -215,6 +215,9 @@ fn document_text(operation: &str, result: &Value) -> Option<String> {
             } else if text.trim().is_empty() {
                 out.push_str("no text: the page loaded but shows none; it is empty, drawn as pictures, or the site does not serve this browser; use another address or source\n");
             }
+            if let Some(line) = refused_content(source, text) {
+                out.push_str(&line);
+            }
             let mut blank = true;
             for line in text.lines().map(str::trim_end) {
                 // Layout leaves runs of empty lines; one separates as well.
@@ -245,6 +248,14 @@ fn document_text(operation: &str, result: &Value) -> Option<String> {
         _ => return None,
     }
     Some(out)
+}
+
+/// A page that shows little because its own site refused the rest to it.
+fn refused_content(state: &Value, text: &str) -> Option<String> {
+    let hosts = state.get("content_refused")?.as_str()?;
+    (text.len() < 3000).then(|| {
+        format!("incomplete: the scripts of this page asked for more and were refused by {}; trying again rarely helps, use another address or source\n", plain(hosts))
+    })
 }
 
 const BOT_CHECK: &str = "not the page: the site is checking for bots first, and greppy answers no such check; it sometimes ends by itself, so try once more in a few seconds, then use another source\n";
@@ -605,6 +616,13 @@ fn describe_with_workflow(payload: &Value, mut scope: Scope, workflow: Option<&s
             }
             if is_bot_check(receipt.get("status"), result.get("title")) {
                 body.push_str(BOT_CHECK);
+            }
+            let text = result
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(line) = refused_content(result, text) {
+                body.push_str(&line);
             }
         }
         if let Some(obj) = page_state.and_then(Value::as_object) {
@@ -2069,6 +2087,17 @@ mod tests {
         assert!(
             !first.contains("\"links\"") && !first.contains("name_source"),
             "{first}"
+        );
+        // One more link does not bring back those that are there already.
+        let mut more = payload.clone();
+        more["result"]["text"] = json!("Short.");
+        more["result"]["actionables"] = json!([payload["result"]["actionables"][0]]);
+        more["result"]["links"] = json!([{"href":"https://a.test/wiki/Gr%C3%BCndung_1?q=a%20b",
+            "text":"Entry 1"}, {"href":"https://b.test/x", "text":"Elsewhere"}]);
+        let more = render(&more, scope(), tempfile::tempdir().unwrap().path()).unwrap();
+        assert!(
+            more.contains(r#""links": [{"href":"https://b.test/x","text":"Elsewhere"}]"#),
+            "{more}"
         );
 
         // Every other control is in the pages that follow.

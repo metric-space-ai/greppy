@@ -440,6 +440,26 @@ fn quoted_words(line: &str) -> Vec<String> {
     words
 }
 
+/// Whether steps are reported in a line each instead of a record.
+fn short_records() -> bool {
+    compact_chain_enabled() || super::view::enabled()
+}
+
+/// `observe` for the whole page, which shows all that the step before it would.
+fn observes_all(step: &[String]) -> bool {
+    let mut words = step.iter().map(String::as_str);
+    if words.next() != Some("observe") {
+        return false;
+    }
+    while let Some(word) = words.next() {
+        let named = matches!(word, "--session" | "--tab") && words.next().is_some();
+        if !named && !word.starts_with("--session=") && !word.starts_with("--tab=") {
+            return false;
+        }
+    }
+    true
+}
+
 fn compact_chain_enabled() -> bool {
     std::env::var("GREPPY_WEB_CHAIN_VIEW").as_deref() == Ok("compact")
 }
@@ -457,7 +477,7 @@ fn emit_chain_summary(
         result["stopped_at"] = json!(step);
         result["argv"] = json!(argv);
     }
-    if json_out || !compact_chain_enabled() {
+    if json_out || !short_records() {
         emit_web(
             json_out,
             &json!({
@@ -573,14 +593,14 @@ fn run_chain_mode(
     // step requests JSON explicitly. A literal --json argument may conservatively
     // disable aggregation; it must never accidentally enable it.
     let _machine_mode = super::chain_output::machine_mode(json_out);
+    let for_reading = !json_out
+        && super::view::enabled()
+        && !parsed
+            .iter()
+            .flatten()
+            .any(|arg| arg == "--json" || arg == "--jsonl");
     let mut output = super::chain_output::start(
-        !json_out
-            && compact_chain_enabled()
-            && super::view::enabled()
-            && !parsed
-                .iter()
-                .flatten()
-                .any(|arg| arg == "--json" || arg == "--jsonl"),
+        for_reading && compact_chain_enabled(),
         super::view::cache_dir(),
     );
     for (index, command) in commands.into_iter().enumerate() {
@@ -590,14 +610,18 @@ fn run_chain_mode(
                 parsed[index].first().map(String::as_str).unwrap_or("step"),
             );
         }
+        let once = for_reading && output.is_none();
+        let once = once && parsed.get(index + 1).is_some_and(|step| observes_all(step));
+        let held = once.then(super::chain_output::hold_page);
         // `dispatch_inner`, not `dispatch`: the outer guard already owns the
         // runtime lifetime for the whole chain.
         let code = super::dispatch_inner(command, root)?;
+        drop(held);
         ran += 1;
         // Keep each payload attributable without repeating the protocol and
         // complete command (including filled text) in the human-readable view.
         // Machine consumers still receive the complete typed step record.
-        if json_out || !compact_chain_enabled() {
+        if json_out || !short_records() {
             emit_web(
                 json_out,
                 &json!({
@@ -627,6 +651,7 @@ fn run_chain_mode(
             failed += 1;
             last_code = code;
             if !continue_on_error {
+                super::chain_output::show_held(None)?;
                 if let Some(output) = output.take() {
                     output.finish()?;
                 }
@@ -645,6 +670,7 @@ fn run_chain_mode(
     if let Some(output) = output.take() {
         output.finish()?;
     }
+    super::chain_output::show_held(None)?;
     emit_chain_summary(json_out, parsed.len(), ran, failed, None, None)?;
     Ok(if failed == 0 { 0 } else { last_code })
 }

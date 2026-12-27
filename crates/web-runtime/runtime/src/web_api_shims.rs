@@ -25,6 +25,7 @@ const SHIM_JS: &str = r#"(function () {
   // Servo's HeadParsed signal only says that the head has been parsed. Keep
   // the DOMContentLoaded milestone separate so navigation waits do not return
   // while the parser or a deferred script is still running.
+  if ('__greppyDOMContentLoaded' in globalThis) return;
   var lifecycleWindow = globalThis;
   var lifecycleDocument = document;
   var domContentLoaded = lifecycleDocument.readyState === 'complete';

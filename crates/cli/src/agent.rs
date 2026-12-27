@@ -2179,11 +2179,13 @@ fn run_headless_session(
     let mut stderr = io::stderr();
     let mut tool_line_open = false;
     let mut prompt_turns = 0u64;
+    let mut prompt_usage = Usage::default();
     let mut tool_started = std::collections::HashMap::<String, Instant>::new();
     let mut checkpoint_error: Option<String> = None;
     let result = run_agent_loop_with_history(client, env, config, &history, task, &mut |event| {
-        if matches!(event, LoopEvent::TurnComplete { .. }) {
+        if let LoopEvent::TurnComplete { usage, .. } = &event {
             prompt_turns = prompt_turns.saturating_add(1);
+            add_usage(&mut prompt_usage, usage);
         }
         match &event {
             LoopEvent::ContextCompacted {
@@ -2329,6 +2331,13 @@ fn run_headless_session(
         }
         Err(error) => {
             let message = error.to_string();
+            // What was used until then was used.
+            add_usage(&mut summary.usage, &prompt_usage);
+            summary.turns = summary.turns.saturating_add(prompt_turns);
+            persist_session(
+                &mut stderr,
+                store.append_usage(&record.id, &summary.usage, summary.turns, "error"),
+            );
             persist_session(&mut stderr, store.append_turn_error(&record.id, &message));
             if config
                 .cancel
@@ -3222,20 +3231,27 @@ fn verify_delivery(
     env: &mut GreppyEnv,
 ) -> Vec<crate::delivery::Check> {
     let worktree = workspace.worktree_path();
-    let changes = match workspace.pending_changes() {
-        Ok(changes) => changes,
-        Err(error) => return vec![crate::delivery::Check::unreadable(&error.to_string())],
+    let changes = || {
+        let changes = workspace.pending_changes();
+        changes.map_err(|error| error.to_string())
     };
-    let in_baseline = |path: &str| {
-        greppy_git::command()
-            .args(["cat-file", "-e"])
-            .arg(format!("{}:{path}", workspace.baseline_view_commit()))
+    let baseline_files = |path: &str| {
+        let listed = greppy_git::command()
+            .args(["--literal-pathspecs", "ls-tree", "-r", "-z"])
+            .args(["--full-tree", "--name-only"])
+            .arg(workspace.baseline_view_commit())
+            .args(["--", path])
             .current_dir(worktree)
             .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .output();
+        let listed = listed.map(|listed| listed.stdout).unwrap_or_default();
+        let names = listed.split(|byte| *byte == 0);
+        names
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
     };
-    contract.verify(worktree, &changes, &in_baseline, &mut |command| {
+    contract.verify(worktree, &changes, &baseline_files, &mut |command| {
         let usual = env.set_bash_timeout(contract.check_timeout);
         let call = serde_json::json!({"args": ["bash-smart", "--", command]});
         let result = greppy_agent::ExecutionEnv::call_tool(env, "greppy", &call);

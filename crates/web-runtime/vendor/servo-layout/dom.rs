@@ -689,6 +689,13 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 let mut block_level = block_level.borrow_mut();
                 match &mut *block_level {
                     BlockLevelBox::Independent(independent_formatting_context) => {
+                        // greppy: a header that is fixed once the page is scrolled leaves
+                        // the flow. Rebuilt in its place it was never shown again.
+                        if info.style.clone_position().is_absolutely_positioned() ||
+                            info.style.clone_float().is_floating()
+                        {
+                            return false;
+                        }
                         let DisplayGeneratingBox::OutsideInside {
                             outside: DisplayOutside::Block,
                             inside: display_inside,

@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 enum Say {
     /// Call greppy with these arguments.
     Do(Vec<String>),
+    /// Two calls in one answer.
+    Both(Vec<String>, Vec<String>),
     Text(&'static str),
     /// Close the connection without an answer.
     Fail,
@@ -69,38 +71,51 @@ fn model(script: Vec<Say>) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn events(say: &Say, number: usize) -> String {
-    let (block, delta, stop) = match say {
-        Say::Do(args) => (
-            json!({"type": "tool_use", "id": format!("call_{number}"), "name": "greppy", "input": {}}),
+    let call = |args: &Vec<String>| {
+        (
+            json!({"type": "tool_use", "name": "greppy", "input": {}}),
             json!({"type": "input_json_delta", "partial_json": json!({"args": args}).to_string()}),
-            "tool_use",
-        ),
+        )
+    };
+    let (blocks, stop) = match say {
+        Say::Do(args) => (vec![call(args)], "tool_use"),
+        Say::Both(first, second) => (vec![call(first), call(second)], "tool_use"),
         Say::Text(text) => (
-            json!({"type": "text", "text": ""}),
-            json!({"type": "text_delta", "text": text}),
+            vec![(
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text_delta", "text": text}),
+            )],
             "end_turn",
         ),
         Say::Fail => unreachable!(),
     };
-    [
-        json!({"type": "message_start", "message": {"id": "m", "type": "message",
-            "role": "assistant", "model": "test", "content": [],
-            "usage": {"input_tokens": 1, "output_tokens": 1}}}),
-        json!({"type": "content_block_start", "index": 0, "content_block": block}),
-        json!({"type": "content_block_delta", "index": 0, "delta": delta}),
-        json!({"type": "content_block_stop", "index": 0}),
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "m",
+        "type": "message", "role": "assistant", "model": "test", "content": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1}}})];
+    for (index, (mut block, delta)) in blocks.into_iter().enumerate() {
+        if block["type"] == "tool_use" {
+            block["id"] = json!(format!("call_{number}_{index}"));
+        }
+        events.extend([
+            json!({"type": "content_block_start", "index": index, "content_block": block}),
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+    }
+    events.extend([
         json!({"type": "message_delta", "delta": {"stop_reason": stop},
             "usage": {"output_tokens": 3}}),
         json!({"type": "message_stop"}),
-    ]
-    .iter()
-    .map(|event| {
-        format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap()
-        )
-    })
-    .collect()
+    ]);
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
 }
 
 struct Desk {
@@ -159,6 +174,11 @@ impl Desk {
 
     /// Run a task; gives the exit code and the `result` event.
     fn run(&self, endpoint: &str, more: &[&str]) -> (i32, Value) {
+        let (code, result) = self.result(endpoint, more);
+        (code, result["delivery"].clone())
+    }
+
+    fn result(&self, endpoint: &str, more: &[&str]) -> (i32, Value) {
         let mut args = vec!["-p", "do it", "--json", "--model", "test", "--endpoint"];
         args.extend([endpoint, "--private-store", "--skip-selfcheck"]);
         args.extend(more);
@@ -170,7 +190,7 @@ impl Desk {
             .and_then(|line| serde_json::from_str(line).ok())
             .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
         assert_eq!(result["type"], "result", "{stdout}");
-        (output.status.code().unwrap(), result["delivery"].clone())
+        (output.status.code().unwrap(), result)
     }
 
     fn delivery(&self, args: &[&str]) -> Output {
@@ -309,6 +329,171 @@ fn a_written_file_is_answered_with_what_its_schema_says() {
 }
 
 #[test]
+fn the_last_file_to_hand_in_is_named_as_the_last() {
+    let desk = Desk::new(true);
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"grade": 1}"#),
+        write("note.txt", "why"),
+        write("result.json", r#"{"grade": 2}"#),
+        Say::Text("Done\nStatus: done"),
+    ]);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}},
+        "note.txt"]}"#;
+    let (code, _) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(code, 0);
+    let requests = requests.lock().unwrap();
+    let whole = "every file to hand in is there";
+    let told: Vec<bool> = requests[1..4].iter().map(|it| it.contains(whole)).collect();
+    assert_eq!(told, [false, true, true]);
+}
+
+#[test]
+fn a_run_can_end_with_its_last_file() {
+    let desk = Desk::new(true);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}},
+        "note.txt"], "check": "grep -q 2 result.json", "ends_when_complete": true}"#;
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"other": 1}"#),
+        write("result.json", r#"{"grade": 1}"#),
+        write("note.txt", "why"),
+        // All are there, and the check says no: the run goes on.
+        write("result.json", r#"{"grade": 1, "and": 1}"#),
+        write("result.json", r#"{"grade": 2}"#),
+        Say::Text("never asked for\nStatus: done"),
+    ]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+    assert_eq!(delivery["attempts"], 3);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].contains("Delivery checks failed"));
+}
+
+/// A folder can be what is missing last, and a command that failed does not
+/// end the run, even when it has written what was asked for.
+#[test]
+fn a_run_ends_with_a_folder_and_not_with_a_failure() {
+    let desk = Desk::new(true);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}},
+        "notes/"], "ends_when_complete": true}"#;
+    let shell = |line: &str| Say::Do(["bash-smart", "--", line].map(str::to_owned).to_vec());
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"grade": 1}"#),
+        shell("mkdir notes notes/more"),
+        shell("echo why > notes/more/why.txt; exit 3"),
+        write("result.json", r#"{"grade": 2}"#),
+        Say::Text("never asked for\nStatus: done"),
+    ]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 4);
+
+    // The same in one call: the write completes all, the command after it fails.
+    let desk = Desk::new(true);
+    let contract_of_one = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}}],
+        "ends_when_complete": true}"#;
+    let (endpoint, requests) = model(vec![
+        Say::Both(
+            ["write", "result.json", r#"{"grade": 1}"#]
+                .map(str::to_owned)
+                .to_vec(),
+            ["bash-smart", "--", "exit 3"].map(str::to_owned).to_vec(),
+        ),
+        Say::Text("seen\nStatus: done"),
+    ]);
+    let (code, _) = desk.run(&endpoint, &["--deliver", contract_of_one]);
+    assert_eq!(code, 0);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    let desk = Desk::new(true);
+    let (endpoint, requests) = model(vec![
+        write("result.json", r#"{"grade": 1}"#),
+        write("notes/why.txt", "why"),
+        Say::Text("never asked for\nStatus: done"),
+    ]);
+    let (code, _) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(code, 0);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+/// A check that succeeds may have spoilt the file it looked at.
+#[test]
+fn what_the_check_leaves_behind_is_what_counts() {
+    let desk = Desk::new(true);
+    let (endpoint, _) = model(vec![
+        write("result.json", r#"{"grade": "good"}"#),
+        Say::Text("Status: done"),
+    ]);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}}],
+        "check": "echo {} > result.json", "attempts": 1}"#;
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (5, &json!("partial")),
+        "{delivery:#}"
+    );
+}
+
+/// The check may give the file its final name.
+#[test]
+fn a_file_that_the_check_renames_is_handed_in() {
+    let desk = Desk::new(true);
+    let (endpoint, _) = model(vec![
+        write("out/draft.json", "{}"),
+        Say::Text("Status: done"),
+    ]);
+    let contract = r#"{"files": ["out/"], "attempts": 1,
+        "check": "mv out/draft.json out/result.json"}"#;
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+    assert_eq!(delivery["files"][0]["path"], "out/result.json");
+}
+
+/// What Git leaves out fills no folder, though there was one before.
+#[test]
+fn an_emptied_folder_is_not_handed_in() {
+    let desk = Desk::new(true);
+    std::fs::create_dir(desk.folder.join("notes")).unwrap();
+    std::fs::write(desk.folder.join("notes/old.txt"), "old").unwrap();
+    std::fs::write(desk.folder.join(".gitignore"), "*.log\n").unwrap();
+    desk.git(&desk.folder, &["add", "-A"]);
+    desk.git(&desk.folder, &["commit", "-q", "-m", "notes"]);
+    let contract = r#"{"files": ["result.json", "notes/"], "attempts": 1}"#;
+    let shell = |line: &str| Say::Do(["bash-smart", "--", line].map(str::to_owned).to_vec());
+    let result = || write("result.json", r#"{"grade": 1}"#);
+
+    let empty = shell("rm notes/old.txt; echo x > notes/debug.log");
+    let (endpoint, _) = model(vec![empty, result(), Say::Text("Status: done")]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (5, &json!("partial")),
+        "{delivery:#}"
+    );
+
+    // Left as it was, it is there.
+    let (endpoint, _) = model(vec![result(), Say::Text("Status: done")]);
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+}
+
+#[test]
 fn what_stays_red_ends_as_partial_with_its_reason() {
     let desk = Desk::new(true);
     let (endpoint, requests) = model(vec![
@@ -368,8 +553,12 @@ fn a_run_that_breaks_off_still_hands_in() {
     let desk = Desk::new(true);
     // The model fails after the first file.
     let (endpoint, _) = model(vec![write("a.txt", "a"), Say::Fail]);
-    let (code, delivery) = desk.run(&endpoint, &["--deadline-secs", "30"]);
+    let (code, result) = desk.result(&endpoint, &["--deadline-secs", "30"]);
     assert_eq!(code, 3);
+    // What the turn before the failure used is counted.
+    assert_eq!(result["turns"], 1, "{result:#}");
+    assert_eq!(result["usage"]["output"], 3, "{result:#}");
+    let delivery = &result["delivery"];
     assert_eq!(delivery["status"], "partial", "{delivery:#}");
     assert_eq!(delivery["files"][0]["path"], "a.txt");
     assert!(!delivery["reason"].as_str().unwrap().is_empty());
@@ -523,18 +712,27 @@ fn research_without_a_repository_is_handed_in_the_same_way() {
 fn a_wrong_contract_ends_the_run_before_it_starts() {
     let desk = Desk::new(true);
     let (endpoint, requests) = model(vec![Say::Text("no")]);
-    let output = desk.greppy(&[
-        "-p",
-        "do it",
-        "--model",
-        "test",
-        "--endpoint",
-        &endpoint,
-        "--deliver",
-        r#"{"files": [{"path": "a", "schema": "none.json"}]}"#,
-    ]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("none.json"));
+    let wrong = [
+        (
+            r#"{"files": [{"path": "a", "schema": "none.json"}]}"#,
+            "none.json",
+        ),
+        (r#"{"files": ["a"], "ends_when_complete": true}"#, "schema"),
+    ];
+    for (contract, why) in wrong {
+        let output = desk.greppy(&[
+            "-p",
+            "do it",
+            "--model",
+            "test",
+            "--endpoint",
+            &endpoint,
+            "--deliver",
+            contract,
+        ]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(why));
+    }
     assert!(requests.lock().unwrap().is_empty());
 }
 

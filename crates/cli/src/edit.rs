@@ -5387,7 +5387,11 @@ pub(crate) fn dispatch_edit_grammar(
             verify,
             allow_syntax_errors,
         } => {
+            let mut holds = None;
             let outcome = edit_positional_payload(new, "NEW").and_then(|bytes| {
+                if path.ends_with(".json") && !dry_run && !json {
+                    holds = crate::delivery::json_outline(&bytes);
+                }
                 run_trained_write(
                     root_path,
                     file_base,
@@ -5398,7 +5402,11 @@ pub(crate) fn dispatch_edit_grammar(
                     allow_syntax_errors,
                 )
             });
-            emit_edit_outcome(outcome, json, None, root_path)?
+            let code = emit_edit_outcome(outcome, json, None, root_path)?;
+            if let Some(holds) = holds.filter(|_| code == 0) {
+                println!("valid JSON{holds}");
+            }
+            code
         }
         EditCommand::Delete {
             symbol,

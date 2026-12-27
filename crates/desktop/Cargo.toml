@@ -37,3 +37,6 @@ agent-desktop-windows = { git = "https://github.com/vercel-labs/agent-desktop", 
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "=5.19.0", features = ["p2p"] }

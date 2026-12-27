@@ -222,6 +222,10 @@ fn process_is_live(pid: u32) -> bool {
     if pid == std::process::id() {
         return true;
     }
+    // Without `/proc/self` there is nothing to be learned there.
+    if std::path::Path::new("/proc/self").exists() {
+        return std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
     match std::process::Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "pid="])
         .output()

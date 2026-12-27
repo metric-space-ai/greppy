@@ -68,4 +68,9 @@ pub trait ExecutionEnv {
     /// The model has answered, and the calls that follow are all of that
     /// answer: it has seen the result of none of them.
     fn answer_received(&mut self) {}
+
+    /// The caller has what it asked for: no further answer is needed.
+    fn is_finished(&self) -> bool {
+        false
+    }
 }

@@ -1192,13 +1192,13 @@ impl Node {
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth>
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scrollheight>
-    pub(crate) fn scroll_area(&self) -> Rect<i32, CSSPixel> {
+    pub(crate) fn scroll_size(&self) -> euclid::Size2D<i32, CSSPixel> {
         // "1. Let document be the element’s node document.""
         let document = self.owner_doc();
 
         // "2. If document is not the active document, return zero and terminate these steps.""
         if !document.is_active() {
-            return Rect::zero();
+            return euclid::Size2D::zero();
         }
 
         // "3. Let viewport width/height be the width of the viewport excluding the width/height of the
@@ -1219,16 +1219,13 @@ impl Node {
         // width, viewport width)."
         if (is_root && !in_quirks_mode) || (is_body_element && in_quirks_mode) {
             let viewport_scrolling_area = window.scrolling_area_query(None);
-            return Rect::new(
-                viewport_scrolling_area.origin,
-                viewport_scrolling_area.size.max(viewport),
-            );
+            return viewport_scrolling_area.size.max(viewport);
         }
 
         // "6. If the element does not have any associated box return zero and terminate
         // these steps."
         // "7. Return the width of the element’s scrolling area."
-        window.scrolling_area_query(Some(self))
+        window.scrolling_size_query(self)
     }
 
     pub(crate) fn effective_overflow(&self) -> Option<AxesOverflow> {

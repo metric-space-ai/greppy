@@ -1022,33 +1022,7 @@ fn search_pattern_case_insensitive_hits(
     if let Some(progress) = progress {
         progress.phase("scanning_diagnostic_files", paths.len(), "files");
     }
-    let mut hits = Vec::new();
-    let mut completed = 0;
-    for chunk in paths.chunks(128) {
-        let mut command = std::process::Command::new("grep");
-        command.args(["-H", "-n", "-i"]);
-        command.arg(if fixed { "-F" } else { "-E" });
-        command
-            .arg("--")
-            .arg(query)
-            .args(chunk)
-            .current_dir(root_path);
-        let output = command
-            .output()
-            .map_err(|error| Error::io("spawn grep for case-insensitive search-pattern", error))?;
-        if !output.status.success() && output.status.code() != Some(1) {
-            return Err(Error::Invalid(format!(
-                "grep source scan failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        let flags = if fixed { "-HnaiF" } else { "-HnaiE" };
-        hits.extend(grep_code_hits(root_path, output, [flags, "--", query]));
-        completed += chunk.len();
-        if let Some(progress) = progress {
-            progress.completed(completed);
-        }
-    }
+    let hits = scan::lines(query, root_path, &paths, fixed, true, progress)?;
     Ok(Some(hits))
 }
 
@@ -1067,7 +1041,7 @@ mod case_insensitive_diagnostic_tests {
             )
             .unwrap();
         }
-        // An invalid regex would make grep fail if the oversized scan ran.
+        // An invalid regex would fail if the oversized scan ran.
         let skipped = search_pattern_case_insensitive_hits(
             "[",
             root.path(),

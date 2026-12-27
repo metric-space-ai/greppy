@@ -1054,6 +1054,7 @@ impl Runtime {
 impl Drop for Runtime {
     #[expect(unsafe_code)]
     fn drop(&mut self) {
+        crate::compiled_scripts::forget_all();
         // Clear our main microtask_queue.
         self.microtask_queue.clear();
 

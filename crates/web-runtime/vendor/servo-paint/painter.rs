@@ -246,6 +246,9 @@ impl Painter {
                 // one and no depth mode for the other; Firefox sets both alike.
                 enable_dithering: !software_webrender,
                 clear_caches_with_quads: !software_webrender,
+                // It mixes colours only by the blend equations of its own and ends the
+                // process at the factors that would stand in for screen and exclusion.
+                allow_advanced_blend_equation: software_webrender,
                 clear_color,
                 upload_method,
                 workers,

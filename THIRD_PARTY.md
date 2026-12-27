@@ -173,6 +173,8 @@ The web runtime links `swgl`, the software renderer of WebRender (Mozilla Public
 License 2.0, unmodified, from crates.io), and carries a modified copy of
 `servo-fonts` in `crates/web-runtime/vendor/servo-fonts` (MPL-2.0; the change is
 in `platform/freetype/font_list.rs`).
+`servo-layout-api` in `crates/web-runtime/vendor/servo-layout-api` (MPL-2.0) has
+two more queries; the changed places in it carry the word `greppy`.
 
 ### DejaVu fonts
 
@@ -193,7 +195,7 @@ Vera, is in `crates/web-runtime/vendor/servo-fonts/platform/freetype/fonts/LICEN
 - Pin: `crates/desktop/Cargo.toml` is the only place that selects the revision
   (`package.metadata.greppy` plus four git dependencies, all on the same
   revision). `Cargo.lock` records that exact source for the core and all
-  three adapters. No local fork or additional audit ignore is used.
+  three adapters. No fork of it or additional audit ignore is used.
 - License: Apache-2.0. The upstream license text is
   `licenses/agent-desktop-LICENSE`. Greppy is also Apache-2.0. Keep that
   license file, this notice, and the pin with any redistribution that includes
@@ -224,6 +226,13 @@ Vera, is in `crates/web-runtime/vendor/servo-fonts/platform/freetype/fonts/LICEN
   not define. The requirement stays `libc = "0.2"`. The test
   `locked_libc_defines_macos_proc_bsdshortinfo` fails if the lock drops below
   0.2.189.
+
+- zbus: agent-desktop asks for exactly 5.19.0, which has RUSTSEC-2026-0724.
+  `third_party/zbus` is that release (MIT) with the correction of 6.9.0.
+  `third_party/zbus/GREPPY.md` names the source, every change and when to remove
+  it. The test `dbus_unknown_header` of `greppy-desktop` checks the correction.
+  `cargo audit` does not see the copy: when this pin moves and before a release,
+  look for new advisories on `zbus` by hand.
 
 #### Updating the pin
 

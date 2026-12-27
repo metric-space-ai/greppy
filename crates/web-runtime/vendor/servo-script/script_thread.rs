@@ -211,6 +211,7 @@ use crate::script_mutation_observers::ScriptMutationObservers;
 use crate::script_runtime::{
     IntroductionType, Runtime, ScriptThreadEventCategory, ThreadSafeJSContext, get_reports,
 };
+use crate::script_time_limit::ScriptTimeLimit;
 use crate::script_window_proxies::ScriptWindowProxies;
 use crate::svg_font::SvgFontResolver;
 use crate::task_queue::TaskQueue;
@@ -367,6 +368,9 @@ pub struct ScriptThread {
     /// A flag set to `true` by the BHM on exit, and checked from within the interrupt handler.
     closing: Arc<AtomicBool>,
 
+    #[no_trace]
+    time_limit: ScriptTimeLimit,
+
     /// A [`TimerScheduler`] used to schedule timers for this [`ScriptThread`]. Timers are handled
     /// in the [`ScriptThread`] event loop.
     #[no_trace]
@@ -497,8 +501,13 @@ unsafe extern "C" fn interrupt_callback(_cx: *mut UnsafeJSContext) -> bool {
     let res = ScriptThread::can_continue_running();
     if !res {
         ScriptThread::prepare_for_shutdown();
+        return false;
     }
-    res
+    let is_reached = with_script_thread(|script_thread| script_thread.time_limit.is_reached());
+    if is_reached {
+        warn!("ending a script that has been running for too long");
+    }
+    !is_reached
 }
 
 /// In the event of thread panic, all data on the stack runs its destructor. However, there
@@ -1017,6 +1026,8 @@ impl ScriptThread {
             Box::new(background_hang_monitor_exit_signal),
         );
 
+        let time_limit = ScriptTimeLimit::new(runtime.thread_safe_js_context());
+
         let (image_cache_sender, image_cache_receiver) = unbounded();
 
         let receivers = ScriptThreadReceivers {
@@ -1093,6 +1104,7 @@ impl ScriptThread {
                     task_queue,
                     background_hang_monitor,
                     closing,
+                    time_limit,
                     timer_scheduler: Default::default(),
                     microtask_queue,
                     js_runtime: Rc::new(runtime),
@@ -1746,6 +1758,7 @@ impl ScriptThread {
         self.background_hang_monitor
             .notify_activity(HangAnnotation::Script(category.into()));
         let start = Instant::now();
+        let is_outermost = self.time_limit.begin();
         let value = if self.profile_script_events {
             let profiler_chan = self.senders.time_profiler_sender.clone();
             match category {
@@ -1898,6 +1911,7 @@ impl ScriptThread {
         } else {
             f()
         };
+        self.time_limit.end(is_outermost);
         let task_duration = start.elapsed();
         for (doc_id, doc) in self.documents.borrow().iter() {
             if let Some(pipeline_id) = pipeline_id &&
