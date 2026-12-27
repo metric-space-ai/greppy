@@ -2,49 +2,6 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
-## [Unreleased]
-
-### Fixed
-
-- `greppy web read` without an address never replaces the browser process first.
-  With much memory in use it did, and then found no page to read.
-- When the browser process is replaced for its memory, the other open tabs, also
-  those of other sessions, are put aside and come back when they are asked for.
-  They were lost.
-- A tab that comes back is loaded under the network rules of its session, and
-  `web tab select` shows the page at once.
-- An answer of the model that has arrived whole is used, however the connection
-  ends. It was thrown away and asked for again.
-- The status of a page is that of its document. After a refused question about
-  cookies it could be that of a script which asked for the same address.
-- A click on "ablehnen" takes no button on which that is only a part, such as
-  "ablehnen und bezahlen", and a hidden button no longer delays it by seconds.
-- A folder counts as handed in only with a file that the commit holds. One that
-  was emptied, or holds only what Git leaves out, passed.
-- A run that the model breaks off reports the turns and tokens it has used. It
-  reported none.
-- After the check command of `--deliver` the files are looked at once more. The
-  command could spoil them, and the result was still "done".
-- How much of a long PDF is read depends on the work it takes and no longer on
-  what else the machine does. A busy one could show 388 of 449 pages.
-- A look at a page that has little time does not wait for a file to be read for
-  longer than that.
-- Of a file that has to be asked for again each time, the browser keeps the last
-  answer. It kept all of them.
-- A click on a page that is still being built is repeated for up to four seconds.
-  Its eight tries could be over in a tenth of a second.
-
-### Changed
-
-- In `greppy web do "click @1" :: observe` the page is shown once and not twice.
-  In measured researches this was 8 % of all new input. What was there only right
-  after the step is still named. Steps are reported in a line each.
-- A long PDF is read without listing all of its pages again for every page.
-- The pages of a file are put into the browser at once. They were laid out and
-  drawn anew after each one, which took most of the time of a long catalogue.
-- A page lists only those links that its controls do not show already, and not
-  all of them again because of one.
-
 ## [0.4.15] — 2026-12-27
 
 ### Added
@@ -85,7 +42,6 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   once more instead of staying over the page.
 - A page that shows nothing yet because its scripts still build it is waited for
   up to five seconds instead of being handed over empty.
-
 - `performance.timing` and `performance.timeOrigin` hold times of the day. They
   counted from the start of the page and of the machine, and the measuring script
   "boomerang" of many sites then counted up from minus the current time: the page
@@ -111,6 +67,33 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   called incomplete, and pages reached by a click could lose their scripts.
 - What a frame of a page loads by itself no longer counts as the page's own
   answer, which gave a wrong status or let the page run into the time limit.
+- `greppy web read` without an address never replaces the browser process first.
+  With much memory in use it did, and then found no page to read.
+- When the browser process is replaced for its memory, the other open tabs, also
+  those of other sessions, are put aside and come back when they are asked for.
+  They were lost.
+- A tab that comes back is loaded under the network rules of its session, and
+  `web tab select` shows the page at once.
+- An answer of the model that has arrived whole is used, however the connection
+  ends. It was thrown away and asked for again.
+- The status of a page is that of its document. After a refused question about
+  cookies it could be that of a script which asked for the same address.
+- A click on "ablehnen" takes no button on which that is only a part, such as
+  "ablehnen und bezahlen", and a hidden button no longer delays it by seconds.
+- A folder counts as handed in only with a file that the commit holds. One that
+  was emptied, or holds only what Git leaves out, passed.
+- A run that the model breaks off reports the turns and tokens it has used. It
+  reported none.
+- After the check command of `--deliver` the files are looked at once more. The
+  command could spoil them, and the result was still "done".
+- How much of a long PDF is read depends on the work it takes and no longer on
+  what else the machine does. A busy one could show 388 of 449 pages.
+- A look at a page that has little time does not wait for a file to be read for
+  longer than that.
+- Of a file that has to be asked for again each time, the browser keeps the last
+  answer. It kept all of them.
+- A click on a page that is still being built is repeated for up to four seconds.
+  Its eight tries could be over in a tenth of a second.
 
 ### Changed
 
@@ -132,6 +115,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   its last use. Each update left 180 MB behind for two weeks.
 - When the last file of a `--deliver` contract is written, its answer also says
   that every file to hand in is there.
+- In `greppy web do "click @1" :: observe` the page is shown once and not twice.
+  In measured researches this was 8 % of all new input. What was there only right
+  after the step is still named. Steps are reported in a line each.
+- A long PDF is read without listing all of its pages again for every page.
+- The pages of a file are put into the browser at once. They were laid out and
+  drawn anew after each one, which took most of the time of a long catalogue.
+- A page lists only those links that its controls do not show already, and not
+  all of them again because of one.
 
 ## [0.4.14] — 2026-12-26
 
