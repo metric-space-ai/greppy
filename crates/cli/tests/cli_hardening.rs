@@ -354,7 +354,8 @@ fn a_browser_chain_without_do_runs_as_a_chain_and_never_as_system_grep() {
     // the chain ended there.
     assert_eq!(code, 30, "{out}\n{err}");
     assert!(out.contains("NO_SESSION"), "{out}");
-    assert!(out.contains("\"steps_total\":2"), "{out}");
+    assert!(out.contains("step 1/2 fill: FAILED (exit 30)"), "{out}");
+    assert!(out.contains("chain: 1/2 steps executed, 1 failed"), "{out}");
     for output in [&out, &err] {
         assert!(!output.contains("ignoring"), "{output}");
         assert!(!output.contains("grep:"), "{output}");
