@@ -6736,7 +6736,10 @@ impl Daemon {
                 .unwrap_or("")
                 .to_string();
         }
-        if let Ok(value) = self.engine_call("page.content", json!({ "page": page_id })) {
+        // An address is opened again; only what has none is kept as it stands.
+        let content = (!crate::tab_swap::restore_via_navigation(&snapshot.url))
+            .then(|| self.engine_call("page.content", json!({ "page": page_id })));
+        if let Some(Ok(value)) = content {
             if let Some(html) = value.get("html").and_then(|html| html.as_str()) {
                 let (html, truncated) = crate::tab_swap::cap_html(html.to_string());
                 snapshot.html = html;
