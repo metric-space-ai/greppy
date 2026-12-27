@@ -407,10 +407,8 @@ fn reap_orphaned_greppy_web_temps() {
                 continue;
             }
             let stem = name.trim_end_matches(".sock");
-            let Some(pid_text) = stem.rsplit('-').next() else {
-                continue;
-            };
-            let Ok(pid) = pid_text.parse::<u32>() else {
+            // A folder of a worker has a number of its own after the process.
+            let Some(pid) = stem.split('-').find_map(|part| part.parse::<u32>().ok()) else {
                 continue;
             };
             if pid == self_pid || pid_alive(pid) {
@@ -14972,7 +14970,8 @@ fn pages_read_before_do_not_use_up_the_network_budget() {
         let read = call("web.read", json!({ "session_id": id, "url": url }));
         assert_eq!(read["source"]["partial"], json!(false), "{round}: {}", read["source"]["reason"]);
     }
-    for round in 0..4 {
+    // Whether such a page is announced before it is asked for depends on the moment.
+    for round in 0..40 {
         let link = json!({ "type": "css", "value": "#next" });
         call("web.click", json!({ "session_id": id, "selector": link }));
         let read = call("web.read", json!({ "session_id": id }));

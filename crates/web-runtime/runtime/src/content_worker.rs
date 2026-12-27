@@ -896,7 +896,9 @@ impl WebViewDelegate for Delegate {
             if !load.request.is_redirect && !promoted {
                 self.main_frame_navigation_epoch
                     .set(self.main_frame_navigation_epoch.get().wrapping_add(1));
-                // Also when a click or a script leads there.
+            }
+            if !load.request.is_redirect {
+                // Also when a click or a script leads there, announced or not.
                 self.observed_network.set(0);
                 self.budget_exhausted.set(false);
             }
