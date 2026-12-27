@@ -13,7 +13,8 @@ pub const ROLE: &str = "reader";
 const NAME: &str = "GREPPY_WEB_FILE_NAME";
 const PARENT: &str = "GREPPY_WEB_FILE_PARENT";
 /// The reader itself stops earlier and hands over the pages it has.
-const READING_TIME: Duration = Duration::from_secs(25);
+const READING_TIME: Duration = Duration::from_secs(45);
+const READING_PROCESSOR_SECONDS: u64 = 30;
 /// Address space beyond what the program has when it starts.
 #[cfg(target_os = "linux")]
 const READING_MEMORY: u64 = 1024 * 1024 * 1024;
@@ -57,7 +58,7 @@ fn set_limits() {
         let _ = unsafe { libc::setrlimit(what, &most) };
     };
     limit(libc::RLIMIT_CORE, 0);
-    limit(libc::RLIMIT_CPU, READING_TIME.as_secs() + 5);
+    limit(libc::RLIMIT_CPU, READING_PROCESSOR_SECONDS);
     #[cfg(target_os = "linux")]
     {
         // Should memory run out all the same, this process is the one to go.

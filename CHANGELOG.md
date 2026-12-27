@@ -25,6 +25,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   reported none.
 - After the check command of `--deliver` the files are looked at once more. The
   command could spoil them, and the result was still "done".
+- How much of a long PDF is read depends on the work it takes and no longer on
+  what else the machine does. A busy one could show 388 of 449 pages.
 - A look at a page that has little time does not wait for a file to be read for
   longer than that.
 - Of a file that has to be asked for again each time, the browser keeps the last

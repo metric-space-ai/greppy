@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 /// Text beyond this is left to the stored file.
 const SHOWN_BYTES: usize = 2 * 1024 * 1024;
 const EXTRACTION_TIME: Duration = Duration::from_secs(20);
+/// The same by the clock, which runs on while other programs have the processor.
+const EXTRACTION_PATIENCE: Duration = Duration::from_secs(40);
 /// What a page or a drawing of a PDF consists of, unpacked. Reading it takes
 /// about seventy times as much memory.
 const PDF_CONTENT_BYTES: u64 = 10 * 1024 * 1024;
@@ -94,6 +96,16 @@ fn is_pdf(bytes: &[u8]) -> bool {
         .any(|window| window == b"%PDF-")
 }
 
+/// What this process has used of the processor.
+fn processor_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
     let (send, receive) = mpsc::sync_channel(1);
     // Deeply nested files need a deep stack, and a malformed one may panic.
@@ -107,8 +119,15 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
         headings: Vec::new(),
     };
     let damaged = "Its text cannot be read; the file is damaged or unusual.";
-    let until = Instant::now() + EXTRACTION_TIME;
-    let next = || receive.recv_timeout(until.saturating_duration_since(Instant::now()));
+    let (began, used) = (Instant::now(), processor_time());
+    let next = || loop {
+        let part = receive.recv_timeout(Duration::from_millis(100));
+        let is_over = began.elapsed() >= EXTRACTION_PATIENCE
+            || processor_time().saturating_sub(used) >= EXTRACTION_TIME;
+        if !matches!(part, Err(mpsc::RecvTimeoutError::Timeout)) || is_over {
+            break part;
+        }
+    };
     let (count, whole) = match next() {
         Ok(PdfPart::Count(count, whole)) => (count, whole),
         Ok(PdfPart::Encrypted) => {
