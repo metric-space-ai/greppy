@@ -248,15 +248,6 @@ fn remaining_fields(out: &mut String, result: &Value, actions: &[Value], text: &
             | "actionable_schema" => true,
             "ref_count" => value.as_u64() == Some(actions.len() as u64),
             "refs_truncated" => value == &Value::Bool(false),
-            "links" => value.as_array().is_some_and(|links| {
-                links.iter().all(|link| {
-                    // One without words, such as a jump to the top, helps nobody.
-                    squeezed(&link["text"]).is_empty() && link["href"].is_string()
-                        || actions
-                            .iter()
-                            .any(|control| control["href"] == link["href"])
-                })
-            }),
             "headings" => value.as_array().is_some_and(|headings| {
                 headings
                     .iter()
@@ -265,6 +256,20 @@ fn remaining_fields(out: &mut String, result: &Value, actions: &[Value], text: &
             _ => false,
         };
         if said || value.is_null() || value == &json!([]) {
+            continue;
+        }
+        if let ("links", Some(links)) = (key.as_str(), value.as_array()) {
+            let new = links.iter().filter(|link| {
+                // One without words, such as a jump to the top, helps nobody.
+                !(squeezed(&link["text"]).is_empty() && link["href"].is_string()
+                    || actions
+                        .iter()
+                        .any(|control| control["href"] == link["href"]))
+            });
+            let new: Vec<_> = new.collect();
+            if !new.is_empty() {
+                out.push_str(&format!("{}: {}\n", quote(key), json!(new)));
+            }
             continue;
         }
         if key == "working_scope" {

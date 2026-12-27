@@ -504,9 +504,12 @@ impl Client {
         let mut read_buf = [0u8; 4096];
 
         loop {
-            let n = reader
-                .read(&mut read_buf)
-                .map_err(|e| ClientError::Transport(format!("read model response: {e}")))?;
+            let n = match reader.read(&mut read_buf) {
+                Ok(n) => n,
+                // The answer is there; how the connection ends says nothing.
+                Err(_) if assembler.stopped && byte_buf.is_empty() => 0,
+                Err(e) => return Err(ClientError::Transport(format!("read model response: {e}"))),
+            };
             if n == 0 {
                 break;
             }
@@ -912,6 +915,8 @@ struct TurnAssembler {
     usage: Usage,
     seen_message_start: bool,
     seen_terminal: bool,
+    /// After `message_stop`, which ends the stream.
+    stopped: bool,
     /// Index of the next text/thinking block opened by a delta (silent starts
     /// do not carry an index into the assembler; we track via BlockFinished).
     next_soft_index: usize,
@@ -927,6 +932,7 @@ impl TurnAssembler {
             usage: Usage::default(),
             seen_message_start: false,
             seen_terminal: false,
+            stopped: false,
             next_soft_index: 0,
         }
     }
@@ -1028,6 +1034,7 @@ impl TurnAssembler {
                 "terminal event while a content block is open".to_string(),
             ));
         }
+        self.stopped = true;
         self.seen_terminal = true;
         Ok(())
     }
@@ -1301,6 +1308,33 @@ mod tests {
             assert!(!events
                 .iter()
                 .any(|event| matches!(event, StreamEvent::Finished { .. })));
+        }
+    }
+
+    /// What the model said is not asked for again because of how the
+    /// connection ended.
+    #[test]
+    fn an_answer_that_is_complete_survives_a_broken_connection() {
+        struct Broken<'a>(&'a [u8]);
+        impl Read for Broken<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.read(buffer) {
+                    Ok(0) => Err(std::io::Error::other("connection reset")),
+                    read => read,
+                }
+            }
+        }
+        let fixture = include_str!("../tests/fixtures/glm-parallel-tools.sse");
+        let read = |body: &str| {
+            Client::new("http://127.0.0.1:9", "test")
+                .consume_sse(&mut Broken(body.as_bytes()), &mut |_| {})
+        };
+        let whole = consume_sse_for_test(fixture.as_bytes(), fixture.len(), 1000).unwrap();
+        assert_eq!(read(fixture).unwrap(), whole.0);
+        let (before_stop, _) = fixture.split_once("event: message_stop").unwrap();
+        let (within, _) = fixture.split_once("event: content_block_stop").unwrap();
+        for part in [before_stop, within] {
+            assert!(matches!(read(part), Err(ClientError::Transport(_))));
         }
     }
 

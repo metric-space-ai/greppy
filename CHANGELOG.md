@@ -13,6 +13,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   They were lost.
 - A tab that comes back is loaded under the network rules of its session, and
   `web tab select` shows the page at once.
+- An answer of the model that has arrived whole is used, however the connection
+  ends. It was thrown away and asked for again.
 - A click on a page that is still being built is repeated for up to four seconds.
   Its eight tries could be over in a tenth of a second.
 
@@ -21,6 +23,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - In `greppy web do "click @1" :: observe` the page is shown once and not twice.
   In measured researches this was 8 % of all new input. What was there only right
   after the step is still named. Steps are reported in a line each.
+- A page lists only those links that its controls do not show already, and not
+  all of them again because of one.
 
 ## [0.4.15] — 2026-12-27
 

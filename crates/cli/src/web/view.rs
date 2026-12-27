@@ -2088,6 +2088,17 @@ mod tests {
             !first.contains("\"links\"") && !first.contains("name_source"),
             "{first}"
         );
+        // One more link does not bring back those that are there already.
+        let mut more = payload.clone();
+        more["result"]["text"] = json!("Short.");
+        more["result"]["actionables"] = json!([payload["result"]["actionables"][0]]);
+        more["result"]["links"] = json!([{"href":"https://a.test/wiki/Gr%C3%BCndung_1?q=a%20b",
+            "text":"Entry 1"}, {"href":"https://b.test/x", "text":"Elsewhere"}]);
+        let more = render(&more, scope(), tempfile::tempdir().unwrap().path()).unwrap();
+        assert!(
+            more.contains(r#""links": [{"href":"https://b.test/x","text":"Elsewhere"}]"#),
+            "{more}"
+        );
 
         // Every other control is in the pages that follow.
         let mut all = first.clone();
