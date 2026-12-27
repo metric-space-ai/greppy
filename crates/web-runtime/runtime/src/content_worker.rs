@@ -5582,9 +5582,11 @@ impl ContentEngine {
         let shown: crate::files::Shown =
             serde_json::from_value(params["shown"].clone()).map_err(io::Error::other)?;
         delegate.shown_files.borrow_mut().insert(id);
+        // Built aside and put in at once: the engine lays out and draws a
+        // document after every call, with all the pages it has by then.
         let start = format!(
-            "document.title = {}; document.body.replaceChildren(); \
-             document.body.appendChild(document.createElement('p')).textContent = {}; true",
+            "document.title = {}; window.greppyFile = document.createDocumentFragment(); \
+             greppyFile.appendChild(document.createElement('p')).textContent = {}; true",
             js_text(&name)?,
             js_text(&shown.note)?
         );
@@ -5600,17 +5602,18 @@ impl ContentEngine {
                 heading
             } else {
                 format!(
-                    "document.body.appendChild(document.createElement('h2')).textContent = {};",
+                    "greppyFile.appendChild(document.createElement('h2')).textContent = {};",
                     js_text(&heading)?
                 )
             };
             let add = format!(
-                "{heading} var part = document.body.appendChild(document.createElement('div')); \
+                "{heading} var part = greppyFile.appendChild(document.createElement('div')); \
                  part.style.whiteSpace = 'pre-wrap'; part.textContent = {}; true",
                 js_text(page)?
             );
             self.evaluate(webview.clone(), &add)?;
         }
+        self.evaluate(webview, "document.body.replaceChildren(greppyFile); delete window.greppyFile; true")?;
         Ok(())
     }
 

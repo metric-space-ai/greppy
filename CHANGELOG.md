@@ -32,6 +32,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   In measured researches this was 8 % of all new input. What was there only right
   after the step is still named. Steps are reported in a line each.
 - A long PDF is read without listing all of its pages again for every page.
+- The pages of a file are put into the browser at once. They were laid out and
+  drawn anew after each one, which took most of the time of a long catalogue.
 - A page lists only those links that its controls do not show already, and not
   all of them again because of one.
 
