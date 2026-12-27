@@ -15,6 +15,7 @@ const PDF_PAGE_BYTES: u64 = 8 * 1024 * 1024;
 const PDF_PART_BYTES: u64 = 4 * PDF_PAGE_BYTES;
 const UNREADABLE_PAGE: &str = "(The text of this page cannot be read.)";
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Shown {
     /// What the reader should know about the text, or in place of one.
     pub note: String,
@@ -413,7 +414,7 @@ fn fitted(pages: Vec<String>) -> (Vec<String>, bool) {
     (kept, false)
 }
 
-fn readable_size(bytes: usize) -> String {
+pub(crate) fn readable_size(bytes: usize) -> String {
     match bytes {
         0..=1023 => format!("{bytes} bytes"),
         1024..=1_048_575 => format!("{} KB", bytes.div_ceil(1024)),

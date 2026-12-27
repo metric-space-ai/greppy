@@ -2,7 +2,7 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
-## [0.4.15] — 2026-12-26
+## [0.4.15] — 2026-12-27
 
 ### Added
 
@@ -19,9 +19,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Fixed
 
-- One damaged page no longer hides the pages of a PDF after it. A page whose
-  content unpacks to a very large size is left out, and says so, instead of
-  filling the memory. Office files have the same kind of limits.
+- PDF and office files are read in a process of their own with a limit on time
+  and memory. A small file could fill the memory, or end the browser together
+  with the pages that were open. What is too large to read is left out, and
+  says so; one damaged page no longer hides the pages of a PDF after it.
 - "Reject non-essential cookies" and its like are recognised as a refusal, and
   so is saving a selection in which nothing optional is chosen. The window
   stayed over the page before.

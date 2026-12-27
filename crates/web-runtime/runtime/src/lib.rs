@@ -29,9 +29,11 @@ mod operation_control;
 mod heartbeat_inbox;
 #[cfg(unix)]
 mod fork_exec_window;
-#[cfg(any(feature = "content-runtime", test))]
+#[cfg(any(unix, feature = "content-runtime", test))]
 mod files;
-#[cfg(any(feature = "content-runtime", test))]
+#[cfg(unix)]
+pub mod file_reader;
+#[cfg(any(unix, feature = "content-runtime", test))]
 mod office;
 mod locator_diagnostics;
 mod wait_contract;

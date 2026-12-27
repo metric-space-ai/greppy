@@ -3965,9 +3965,16 @@ impl ContentEngine {
                     other => Err(io::Error::other(format!("content returned {other:?}"))),
                 }
             }
+            "page.showFile" => {
+                let page_id = required_str(&params, "page")?;
+                self.show_file(&page_id, &params)?;
+                Ok(json!({}))
+            }
             "page.textToFile" => {
                 let page_id = required_str(&params, "page")?;
-                self.show_file(&page_id)?;
+                if let Some(file) = self.unread_file(&page_id)? {
+                    return Ok(json!({ "unread_file": file }));
+                }
                 let path = PathBuf::from(required_str(&params, "path")?);
                 let capability = required_str(&params, "capability")?;
                 authorize_text_transfer(
@@ -4066,7 +4073,9 @@ impl ContentEngine {
                         detail
                     }));
                 }
-                self.show_file(&page_id)?;
+                if let Some(file) = self.unread_file(&page_id)? {
+                    return Ok(json!({ "unread_file": file }));
+                }
                 // Read/research only need this metadata before their existing
                 // bounded text transfer. Do not build an unused observation
                 // (layout text, headings, links, scopes and refs) for them.
@@ -4381,6 +4390,10 @@ impl ContentEngine {
                     serde_json::to_string(&source).map_err(io::Error::other)?
                 );
                 evaluate_serialized(self.evaluate(webview, &script)?)
+            }
+            "locator.nothingChosen" => {
+                let nothing = self.locator_eval(&params, crate::consent::NOTHING_CHOSEN_JS)?;
+                Ok(json!({ "nothing": matches!(nothing, JSValue::Boolean(true)) }))
             }
             "locator.evaluateAll" => {
                 let source = required_str(&params, "source")?;
@@ -5469,9 +5482,9 @@ impl ContentEngine {
         self.spin_all_event_loops();
     }
 
-    /// Puts what can be read of a file in place of the empty document that
-    /// the engine makes for it.
-    fn show_file(&self, page_id: &str) -> io::Result<()> {
+    /// The file that came in place of a page and is not shown yet. The daemon
+    /// has it read and then calls `page.showFile`.
+    fn unread_file(&self, page_id: &str) -> io::Result<Option<serde_json::Value>> {
         let (webview, delegate) = self.page(page_id)?.clone();
         // The document stands as soon as the first bytes of the file are here.
         let arriving = || {
@@ -5480,12 +5493,12 @@ impl ContentEngine {
             delegate.awaited_answers.borrow().iter().any(|(known, _)| Some(known.as_str()) == fetch)
         };
         if delegate.download_files.borrow().is_empty() && !arriving() {
-            return Ok(());
+            return Ok(None);
         }
         let is_placeholder = "!!document.body && document.body.children.length === 1 && \
              /^(Unknown content type \\(.*\\)\\.|This file is still arriving.*)$/.test(document.body.textContent.trim())";
         if !matches!(self.evaluate(webview.clone(), is_placeholder)?, JSValue::Boolean(true)) {
-            return Ok(());
+            return Ok(None);
         }
         let wake = self.wake_for_webview(&webview);
         if !self.spin_until_on(&wake, FILE_ARRIVAL, || !arriving())? {
@@ -5494,7 +5507,7 @@ impl ContentEngine {
                 "document.body.children[0].textContent = 'This file is still arriving; \
                  it is large or its server is slow. Read this page again to see it.'; true",
             )?;
-            return Ok(());
+            return Ok(None);
         }
         let current = delegate.current_main_frame_request.borrow().clone();
         let url = webview.url().map(|url| url.to_string());
@@ -5508,33 +5521,37 @@ impl ContentEngine {
                     || row["url"].as_str().is_some_and(|at| url.as_deref() == Some(at))
             })
             .cloned();
-        let Some(row) = row else { return Ok(()) };
+        let Some(row) = row else { return Ok(None) };
         let id = row["requestId"].as_str().unwrap_or_default().to_owned();
         if delegate.shown_files.borrow().contains(&id) {
-            return Ok(());
+            return Ok(None);
         }
-        delegate.shown_files.borrow_mut().insert(id.clone());
-        let name = row["suggestedFilename"].as_str().unwrap_or("download");
         let path = delegate
             .download_files
             .borrow()
             .get(&id)
             .and_then(|download| download.path.clone());
-        let shown = match path {
-            Some(path) => crate::files::shown(name, &std::fs::read(path)?),
-            None => crate::files::Shown {
-                note: format!(
-                    "File {name}. It was not stored: {}",
-                    row["failure"].as_str().unwrap_or("no copy was kept")
-                ),
-                pages: Vec::new(),
-                headings: Vec::new(),
-            },
-        };
+        Ok(Some(json!({
+            "id": id,
+            "name": row["suggestedFilename"].as_str().unwrap_or("download"),
+            "path": path,
+            "failure": row["failure"],
+        })))
+    }
+
+    /// Puts what can be read of a file in place of the empty document that
+    /// the engine makes for it.
+    fn show_file(&self, page_id: &str, params: &serde_json::Value) -> io::Result<()> {
+        let (webview, delegate) = self.page(page_id)?.clone();
+        let id = required_str(params, "id")?;
+        let name = required_str(params, "name")?;
+        let shown: crate::files::Shown =
+            serde_json::from_value(params["shown"].clone()).map_err(io::Error::other)?;
+        delegate.shown_files.borrow_mut().insert(id);
         let start = format!(
             "document.title = {}; document.body.replaceChildren(); \
              document.body.appendChild(document.createElement('p')).textContent = {}; true",
-            js_text(name)?,
+            js_text(&name)?,
             js_text(&shown.note)?
         );
         self.evaluate(webview.clone(), &start)?;

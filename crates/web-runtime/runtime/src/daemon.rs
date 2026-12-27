@@ -2956,7 +2956,17 @@ impl Daemon {
                 if let Some(name) = refused {
                     result["cookies"] = json!(format!("refused: {name}"));
                     if result["url"].is_string() && state["url"].is_string() {
+                        let same = without_fragment(&result["url"]) == without_fragment(&state["url"]);
                         result["url"] = state["url"].clone();
+                        if !same && result["status"].is_number() {
+                            // The first answer was that of the question's own page.
+                            let status = self.http_status_of(page, &state["url"]);
+                            result["status"] = json!(status);
+                            if result["ok"].is_boolean() {
+                                let ok = status.is_none_or(|status| (200..300).contains(&status));
+                                result["ok"] = json!(ok);
+                            }
+                        }
                     }
                 }
             }
@@ -3083,6 +3093,18 @@ impl Daemon {
     /// browsers do it: what was asked for is behind it. Returns the page after
     /// that and the name of the button. Nothing is ever agreed to, and without
     /// such a button the question stays.
+    /// The last answer for this address; others belong to pictures and frames.
+    fn http_status_of(&mut self, page: &str, url: &Value) -> Option<u64> {
+        let address = |url: &Value| Some(url.as_str()?.split('#').next()?.to_owned());
+        let wanted = address(url)?;
+        let recorded = self
+            .engine_call("page.responses", json!({ "page": page }))
+            .ok()?;
+        let rows = recorded["responses"].as_array()?.iter().rev();
+        rows.filter(|row| address(&row["url"]).as_ref() == Some(&wanted))
+            .find_map(|row| row["status"].as_u64())
+    }
+
     fn refuse_consent(
         &mut self,
         session_id: &str,
@@ -3109,6 +3131,13 @@ impl Daemon {
         let Some(selector) = self.observed_selector(session_id, page, reference) else {
             return (state, None);
         };
+        if !crate::consent::is_refusal(&name) {
+            let asked = json!({ "page": page, "selector": selector });
+            let nothing = self.engine_call("locator.nothingChosen", asked);
+            if !nothing.is_ok_and(|answer| answer["nothing"] == true) {
+                return (state, None);
+            }
+        }
         // Such a page is left with the click, which may take that long to say so
         // or not say it at all.
         let on_its_own_page = crate::consent::is_consent_page(&state);
@@ -4781,7 +4810,21 @@ impl Daemon {
             Err(error) if is_no_match(&error) => error,
             outcome => return (outcome, false),
         };
+        // Who wants to refuse must not get "Reject and subscribe".
+        let is_refusal = crate::consent::is_refusal_target(&params["selector"]);
         attempt["selector"] = looser;
+        if is_refusal {
+            let named = json!({ "page": params["page"], "selector": attempt["selector"] });
+            let says = self.engine_call("locator.allTextContents", named).ok();
+            let says = says.as_ref().and_then(|it| it["values"].as_array());
+            let refuses = |text: &Value| text.as_str().is_some_and(crate::consent::is_refusal);
+            if !says.is_some_and(|texts| texts.iter().all(refuses)) {
+                attempt["selector"] = Value::Null;
+            }
+        }
+        if attempt["selector"].is_null() {
+            return (self.engine_call(click, params), false);
+        }
         attempt["absentMs"] = json!(0);
         let unclear = match self.engine_call(click, attempt) {
             Err(error) => error,
@@ -5754,20 +5797,7 @@ impl Daemon {
         let recorded = self
             .engine_call("page.requests", json!({ "page": page }))
             .unwrap_or_else(|_| json!({ "requests": [] }));
-        let responses = self
-            .engine_call("page.responses", json!({ "page": page }))
-            .ok()
-            .and_then(|value| value.get("responses").cloned())
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        // The page's own answer; the last one may belong to one of its pictures.
-        let shown_url = tree["url"].as_str().and_then(|url| url.split('#').next());
-        let http_status = responses
-            .iter()
-            .rev()
-            .filter(|row| row["url"].as_str().and_then(|url| url.split('#').next()) == shown_url)
-            .find_map(|row| row["status"].as_u64())
-            .or(arrival_status);
+        let http_status = self.http_status_of(page, &tree["url"]).or(arrival_status);
         if text.trim().is_empty() {
             if let Some(reason) = &partial_reason {
                 if crate::text_mode::degrade_reason(reason).is_none() {
@@ -6033,7 +6063,66 @@ impl Daemon {
         self.engine_call_timed_with_recovery(method, params, timeout, true)
     }
 
+    /// The call, once more after a file that came in place of a page is shown.
     fn engine_call_timed_with_recovery(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        recover_worker: bool,
+    ) -> Result<serde_json::Value, String> {
+        if !matches!(method, "page.observe" | "page.textToFile") {
+            return self.engine_call_once(method, params, timeout, recover_worker);
+        }
+        let mut result = self.engine_call_once(method, params.clone(), timeout, recover_worker)?;
+        for _ in 0..3 {
+            let file = &result["unread_file"];
+            if file.is_null() {
+                return Ok(result);
+            }
+            let show = json!({
+                "page": params["page"], "id": file["id"], "name": file["name"],
+                "shown": self.read_file(file),
+            });
+            self.engine_call_once("page.showFile", show, timeout, recover_worker)?;
+            result = self.engine_call_once(method, params.clone(), timeout, recover_worker)?;
+        }
+        Err("the page is replaced by one file after the other".to_owned())
+    }
+
+    fn read_file(&self, file: &Value) -> crate::files::Shown {
+        let name = file["name"].as_str().unwrap_or("download");
+        let read = || -> io::Result<crate::files::Shown> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let folder = self
+                .content
+                .temp_dir()
+                .ok_or_else(|| io::Error::other("no copy was kept"))?;
+            let path = file["path"].as_str().ok_or_else(|| {
+                io::Error::other(file["failure"].as_str().unwrap_or("no copy was kept").to_owned())
+            })?;
+            // Only what this browser has stored itself.
+            let path = std::path::Path::new(path).canonicalize()?;
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            if !path.starts_with(folder.canonicalize()?) || !opened.metadata()?.is_file() {
+                return Err(io::Error::other("it is not where files are kept"));
+            }
+            let patience = self.workflow_deadline.map_or(Duration::from_secs(60), |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            crate::file_reader::read(name, opened, patience)
+        };
+        read().unwrap_or_else(|error| crate::files::Shown {
+            note: format!("File {name}. It was not stored: {error}"),
+            pages: Vec::new(),
+            headings: Vec::new(),
+        })
+    }
+
+    fn engine_call_once(
         &mut self,
         method: &str,
         params: serde_json::Value,

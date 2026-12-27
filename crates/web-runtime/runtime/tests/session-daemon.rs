@@ -3937,6 +3937,13 @@ customElements.define('cookie-box', class extends HTMLElement {
     }
 }
 
+/// Where the table of objects of this PDF starts.
+fn table_of(pdf: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(pdf);
+    let after = text.rsplit("startxref\n").next().unwrap();
+    after.lines().next().unwrap().parse().unwrap()
+}
+
 #[test]
 fn files_and_new_tabs_reach_the_reader() {
     use std::io::{Read, Write};
@@ -3961,6 +3968,31 @@ fn files_and_new_tabs_reach_the_reader() {
     pdf.push_str(&format!("trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n{table}\n%%EOF"));
     let pdf = pdf.into_bytes();
     let served = pdf.clone();
+    // A megabyte that stands for a list of more numbers than fit into the
+    // memory the reader may use.
+    let bomb = {
+        let packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut packed = packed;
+        for _ in 0..250 {
+            packed.write_all(&b"1 ".repeat(1 << 19)).unwrap();
+        }
+        let packed = packed.finish().unwrap();
+        let about = format!(
+            "6 0 obj\n<</Type/ObjStm/N 1/First 262144000/Filter/FlateDecode/Length {}>>\nstream\n",
+            packed.len()
+        );
+        let mut file = pdf.clone();
+        let table = file.len();
+        file.extend(about.as_bytes());
+        file.extend(packed);
+        file.extend(b"\nendstream\nendobj\n");
+        let start = file.len();
+        file.extend(
+            format!("xref\n6 1\n{table:010} 00000 n \ntrailer\n<</Size 7/Root 1 0 R/Prev {old}>>\nstartxref\n{start}\n%%EOF", old = table_of(&pdf))
+                .as_bytes(),
+        );
+        file
+    };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture port");
     let page = format!("http://{}/", listener.local_addr().unwrap());
@@ -3975,6 +4007,7 @@ fn files_and_new_tabs_reach_the_reader() {
                 "/" => ("text/html", br##"<!DOCTYPE html><title>start</title><p>Start page</p>
 <a href="/other" target="_blank">New window</a><a href="/Bericht%202025.pdf">Report</a>
 <a href="/table.xlsx">Table</a><button onclick="window.open('/third')">Script window</button>
+<button onclick="this.after('Mark set')">Set a mark</button>
 <a href="/save">Accept</a>Loose words<div id="host"></div>
 <script>var code = "Start page, Loose words"; host.attachShadow({mode: "open"}).innerHTML = "<i>In a component</i>"</script>"##.to_vec()),
                 "/other" => ("text/html", b"<title>other</title><p>Other page</p>".to_vec()),
@@ -3983,6 +4016,7 @@ fn files_and_new_tabs_reach_the_reader() {
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     b"PK\x03\x04\0\xff".to_vec(),
                 ),
+                "/bomb.pdf" => ("application/pdf", bomb.clone()),
                 _ => ("application/pdf", served.clone()),
             };
             // As consent pages do: the way on, with the type of a file.
@@ -4084,6 +4118,17 @@ fn files_and_new_tabs_reach_the_reader() {
         assert_eq!(found["count"].as_f64(), Some(count), "{query} {found}");
         assert_eq!(found["nodes"][0]["tag"].as_str(), tag, "{query} {found}");
     }
+
+    // A file that takes more than there is ends only the process that reads
+    // it: the other page is still as it was, not loaded again.
+    call("web.goto", json!({ "session_id": id, "url": page }));
+    assert!(text(&click("Set a mark")).contains("Mark set"));
+    click("New window");
+    let bomb = call("web.goto", json!({ "session_id": id, "url": format!("{page}bomb.pdf") }));
+    assert!(text(&bomb).contains("Its text cannot be shown"), "{bomb}");
+    call("web.tab.close", json!({ "session_id": id }));
+    let marked = call("web.observe", json!({ "session_id": id }));
+    assert!(marked.to_string().contains("Mark set"), "{marked}");
 
     // A redirect that names the type of a file is no file.
     let accepted = click("Accept");
@@ -5167,12 +5212,26 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
             let deaf = if line.starts_with("GET /deaf") { "let deaf = true;\
                 addEventListener('click', () => setTimeout(() => deaf = false, 200));" }
                 else { "let deaf = false;" };
+            // To save a choice refuses only while nothing at all is chosen.
+            let save = "<button onclick=\"done('saved')\">Auswahl speichern</button>";
+            let news = "<label><input type=checkbox>News</label>";
+            let buttons = match line.split_whitespace().nth(1).unwrap_or("/") {
+                "/save" => format!("{news}{save}"),
+                "/save-radio" => format!("{news}<label><input type=radio checked>All</label>{save}"),
+                "/save-list" => format!("{news}<select><option>All</option></select>{save}"),
+                "/save-hidden" => format!("{news}<input type=checkbox checked hidden>{save}"),
+                "/save-closed" => format!("{news}<div hidden><i role=switch aria-checked=true></i></div>{save}"),
+                _ => "<button onclick=\"done('agreed')\">Alle akzeptieren</button>\
+                     <button onclick=\"done('refused')\">Alles ablehnen</button>".to_owned(),
+            };
+            // The words of a refusal on a button that does more than that.
+            let pay = if line.starts_with("GET /pay") {
+                "<button onclick=\"said.textContent='paid'\">Alles ablehnen und bezahlen</button>"
+            } else { "" };
             let body = format!(
                 "<!DOCTYPE html><title>Firm</title><p>Main Street 1</p>\
-                 <a href='/other'>Other</a><p id=said>nothing</p>\
-                 <div id=ask {hidden} role=dialog aria-modal=true><p>{question}</p>\
-                 <button onclick=\"done('agreed')\">Alle akzeptieren</button>\
-                 <button onclick=\"done('refused')\">Alles ablehnen</button></div>\
+                 <a href='/other'>Other</a><p id=said>nothing</p>{pay}\
+                 <div id=ask {hidden} role=dialog aria-modal=true><p>{question}</p>{buttons}</div>\
                  <script>{deaf} function done(what) {{ if (deaf) return; said.textContent = what;\
                  setTimeout(() => ask.remove(), 700) }}</script>"
             );
@@ -5241,6 +5300,21 @@ fn a_question_about_cookies_is_refused_and_out_of_the_way() {
     assert!(covered(&kept) && kept["cookies"].is_null(), "{kept}");
     let answered = click("alle akzeptieren");
     assert!(!covered(&answered), "{answered}");
+
+    let saved = open("/save", json!(null));
+    assert_eq!(saved["cookies"], "refused: Auswahl speichern", "{saved}");
+    for path in ["/save-radio", "/save-list", "/save-hidden", "/save-closed"] {
+        let asks = open(path, json!(null));
+        assert!(covered(&asks) && asks["cookies"].is_null(), "{path}: {asks}");
+    }
+
+    // With the question gone, its words are left only on another button.
+    let paid = open("/pay", json!(null));
+    assert_eq!(paid["cookies"], "refused: Alles ablehnen", "{paid}");
+    let words = json!({ "type": "text", "value": "Alles ablehnen" });
+    let clicked = call("web.click", json!({ "session_id": id, "selector": words }));
+    assert_eq!(clicked["cookies"], "already refused when the page was opened", "{clicked}");
+    assert!(!clicked["page_state"]["snapshot"]["text"].to_string().contains("paid"), "{clicked}");
 
     // Another dialog with the same buttons is not answered.
     let friends = open("/friends", json!(null));

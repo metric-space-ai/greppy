@@ -231,9 +231,17 @@ pub(crate) fn refusal(state: &Value) -> Option<(u64, String)> {
                 && is_inside(control)
         })
         .collect();
-    // With nothing chosen, to save the choice refuses all of it.
-    let nothing_is_chosen =
-        !choices.is_empty() && choices.iter().all(|control| control["checked"] == false);
+    // With nothing chosen, to save the choice refuses all of it. One of several
+    // answers, a list or a slider always has something chosen.
+    let is_open = |control: &Value| {
+        matches!(
+            control["role"].as_str(),
+            Some("radio" | "menuitemradio" | "combobox" | "listbox" | "option" | "slider" | "spinbutton")
+        ) && is_inside(control)
+    };
+    let nothing_is_chosen = !choices.is_empty()
+        && choices.iter().all(|control| control["checked"] == false)
+        && !controls.iter().any(is_open);
     let saves = |name: &str| {
         let name = name.to_lowercase();
         nothing_is_chosen && SAVE.contains(&name.split_whitespace().collect::<Vec<_>>().join(" ").as_str())
@@ -253,6 +261,27 @@ pub(crate) fn refusal(state: &Value) -> Option<(u64, String)> {
     });
     find(&is_refusal).or_else(|| find(&saves))
 }
+
+/// Asked of the button that saves a choice: whether the page has anything
+/// chosen around it, seen or not. Sites hide the real boxes behind drawn ones.
+pub(crate) const NOTHING_CHOSEN_JS: &str = r#"
+  const up = (el) => el.parentElement || (el.getRootNode() || {}).host || null;
+  let around = nodes[0];
+  for (let el = nodes[0]; el; el = up(el)) {
+    if (el.matches('dialog, [role=dialog], [role=alertdialog], [aria-modal=true]')) { around = el; break; }
+    around = el;
+  }
+  const chosen = (root) => [...root.querySelectorAll('*')].some((el) => {
+    if (el.shadowRoot && chosen(el.shadowRoot)) return true;
+    const role = el.getAttribute('role');
+    if (el.matches('select, input[type=range], input[type=radio]')) return !el.disabled;
+    if (['radio', 'combobox', 'listbox', 'slider'].includes(role)) return true;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.matches('input[type=checkbox]')) return el.checked;
+    return ['checkbox', 'switch'].includes(role) && el.getAttribute('aria-checked') !== 'false';
+  });
+  return !(around.shadowRoot && chosen(around.shadowRoot)) && !chosen(around);
+"#;
 
 /// What a dialog over the page looks like, or nothing without one. As long as
 /// it stays the same, a click in it has not shown its effect yet.
@@ -383,6 +412,14 @@ mod tests {
         assert_eq!(refusal(&choice(json!(false))), Some((3, "Save selection".into())));
         assert_eq!(refusal(&choice(json!(true))), None);
         assert_eq!(refusal(&choice(Value::Null)), None);
+        // What is already chosen may agree to everything.
+        for (role, checked) in [("radio", json!(true)), ("radio", json!(false)), ("combobox", Value::Null)] {
+            let mut state = choice(json!(false));
+            let more = json!({ "ref": "@5", "role": role, "name": "All cookies", "checked": checked });
+            state["actionables"].as_array_mut().unwrap().push(more);
+            state["working_scope"]["actionable_refs"].as_array_mut().unwrap().push(json!("@5"));
+            assert_eq!(refusal(&state), None, "{role}");
+        }
         let mut without = choice(json!(false));
         without["actionables"].as_array_mut().unwrap().remove(1);
         assert_eq!(refusal(&without), None);

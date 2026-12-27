@@ -10,6 +10,7 @@ fn main() -> io::Result<()> {
     match internal_role(&args)? {
         InternalRole::Controller => web_runtime::controller_worker::run(),
         InternalRole::Content => web_runtime::content_worker::run(),
+        InternalRole::Reader => web_runtime::file_reader::run(),
         InternalRole::Supervisor => {
             let config = Config::parse(strip_internal_role(args))
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -23,6 +24,7 @@ enum InternalRole {
     Supervisor,
     Controller,
     Content,
+    Reader,
 }
 
 fn internal_role(args: &[OsString]) -> io::Result<InternalRole> {
@@ -48,6 +50,7 @@ fn internal_role(args: &[OsString]) -> io::Result<InternalRole> {
             Some("supervisor") => InternalRole::Supervisor,
             Some("controller") => InternalRole::Controller,
             Some("content") => InternalRole::Content,
+            Some(web_runtime::file_reader::ROLE) => InternalRole::Reader,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

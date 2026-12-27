@@ -320,12 +320,68 @@ fn word(archive: &Archive, enough: usize) -> Vec<(String, String)> {
 }
 
 fn powerpoint(archive: &Archive, enough: usize) -> Vec<(String, String)> {
-    let slides = archive.numbered("ppt/slides/slide");
+    // Slides that were moved keep the names of their files.
+    let targets = targets(archive, "ppt/_rels/presentation.xml.rels");
+    let mut slides = Vec::new();
+    walk(&archive.text("ppt/presentation.xml"), |piece| {
+        if let Piece::Start("sldId", its, _) = piece {
+            let target = relation(its).and_then(|id| targets.get(id));
+            slides.push(target.map(|target| placed("ppt", target)));
+        }
+    });
+    let known = |slide: &Option<String>| slide.as_ref().is_some_and(|name| archive.has(name));
+    let ordered = !slides.is_empty() && slides.iter().all(known);
+    if !ordered {
+        let names = archive.numbered("ppt/slides/slide");
+        slides = names
+            .into_iter()
+            .map(|name| Some(name.to_owned()))
+            .collect();
+    }
     let named = slides
-        .iter()
+        .into_iter()
+        .flatten()
         .enumerate()
-        .map(|(index, name)| (format!("Slide {}", index + 1), *name));
-    until_enough(archive, enough, named, |name| flowing(&archive.text(name)))
+        .map(|(index, name)| {
+            let heading = if ordered {
+                format!("Slide {}", index + 1)
+            } else {
+                format!("Slide of unknown number in {name}")
+            };
+            (heading, name)
+        });
+    until_enough(archive, enough, named, |name| flowing(&archive.text(&name)))
+}
+
+/// What the identifiers of a file's relations stand for.
+fn targets(archive: &Archive, name: &str) -> HashMap<String, String> {
+    let mut targets = HashMap::new();
+    walk(&archive.text(name), |piece| {
+        if let Piece::Start("Relationship", its, _) = piece {
+            if let (Some(id), Some(target)) = (attribute(its, "Id"), attribute(its, "Target")) {
+                targets.entry(id).or_insert(target);
+            }
+        }
+    });
+    targets
+}
+
+/// The value of `r:id`, whatever its prefix is.
+fn relation(attributes: &str) -> Option<&str> {
+    attributes.split_whitespace().find_map(|part| {
+        part.split_once(":id=")?
+            .1
+            .get(1..)?
+            .split(['"', '\''])
+            .next()
+    })
+}
+
+fn placed(folder: &str, target: &str) -> String {
+    match target.strip_prefix('/') {
+        Some(path) => path.to_owned(),
+        None => format!("{folder}/{target}"),
+    }
 }
 
 /// The parts up to the one with which there are more than `enough` bytes.
@@ -357,35 +413,15 @@ enum Format {
 }
 
 fn excel(archive: &Archive, enough: usize) -> Vec<(String, String)> {
-    let mut targets = HashMap::new();
-    walk(&archive.text("xl/_rels/workbook.xml.rels"), |piece| {
-        if let Piece::Start("Relationship", its, _) = piece {
-            if let (Some(id), Some(target)) = (attribute(its, "Id"), attribute(its, "Target")) {
-                targets.entry(id).or_insert(target);
-            }
-        }
-    });
+    let targets = targets(archive, "xl/_rels/workbook.xml.rels");
     let mut sheets = Vec::new();
     let mut from_1904 = false;
     walk(&archive.text("xl/workbook.xml"), |piece| match piece {
         Piece::Start("sheet", its, _) => {
             let hidden = attribute(its, "state").is_some_and(|state| state != "visible");
-            let target = its
-                .split_whitespace()
-                .find_map(|part| {
-                    part.split_once(":id=")?
-                        .1
-                        .get(1..)?
-                        .split(['"', '\''])
-                        .next()
-                })
-                .and_then(|id| targets.get(id));
+            let target = relation(its).and_then(|id| targets.get(id));
             if let (Some(name), Some(target)) = (attribute(its, "name"), target) {
-                let path = match target.strip_prefix('/') {
-                    Some(path) => path.to_owned(),
-                    None => format!("xl/{target}"),
-                };
-                sheets.push((name, path, hidden));
+                sheets.push((name, placed("xl", target), hidden));
             }
         }
         Piece::Start("workbookPr", its, _) => {
@@ -761,14 +797,26 @@ mod tests {
     fn slides_are_in_order_and_other_archives_are_none() {
         let slide = |text: &str| format!("<p:sld><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sld>");
         let (two, ten) = (slide("two"), slide("ten"));
-        let file = archive(&[
-            ("ppt/presentation.xml", "<p/>"),
-            ("ppt/slides/slide10.xml", &ten),
-            ("ppt/slides/slide2.xml", &two),
-        ]);
+        let of = |presentation: &str| {
+            archive(&[
+                ("ppt/presentation.xml", presentation),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    "<R><Relationship Id=\"r2\" Target=\"slides/slide2.xml\"/>\
+                  <Relationship Target=\"/ppt/slides/slide10.xml\" Id=\"r1\"/></R>",
+                ),
+                ("ppt/slides/slide10.xml", &ten),
+                ("ppt/slides/slide2.xml", &two),
+            ])
+        };
+        // The last one was moved to the front.
+        let file = of("<p:sldIdLst><p:sldId id=\"257\" r:id=\"r1\"/><p:sldId id=\"256\" r:id=\"r2\"/></p:sldIdLst>");
         let parts = read(&file, 1 << 20).unwrap().parts;
-        assert_eq!(parts[0], ("Slide 1".to_owned(), "two\n".to_owned()));
-        assert_eq!(parts[1].1, "ten\n");
+        assert_eq!(parts[0], ("Slide 1".to_owned(), "ten\n".to_owned()));
+        assert_eq!(parts[1], ("Slide 2".to_owned(), "two\n".to_owned()));
+        let parts = read(&of("<p/>"), 1 << 20).unwrap().parts;
+        assert!(parts[0].0.contains("unknown number"), "{}", parts[0].0);
+        assert_eq!(parts[0].1, "two\n");
         assert!(read(&archive(&[("a.txt", "a")]), 1 << 20).is_none());
         // Damaged at any place, it is refused or read in part, never a crash.
         for end in 0..file.len() {

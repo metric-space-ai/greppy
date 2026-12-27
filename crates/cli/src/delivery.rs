@@ -158,12 +158,16 @@ impl Contract {
         &self,
         worktree: &Path,
     ) -> Option<impl Fn(&Path) -> Option<greppy_agent::WorkNote> + Send + Sync + 'static> {
-        // A link is refused when the work is handed in.
+        // A link is refused when the work is handed in. Of a folder it matters
+        // that there is something in it.
         let state = |place: &Path| {
-            std::fs::symlink_metadata(place)
-                .ok()
-                .filter(std::fs::Metadata::is_file)
-                .map(|entry| (entry.len(), entry.modified().ok()))
+            let entry = std::fs::symlink_metadata(place).ok()?;
+            if entry.is_dir() {
+                return holds_a_file(place).then_some((0, None));
+            }
+            entry
+                .is_file()
+                .then(|| (entry.len(), entry.modified().ok()))
         };
         let files = self.files.clone();
         let checked_later = self.check.is_some();
@@ -262,6 +266,16 @@ impl Contract {
     }
 }
 
+/// Folders alone are not handed in.
+fn holds_a_file(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|entries| {
+        entries.flatten().any(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => holds_a_file(&entry.path()),
+            kind => kind.is_ok(),
+        })
+    })
+}
+
 impl Expected {
     fn read(file: &Value, folders: &[&Path]) -> std::result::Result<Self, String> {
         let file = match file {
@@ -344,7 +358,7 @@ impl Expected {
             return !self.required;
         };
         if self.directory {
-            return std::fs::read_dir(&place).is_ok_and(|mut files| files.next().is_some());
+            return holds_a_file(&place);
         }
         entry.is_file()
             && self.schema.as_ref().is_none_or(|schema| {

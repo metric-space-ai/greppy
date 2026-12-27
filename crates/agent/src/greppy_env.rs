@@ -622,7 +622,9 @@ impl GreppyEnv {
                         });
                         let news = news.collect::<Vec<_>>().join("\n");
                         outcome.content.push_str(&news);
-                        self.finished.store(notice.finished, Ordering::Relaxed);
+                        // After a command that failed, the model decides.
+                        self.finished
+                            .store(notice.finished && actual_success, Ordering::Relaxed);
                     }
                 }
                 if actual_success {

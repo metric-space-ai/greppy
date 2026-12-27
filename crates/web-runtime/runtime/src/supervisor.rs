@@ -955,12 +955,12 @@ pub(crate) struct WorkerProcess {
 }
 
 #[derive(Debug)]
-struct OwnedTempDir {
-    path: PathBuf,
+pub(crate) struct OwnedTempDir {
+    pub(crate) path: PathBuf,
 }
 
 impl OwnedTempDir {
-    fn for_content_worker() -> io::Result<Self> {
+    pub(crate) fn for_content_worker() -> io::Result<Self> {
         Self::for_content_worker_in(&std::env::temp_dir())
     }
 
