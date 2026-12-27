@@ -36,8 +36,28 @@ fn isolated_id(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
+/// The tabs, the active one among them. What is put aside twice is lost, as
+/// the second time nothing is left of it.
+fn each_tab_once<'a>(
+    tabs: &'a [String],
+    active: Option<&'a String>,
+) -> impl Iterator<Item = &'a String> {
+    let unlisted = active.filter(|active| !tabs.contains(active));
+    tabs.iter().chain(unlisted)
+}
+
 #[cfg(test)]
 mod network_record_tests {
+    #[test]
+    fn the_active_tab_is_put_aside_once() {
+        let tabs = ["a".to_owned(), "b".to_owned()];
+        for active in &tabs {
+            assert!(super::each_tab_once(&tabs, Some(active)).eq(&tabs));
+        }
+        let other = "c".to_owned();
+        assert!(super::each_tab_once(&tabs, Some(&other)).eq(["a", "b", "c"]));
+    }
+
     use super::*;
 
     #[test]
@@ -6491,13 +6511,11 @@ impl Daemon {
         );
         let mut open = Vec::new();
         for (id, session) in &self.sessions {
-            let tabs = session.tabs.iter().chain(&session.page_id);
-            let mut tabs: Vec<_> = tabs
+            let tabs = each_tab_once(&session.tabs, session.page_id.as_ref())
                 .filter(|tab| id != session_id || Some(*tab) != leaving.as_ref())
                 .filter(|tab| !session.swapped_tabs.contains(tab))
                 .cloned()
-                .collect();
-            tabs.dedup();
+                .collect::<Vec<_>>();
             open.push((id.clone(), session.page_id.clone(), tabs));
         }
         for (id, _, tabs) in &open {

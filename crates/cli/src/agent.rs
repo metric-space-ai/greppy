@@ -3231,9 +3231,9 @@ fn verify_delivery(
     env: &mut GreppyEnv,
 ) -> Vec<crate::delivery::Check> {
     let worktree = workspace.worktree_path();
-    let changes = match workspace.pending_changes() {
-        Ok(changes) => changes,
-        Err(error) => return vec![crate::delivery::Check::unreadable(&error.to_string())],
+    let changes = || {
+        let changes = workspace.pending_changes();
+        changes.map_err(|error| error.to_string())
     };
     let baseline_files = |path: &str| {
         let listed = greppy_git::command()

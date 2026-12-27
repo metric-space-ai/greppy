@@ -18,7 +18,7 @@ fn verify(
     contract
         .verify(
             worktree,
-            &changes,
+            &|| Ok(changes.clone()),
             &|path| {
                 let below = format!("{path}/");
                 let files = baseline.iter();
@@ -101,7 +101,7 @@ fn a_file_git_would_leave_out_does_not_count() {
     let contract = contract(json!({"files": ["a.log", "b.txt"]}));
     let checks = contract.verify(
         folder.path(),
-        &[('A', "b.txt".into())],
+        &|| Ok(vec![('A', "b.txt".into())]),
         &|_| Vec::new(),
         &mut |_| unreachable!(),
     );

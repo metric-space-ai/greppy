@@ -205,23 +205,27 @@ impl Contract {
     pub fn verify(
         &self,
         worktree: &Path,
-        changes: &[(char, String)],
+        changes: &dyn Fn() -> std::result::Result<Vec<(char, String)>, String>,
         baseline_files: &dyn Fn(&str) -> Vec<String>,
         run: &mut dyn FnMut(&str) -> CommandResult,
     ) -> Vec<Check> {
+        let before = match changes() {
+            Ok(changes) => changes,
+            Err(error) => return vec![Check::unreadable(&error)],
+        };
         let mut checks = Vec::new();
         for expected in &self.files {
-            expected.verify(worktree, changes, baseline_files, &mut checks);
+            expected.verify(worktree, &before, baseline_files, &mut checks);
         }
         if !self.files.is_empty() {
-            if changes.is_empty() {
+            if before.is_empty() {
                 checks.push(Check::new(
                     "exists",
                     "any file",
                     Err("nothing was changed".into()),
                 ));
             }
-            let outside: Vec<&str> = changes
+            let outside: Vec<&str> = before
                 .iter()
                 .map(|(_, path)| path.as_str())
                 .filter(|path| !self.files.iter().any(|expected| expected.covers(path)))
@@ -255,8 +259,13 @@ impl Contract {
                 None => {
                     let result = run(command);
                     // The command may have rewritten what it was to look at.
-                    for expected in &self.files {
-                        expected.verify(worktree, changes, baseline_files, &mut after);
+                    match changes() {
+                        Ok(now) => {
+                            for expected in &self.files {
+                                expected.verify(worktree, &now, baseline_files, &mut after);
+                            }
+                        }
+                        Err(error) => after.push(Check::unreadable(&error)),
                     }
                     Check {
                         kind: "command",

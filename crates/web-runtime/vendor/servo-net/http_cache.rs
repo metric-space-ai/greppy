@@ -944,6 +944,12 @@ fn is_replaced_by(stored: &CachedResource, newer: &CachedResource) -> bool {
     {
         return false;
     }
+    // Where the two name different headers, the older may still be the only
+    // answer to some request, and be older than one that would go.
+    let named = |resource: &CachedResource| resource.metadata.headers.lock().get(header::VARY).cloned();
+    if named(stored) != named(newer) {
+        return false;
+    }
     let Some(vary) = stored.metadata.headers.lock().typed_get::<Vary>() else {
         return true;
     };

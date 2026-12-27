@@ -442,6 +442,25 @@ fn what_the_check_leaves_behind_is_what_counts() {
     );
 }
 
+/// The check may give the file its final name.
+#[test]
+fn a_file_that_the_check_renames_is_handed_in() {
+    let desk = Desk::new(true);
+    let (endpoint, _) = model(vec![
+        write("out/draft.json", "{}"),
+        Say::Text("Status: done"),
+    ]);
+    let contract = r#"{"files": ["out/"], "attempts": 1,
+        "check": "mv out/draft.json out/result.json"}"#;
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (0, &json!("done")),
+        "{delivery:#}"
+    );
+    assert_eq!(delivery["files"][0]["path"], "out/result.json");
+}
+
 /// What Git leaves out fills no folder, though there was one before.
 #[test]
 fn an_emptied_folder_is_not_handed_in() {

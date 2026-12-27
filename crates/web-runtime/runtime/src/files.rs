@@ -96,6 +96,22 @@ fn is_pdf(bytes: &[u8]) -> bool {
         .any(|window| window == b"%PDF-")
 }
 
+/// The next part, unless the time is over. Then also one that is there already
+/// is left, or a file whose pages come quickly is read until this process is
+/// ended, and all of them are lost.
+fn next_until<T>(
+    receive: &mpsc::Receiver<T>,
+    is_over: &dyn Fn() -> bool,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    while !is_over() {
+        match receive.recv_timeout(Duration::from_millis(100)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            part => return part,
+        }
+    }
+    Err(mpsc::RecvTimeoutError::Timeout)
+}
+
 /// What this process has used of the processor.
 fn processor_time() -> Duration {
     let mut time = libc::timespec {
@@ -120,14 +136,11 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
     };
     let damaged = "Its text cannot be read; the file is damaged or unusual.";
     let (began, used) = (Instant::now(), processor_time());
-    let next = || loop {
-        let part = receive.recv_timeout(Duration::from_millis(100));
-        let is_over = began.elapsed() >= EXTRACTION_PATIENCE
-            || processor_time().saturating_sub(used) >= EXTRACTION_TIME;
-        if !matches!(part, Err(mpsc::RecvTimeoutError::Timeout)) || is_over {
-            break part;
-        }
+    let is_over = || {
+        began.elapsed() >= EXTRACTION_PATIENCE
+            || processor_time().saturating_sub(used) >= EXTRACTION_TIME
     };
+    let next = || next_until(&receive, &is_over);
     let (count, whole) = match next() {
         Ok(PdfPart::Count(count, whole)) => (count, whole),
         Ok(PdfPart::Encrypted) => {
@@ -678,6 +691,14 @@ mod tests {
         assert_eq!(shown("a.csv", b"a;b\n1;2").pages, ["a;b\n1;2"]);
         let zip = shown("a.zip", b"PK\x03\x04\0\0\xff");
         assert!(zip.pages.is_empty() && zip.note.contains("a.zip, 7 bytes"));
+    }
+
+    #[test]
+    fn no_page_is_taken_after_the_time() {
+        let (send, receive) = mpsc::sync_channel(1);
+        send.send("page").unwrap();
+        assert!(next_until(&receive, &|| true).is_err());
+        assert_eq!(next_until(&receive, &|| false), Ok("page"));
     }
 
     #[test]
