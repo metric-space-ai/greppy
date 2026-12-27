@@ -4298,15 +4298,28 @@ impl Daemon {
                         Ok(json!({ "tabs": rows, "count": rows.len() }))
                     }
                 };
-                self.finish_session(&session_id);
                 match result {
                     Ok(mut value) => {
                         if let Some(object) = value.as_object_mut() {
                             object.insert("session_id".into(), json!(session_id));
                         }
+                        // It was loaded anew: what was known of it is outdated.
+                        if value["restored"] == true {
+                            let page = value["tab"].as_str().unwrap_or_default().to_owned();
+                            return self.finish_action_with_page_state(
+                                request,
+                                &session_id,
+                                &page,
+                                value,
+                            );
+                        }
+                        self.finish_session(&session_id);
                         Response::ok(request, value)
                     }
-                    Err(message) => engine_error(request, message, 34),
+                    Err(message) => {
+                        self.finish_session(&session_id);
+                        engine_error(request, message, 34)
+                    }
                 }
             }
         }
@@ -5323,14 +5336,22 @@ impl Daemon {
             crate::limits::effective_cpu_count(),
             crate::limits::max_ram_bytes(),
         ) && matches!(operation, "web.read" | "web.search" | "web.goto")
+            // Without an address it is the open page that is to be read.
+            && (operation != "web.read"
+                || request.payload.get("url").is_some_and(Value::is_string))
         {
             let limit = crate::limits::content_rss_recycle_bytes(
                 crate::limits::effective_cpu_count(),
                 crate::limits::max_ram_bytes(),
             )
             .unwrap_or(content_rss);
+            // The page that makes way for the one asked for.
+            let leaving = requested_page.clone().or_else(|| {
+                let session = self.sessions.get(&session_id)?;
+                session.page_id.clone()
+            });
             if let Err(error) =
-                self.recycle_content_keeping_session(&session_id, content_rss, limit)
+                self.recycle_content_keeping_session(&session_id, &leaving, content_rss, limit)
             {
                 self.finish_session(&session_id);
                 return Err(engine_error(request, error, 34));
@@ -6447,25 +6468,48 @@ impl Daemon {
         Ok(())
     }
 
+    /// Every open page but `leaving` is put aside first and comes back when it
+    /// is asked for.
     fn recycle_content_keeping_session(
         &mut self,
         session_id: &str,
+        leaving: &Option<String>,
         rss: u64,
         limit: u64,
     ) -> Result<(), String> {
         let reason = format!(
             "content rss {rss} exceeded recycle budget {limit}; replacing the content worker before the next navigation"
         );
+        let mut open = Vec::new();
+        for (id, session) in &self.sessions {
+            let tabs = session.tabs.iter().chain(&session.page_id);
+            let mut tabs: Vec<_> = tabs
+                .filter(|tab| id != session_id || Some(*tab) != leaving.as_ref())
+                .filter(|tab| !session.swapped_tabs.contains(tab))
+                .cloned()
+                .collect();
+            tabs.dedup();
+            open.push((id.clone(), session.page_id.clone(), tabs));
+        }
+        for (id, _, tabs) in &open {
+            for tab in tabs {
+                let _ = self.swap_live_page(id, tab);
+            }
+        }
         self.carry_replaced_content_cpu();
         self.replace_content_worker(&reason)?;
         self.arm_content_cpu_baseline();
-        for session in self.sessions.values_mut() {
-            session.page_id = None;
+        for (id, active, _) in open {
+            let Some(session) = self.sessions.get_mut(&id) else {
+                continue;
+            };
+            session.page_id = active.filter(|tab| session.swapped_tabs.contains(tab));
             session.engine_context_id = None;
             session.tabs.clear();
-            session.tab_aliases.clear();
+            let kept = &session.swapped_tabs;
+            session.tab_aliases.retain(|_, tab| kept.contains(tab));
             session.locator_snapshots.clear();
-            session.pages = 0;
+            crate::object_usage::reset(session);
         }
         self.journal(
             session_id,
@@ -6774,6 +6818,8 @@ impl Daemon {
             .and_then(|value| value.as_str())
             .ok_or_else(|| "engine returned no page id".to_owned())?
             .to_string();
+        // What may be loaded is known to the new page before anything is.
+        self.apply_session_profile(session_id, &new_page)?;
         if crate::tab_swap::restore_via_navigation(&snapshot.url) {
             let _ = self.engine_call(
                 "page.goto",

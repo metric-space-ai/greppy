@@ -13,6 +13,115 @@ const HISTORY_LIMIT: usize = 8 * 1024 * 1024;
 thread_local! {
     static ACTIVE: RefCell<Option<Buffer>> = const { RefCell::new(None) };
     static MACHINE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// The page after an action, while `observe` is about to show it again.
+    static HELD: RefCell<Held> = const { RefCell::new(Held::No) };
+}
+
+enum Held {
+    No,
+    /// The page that the running step answers with is to be held.
+    Wanted,
+    Page(Box<(Value, Scope)>),
+}
+
+/// While this is there, the page of an answer is held until the next is shown.
+pub(super) struct HoldPage(PhantomData<Rc<()>>);
+
+pub(super) fn hold_page() -> HoldPage {
+    HELD.with(|held| *held.borrow_mut() = Held::Wanted);
+    HoldPage(PhantomData)
+}
+
+impl Drop for HoldPage {
+    fn drop(&mut self) {
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if matches!(*held, Held::Wanted) {
+                *held = Held::No;
+            }
+        });
+    }
+}
+
+/// Holds the page of this answer, and returns the answer without it.
+fn hold(payload: &Value, scope: &Scope) -> Option<Value> {
+    let wanted = HELD.with(|held| matches!(*held.borrow(), Held::Wanted));
+    let page = &payload["result"]["page_state"];
+    if !wanted
+        || payload["status"] != "ok"
+        || !payload["error"].is_null()
+        || page["status"] != "available"
+        || !page["snapshot"]["text"].is_string()
+    {
+        return None;
+    }
+    let mut rest = payload.clone();
+    rest["result"].as_object_mut()?.remove("page_state");
+    HELD.with(|held| *held.borrow_mut() = Held::Page(Box::new((payload.clone(), scope.clone()))));
+    Some(rest)
+}
+
+/// Whether an answer without its page says more than that the step went well.
+fn says_more(result: &Value) -> bool {
+    let known = [
+        "ok",
+        "dispatch",
+        "session_id",
+        "tab_id",
+        "untrusted_content_boundary",
+    ];
+    result["ok"] != true || result["dispatch"] != "native" || !only_keys(result, &known)
+}
+
+/// Shows what is held, unless `next` is the same page and says it all.
+pub(super) fn show_held(next: Option<(&Value, &Scope)>) -> Result<()> {
+    let held = HELD.with(|held| std::mem::replace(&mut *held.borrow_mut(), Held::No));
+    let Held::Page(held) = held else {
+        return Ok(());
+    };
+    let (payload, scope) = *held;
+    match next.and_then(|(next, next_scope)| gone(&payload, &scope, next, next_scope)) {
+        Some(gone) if gone.is_empty() => Ok(()),
+        Some(gone) => {
+            println!("only right after the step before: {}", json!(gone));
+            Ok(())
+        }
+        None => super::common::emit_web_uncaptured(false, &payload, scope),
+    }
+}
+
+/// The text of the page held that `next` no longer has; nothing when it is
+/// another page or too much of it is gone.
+fn gone(held: &Value, scope: &Scope, next: &Value, next_scope: &Scope) -> Option<String> {
+    let page = &held["result"]["page_state"]["snapshot"];
+    let now = &next["result"];
+    let same = |mine: &Option<String>, key: &str, other: &Option<String>| {
+        let mine = mine.as_deref().or(held["result"][key].as_str());
+        let other = other.as_deref().or(now[key].as_str());
+        mine.is_none() || other.is_none() || mine == other
+    };
+    if next["operation"] != "web.observe"
+        || next["status"] != "ok"
+        || now["url"] != page["url"]
+        || !same(&scope.session, "session_id", &next_scope.session)
+        || !same(&scope.tab, "tab_id", &next_scope.tab)
+    {
+        return None;
+    }
+    let lines = |value: &Value| -> Option<Vec<String>> {
+        let lines = value["text"].as_str()?.lines().map(str::trim);
+        Some(
+            lines
+                .filter(|it| !it.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    };
+    let there: std::collections::HashSet<_> = lines(now)?.into_iter().collect();
+    let mut gone = lines(page)?;
+    gone.retain(|line| !there.contains(line));
+    let gone = gone.join("\n");
+    (gone.len() <= 600).then_some(gone)
 }
 
 pub(super) struct MachineMode(bool, PhantomData<Rc<()>>);
@@ -373,6 +482,15 @@ fn automatic(verb: &str, payload: &Value) -> bool {
 }
 
 pub(super) fn capture(json_out: bool, payload: &Value, scope: &Scope) -> Result<bool> {
+    if !json_out {
+        if let Some(rest) = hold(payload, scope) {
+            if says_more(&rest["result"]) {
+                super::common::emit_web_uncaptured(false, &rest, scope.clone())?;
+            }
+            return Ok(true);
+        }
+        show_held(Some((payload, scope)))?;
+    }
     ACTIVE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(buffer) = slot.as_mut() else {
@@ -453,6 +571,51 @@ mod tests {
             session: Some("session-a".into()),
             tab: Some("tab-a".into()),
         }
+    }
+
+    #[test]
+    fn a_page_is_shown_once_when_observe_follows() {
+        let page = |url: &str, text: &str| json!({"url": url, "text": text});
+        let click = json!({"operation": "web.click", "status": "ok", "result": {
+            "session_id": "session-a", "tab_id": "tab-a",
+            "page_state": {"status": "available", "snapshot": page("u", "Saved!\nName\nPlace")}}});
+        let observe = |url, text| {
+            json!({"operation": "web.observe", "status": "ok",
+            "result": page(url, text)})
+        };
+        let what = |next: &Value, tab: &str| {
+            let other = Scope {
+                tab: Some(tab.into()),
+                ..scope()
+            };
+            gone(&click, &scope(), next, &other)
+        };
+        let same = observe("u", "Name\nSaved!\n Place\nmore");
+        assert_eq!(what(&same, "tab-a").as_deref(), Some(""));
+        assert_eq!(
+            what(&observe("u", "Name\nPlace"), "tab-a").as_deref(),
+            Some("Saved!")
+        );
+        // Another page, another tab, or no page at all: both are shown.
+        assert_eq!(what(&observe("v", "Saved!\nName\nPlace"), "tab-a"), None);
+        assert_eq!(what(&same, "tab-b"), None);
+        let failed = json!({"operation": "web.observe", "status": "error", "result": null});
+        assert_eq!(what(&failed, "tab-a"), None);
+
+        let held = hold_page();
+        let rest = hold(&click, &scope()).unwrap();
+        assert!(rest["result"]["page_state"].is_null() && rest["result"]["tab_id"] == "tab-a");
+        assert!(says_more(&rest["result"]));
+        let mut plain = json!({"ok": true, "dispatch": "native", "tab_id": "tab-a"});
+        assert!(!says_more(&plain));
+        plain["new_tab"] = json!("the page before stays open");
+        assert!(says_more(&plain));
+        drop(held);
+        assert!(HELD.with(|held| matches!(*held.borrow(), Held::Page(_))));
+        show_held(Some((&same, &scope()))).unwrap();
+        assert!(HELD.with(|held| matches!(*held.borrow(), Held::No)));
+        // Nothing is held for a step that did not ask for it.
+        assert!(hold(&click, &scope()).is_none());
     }
 
     fn action(step: usize) -> Value {

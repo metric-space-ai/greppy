@@ -6397,13 +6397,17 @@ fn tap_at(
     )
 }
 
+/// A page that is just being built takes no input yet and refuses it at once;
+/// it is asked again until the time is up.
 fn dispatch_input_and_wait(
     webview: &WebView,
     delegate: &Delegate,
     make_event: impl Fn() -> InputEvent,
     spin: &mut impl FnMut(),
 ) -> io::Result<()> {
-    for _attempt in 0..8 {
+    let end = Instant::now() + Duration::from_secs(4);
+    let mut pause = Duration::from_millis(1);
+    while Instant::now() < end {
         let event_id = webview.notify_input_event(make_event());
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
@@ -6420,10 +6424,18 @@ fn dispatch_input_and_wait(
             std::thread::yield_now();
         }
         webview.paint();
-        spin();
+        let next = Instant::now() + pause;
+        pause = (pause * 2).min(Duration::from_millis(50));
+        loop {
+            spin();
+            if Instant::now() >= next {
+                break;
+            }
+            std::thread::yield_now();
+        }
     }
     Err(io::Error::other(
-        "input delivery failed: painter dropped or did not acknowledge the event after 8 retries",
+        "input delivery failed: the page did not take the event within 4 seconds",
     ))
 }
 

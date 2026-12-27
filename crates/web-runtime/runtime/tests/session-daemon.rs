@@ -14979,6 +14979,50 @@ fn pages_read_before_do_not_use_up_the_network_budget() {
     }
 }
 
+/// Its memory is over the limit from the start here, so that every address asked
+/// for replaces the process that holds the pages.
+#[test]
+fn pages_outlive_the_process_that_is_replaced_for_its_memory() {
+    let html = "<title>t</title><p id=said>nothing</p><script>said.textContent = \
+                `made for ${location.search} ` + (window.name = window.name || Math.random())</script>";
+    let (_owner, page) = serve_fixture(html.to_owned());
+    let socket = std::env::temp_dir().join(format!("greppy-web-recycle-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_recycle", |command| {
+        command.arg("--fixture-url").arg(&page).env("GREPPY_MAX_RAM", "64M");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_recycle", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let session = || {
+        let limits = json!({ "profile": "project", "limits": { "max_pages": 4 } });
+        call("web.session.create", limits)["session_id"].clone()
+    };
+    let (mine, other) = (session(), session());
+    let open = |id: &serde_json::Value, name: &str| {
+        call("web.goto", json!({ "session_id": id, "url": format!("{page}?{name}") }))
+    };
+    let elsewhere = open(&other, "elsewhere");
+    let first = open(&mine, "first");
+    let said = |page: &serde_json::Value| page["page_state"]["snapshot"]["text"].as_str().unwrap().to_owned();
+
+    // The open page is read as it is, not taken away first.
+    let read = call("web.read", json!({ "session_id": mine }));
+    assert_eq!(read["source"]["text"].as_str().unwrap().trim(), said(&first).trim());
+
+    // The next address in another tab, and in another session, leaves it there.
+    call("web.tab.new", json!({ "session_id": mine }));
+    open(&mine, "second");
+    let back = call("web.tab.switch", json!({ "session_id": mine, "tab": first["tab_id"] }));
+    assert!(back["restored"] == true && said(&back).contains("made for ?first"), "{back}");
+    let seen = call("web.observe", json!({ "session_id": other }));
+    assert!(seen["text"].as_str().unwrap().contains("made for ?elsewhere"), "{elsewhere} {seen}");
+}
+
 #[test]
 fn max_network_bytes_limit_is_enforced_on_read() {
     let socket =

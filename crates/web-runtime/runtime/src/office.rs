@@ -831,12 +831,22 @@ mod tests {
     /// nor the time of the large one.
     #[test]
     fn a_small_file_cannot_grow_without_end() {
+        // Of this thread alone: other work on the machine does not count.
+        let worked = || {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
+        };
         let enough = 100_000;
         let timed = |files: &[(&str, &str)]| {
             let file = archive(files);
-            let start = std::time::Instant::now();
+            let start = worked();
             let office = read(&file, enough).unwrap();
-            assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+            let took = worked() - start;
+            assert!(took < 20.0, "{took} s");
             let length: usize = office.parts.iter().map(|(_, text)| text.len()).sum();
             (office, length)
         };

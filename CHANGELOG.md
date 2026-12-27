@@ -2,6 +2,26 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- `greppy web read` without an address never replaces the browser process first.
+  With much memory in use it did, and then found no page to read.
+- When the browser process is replaced for its memory, the other open tabs, also
+  those of other sessions, are put aside and come back when they are asked for.
+  They were lost.
+- A tab that comes back is loaded under the network rules of its session, and
+  `web tab select` shows the page at once.
+- A click on a page that is still being built is repeated for up to four seconds.
+  Its eight tries could be over in a tenth of a second.
+
+### Changed
+
+- In `greppy web do "click @1" :: observe` the page is shown once and not twice.
+  In measured researches this was 8 % of all new input. What was there only right
+  after the step is still named. Steps are reported in a line each.
+
 ## [0.4.15] — 2026-12-27
 
 ### Added
