@@ -12,6 +12,7 @@ const EXTRACTION_TIME: Duration = Duration::from_secs(20);
 /// What a page of a PDF is drawn with, unpacked. Reading it takes about seventy
 /// times as much memory.
 const PDF_PAGE_BYTES: u64 = 8 * 1024 * 1024;
+const PDF_PART_BYTES: u64 = 4 * PDF_PAGE_BYTES;
 const UNREADABLE_PAGE: &str = "(The text of this page cannot be read.)";
 
 pub(crate) struct Shown {
@@ -169,6 +170,29 @@ fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
         let _ = send.send(PdfPart::Encrypted);
         return;
     }
+    // Pictures would be unpacked and read as if they were text, and nothing
+    // else in a file that can be read is larger than this.
+    for object in document.objects.values_mut() {
+        let Ok(stream) = object.as_stream_mut() else {
+            continue;
+        };
+        let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
+        let picture = kind.is_ok_and(|kind| kind == b"Image");
+        if picture || unpacked(stream, PDF_PART_BYTES).is_none() {
+            stream.dict.remove(b"Filter");
+            stream.content = Vec::new();
+        }
+    }
+    // A plot of a million points hides only itself, not the text around it.
+    for id in drawings_too_large(&document) {
+        if let Ok(stream) = document
+            .get_object_mut(id)
+            .and_then(|it| it.as_stream_mut())
+        {
+            stream.dict.remove(b"Filter");
+            stream.content = Vec::new();
+        }
+    }
     let pages = document.get_pages();
     if pages.is_empty() || send.send(PdfPart::Count(pages.len())).is_err() {
         return;
@@ -192,57 +216,153 @@ fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
 }
 
 /// Whether what the page is drawn with has a size that can be read. A few
-/// packed kilobytes can stand for gigabytes.
+/// packed kilobytes can stand for gigabytes, and a drawing used in a page may
+/// use others, or itself.
 fn pdf_page_fits(document: &pdf_extract::Document, page: pdf_extract::ObjectId) -> bool {
-    let mut left = PDF_PAGE_BYTES;
-    document.get_page_contents(page).into_iter().all(|id| {
-        let Ok(stream) = document
+    let mut content = Vec::new();
+    for id in document.get_page_contents(page) {
+        if let Ok(stream) = document
             .get_object(id)
             .and_then(|object| object.as_stream())
-        else {
-            return true;
+        {
+            let Some(part) = unpacked(stream, PDF_PAGE_BYTES - content.len() as u64) else {
+                return false;
+            };
+            content.extend(part);
+        }
+    }
+    let mut left = Reading {
+        document,
+        // Drawings used many times are unpacked for each use here.
+        parts: 2000,
+        bytes: 4 * PDF_PAGE_BYTES,
+    };
+    let size = left.size(&content, page_resources(document, page), 0);
+    size.is_some_and(|size| size <= PDF_PAGE_BYTES)
+}
+
+fn drawings_too_large(document: &pdf_extract::Document) -> Vec<pdf_extract::ObjectId> {
+    let mut left = Reading {
+        document,
+        parts: 20_000,
+        bytes: 32 * PDF_PAGE_BYTES,
+    };
+    let mut too_large = Vec::new();
+    for (id, object) in &document.objects {
+        let Ok(stream) = object.as_stream() else {
+            continue;
         };
-        let packed = stream.content.as_slice();
-        let filters = stream.filters().unwrap_or_default();
-        let growing = |name: &&&[u8]| matches!(**name, b"FlateDecode" | b"LZWDecode");
-        let size = match filters.iter().filter(growing).count() {
-            0 => packed.len() as u64,
-            1 if filters[0] == b"FlateDecode" => {
-                match unpacked_size(flate2::read::ZlibDecoder::new(packed), left) {
-                    // Read without its header then.
-                    0 => {
-                        let bare = packed.get(2..).unwrap_or_default();
-                        unpacked_size(flate2::read::DeflateDecoder::new(bare), left)
-                    }
-                    size => size,
-                }
+        let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
+        if !kind.is_ok_and(|kind| kind == b"Form") {
+            continue;
+        }
+        let resources = dictionary(document, &stream.dict, b"Resources");
+        let size =
+            unpacked(stream, PDF_PAGE_BYTES).and_then(|content| left.size(&content, resources, 0));
+        if size.is_none_or(|size| size > PDF_PAGE_BYTES) {
+            too_large.push(*id);
+        }
+    }
+    too_large
+}
+
+/// The resources of a page may be those of the group it is in.
+fn page_resources(
+    document: &pdf_extract::Document,
+    page: pdf_extract::ObjectId,
+) -> Option<&pdf_extract::Dictionary> {
+    let mut at = document.get_dictionary(page).ok()?;
+    for _ in 0..32 {
+        if let Some(resources) = dictionary(document, at, b"Resources") {
+            return Some(resources);
+        }
+        at = dictionary(document, at, b"Parent")?;
+    }
+    None
+}
+
+fn dictionary<'a>(
+    document: &'a pdf_extract::Document,
+    of: &'a pdf_extract::Dictionary,
+    key: &[u8],
+) -> Option<&'a pdf_extract::Dictionary> {
+    of.get_deref(key, document).ok()?.as_dict().ok()
+}
+
+struct Reading<'a> {
+    document: &'a pdf_extract::Document,
+    parts: usize,
+    bytes: u64,
+}
+
+impl<'a> Reading<'a> {
+    /// At most this much is read for `content` with every drawing it uses;
+    /// nothing when that is too much to find out.
+    fn size(
+        &mut self,
+        content: &[u8],
+        resources: Option<&'a pdf_extract::Dictionary>,
+        depth: usize,
+    ) -> Option<u64> {
+        let own = content.len() as u64;
+        let uses = content.windows(2).filter(|name| name == b"Do").count() as u64;
+        let drawings = resources.and_then(|its| dictionary(self.document, its, b"XObject"));
+        let (true, Some(drawings)) = (uses > 0, drawings) else {
+            return Some(own);
+        };
+        if depth > 16 {
+            return None;
+        }
+        let mut largest = 0;
+        for (_, drawing) in drawings {
+            let (_, drawing) = self.document.dereference(drawing).ok()?;
+            let Ok(stream) = drawing.as_stream() else {
+                continue;
+            };
+            let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
+            if kind.is_ok_and(|kind| kind == b"Image") {
+                continue;
             }
-            // Rare, and not measured: taken only when it is small.
-            _ => packed.len() as u64 * 16,
-        };
-        let fits = size <= left;
-        left = left.saturating_sub(size);
-        fits
-    })
+            self.parts = self.parts.checked_sub(1)?;
+            let inner = unpacked(stream, PDF_PAGE_BYTES)?;
+            self.bytes = self.bytes.checked_sub(inner.len() as u64)?;
+            let its = dictionary(self.document, &stream.dict, b"Resources").or(resources);
+            largest = largest.max(self.size(&inner, its, depth + 1)?);
+        }
+        Some(own.saturating_add(uses.saturating_mul(largest)))
+    }
 }
 
-/// Counted up to a little more than `most`.
-fn unpacked_size(packed: impl Read, most: u64) -> u64 {
-    let mut counted = Counted(0);
-    let _ = std::io::copy(&mut packed.take(most + 1), &mut counted);
-    counted.0
+/// Nothing when it is larger than `most`.
+fn unpacked(stream: &pdf_extract::Stream, most: u64) -> Option<Vec<u8>> {
+    let packed = stream.content.as_slice();
+    let filters = stream.filters().unwrap_or_default();
+    let growing = |name: &&&[u8]| matches!(**name, b"FlateDecode" | b"LZWDecode");
+    let out = match filters.iter().filter(growing).count() {
+        0 if packed.len() as u64 <= most => packed.to_vec(),
+        1 if filters[0] == b"FlateDecode" => {
+            let out = beginning(flate2::read::ZlibDecoder::new(packed), most);
+            if out.is_empty() {
+                // Read without its header then.
+                let bare = packed.get(2..).unwrap_or_default();
+                beginning(flate2::read::DeflateDecoder::new(bare), most)
+            } else {
+                out
+            }
+        }
+        // Rare, and its size not known: taken only when it is small.
+        1.. if packed.len() as u64 * 16 <= most => stream.decompressed_content().ok()?,
+        _ => return None,
+    };
+    (out.len() as u64 <= most).then_some(out)
 }
 
-struct Counted(u64);
-
-impl std::io::Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len() as u64;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+/// The first bytes, with one more than `most` when there are more.
+fn beginning(packed: impl Read, most: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    // What a damaged file still gave is used.
+    let _ = packed.take(most + 1).read_to_end(&mut out);
+    out
 }
 
 /// Joined letters apart, and no runs of blank lines.
@@ -329,6 +449,10 @@ mod tests {
                 content.len()
             ));
         }
+        file_of(&objects)
+    }
+
+    fn file_of(objects: &[String]) -> Vec<u8> {
         let mut file = "%PDF-1.4\n".to_owned();
         let mut offsets = Vec::new();
         for (index, object) in objects.iter().enumerate() {
@@ -392,6 +516,40 @@ mod tests {
         let large = "x".repeat(PDF_PAGE_BYTES as usize + 1);
         let shown = shown("a.pdf", &pdf_of(&["Anfang", &large, "Ende"]));
         assert_eq!(shown.pages, ["Anfang", UNREADABLE_PAGE, "Ende"]);
+    }
+
+    /// A page with a drawing that uses itself ended the whole browser process.
+    #[test]
+    fn drawings_in_drawings_are_read_within_limits() {
+        // The page draws "Seite" and then the drawing X.
+        let with = |drawing: &str, resources: &str| {
+            let stream = |about: &str, content: &str| {
+                let length = content.len();
+                format!("<<{about}/Length {length}>>\nstream\n{content}\nendstream")
+            };
+            let text = |text: &str| format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+            let used = |text: String| format!("{text} /X Do");
+            let file = file_of(&[
+                "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+                "<</Type/Pages/Count 1/Kids[4 0 R]/Resources<</Font<</F1 3 0 R>>/XObject<</X 6 0 R>>>>>>".to_owned(),
+                "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".to_owned(),
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 5 0 R>>".to_owned(),
+                stream("", &used(text("Seite"))),
+                stream(&format!("/Type/XObject/Subtype/Form{resources}"), drawing),
+            ]);
+            shown("a.pdf", &file)
+        };
+        let own = "/Resources<</Font<</F1 3 0 R>>>>";
+        let itself = "/Resources<</Font<</F1 3 0 R>>/XObject<</X 6 0 R>>>>";
+        let both = with("BT /F1 12 Tf 72 600 Td (Vorlage) Tj ET", own);
+        assert_eq!(both.pages, ["Seite\n\nVorlage"]);
+        // Only the drawing is left out.
+        let large = format!("% {}", "x".repeat(PDF_PAGE_BYTES as usize));
+        assert_eq!(with(&large, own).pages, ["Seite"]);
+        assert_eq!(with("/X Do", itself).pages, ["Seite"]);
+        // Without resources of its own it has those of the page.
+        let page = with("/X Do", "");
+        assert!(page.note.contains("cannot be read"), "{}", page.note);
     }
 
     #[test]
