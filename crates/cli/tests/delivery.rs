@@ -174,6 +174,11 @@ impl Desk {
 
     /// Run a task; gives the exit code and the `result` event.
     fn run(&self, endpoint: &str, more: &[&str]) -> (i32, Value) {
+        let (code, result) = self.result(endpoint, more);
+        (code, result["delivery"].clone())
+    }
+
+    fn result(&self, endpoint: &str, more: &[&str]) -> (i32, Value) {
         let mut args = vec!["-p", "do it", "--json", "--model", "test", "--endpoint"];
         args.extend([endpoint, "--private-store", "--skip-selfcheck"]);
         args.extend(more);
@@ -185,7 +190,7 @@ impl Desk {
             .and_then(|line| serde_json::from_str(line).ok())
             .unwrap_or_else(|| panic!("{stdout}\n{}", String::from_utf8_lossy(&output.stderr)));
         assert_eq!(result["type"], "result", "{stdout}");
-        (output.status.code().unwrap(), result["delivery"].clone())
+        (output.status.code().unwrap(), result)
     }
 
     fn delivery(&self, args: &[&str]) -> Output {
@@ -419,6 +424,24 @@ fn a_run_ends_with_a_folder_and_not_with_a_failure() {
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
+/// A check that succeeds may have spoilt the file it looked at.
+#[test]
+fn what_the_check_leaves_behind_is_what_counts() {
+    let desk = Desk::new(true);
+    let (endpoint, _) = model(vec![
+        write("result.json", r#"{"grade": "good"}"#),
+        Say::Text("Status: done"),
+    ]);
+    let contract = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}}],
+        "check": "echo {} > result.json", "attempts": 1}"#;
+    let (code, delivery) = desk.run(&endpoint, &["--deliver", contract]);
+    assert_eq!(
+        (code, &delivery["status"]),
+        (5, &json!("partial")),
+        "{delivery:#}"
+    );
+}
+
 /// What Git leaves out fills no folder, though there was one before.
 #[test]
 fn an_emptied_folder_is_not_handed_in() {
@@ -511,8 +534,12 @@ fn a_run_that_breaks_off_still_hands_in() {
     let desk = Desk::new(true);
     // The model fails after the first file.
     let (endpoint, _) = model(vec![write("a.txt", "a"), Say::Fail]);
-    let (code, delivery) = desk.run(&endpoint, &["--deadline-secs", "30"]);
+    let (code, result) = desk.result(&endpoint, &["--deadline-secs", "30"]);
     assert_eq!(code, 3);
+    // What the turn before the failure used is counted.
+    assert_eq!(result["turns"], 1, "{result:#}");
+    assert_eq!(result["usage"]["output"], 3, "{result:#}");
+    let delivery = &result["delivery"];
     assert_eq!(delivery["status"], "partial", "{delivery:#}");
     assert_eq!(delivery["files"][0]["path"], "a.txt");
     assert!(!delivery["reason"].as_str().unwrap().is_empty());

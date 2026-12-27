@@ -245,7 +245,8 @@ impl Contract {
             let blocker = checks
                 .iter()
                 .find(|check| !check.ok && matches!(check.kind, "scope" | "exists"));
-            checks.push(match blocker {
+            let mut after = Vec::new();
+            let outcome = match blocker {
                 Some(_) => Check::new(
                     "command",
                     command,
@@ -253,6 +254,10 @@ impl Contract {
                 ),
                 None => {
                     let result = run(command);
+                    // The command may have rewritten what it was to look at.
+                    for expected in &self.files {
+                        expected.verify(worktree, changes, baseline_files, &mut after);
+                    }
                     Check {
                         kind: "command",
                         subject: command.clone(),
@@ -261,7 +266,16 @@ impl Contract {
                         output: clip(&result.output),
                     }
                 }
-            });
+            };
+            checks.push(outcome);
+            for check in after.into_iter().filter(|check| !check.ok) {
+                let is_known = |known: &Check| {
+                    !known.ok && known.kind == check.kind && known.subject == check.subject
+                };
+                if !checks.iter().any(is_known) {
+                    checks.push(check);
+                }
+            }
         }
         checks
     }

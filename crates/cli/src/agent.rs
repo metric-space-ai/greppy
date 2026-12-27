@@ -2179,11 +2179,13 @@ fn run_headless_session(
     let mut stderr = io::stderr();
     let mut tool_line_open = false;
     let mut prompt_turns = 0u64;
+    let mut prompt_usage = Usage::default();
     let mut tool_started = std::collections::HashMap::<String, Instant>::new();
     let mut checkpoint_error: Option<String> = None;
     let result = run_agent_loop_with_history(client, env, config, &history, task, &mut |event| {
-        if matches!(event, LoopEvent::TurnComplete { .. }) {
+        if let LoopEvent::TurnComplete { usage, .. } = &event {
             prompt_turns = prompt_turns.saturating_add(1);
+            add_usage(&mut prompt_usage, usage);
         }
         match &event {
             LoopEvent::ContextCompacted {
@@ -2329,6 +2331,13 @@ fn run_headless_session(
         }
         Err(error) => {
             let message = error.to_string();
+            // What was used until then was used.
+            add_usage(&mut summary.usage, &prompt_usage);
+            summary.turns = summary.turns.saturating_add(prompt_turns);
+            persist_session(
+                &mut stderr,
+                store.append_usage(&record.id, &summary.usage, summary.turns, "error"),
+            );
             persist_session(&mut stderr, store.append_turn_error(&record.id, &message));
             if config
                 .cancel

@@ -21,6 +21,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   "ablehnen und bezahlen", and a hidden button no longer delays it by seconds.
 - A folder counts as handed in only with a file that the commit holds. One that
   was emptied, or holds only what Git leaves out, passed.
+- A run that the model breaks off reports the turns and tokens it has used. It
+  reported none.
+- After the check command of `--deliver` the files are looked at once more. The
+  command could spoil them, and the result was still "done".
 - A look at a page that has little time does not wait for a file to be read for
   longer than that.
 - Of a file that has to be asked for again each time, the browser keeps the last
