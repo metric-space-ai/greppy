@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 enum Say {
     /// Call greppy with these arguments.
     Do(Vec<String>),
+    /// Two calls in one answer.
+    Both(Vec<String>, Vec<String>),
     Text(&'static str),
     /// Close the connection without an answer.
     Fail,
@@ -69,38 +71,51 @@ fn model(script: Vec<Say>) -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 fn events(say: &Say, number: usize) -> String {
-    let (block, delta, stop) = match say {
-        Say::Do(args) => (
-            json!({"type": "tool_use", "id": format!("call_{number}"), "name": "greppy", "input": {}}),
+    let call = |args: &Vec<String>| {
+        (
+            json!({"type": "tool_use", "name": "greppy", "input": {}}),
             json!({"type": "input_json_delta", "partial_json": json!({"args": args}).to_string()}),
-            "tool_use",
-        ),
+        )
+    };
+    let (blocks, stop) = match say {
+        Say::Do(args) => (vec![call(args)], "tool_use"),
+        Say::Both(first, second) => (vec![call(first), call(second)], "tool_use"),
         Say::Text(text) => (
-            json!({"type": "text", "text": ""}),
-            json!({"type": "text_delta", "text": text}),
+            vec![(
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text_delta", "text": text}),
+            )],
             "end_turn",
         ),
         Say::Fail => unreachable!(),
     };
-    [
-        json!({"type": "message_start", "message": {"id": "m", "type": "message",
-            "role": "assistant", "model": "test", "content": [],
-            "usage": {"input_tokens": 1, "output_tokens": 1}}}),
-        json!({"type": "content_block_start", "index": 0, "content_block": block}),
-        json!({"type": "content_block_delta", "index": 0, "delta": delta}),
-        json!({"type": "content_block_stop", "index": 0}),
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "m",
+        "type": "message", "role": "assistant", "model": "test", "content": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1}}})];
+    for (index, (mut block, delta)) in blocks.into_iter().enumerate() {
+        if block["type"] == "tool_use" {
+            block["id"] = json!(format!("call_{number}_{index}"));
+        }
+        events.extend([
+            json!({"type": "content_block_start", "index": index, "content_block": block}),
+            json!({"type": "content_block_delta", "index": index, "delta": delta}),
+            json!({"type": "content_block_stop", "index": index}),
+        ]);
+    }
+    events.extend([
         json!({"type": "message_delta", "delta": {"stop_reason": stop},
             "usage": {"output_tokens": 3}}),
         json!({"type": "message_stop"}),
-    ]
-    .iter()
-    .map(|event| {
-        format!(
-            "event: {}\ndata: {event}\n\n",
-            event["type"].as_str().unwrap()
-        )
-    })
-    .collect()
+    ]);
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
 }
 
 struct Desk {
@@ -375,6 +390,23 @@ fn a_run_ends_with_a_folder_and_not_with_a_failure() {
         "{delivery:#}"
     );
     assert_eq!(requests.lock().unwrap().len(), 4);
+
+    // The same in one call: the write completes all, the command after it fails.
+    let desk = Desk::new(true);
+    let contract_of_one = r#"{"files": [{"path": "result.json", "schema": {"required": ["grade"]}}],
+        "ends_when_complete": true}"#;
+    let (endpoint, requests) = model(vec![
+        Say::Both(
+            ["write", "result.json", r#"{"grade": 1}"#]
+                .map(str::to_owned)
+                .to_vec(),
+            ["bash-smart", "--", "exit 3"].map(str::to_owned).to_vec(),
+        ),
+        Say::Text("seen\nStatus: done"),
+    ]);
+    let (code, _) = desk.run(&endpoint, &["--deliver", contract_of_one]);
+    assert_eq!(code, 0);
+    assert_eq!(requests.lock().unwrap().len(), 2);
 
     let desk = Desk::new(true);
     let (endpoint, requests) = model(vec![

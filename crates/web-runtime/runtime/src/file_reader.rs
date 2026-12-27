@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub const ROLE: &str = "reader";
 const NAME: &str = "GREPPY_WEB_FILE_NAME";
+const PARENT: &str = "GREPPY_WEB_FILE_PARENT";
 /// The reader itself stops earlier and hands over the pages it has.
 const READING_TIME: Duration = Duration::from_secs(25);
 /// Address space beyond what the program has when it starts.
@@ -21,6 +22,15 @@ const ANSWER_BYTES: u64 = 16 * 1024 * 1024;
 /// The reader: the file is its input, the text its output.
 pub fn run() -> io::Result<()> {
     set_limits();
+    #[cfg(target_os = "linux")]
+    {
+        // Nobody waits for the text any more once the browser is gone.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        let parent = std::env::var(PARENT).ok();
+        if parent.is_some_and(|parent| parent != std::os::unix::process::parent_id().to_string()) {
+            return Err(io::Error::other("the browser is gone"));
+        }
+    }
     crate::supervisor::apply_worker_sandbox(
         &std::env::current_exe()?,
         &std::env::temp_dir(),
@@ -78,6 +88,7 @@ pub(crate) fn read(name: &str, file: std::fs::File, patience: Duration) -> io::R
             .args(["--internal-role", ROLE])
             .env_clear()
             .env(NAME, name.replace('\0', ""))
+            .env(PARENT, std::process::id().to_string())
             .env("TMPDIR", &temp.path)
             .stdin(Stdio::from(file))
             .stdout(Stdio::piped())

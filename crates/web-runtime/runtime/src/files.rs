@@ -2,6 +2,8 @@
 //! A PDF shows its text page by page, an office file its text and tables, text
 //! files their text, and everything else its name and size. The file itself is stored for other programs.
 
+use pdf_extract::{Dictionary, Document, ObjectId, Stream};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -9,10 +11,13 @@ use std::time::{Duration, Instant};
 /// Text beyond this is left to the stored file.
 const SHOWN_BYTES: usize = 2 * 1024 * 1024;
 const EXTRACTION_TIME: Duration = Duration::from_secs(20);
-/// What a page of a PDF is drawn with, unpacked. Reading it takes about seventy
-/// times as much memory.
-const PDF_PAGE_BYTES: u64 = 8 * 1024 * 1024;
-const PDF_PART_BYTES: u64 = 4 * PDF_PAGE_BYTES;
+/// What a page or a drawing of a PDF consists of, unpacked. Reading it takes
+/// about seventy times as much memory.
+const PDF_CONTENT_BYTES: u64 = 10 * 1024 * 1024;
+/// A page with each drawing as often as it is used; this takes time.
+const PDF_PAGE_BYTES: u64 = 48 * 1024 * 1024;
+const PDF_PART_BYTES: u64 = 32 * 1024 * 1024;
+const LEFT_OUT: &str = "(A drawing on this page is too large to read; text in it is missing.)";
 const UNREADABLE_PAGE: &str = "(The text of this page cannot be read.)";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -60,7 +65,11 @@ fn office_file(name: &str, size: &str, office: crate::office::Office) -> Shown {
         .unzip();
     if pages.is_empty() {
         return Shown {
-            note: format!("{kind} {name}, {size}. It contains no text."),
+            note: if left_out {
+                format!("{kind} {name}, {size}. It is too large to read.")
+            } else {
+                format!("{kind} {name}, {size}. It contains no text.")
+            },
             pages,
             headings,
         };
@@ -100,8 +109,8 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
     let damaged = "Its text cannot be read; the file is damaged or unusual.";
     let until = Instant::now() + EXTRACTION_TIME;
     let next = || receive.recv_timeout(until.saturating_duration_since(Instant::now()));
-    let count = match next() {
-        Ok(PdfPart::Count(count)) => count,
+    let (count, whole) = match next() {
+        Ok(PdfPart::Count(count, whole)) => (count, whole),
         Ok(PdfPart::Encrypted) => {
             return failed("It is encrypted, so its text cannot be read.");
         }
@@ -148,8 +157,13 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
     } else {
         String::new()
     };
+    let missing = if whole {
+        ""
+    } else {
+        "; parts of it are too large to read"
+    };
     Shown {
-        note: format!("PDF {name}, {size}, {count} page(s){shown}"),
+        note: format!("PDF {name}, {size}, {count} page(s){shown}{missing}"),
         pages,
         headings: Vec::new(),
     }
@@ -157,14 +171,15 @@ fn pdf(name: &str, size: &str, bytes: Vec<u8>) -> Shown {
 
 enum PdfPart {
     Encrypted,
-    Count(usize),
+    /// And whether nothing had to be left out for its size.
+    Count(usize, bool),
     /// Nothing for a page that cannot be read.
     Page(Option<String>),
 }
 
 /// Sends the number of pages and then their texts, until nobody listens.
 fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
-    let Ok(mut document) = pdf_extract::Document::load_mem(bytes) else {
+    let Ok(mut document) = Document::load_mem(bytes) else {
         return;
     };
     if document.is_encrypted() && document.decrypt("").is_err() {
@@ -173,105 +188,214 @@ fn pdf_pages(bytes: &[u8], send: &mpsc::SyncSender<PdfPart>) {
     }
     // Pictures would be unpacked and read as if they were text, and nothing
     // else in a file that can be read is larger than this.
-    for object in document.objects.values_mut() {
-        let Ok(stream) = object.as_stream_mut() else {
+    let mut left_out = HashSet::new();
+    let mut pictures = Vec::new();
+    for (id, object) in &document.objects {
+        let Ok(stream) = object.as_stream() else {
             continue;
         };
-        let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
-        let picture = kind.is_ok_and(|kind| kind == b"Image");
-        if picture || unpacked(stream, PDF_PART_BYTES).is_none() {
-            stream.dict.remove(b"Filter");
-            stream.content = Vec::new();
+        if is_kind(stream, b"Image") {
+            pictures.push(*id);
+        } else if unpacked(stream, PDF_PART_BYTES).is_none() {
+            left_out.insert(*id);
         }
     }
-    // A plot of a million points hides only itself, not the text around it.
-    for id in drawings_too_large(&document) {
-        if let Ok(stream) = document
-            .get_object_mut(id)
-            .and_then(|it| it.as_stream_mut())
-        {
-            stream.dict.remove(b"Filter");
-            stream.content = Vec::new();
-        }
-    }
+    empty(&mut document, pictures.iter().chain(&left_out));
     let pages = document.get_pages();
-    if pages.is_empty() || send.send(PdfPart::Count(pages.len())).is_err() {
+    let whole = left_out.is_empty();
+    let count = pages.len();
+    if count == 0 || send.send(PdfPart::Count(count, whole)).is_err() {
         return;
     }
+    let mut known = HashMap::new();
     for (number, id) in pages {
+        let before = left_out.len();
+        let mut sizes = Sizes {
+            document: &document,
+            known: std::mem::take(&mut known),
+            left_out: std::mem::take(&mut left_out),
+        };
+        let page = sizes.page(id);
+        (known, left_out) = (sizes.known, sizes.left_out);
+        if left_out.len() > before {
+            // A plot of a million points hides itself, not the text around it.
+            empty(&mut document, left_out.iter());
+        }
         let read = || {
             let mut text = String::new();
             let mut output = pdf_extract::PlainTextOutput::new(&mut text);
             pdf_extract::output_doc_page(&document, &mut output, number).ok()?;
             Some(text)
         };
-        let text = if pdf_page_fits(&document, id) {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or(None)
-        } else {
-            None
-        };
+        let text = page.and_then(|page| {
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+            let text = read.unwrap_or(None)?;
+            Some(if page.whole {
+                text
+            } else {
+                format!("{text}\n\n{LEFT_OUT}")
+            })
+        });
         if send.send(PdfPart::Page(text)).is_err() {
             return;
         }
     }
 }
 
-/// Whether what the page is drawn with has a size that can be read. A few
-/// packed kilobytes can stand for gigabytes, and a drawing used in a page may
-/// use others, or itself.
-fn pdf_page_fits(document: &pdf_extract::Document, page: pdf_extract::ObjectId) -> bool {
-    let mut content = Vec::new();
-    for id in document.get_page_contents(page) {
-        if let Ok(stream) = document
-            .get_object(id)
-            .and_then(|object| object.as_stream())
-        {
-            let Some(part) = unpacked(stream, PDF_PAGE_BYTES - content.len() as u64) else {
-                return false;
-            };
-            content.extend(part);
-        }
-    }
-    let mut left = Reading {
-        document,
-        // Drawings used many times are unpacked for each use here.
-        parts: 2000,
-        bytes: 4 * PDF_PAGE_BYTES,
-    };
-    let size = left.size(&content, page_resources(document, page), 0);
-    size.is_some_and(|size| size <= PDF_PAGE_BYTES)
+fn is_kind(stream: &Stream, wanted: &[u8]) -> bool {
+    let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
+    kind.is_ok_and(|kind| kind == wanted)
 }
 
-fn drawings_too_large(document: &pdf_extract::Document) -> Vec<pdf_extract::ObjectId> {
-    let mut left = Reading {
-        document,
-        parts: 20_000,
-        bytes: 32 * PDF_PAGE_BYTES,
-    };
-    let mut too_large = Vec::new();
-    for (id, object) in &document.objects {
-        let Ok(stream) = object.as_stream() else {
-            continue;
-        };
-        let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
-        if !kind.is_ok_and(|kind| kind == b"Form") {
-            continue;
-        }
-        let resources = dictionary(document, &stream.dict, b"Resources");
-        let size =
-            unpacked(stream, PDF_PAGE_BYTES).and_then(|content| left.size(&content, resources, 0));
-        if size.is_none_or(|size| size > PDF_PAGE_BYTES) {
-            too_large.push(*id);
+fn empty<'a>(document: &mut Document, streams: impl Iterator<Item = &'a ObjectId>) {
+    for id in streams {
+        let object = document.get_object_mut(*id);
+        if let Ok(stream) = object.and_then(|object| object.as_stream_mut()) {
+            stream.dict.remove(b"Filter");
+            stream.content = Vec::new();
         }
     }
-    too_large
+}
+
+/// What it takes to read a page. A few packed kilobytes can stand for
+/// gigabytes, and a drawing used in a page may use others, or itself.
+struct Sizes<'a> {
+    document: &'a Document,
+    /// Of drawings, with the resources they are read with; nothing for those
+    /// whose size is just being found out.
+    known: HashMap<(ObjectId, usize), Option<Size>>,
+    left_out: HashSet<ObjectId>,
+}
+
+#[derive(Clone, Copy)]
+struct Size {
+    bytes: u64,
+    /// Without a drawing that is left out.
+    whole: bool,
+}
+
+impl<'a> Sizes<'a> {
+    /// Nothing when the page itself is too large.
+    fn page(&mut self, page: ObjectId) -> Option<Size> {
+        let mut content = Vec::new();
+        for id in self.document.get_page_contents(page) {
+            if self.left_out.contains(&id) {
+                return None;
+            }
+            let object = self.document.get_object(id);
+            if let Ok(stream) = object.and_then(|object| object.as_stream()) {
+                content.extend(unpacked(stream, PDF_CONTENT_BYTES - content.len() as u64)?);
+            }
+        }
+        let size = self.size(&content, page_resources(self.document, page), 0);
+        (size.bytes <= PDF_PAGE_BYTES).then_some(size)
+    }
+
+    /// Of the content with each drawing as often as it is used.
+    fn size(&mut self, content: &[u8], resources: Option<&'a Dictionary>, depth: usize) -> Size {
+        let mut size = Size {
+            bytes: content.len() as u64,
+            whole: true,
+        };
+        let drawings = resources.and_then(|its| dictionary(self.document, its, b"XObject"));
+        let Some(drawings) = drawings else {
+            return size;
+        };
+        for name in drawn(content) {
+            let Ok(id) = drawings
+                .get(&name)
+                .and_then(|drawing| drawing.as_reference())
+            else {
+                continue;
+            };
+            let drawing = self.drawing(id, resources, depth);
+            size.bytes = size.bytes.saturating_add(drawing.bytes);
+            size.whole &= drawing.whole;
+        }
+        size
+    }
+
+    fn drawing(&mut self, id: ObjectId, around: Option<&'a Dictionary>, depth: usize) -> Size {
+        let nothing = |whole| Size { bytes: 0, whole };
+        if self.left_out.contains(&id) {
+            return nothing(false);
+        }
+        let object = self.document.get_object(id);
+        let Ok(stream) = object.and_then(|object| object.as_stream()) else {
+            return nothing(true);
+        };
+        if is_kind(stream, b"Image") {
+            return nothing(true);
+        }
+        let resources = dictionary(self.document, &stream.dict, b"Resources").or(around);
+        let key = (
+            id,
+            resources.map_or(0, |its| std::ptr::from_ref(its) as usize),
+        );
+        let size = match self.known.get(&key) {
+            Some(Some(size)) => return *size,
+            // It is used within itself.
+            Some(None) => None,
+            None if depth >= 32 => None,
+            None => {
+                self.known.insert(key, None);
+                unpacked(stream, PDF_CONTENT_BYTES)
+                    .map(|content| self.size(&content, resources, depth + 1))
+            }
+        };
+        let size = size.filter(|size| size.bytes <= PDF_PAGE_BYTES);
+        let size = size.unwrap_or_else(|| {
+            self.left_out.insert(id);
+            nothing(false)
+        });
+        self.known.insert(key, Some(size));
+        size
+    }
+}
+
+/// The names of the drawings that `content` shows, once for each time.
+fn drawn(content: &[u8]) -> Vec<Vec<u8>> {
+    let is_space = |byte: &u8| matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0);
+    let ends = |byte: &u8| is_space(byte) || b"()<>[]{}/%".contains(byte);
+    let mut names = Vec::new();
+    for (at, _) in content.windows(2).enumerate().filter(|(_, it)| it == b"Do") {
+        if !content.get(at + 2).is_none_or(ends) {
+            continue;
+        }
+        let before = content[..at].iter().rposition(|byte| !is_space(byte));
+        let Some(last) = before else { continue };
+        let Some(start) = content[..=last].iter().rposition(ends) else {
+            continue;
+        };
+        if content[start] == b'/' && start < last {
+            names.push(plain_name(&content[start + 1..=last]));
+        }
+    }
+    names
+}
+
+/// In a name `#20` stands for a space.
+fn plain_name(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len());
+    let mut rest = name;
+    while let Some((first, after)) = rest.split_first() {
+        let digits = after.get(..2).and_then(|two| std::str::from_utf8(two).ok());
+        match digits.and_then(|two| u8::from_str_radix(two, 16).ok()) {
+            Some(byte) if *first == b'#' => {
+                out.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                out.push(*first);
+                rest = after;
+            }
+        }
+    }
+    out
 }
 
 /// The resources of a page may be those of the group it is in.
-fn page_resources(
-    document: &pdf_extract::Document,
-    page: pdf_extract::ObjectId,
-) -> Option<&pdf_extract::Dictionary> {
+fn page_resources(document: &Document, page: ObjectId) -> Option<&Dictionary> {
     let mut at = document.get_dictionary(page).ok()?;
     for _ in 0..32 {
         if let Some(resources) = dictionary(document, at, b"Resources") {
@@ -283,59 +407,15 @@ fn page_resources(
 }
 
 fn dictionary<'a>(
-    document: &'a pdf_extract::Document,
-    of: &'a pdf_extract::Dictionary,
+    document: &'a Document,
+    of: &'a Dictionary,
     key: &[u8],
-) -> Option<&'a pdf_extract::Dictionary> {
+) -> Option<&'a Dictionary> {
     of.get_deref(key, document).ok()?.as_dict().ok()
 }
 
-struct Reading<'a> {
-    document: &'a pdf_extract::Document,
-    parts: usize,
-    bytes: u64,
-}
-
-impl<'a> Reading<'a> {
-    /// At most this much is read for `content` with every drawing it uses;
-    /// nothing when that is too much to find out.
-    fn size(
-        &mut self,
-        content: &[u8],
-        resources: Option<&'a pdf_extract::Dictionary>,
-        depth: usize,
-    ) -> Option<u64> {
-        let own = content.len() as u64;
-        let uses = content.windows(2).filter(|name| name == b"Do").count() as u64;
-        let drawings = resources.and_then(|its| dictionary(self.document, its, b"XObject"));
-        let (true, Some(drawings)) = (uses > 0, drawings) else {
-            return Some(own);
-        };
-        if depth > 16 {
-            return None;
-        }
-        let mut largest = 0;
-        for (_, drawing) in drawings {
-            let (_, drawing) = self.document.dereference(drawing).ok()?;
-            let Ok(stream) = drawing.as_stream() else {
-                continue;
-            };
-            let kind = stream.dict.get(b"Subtype").and_then(|kind| kind.as_name());
-            if kind.is_ok_and(|kind| kind == b"Image") {
-                continue;
-            }
-            self.parts = self.parts.checked_sub(1)?;
-            let inner = unpacked(stream, PDF_PAGE_BYTES)?;
-            self.bytes = self.bytes.checked_sub(inner.len() as u64)?;
-            let its = dictionary(self.document, &stream.dict, b"Resources").or(resources);
-            largest = largest.max(self.size(&inner, its, depth + 1)?);
-        }
-        Some(own.saturating_add(uses.saturating_mul(largest)))
-    }
-}
-
 /// Nothing when it is larger than `most`.
-fn unpacked(stream: &pdf_extract::Stream, most: u64) -> Option<Vec<u8>> {
+fn unpacked(stream: &Stream, most: u64) -> Option<Vec<u8>> {
     let packed = stream.content.as_slice();
     let filters = stream.filters().unwrap_or_default();
     let growing = |name: &&&[u8]| matches!(**name, b"FlateDecode" | b"LZWDecode");
@@ -514,9 +594,11 @@ mod tests {
 
     #[test]
     fn a_page_too_large_to_read_is_left_out() {
-        let large = "x".repeat(PDF_PAGE_BYTES as usize + 1);
-        let shown = shown("a.pdf", &pdf_of(&["Anfang", &large, "Ende"]));
-        assert_eq!(shown.pages, ["Anfang", UNREADABLE_PAGE, "Ende"]);
+        for size in [PDF_CONTENT_BYTES, PDF_PART_BYTES] {
+            let large = "x".repeat(size as usize + 1);
+            let shown = shown("a.pdf", &pdf_of(&["Anfang", &large, "Ende"]));
+            assert_eq!(shown.pages, ["Anfang", UNREADABLE_PAGE, "Ende"]);
+        }
     }
 
     /// A page with a drawing that uses itself ended the whole browser process.
@@ -544,13 +626,20 @@ mod tests {
         let itself = "/Resources<</Font<</F1 3 0 R>>/XObject<</X 6 0 R>>>>";
         let both = with("BT /F1 12 Tf 72 600 Td (Vorlage) Tj ET", own);
         assert_eq!(both.pages, ["Seite\n\nVorlage"]);
-        // Only the drawing is left out.
-        let large = format!("% {}", "x".repeat(PDF_PAGE_BYTES as usize));
-        assert_eq!(with(&large, own).pages, ["Seite"]);
-        assert_eq!(with("/X Do", itself).pages, ["Seite"]);
+        // Only the drawing is left out, and the reader hears of it.
+        let without = format!("Seite\n\n{LEFT_OUT}");
+        let large = format!("% {}", "x".repeat(PDF_CONTENT_BYTES as usize));
+        assert_eq!(with(&large, own).pages, [&*without]);
+        assert_eq!(with("/X Do", itself).pages, [&*without]);
         // Without resources of its own it has those of the page.
-        let page = with("/X Do", "");
-        assert!(page.note.contains("cannot be read"), "{}", page.note);
+        assert_eq!(with("/X Do", "").pages, [&*without]);
+    }
+
+    #[test]
+    fn only_drawings_that_are_shown_count() {
+        let content = b"(Dortmund /A Do) Tj /B Do\n/Im#20 1 Do/C  Do /D Dog /Fm0\nDo";
+        assert_eq!(drawn(content), [&b"A"[..], b"B", b"C", b"Fm0"]);
+        assert_eq!(drawn(b"/Im#201 Do"), [b"Im 1"]);
     }
 
     #[test]

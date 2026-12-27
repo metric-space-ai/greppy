@@ -3089,10 +3089,6 @@ impl Daemon {
         state
     }
 
-    /// A question about cookies over a page just opened is refused, as many
-    /// browsers do it: what was asked for is behind it. Returns the page after
-    /// that and the name of the button. Nothing is ever agreed to, and without
-    /// such a button the question stays.
     /// The last answer for this address; others belong to pictures and frames.
     fn http_status_of(&mut self, page: &str, url: &Value) -> Option<u64> {
         let address = |url: &Value| Some(url.as_str()?.split('#').next()?.to_owned());
@@ -3105,6 +3101,20 @@ impl Daemon {
             .find_map(|row| row["status"].as_u64())
     }
 
+    /// The button that saves a choice refuses only while nothing is chosen.
+    fn is_still_refusal(&mut self, page: &str, selector: &Value, name: &str) -> bool {
+        if crate::consent::is_refusal(name) {
+            return true;
+        }
+        let asked = json!({ "page": page, "selector": selector });
+        let nothing = self.engine_call("locator.nothingChosen", asked);
+        nothing.is_ok_and(|answer| answer["nothing"] == true)
+    }
+
+    /// A question about cookies over a page just opened is refused, as many
+    /// browsers do it: what was asked for is behind it. Returns the page after
+    /// that and the name of the button. Nothing is ever agreed to, and without
+    /// such a button the question stays.
     fn refuse_consent(
         &mut self,
         session_id: &str,
@@ -3131,12 +3141,8 @@ impl Daemon {
         let Some(selector) = self.observed_selector(session_id, page, reference) else {
             return (state, None);
         };
-        if !crate::consent::is_refusal(&name) {
-            let asked = json!({ "page": page, "selector": selector });
-            let nothing = self.engine_call("locator.nothingChosen", asked);
-            if !nothing.is_ok_and(|answer| answer["nothing"] == true) {
-                return (state, None);
-            }
+        if !self.is_still_refusal(page, &selector, &name) {
+            return (state, None);
         }
         // Such a page is left with the click, which may take that long to say so
         // or not say it at all.
@@ -3179,6 +3185,8 @@ impl Daemon {
                     let button = same.and_then(|(reference, _)| {
                         self.observed_selector(session_id, page, reference)
                     });
+                    let button = button
+                        .filter(|selector| self.is_still_refusal(page, selector, &name));
                     if let Some(selector) = button {
                         let click = json!({
                             "page": page, "selector": selector, "absentMs": 200, "timeout": 2_000,

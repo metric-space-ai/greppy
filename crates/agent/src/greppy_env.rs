@@ -608,6 +608,11 @@ impl GreppyEnv {
                             .fetch_or(capability_bit(name), Ordering::Relaxed);
                     }
                 }
+                if !actual_success {
+                    // What an earlier call of the same answer completed: the
+                    // model has to see this failure first.
+                    self.finished.store(false, Ordering::Relaxed);
+                }
                 let may_change =
                     is_edit_command(&args) || args.first().is_some_and(|it| it == "bash-smart");
                 if let Some(WorkHook(look)) = self.after_work.as_ref().filter(|_| may_change) {
@@ -622,7 +627,6 @@ impl GreppyEnv {
                         });
                         let news = news.collect::<Vec<_>>().join("\n");
                         outcome.content.push_str(&news);
-                        // After a command that failed, the model decides.
                         self.finished
                             .store(notice.finished && actual_success, Ordering::Relaxed);
                     }
