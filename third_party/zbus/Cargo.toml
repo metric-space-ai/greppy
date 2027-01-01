@@ -13,6 +13,7 @@
 edition = "2024"
 rust-version = "1.87"
 name = "zbus"
+# This is 5.19.3; agent-desktop asks for exactly 5.19.0 (see GREPPY.md).
 version = "5.19.0"
 authors = ["Zeeshan Ali Khan <zeeshanak@gnome.org>"]
 build = false
@@ -182,13 +183,13 @@ features = ["serde"]
 version = "1.0"
 
 [dependencies.zbus_macros]
-version = "5.19.0"
+version = "5.19.3"
 
 [dependencies.zbus_names]
 version = "4.3.4"
 
 [dependencies.zvariant]
-version = "5.14.0"
+version = "5.15.2"
 features = ["enumflags2"]
 
 [target.'cfg(target_os = "linux")'.dependencies.tokio-vsock]

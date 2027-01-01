@@ -227,10 +227,11 @@ Vera, is in `crates/web-runtime/vendor/servo-fonts/platform/freetype/fonts/LICEN
   `locked_libc_defines_macos_proc_bsdshortinfo` fails if the lock drops below
   0.2.189.
 
-- zbus: agent-desktop asks for exactly 5.19.0, which has RUSTSEC-2026-0724.
-  `third_party/zbus` is that release (MIT) with the correction of 6.9.0.
-  `third_party/zbus/GREPPY.md` names the source, every change and when to remove
-  it. The test `dbus_unknown_header` of `greppy-desktop` checks the correction.
+- zbus: agent-desktop asks for exactly 5.19.0, which has RUSTSEC-2026-0724,
+  0740 and 0752. `third_party/zbus` is the corrected release 5.19.3 (MIT) under
+  that version number. `third_party/zbus/GREPPY.md` names the source, every change
+  and when to remove it. The test `dbus_unknown_header` of `greppy-desktop` checks
+  the corrections.
   `cargo audit` does not see the copy: when this pin moves and before a release,
   look for new advisories on `zbus` by hand.
 

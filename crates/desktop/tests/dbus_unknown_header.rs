@@ -1,5 +1,6 @@
-//! RUSTSEC-2026-0724: a message with a header field or a flag that `zbus` does
-//! not know must not end the connection to the desktop's bus.
+//! RUSTSEC-2026-0724 and RUSTSEC-2026-0740: a message with a header field, a flag
+//! or a type that `zbus` does not know must not end the connection to the
+//! desktop's bus.
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
@@ -77,6 +78,18 @@ fn an_unknown_field_or_flag_does_not_end_the_connection() {
         signal("After", 5, 0, None),
     ]);
     assert_eq!(names, ["Plain", "Field", "LastField", "Flag", "After"]);
+}
+
+#[test]
+fn a_message_of_an_unknown_type_does_not_end_the_connection() {
+    let mut unknown = signal("Kind", 2, 0, None);
+    unknown[1] = 9;
+    let names = received(vec![
+        signal("Plain", 1, 0, None),
+        unknown,
+        signal("After", 3, 0, None),
+    ]);
+    assert_eq!(names, ["Plain", "After"]);
 }
 
 #[test]

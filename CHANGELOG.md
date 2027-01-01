@@ -12,6 +12,12 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   used. Seven pages in a row peaked at 496 MB instead of 665 MB, and a Google
   Maps address at 520 MB instead of 640 MB, with the same answers.
 
+### Security
+
+- One D-Bus message could end the connection of `greppy desktop` to the desktop on
+  Linux, or make it use up the memory (RUSTSEC-2026-0740, RUSTSEC-2026-0741). The
+  corrected releases are used now.
+
 ### Fixed
 
 - `greppy search` and `search-symbol` in a folder without code answer at once and
