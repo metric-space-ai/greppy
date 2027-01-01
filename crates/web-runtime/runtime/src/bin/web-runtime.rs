@@ -5,7 +5,18 @@ use web_runtime::supervisor::{self, Config};
 // Force relink after in-place libjs_static.a localization; cargo does not
 // fingerprint that archive as a rustc input.
 
+/// Where the system hands out memory in pages of 2 MB unasked, as the Red Hat
+/// family does, a page with many threads and buffers holds 30 MB it never uses.
+/// What this process starts inherits the setting.
+#[cfg(target_os = "linux")]
+fn use_small_pages() {
+    // SAFETY: changes one flag of this process and touches no memory of it.
+    unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+}
+
 fn main() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    use_small_pages();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match internal_role(&args)? {
         InternalRole::Controller => web_runtime::controller_worker::run(),
