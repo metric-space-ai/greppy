@@ -465,7 +465,7 @@ fn holds_no_definitions(store: &greppy_store::Store, project: &str) -> bool {
 
 fn no_definitions_status(query: &str) {
     println!("status: no_matches");
-    println!("message: this folder holds no code to search; `greppy search` finds definitions by what they do");
+    println!("message: this folder holds no functions, classes or the like, which `greppy search` finds by what they do");
     let query = shell_example_arg(query);
     println!("next: search the text of its files: greppy search-pattern {query} --fixed");
     println!("next: search the web: greppy web search {query}");
@@ -1872,6 +1872,8 @@ pub(crate) fn dispatch_semantic(
             return Ok(freshness_refusal_exit(&freshness));
         }
         if holds_no_definitions(&store, &project) {
+            // An index from before the last changes does not know what is there now.
+            let exit = freshness_refusal_exit(&freshness);
             if json {
                 semantic_vector_json(
                     &store,
@@ -1884,10 +1886,15 @@ pub(crate) fn dispatch_semantic(
                     "no_indexed_vectors",
                     &[],
                 )?;
-            } else {
+            } else if exit == 1 {
                 no_definitions_status(q);
+            } else {
+                println!(
+                    "{}",
+                    vector_stale_skip_message("semantic-search", &freshness)
+                );
             }
-            return Ok(1);
+            return Ok(exit);
         }
         if !embedding_scope_complete(&store, &project, generation, &cfg.model_id, &prefixes) {
             let root_path = resolve_root(root)?;

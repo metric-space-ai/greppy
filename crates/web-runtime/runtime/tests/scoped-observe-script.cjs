@@ -23,6 +23,7 @@ const substitutions = {
   __GREPPY_QUERY_RESOLVER__: read(client, 'node-query-resolver.js'),
   __GREPPY_REF_REGISTRY__: read(src, 'observed-ref-registry.js'),
   __GREPPY_REF_LIMIT__: '200',
+  __GREPPY_NODE_HTML__: 'node => node.outerHTML',
 };
 function fixture() {
   const nodes = [];
@@ -38,6 +39,8 @@ function fixture() {
       hasAttribute: key => key in attrs,
       setAttribute: (key, value) => { attrs[key] = value; },
       matches: () => false,
+      closest: () => null,
+      querySelector: () => null,
       querySelectorAll: () => [],
       getBoundingClientRect: () => ({ width: node.visible ? 100 : 0, height: 20 }),
       contains(other) {
@@ -230,7 +233,11 @@ test('observation resolves labels without native live label collections', () => 
   label.childNodes = [{ nodeType: 3, nodeValue: 'Save order' }];
   Object.defineProperty(f.button, 'labels', { get() { throw new Error('native labels collection stalled'); } });
   Object.defineProperty(label, 'control', { get() { throw new Error('native label control getter used'); } });
+  const query = f.document.querySelectorAll;
+  let asked = 0;
+  f.document.querySelectorAll = selector => { asked += selector === 'label'; return query(selector); };
   const tree = f.observe(null);
+  assert.equal(asked, 1, 'the labels of a page are gone through once, not once per control');
   const button = tree.actionables.find(node => node.name === 'Save order');
   assert.ok(button, 'explicit label must be resolved from its for attribute');
   assert.equal(button.name_source, 'label');

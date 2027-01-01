@@ -10,7 +10,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   however small the page, and on systems that hand out memory in pages of 2 MB
   unasked, as AlmaLinux and its relatives do, 30 MB more were held and never
   used. Seven pages in a row peaked at 496 MB instead of 665 MB, and a Google
-  Maps address at 520 MB instead of 640 MB, with the same answers.
+  Maps address at 520 to 547 MB instead of 601 to 669 MB, with the same answers.
 
 ### Security
 

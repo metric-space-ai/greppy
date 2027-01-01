@@ -147,7 +147,13 @@ mod tests {
         assert!(out.contains("Background table"), "{out}");
         assert!(out.contains("@1") && out.contains("@2"), "{out}");
         assert!(
-            out.contains("an empty dialog lies over the page\n"),
+            out.contains("a dialog without text lies over the page\n"),
+            "{out}"
+        );
+        page["result"]["working_scope"]["name"] = json!("Extract not available");
+        let out = crate::web::view::render(&page, Default::default(), tmp.path()).unwrap();
+        assert!(
+            out.contains("a dialog \"Extract not available\" without text lies"),
             "{out}"
         );
         assert!(!out.contains("working_scope"), "{out}");

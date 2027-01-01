@@ -35,10 +35,21 @@ function greppyControlForLabel(label) {
     .find(greppyIsLabelable) || null;
 }
 
-function greppyNativeLabels(control) {
+// `known` keeps the labels of each document for a caller that asks for many
+// controls of an unchanged page. Each question went through all labels before.
+function greppyNativeLabels(control, known = new Map()) {
   if (!greppyIsLabelable(control)) return [];
-  // The engine-backed control.labels collection can stall on Magento grid
-  // checkboxes. Resolve HTML label associations from the finite label list.
-  return Array.from(control.ownerDocument.querySelectorAll('label'))
-    .filter(label => greppyControlForLabel(label) === control);
+  const page = control.ownerDocument;
+  if (!known.has(page)) {
+    // The engine-backed control.labels collection can stall on Magento grid
+    // checkboxes. Resolve HTML label associations from the finite label list.
+    const labels = new Map();
+    for (const label of page.querySelectorAll('label')) {
+      const labelled = greppyControlForLabel(label);
+      if (labels.has(labelled)) labels.get(labelled).push(label);
+      else labels.set(labelled, [label]);
+    }
+    known.set(page, labels);
+  }
+  return known.get(page).get(control) || [];
 }
