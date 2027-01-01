@@ -453,6 +453,24 @@ fn semantic_no_match_status(query: &str, path_filters: &QueryPathFilters) {
     println!("next: refresh semantic definitions after source changes: greppy index .");
 }
 
+/// Whether nothing in the project can be found by its meaning.
+fn holds_no_definitions(store: &greppy_store::Store, project: &str) -> bool {
+    // An overlay counts only what is its own.
+    !store.is_overlay()
+        && matches!(
+            greppy_indexer::count_embedding_candidate_nodes(store, project),
+            Ok(0)
+        )
+}
+
+fn no_definitions_status(query: &str) {
+    println!("status: no_matches");
+    println!("message: this folder holds no code to search; `greppy search` finds definitions by what they do");
+    let query = shell_example_arg(query);
+    println!("next: search the text of its files: greppy search-pattern {query} --fixed");
+    println!("next: search the web: greppy web search {query}");
+}
+
 fn search_definition_start_line(content: &str, stored_start: i64) -> i64 {
     usize::try_from(stored_start)
         .ok()
@@ -518,15 +536,21 @@ fn search_symbol_meaning_hits(
     embedding_args: EmbeddingCliArgs<'_>,
 ) -> Vec<greppy_store::VectorSearchHit> {
     const MEANING_FLOOR: f32 = 0.45;
-    let Ok(cfg) = embedding_config_for_required_use(embedding_args) else {
+    // The model is prepared only for meanings that are there.
+    let Ok(Some(identity)) = embedding_config_for_daemon_probe(embedding_args) else {
         return Vec::new();
     };
     let Ok(generation) = current_graph_generation(store, root) else {
         return Vec::new();
     };
-    if !embedding_generation_complete(store, project, generation, &cfg.model_id) {
+    if holds_no_definitions(store, project)
+        || !embedding_generation_complete(store, project, generation, &identity.model_id)
+    {
         return Vec::new();
     }
+    let Ok(cfg) = embedding_config_for_required_use(embedding_args) else {
+        return Vec::new();
+    };
     let Ok(query_vector) = embed_query_cached(&cfg, root, query) else {
         return Vec::new();
     };
@@ -1846,6 +1870,24 @@ pub(crate) fn dispatch_semantic(
                 );
             }
             return Ok(freshness_refusal_exit(&freshness));
+        }
+        if holds_no_definitions(&store, &project) {
+            if json {
+                semantic_vector_json(
+                    &store,
+                    &project,
+                    &cfg,
+                    generation,
+                    0,
+                    candidate_limit,
+                    Some(&freshness),
+                    "no_indexed_vectors",
+                    &[],
+                )?;
+            } else {
+                no_definitions_status(q);
+            }
+            return Ok(1);
         }
         if !embedding_scope_complete(&store, &project, generation, &cfg.model_id, &prefixes) {
             let root_path = resolve_root(root)?;
