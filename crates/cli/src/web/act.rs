@@ -122,7 +122,8 @@ pub enum ActCommand {
     },
 }
 
-/// The element to scroll to, or the pixels to scroll by.
+/// The element to scroll to, or the pixels to scroll by: a screen down if
+/// nothing is named.
 pub(super) fn scroll_meaning(
     target: Option<String>,
     to: Option<String>,
@@ -136,6 +137,8 @@ pub(super) fn scroll_meaning(
         ("top", -1_000_000),
     ];
     let Some(target) = target else {
+        // Without any target it goes on reading, as `down` does.
+        let by = by.or(to.is_none().then_some(words[0].1));
         return (to, by);
     };
     let word = words.iter().find(|(word, _)| *word == target);
@@ -439,5 +442,8 @@ mod scroll_tests {
         assert_eq!(of("-250"), (None, Some(-250)));
         assert_eq!(of("text=Prices"), (Some("text=Prices".into()), None));
         assert_eq!(scroll_meaning(None, None, Some(5)), (None, Some(5)));
+        assert_eq!(scroll_meaning(None, None, None), (None, Some(600)));
+        let to = || Some("text=Prices".to_string());
+        assert_eq!(scroll_meaning(None, to(), None), (to(), None));
     }
 }

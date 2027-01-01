@@ -10,6 +10,7 @@ description = "greppy transactional read/edit surface: CAS-guarded, certificate-
 [dependencies]
 greppy-git = { path = "../git" }
 greppy-core = { path = "../core" }
+greppy-discover = { path = "../discover" }
 greppy-parser = { path = "../parser" }
 serde = { workspace = true }
 serde_json = { workspace = true }

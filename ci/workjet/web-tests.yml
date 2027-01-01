@@ -1,0 +1,94 @@
+# The tests of the browser component, run by Workjet Actions on a machine of the team.
+# No required check of main covers them: run this before every release that touches crates/web-runtime.
+name: Workjet web tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Name of one test of the session daemon to run alone; empty runs everything
+        required: false
+
+jobs:
+  web:
+    runs-on: [self-hosted, linux, x64, work-gib-45]
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Toolchain and crates
+        run: |
+          cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked
+          CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path crates/web-runtime/Cargo.toml
+          # clang does not find the C++ headers when a newer GCC has none.
+          headers=$(ls -d /usr/include/c++/* | sort -V | tail -1)
+          machine=$(ls -d /usr/include/*-linux-gnu/c++/"${headers##*/}" | head -1)
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-I$headers -I$machine" >> "$GITHUB_ENV"
+
+      - name: Fontconfig
+        # A machine that has the library but not its development package is enough.
+        run: |
+          pkg-config --exists fontconfig && exit 0
+          kept="$CARGO_TARGET_DIR/fontconfig"
+          mkdir -p "$kept"
+          ln -sf "$(ls /usr/lib/*-linux-gnu/libfontconfig.so.1 | head -1)" "$kept/libfontconfig.so"
+          printf '%s\n' "Name: fontconfig" "Description: system fontconfig" "Version: 2.13.1" \
+            "Libs: -L$kept -lfontconfig" "Cflags:" > "$kept/fontconfig.pc"
+          echo "PKG_CONFIG_PATH=$kept" >> "$GITHUB_ENV"
+
+      - name: What the package tests look for
+        # They pack the built program and name the commit in the package. The
+        # source arrives without .git, so it gets a commit of its own.
+        run: |
+          if ! [ -e .git ]; then
+            git init -q
+            git add -A
+            git -c user.name=test -c user.email=test@localhost commit -qm "source of this job"
+          fi
+          mkdir -p crates/web-runtime/target
+          ln -sfn "$CARGO_TARGET_DIR/debug" crates/web-runtime/target/debug
+          echo "GREPPY=$CARGO_TARGET_DIR/debug/greppy" >> "$GITHUB_ENV"
+
+      - name: The browser to compare with
+        # Playwright and its Chromium are kept in the account of the machine. HOME is a
+        # folder of this job alone, so the account is asked where its home is.
+        run: |
+          kept="$(getent passwd "$(id -u)" | cut -d: -f6)/.local/share/greppy-oracle"
+          echo "HOME=$HOME, looking in $kept"
+          for part in bin/node node_modules/playwright/index.mjs browsers/chromium-1234/chrome-linux64/chrome; do
+            if ! [ -r "$kept/$part" ]; then
+              echo "::error::$kept/$part is missing or cannot be read on $(hostname)." \
+                "Install playwright 1.62.1 with its chromium and a link to Node 18 or newer there."
+              exit 1
+            fi
+          done
+          "$kept/bin/node" --version
+          echo "PLAYWRIGHT_PACKAGE=$kept/node_modules/playwright" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$kept/browsers" >> "$GITHUB_ENV"
+          echo "$kept/bin" >> "$GITHUB_PATH"
+
+      - name: Greppy itself
+        run: cargo build --locked --package greppy --features ci-test-assets,cpu-only
+
+      - name: Library and programs
+        if: ${{ inputs.only == '' }}
+        run: |
+          cargo test --locked --manifest-path crates/web-runtime/Cargo.toml --package web-runtime \
+            --lib --bins --no-fail-fast -- --test-threads 4
+
+      - name: Session daemon
+        if: ${{ !cancelled() }}
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -o pipefail
+          set --
+          if [ -n "$ONLY" ]; then set -- --exact "$ONLY"; fi
+          cargo test --locked --manifest-path crates/web-runtime/Cargo.toml --package web-runtime \
+            --test session-daemon --no-fail-fast -- --test-threads 4 "$@" | tee "$RUNNER_TEMP/session.log"
+          # A name that no test has is not a test that passed.
+          if [ -n "$ONLY" ]; then grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/session.log"; fi

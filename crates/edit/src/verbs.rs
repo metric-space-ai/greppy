@@ -2374,84 +2374,70 @@ fn contains(content: &[u8], name: &[u8]) -> bool {
     !name.is_empty() && content.windows(name.len()).any(|bytes| bytes == name)
 }
 
+/// What `count` finds in the workspace's sources of `language` that mention
+/// `name`, added up. They are the files the index sees, and those of folders it
+/// leaves out by name alone; `projected` holds the edits not yet on disk.
+fn count_in_workspace(
+    workspace_root: &Path,
+    language: Language,
+    name: &[u8],
+    projected: Option<&[crate::journal::FilePublication]>,
+    count: impl Fn(&[u8]) -> usize,
+) -> Result<usize> {
+    let projected: std::collections::BTreeMap<&Path, &[u8]> = projected
+        .unwrap_or_default()
+        .iter()
+        .map(|publication| {
+            (
+                Path::new(&publication.rel_path),
+                publication.content.as_slice(),
+            )
+        })
+        .collect();
+    let brought_in = |part: &str| {
+        matches!(
+            part,
+            ".greppy-edit-journal" | "node_modules" | ".venv" | "venv"
+        )
+    };
+    let mut total = 0;
+    for file in greppy_discover::walk_with_policy(
+        workspace_root,
+        &greppy_discover::SkipPolicy::unrestricted(),
+    )? {
+        if greppy_parser::language_for_path(&file.abs_path) != language
+            || file.rel_path.split('/').any(brought_in)
+        {
+            continue;
+        }
+        let content = match projected.get(Path::new(&file.rel_path)) {
+            Some(content) => std::borrow::Cow::Borrowed(*content),
+            None => std::fs::read(&file.abs_path)
+                .map_err(|source| greppy_core::Error::Io {
+                    context: format!("read {}", file.abs_path.display()),
+                    source,
+                })?
+                .into(),
+        };
+        if contains(&content, name) {
+            total += count(&content);
+        }
+    }
+    Ok(total)
+}
+
 fn count_workspace_calls(
     workspace_root: &Path,
     language: Language,
     name: &str,
     projected: Option<&[crate::journal::FilePublication]>,
 ) -> Result<usize> {
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-
-    let projected: BTreeMap<PathBuf, &[u8]> = projected
-        .unwrap_or_default()
-        .iter()
-        .map(|publication| {
-            (
-                PathBuf::from(&publication.rel_path),
-                publication.content.as_slice(),
-            )
-        })
-        .collect();
-
-    fn visit(
-        root: &Path,
-        dir: &Path,
-        language: Language,
-        name: &[u8],
-        projected: &BTreeMap<PathBuf, &[u8]>,
-    ) -> Result<usize> {
-        let mut count = 0usize;
-        for entry in std::fs::read_dir(dir).map_err(|source| greppy_core::Error::Io {
-            context: format!("read directory {}", dir.display()),
-            source,
-        })? {
-            let entry = entry.map_err(|source| greppy_core::Error::Io {
-                context: format!("read directory entry in {}", dir.display()),
-                source,
-            })?;
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|source| greppy_core::Error::Io {
-                context: format!("stat {}", path.display()),
-                source,
-            })?;
-            if file_type.is_dir() {
-                let dir_name = entry.file_name();
-                let dir_name = dir_name.to_string_lossy();
-                if matches!(
-                    dir_name.as_ref(),
-                    ".git" | ".greppy-edit-journal" | "target" | "node_modules" | ".venv" | "venv"
-                ) {
-                    continue;
-                }
-                count += visit(root, &path, language, name, projected)?;
-            } else if file_type.is_file() && greppy_parser::language_for_path(&path) == language {
-                let rel_path = path.strip_prefix(root).unwrap_or(&path);
-                let content = if let Some(content) = projected.get(rel_path) {
-                    (*content).to_vec()
-                } else {
-                    std::fs::read(&path).map_err(|source| greppy_core::Error::Io {
-                        context: format!("read {}", path.display()),
-                        source,
-                    })?
-                };
-                if !contains(&content, name) {
-                    continue;
-                }
-                count += call_argument_sites(language, &content, &[(0, usize::MAX)], name)
-                    .unwrap_or_default()
-                    .len();
-            }
-        }
-        Ok(count)
-    }
-    visit(
-        workspace_root,
-        workspace_root,
-        language,
-        name.as_bytes(),
-        &projected,
-    )
+    let name = name.as_bytes();
+    count_in_workspace(workspace_root, language, name, projected, |content| {
+        call_argument_sites(language, content, &[(0, usize::MAX)], name)
+            .unwrap_or_default()
+            .len()
+    })
 }
 
 /// Smallest node covering `def_range` with the range's leading whitespace
@@ -2690,85 +2676,17 @@ fn count_workspace_residuals(
     name: &str,
     projected: Option<&[crate::journal::FilePublication]>,
 ) -> Result<usize> {
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-
-    let projected: BTreeMap<PathBuf, &[u8]> = projected
-        .unwrap_or_default()
-        .iter()
-        .map(|publication| {
-            (
-                PathBuf::from(&publication.rel_path),
-                publication.content.as_slice(),
-            )
-        })
-        .collect();
-
-    fn visit(
-        root: &Path,
-        dir: &Path,
-        language: Language,
-        name: &[u8],
-        projected: &BTreeMap<PathBuf, &[u8]>,
-    ) -> Result<usize> {
-        let entries = std::fs::read_dir(dir).map_err(|source| greppy_core::Error::Io {
-            context: format!("read directory {}", dir.display()),
-            source,
-        })?;
-        let mut count = 0usize;
-        for entry in entries {
-            let entry = entry.map_err(|source| greppy_core::Error::Io {
-                context: format!("read directory entry in {}", dir.display()),
-                source,
-            })?;
-            let path = entry.path();
-            let file_type = entry.file_type().map_err(|source| greppy_core::Error::Io {
-                context: format!("stat {}", path.display()),
-                source,
-            })?;
-            if file_type.is_dir() {
-                let dir_name = entry.file_name();
-                let dir_name = dir_name.to_string_lossy();
-                if matches!(
-                    dir_name.as_ref(),
-                    ".git" | ".greppy-edit-journal" | "target" | "node_modules" | ".venv" | "venv"
-                ) {
-                    continue;
-                }
-                count += visit(root, &path, language, name, projected)?;
-            } else if file_type.is_file() && greppy_parser::language_for_path(&path) == language {
-                let rel_path = path.strip_prefix(root).unwrap_or(&path);
-                let content = if let Some(content) = projected.get(rel_path) {
-                    (*content).to_vec()
-                } else {
-                    std::fs::read(&path).map_err(|source| greppy_core::Error::Io {
-                        context: format!("read {}", path.display()),
-                        source,
-                    })?
-                };
-                if !contains(&content, name) {
-                    continue;
-                }
-                count += identifier_sites(language, &content, (0, content.len()), name)
-                    .map(|sites| sites.len())
-                    .unwrap_or_else(|| {
-                        // Unsupported or otherwise unparseable files cannot be
-                        // classified by syntax, so retain the conservative
-                        // identifier-boundary text fallback for those files only.
-                        identifier_name_occurrences(&content, name)
-                    });
-            }
-        }
-        Ok(count)
-    }
-
-    visit(
-        workspace_root,
-        workspace_root,
-        language,
-        name.as_bytes(),
-        &projected,
-    )
+    let name = name.as_bytes();
+    count_in_workspace(workspace_root, language, name, projected, |content| {
+        identifier_sites(language, content, (0, content.len()), name)
+            .map(|sites| sites.len())
+            .unwrap_or_else(|| {
+                // Unsupported or otherwise unparseable files cannot be
+                // classified by syntax, so retain the conservative
+                // identifier-boundary text fallback for those files only.
+                identifier_name_occurrences(content, name)
+            })
+    })
 }
 
 fn count_rename_scope_residuals(
@@ -4701,5 +4619,45 @@ timeout = 30
         assert!(certificate.published);
         assert_eq!(certificate.operations[0].residual_occurrences, Some(1));
         assert!(certificate.operations[0].postconditions_passed);
+    }
+
+    /// A change of parameters and a rename are checked against what the index
+    /// holds: a module named `target` counts, what a build wrote does not.
+    #[test]
+    fn what_is_left_is_counted_where_source_is() {
+        let dir = ws();
+        let root = dir.path();
+        for (path, text) in [
+            (".gitignore", "/out\n/target\n"),
+            ("src/lib.rs", "pub fn old() {}\n"),
+            ("src/target/mod.rs", "pub fn a() { crate::old(); }\n"),
+            ("out/made.rs", "pub fn b() { crate::old(); }\n"),
+            ("target/debug/made.rs", "pub fn c() { crate::old(); }\n"),
+            ("node_modules/p/made.rs", "pub fn d() { crate::old(); }\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        for arguments in [&["init", "-q"][..], &["add", "src", ".gitignore"]] {
+            let git = std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(git.success());
+        }
+        let calls = |edited| count_workspace_calls(root, Language::Rust, "old", edited).unwrap();
+        let names =
+            |edited| count_workspace_residuals(root, Language::Rust, "old", edited).unwrap();
+        assert_eq!((calls(None), names(None)), (1, 2));
+
+        // An edit that is not on disk yet takes the place of its file.
+        let edited = [crate::journal::FilePublication {
+            rel_path: "src/target/mod.rs".into(),
+            expected_live_sha256: String::new(),
+            content: b"pub fn a() {}\n".to_vec(),
+        }];
+        assert_eq!((calls(Some(&edited)), names(Some(&edited))), (0, 1));
     }
 }
