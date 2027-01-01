@@ -462,35 +462,59 @@ pub fn stash(context: &Context, args: &[String]) -> Outcome {
             .parse()
             .map_err(|_| Failure::Error(format!("{name} is not a valid reference")))
     };
-    let missing = |_| Failure::Error("No stash entries found.".into());
+    // A conflict is not a missing entry: the stash is still there.
+    let failed = |error: git2::Error| match error.code() {
+        git2::ErrorCode::NotFound => Failure::Error("No stash entries found.".into()),
+        _ => {
+            if action == "pop" {
+                println!("The stash entry is kept in case you need it again.");
+            }
+            Failure::Error(format!(
+                "the stash does not fit the changes in the work tree: {}",
+                error.message()
+            ))
+        }
+    };
     match action {
         "push" | "save" => {
-            let (mut flags, mut message) = (StashFlags::DEFAULT, None);
+            let (mut flags, mut message, mut quiet) = (StashFlags::DEFAULT, None, false);
             let mut words = rest.iter();
             while let Some(word) = words.next() {
                 match word.as_str() {
                     "-u" | "--include-untracked" => flags |= StashFlags::INCLUDE_UNTRACKED,
                     "-k" | "--keep-index" => flags |= StashFlags::KEEP_INDEX,
-                    "-q" | "--quiet" => {}
-                    "-m" | "--message" => message = words.next(),
-                    word if action == "save" && !word.starts_with('-') => {
-                        message = words.next();
+                    "-q" | "--quiet" => quiet = true,
+                    "-m" | "--message" => message = words.next().cloned(),
+                    first if action == "save" && !first.starts_with('-') => {
+                        let others = words.by_ref().map(String::as_str);
+                        let text: Vec<_> = std::iter::once(first).chain(others).collect();
+                        message = Some(text.join(" "));
                     }
                     word => return Err(unknown_option("stash", word)),
                 }
             }
             let who = context.signature(&repository, "COMMITTER")?;
-            match repository.stash_save2(&who, message.map(String::as_str), Some(flags)) {
-                Ok(_) => println!("Saved working directory and index state"),
+            match repository.stash_save2(&who, message.as_deref(), Some(flags)) {
+                Ok(_) if quiet => {}
+                Ok(id) => {
+                    let entry = repository.find_commit(id)?;
+                    let text = String::from_utf8_lossy(entry.message_bytes()).into_owned();
+                    println!(
+                        "Saved working directory and index state {}",
+                        text.trim_end()
+                    );
+                }
                 Err(error) if error.code() == git2::ErrorCode::NotFound => {
-                    println!("No local changes to save");
+                    if !quiet {
+                        println!("No local changes to save");
+                    }
                 }
                 Err(error) => return Err(error.into()),
             }
         }
-        "pop" => repository.stash_pop(number()?, None).map_err(missing)?,
-        "apply" => repository.stash_apply(number()?, None).map_err(missing)?,
-        "drop" => repository.stash_drop(number()?).map_err(missing)?,
+        "pop" => repository.stash_pop(number()?, None).map_err(failed)?,
+        "apply" => repository.stash_apply(number()?, None).map_err(failed)?,
+        "drop" => repository.stash_drop(number()?).map_err(failed)?,
         "list" => repository.stash_foreach(|at, message, _| {
             println!("stash@{{{at}}}: {message}");
             true

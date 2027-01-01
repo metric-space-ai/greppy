@@ -2,6 +2,22 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- The built-in Git takes commits into a repository whose `.git/objects/pack` is
+  missing, as in copies that leave out empty folders. `fetch` wrote what it
+  received to the root of the file system: as root it then reported success
+  although nothing had arrived, and a finished `greppy -p --deliver` run could not
+  hand in its work. `fetch` now makes the folder, like Git, and fails when an object
+  it was asked for is not there afterwards.
+- `fetch` of a name the other repository does not have is an error instead of a
+  silent success.
+- `git stash pop` and `apply` no longer say "No stash entries found" when the stash
+  only conflicts with newer changes; the entry was always kept. `stash save TEXT`
+  keeps the text, and `stash -q` is quiet.
+
 ## [0.4.16] — 2027-01-01
 
 ### Changed

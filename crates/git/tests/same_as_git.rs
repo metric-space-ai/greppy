@@ -671,6 +671,146 @@ fn another_repository_can_take_the_result() {
 }
 
 #[test]
+fn a_stash_keeps_its_text_and_survives_a_conflict() {
+    if !installed() {
+        return;
+    }
+    let pair = Pair::with_history();
+    pair.same(&["stash"]);
+    pair.same(&["stash", "-q"]);
+    for stash in [
+        &["stash"][..],
+        &["stash", "save", "half", "done"],
+        &["stash", "push", "-m", "other half"],
+    ] {
+        pair.write("README.md", "mine\n");
+        pair.same(stash);
+    }
+    assert_eq!(pair.same(&["stash", "list"]).lines().count(), 3);
+    // The file has other changes by now.
+    pair.write("README.md", "theirs\n");
+    pair.same(&["stash", "pop", "-q"]);
+    assert_eq!(pair.same(&["stash", "list"]).lines().count(), 3);
+    pair.change(|root| {
+        let text = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert_eq!(text, "theirs\n");
+    });
+    let told = Command::new(PROGRAMS[1])
+        .args(["stash", "pop"])
+        .current_dir(pair.side(1))
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&told.stderr).into_owned();
+    assert!(told.contains("does not fit the changes"), "{told}");
+    for _ in 0..3 {
+        pair.same(&["stash", "drop", "-q"]);
+    }
+    pair.same(&["stash", "pop", "-q"]);
+}
+
+/// Copies and archives often leave out empty folders, and `.git` has several.
+#[test]
+fn a_repository_without_its_empty_folders() {
+    if !installed() {
+        return;
+    }
+    fn prune(folder: &Path) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                prune(&path);
+                // Fails for those that hold something.
+                let _ = std::fs::remove_dir(path);
+            }
+        }
+    }
+    let pair = Pair::with_history();
+    pair.same(&["update-ref", "refs/greppy/export/proposal", "HEAD"]);
+    pair.same(&["update-ref", "refs/greppy/export/baseline", "HEAD~1"]);
+    let bundle = ["bundle", "create", "run.bundle", "main"];
+    pair.change(|root| assert_eq!(run("git", root, &bundle, b"", &[]).code, Some(0)));
+    let head = pair.same(&["rev-parse", "HEAD"]);
+
+    let lonely = |name: &str| {
+        pair.change(|root| {
+            let init = ["init", "-q", "--initial-branch=main", name];
+            assert_eq!(run("git", root, &init, b"", &[]).code, Some(0));
+            std::fs::write(root.join(name).join("own.txt"), "own\n").unwrap();
+            let add = run("git", &root.join(name), &["add", "-A"], b"", &[]);
+            let commit = ["commit", "-q", "-m", "own"];
+            let commit = run("git", &root.join(name), &commit, b"", &[]);
+            assert_eq!((add.code, commit.code), (Some(0), Some(0)));
+            prune(&root.join(name).join(".git"));
+            assert!(!root.join(name).join(".git/objects/pack").exists());
+        });
+    };
+
+    // By names alone, as an agent run hands in its work: nothing but the
+    // objects tells whether they came.
+    lonely("taker");
+    let export = [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "..",
+        "refs/greppy/export/proposal",
+        "refs/greppy/export/baseline",
+    ];
+    pair.same_in("taker", &export);
+    let shown = pair.same_in("taker", &["log", "--format=%H", head.trim()]);
+    assert_eq!(shown.lines().count(), 2, "{shown}");
+    pair.change(|root| {
+        let check = run("git", &root.join("taker"), &["fsck", "--strict"], b"", &[]);
+        assert_eq!(check.code, Some(0));
+    });
+
+    lonely("bundled");
+    let into = "main:refs/heads/result";
+    pair.same_in("bundled", &["fetch", "-q", "../run.bundle", into]);
+    assert_eq!(pair.same_in("bundled", &["rev-parse", "result"]), head);
+
+    // Everything else that writes.
+    lonely("worker");
+    pair.write("worker/own.txt", "changed\n");
+    pair.same_in("worker", &["stash", "-q"]);
+    pair.same_in("worker", &["stash", "pop", "-q"]);
+    pair.same_in("worker", &["add", "-A"]);
+    pair.same_in("worker", &["commit", "-q", "-m", "more"]);
+    pair.same_in("worker", &["branch", "side"]);
+    pair.same_in("worker", &["update-ref", "refs/tags/one", "HEAD"]);
+    pair.same_in(
+        "worker",
+        &["worktree", "add", "-q", "--detach", "../linked"],
+    );
+    pair.same_in("linked", &["status", "--porcelain"]);
+    pair.same_in("worker", &["bundle", "create", "own.bundle", "main"]);
+    pair.same_in("worker", &["show-ref"]);
+}
+
+#[test]
+fn a_name_the_other_side_does_not_have() {
+    if !installed() {
+        return;
+    }
+    let pair = Pair::with_history();
+    pair.same(&["init", "-q", "other"]);
+    let head = pair.same(&["rev-parse", "HEAD"]);
+    let absent = "0123456789012345678901234567890123456789";
+    for wanted in [
+        "refs/heads/nothing",
+        "nothing:refs/heads/taken",
+        absent,
+        "main:refs/heads/taken",
+        "HEAD",
+        head.trim(),
+        "refs/nothing/*:refs/heads/*",
+    ] {
+        pair.same_in("other", &["fetch", "-q", "--no-tags", "..", wanted]);
+    }
+    assert_eq!(pair.same_in("other", &["rev-parse", "taken"]), head);
+}
+
+#[test]
 fn what_people_type() {
     if !installed() {
         return;
@@ -710,11 +850,7 @@ fn what_people_type() {
     pair.write("junk/deep/x", "x\n");
     pair.same(&["clean", "-fq"]);
     pair.same(&["stash", "list"]);
-    for side in 0..2 {
-        // The text of `stash` names the program's own wording.
-        let made = run(PROGRAMS[side], &pair.side(side), &["stash", "-q"], b"", &[]);
-        assert_eq!(made.code, Some(0));
-    }
+    pair.same(&["stash", "-q"]);
     pair.same(&["status", "--short"]);
     pair.same(&["stash", "pop", "-q"]);
     pair.same(&["status", "--short"]);

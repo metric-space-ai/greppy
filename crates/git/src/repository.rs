@@ -459,6 +459,7 @@ pub fn fetch(context: &Context, args: &[String]) -> Outcome {
         )));
     }
     let repository = context.open()?;
+    make_pack_folder(&repository)?;
     if path.is_file() {
         return crate::history::fetch_bundle(&repository, &path, refspecs);
     }
@@ -466,12 +467,52 @@ pub fn fetch(context: &Context, args: &[String]) -> Outcome {
         .to_str()
         .ok_or_else(|| Failure::Fatal("path is not UTF-8".into()))?;
     let mut remote = repository.remote_anonymous(path)?;
+    remote.connect(git2::Direction::Fetch)?;
+    // libgit2 passes over a name the other side does not have.
+    let mut wanted = Vec::new();
+    for refspec in refspecs {
+        let source = refspec.strip_prefix('+').unwrap_or(refspec);
+        let source = source.split_once(':').map_or(source, |(source, _)| source);
+        if !source.contains('*') {
+            wanted.push(offered(remote.list()?, source)?);
+        }
+    }
     let mut options = FetchOptions::new();
     options
         .update_fetchhead(fetch_head)
         .download_tags(git2::AutotagOption::None);
     remote.fetch(refspecs, Some(&mut options), None)?;
-    Ok(0)
+    let odb = repository.odb()?;
+    match wanted.iter().find(|oid| !odb.exists(**oid)) {
+        Some(oid) => Err(Failure::Fatal(format!(
+            "{path} did not send all necessary objects: {oid} is missing"
+        ))),
+        None => Ok(0),
+    }
+}
+
+/// The object `name` stands for in the repository that is fetched from.
+fn offered(heads: &[git2::RemoteHead<'_>], name: &str) -> Outcome<Oid> {
+    let name = if name.is_empty() { "HEAD" } else { name };
+    ["", "refs/", "refs/tags/", "refs/heads/"]
+        .iter()
+        .find_map(|start| {
+            heads
+                .iter()
+                .find(|head| head.name().strip_prefix(start) == Some(name))
+        })
+        .map(git2::RemoteHead::oid)
+        .or_else(|| Oid::from_str(name).ok().filter(|_| name.len() == 40))
+        .ok_or_else(|| Failure::Fatal(format!("couldn't find remote ref {name}")))
+}
+
+/// Git makes this folder when it needs it. libgit2 looks for it once, when it
+/// opens the objects, and without it writes a received pack to `/`. Copies that
+/// leave out empty folders have none.
+fn make_pack_folder(repository: &Repository) -> Outcome<()> {
+    Ok(std::fs::create_dir_all(
+        repository.commondir().join("objects/pack"),
+    )?)
 }
 
 pub fn config(context: &Context, args: &[String]) -> Outcome {
