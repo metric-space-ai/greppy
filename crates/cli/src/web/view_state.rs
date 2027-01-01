@@ -272,6 +272,10 @@ fn remaining_fields(out: &mut String, result: &Value, actions: &[Value], text: &
             }
             continue;
         }
+        if key == "working_scope" && super::scope_projection::is_empty_dialog(value) {
+            out.push_str("an empty dialog lies over the page\n");
+            continue;
+        }
         if key == "working_scope" {
             if let Some(rest) = page_scope(value) {
                 if rest != json!({}) {
