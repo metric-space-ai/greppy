@@ -9,8 +9,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - The browser takes less memory. Its shared drawing surfaces were 16 MB each
   however small the page, and on systems that hand out memory in pages of 2 MB
   unasked, as AlmaLinux and its relatives do, 30 MB more were held and never
-  used. Seven pages in a row peaked at 496 MB instead of 665 MB, and a Google
-  Maps address at 520 to 547 MB instead of 601 to 669 MB, with the same answers.
+  used. Two recorded series of searches and pages peaked at 534 MB instead
+  of 622 MB and at 576 MB instead of 696 MB (medians of six runs each), with the
+  same answers and no more computing.
 - A page with a large form is shown sooner. All labels were gone through again for
   every field: 0.78 seconds for 200 fields and 1000 labels, now 0.06.
 
