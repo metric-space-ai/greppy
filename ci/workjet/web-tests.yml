@@ -2,7 +2,12 @@
 # No required check of main covers them: run this before every release that touches crates/web-runtime.
 name: Workjet web tests
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Name of one test of the session daemon to run alone; empty runs everything
+        required: false
 
 jobs:
   web:
@@ -48,18 +53,42 @@ jobs:
           ln -sfn "$CARGO_TARGET_DIR/debug" crates/web-runtime/target/debug
           echo "GREPPY=$CARGO_TARGET_DIR/debug/greppy" >> "$GITHUB_ENV"
 
+      - name: The browser to compare with
+        # Playwright and its Chromium are kept in the account of the machine. HOME is a
+        # folder of this job alone, so the account is asked where its home is.
+        run: |
+          kept="$(getent passwd "$(id -u)" | cut -d: -f6)/.local/share/greppy-oracle"
+          echo "HOME=$HOME, looking in $kept"
+          for part in bin/node node_modules/playwright/index.mjs browsers/chromium-1234/chrome-linux64/chrome; do
+            if ! [ -r "$kept/$part" ]; then
+              echo "::error::$kept/$part is missing or cannot be read on $(hostname)." \
+                "Install playwright 1.62.1 with its chromium and a link to Node 18 or newer there."
+              exit 1
+            fi
+          done
+          "$kept/bin/node" --version
+          echo "PLAYWRIGHT_PACKAGE=$kept/node_modules/playwright" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$kept/browsers" >> "$GITHUB_ENV"
+          echo "$kept/bin" >> "$GITHUB_PATH"
+
       - name: Greppy itself
         run: cargo build --locked --package greppy --features ci-test-assets,cpu-only
 
       - name: Library and programs
+        if: ${{ inputs.only == '' }}
         run: |
           cargo test --locked --manifest-path crates/web-runtime/Cargo.toml --package web-runtime \
             --lib --bins --no-fail-fast -- --test-threads 4
 
       - name: Session daemon
-        # The skipped test compares with Playwright's Chromium, which the machine does not have.
         if: ${{ !cancelled() }}
+        env:
+          ONLY: ${{ inputs.only }}
         run: |
+          set -o pipefail
+          set --
+          if [ -n "$ONLY" ]; then set -- --exact "$ONLY"; fi
           cargo test --locked --manifest-path crates/web-runtime/Cargo.toml --package web-runtime \
-            --test session-daemon --no-fail-fast -- --test-threads 4 \
-            --skip oracle_matches_playwright_chromium_on_setcontent
+            --test session-daemon --no-fail-fast -- --test-threads 4 "$@" | tee "$RUNNER_TEMP/session.log"
+          # A name that no test has is not a test that passed.
+          if [ -n "$ONLY" ]; then grep -q "^test result: ok. 1 passed" "$RUNNER_TEMP/session.log"; fi
