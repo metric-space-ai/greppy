@@ -399,7 +399,7 @@ jobs:
           binary = Path("crates/web-runtime/target/release") / name
           data = binary.read_bytes()
           markers = {
-              "fund-034-input-receipts": b"input delivery failed: painter dropped or did not acknowledge the event after 8 retries",
+              "fund-034-input-receipts": b"input delivery failed: the page did not take the event within 4 seconds",
               "fund-038-implicit-submit": b"greppyImplicitSubmit",
               "fund-033-checkbox-activation": b"checkbox activation did not produce the requested state",
           }
