@@ -15,9 +15,13 @@ const PARENT: &str = "GREPPY_WEB_FILE_PARENT";
 /// The reader itself stops earlier and hands over the pages it has.
 const READING_TIME: Duration = Duration::from_secs(45);
 const READING_PROCESSOR_SECONDS: u64 = 30;
-/// Address space beyond what the program has when it starts.
+/// Address space beyond what the program has when it starts: half of the memory
+/// that is free, so that the open pages keep theirs.
 #[cfg(target_os = "linux")]
-const READING_MEMORY: u64 = 1024 * 1024 * 1024;
+fn reading_memory(free: Option<u64>) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    free.map_or(1024 * MIB, |free| (free / 2).clamp(256 * MIB, 1024 * MIB))
+}
 const ANSWER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The reader: the file is its input, the text its output.
@@ -68,7 +72,8 @@ fn set_limits() {
             .and_then(|text| text.split(' ').next()?.parse::<u64>().ok());
         if let Some(pages) = own {
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-            limit(libc::RLIMIT_AS, pages * page + READING_MEMORY);
+            let memory = reading_memory(crate::limits::free_ram_bytes());
+            limit(libc::RLIMIT_AS, pages * page + memory);
         }
     }
 }
@@ -123,4 +128,14 @@ pub(crate) fn read(name: &str, file: std::fs::File, patience: Duration) -> io::R
             }),
         Err(_) => unread("Reading it took too long."),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn a_full_machine_gives_the_reader_less() {
+        let given = |mib: u64| super::reading_memory(Some(mib << 20)) >> 20;
+        assert_eq!([given(8000), given(1200), given(100)], [1024, 600, 256]);
+        assert_eq!(super::reading_memory(None) >> 20, 1024);
+    }
 }

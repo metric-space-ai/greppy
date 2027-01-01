@@ -140,12 +140,50 @@ pub fn detected_ram_bytes() -> Option<u64> {
 /// A container sees its limit at the root; a service or a user's slice on a
 /// shared machine has it further down, named in `/proc/self/cgroup`.
 fn cgroup_ram_limit(root: &std::path::Path, own: &str) -> Option<u64> {
-    let own = own.lines().find_map(|line| line.strip_prefix("0::"));
-    let own = root.join(own.unwrap_or_default().trim().trim_start_matches('/'));
+    let own = own_cgroup(root, own);
     own.ancestors()
         .take_while(|dir| dir.starts_with(root))
-        .flat_map(|dir| [dir.join("memory.max"), dir.join("memory.high")])
-        .filter_map(|file| cgroup_memory_file(file.to_str()?))
+        .filter_map(cgroup_own_limit)
+        .min()
+}
+
+fn own_cgroup(root: &std::path::Path, own: &str) -> std::path::PathBuf {
+    let own = own.lines().find_map(|line| line.strip_prefix("0::"));
+    root.join(own.unwrap_or_default().trim().trim_start_matches('/'))
+}
+
+fn cgroup_own_limit(dir: &std::path::Path) -> Option<u64> {
+    ["memory.max", "memory.high"]
+        .iter()
+        .filter_map(|file| cgroup_memory_file(dir.join(file).to_str()?))
+        .min()
+}
+
+/// Memory nobody uses yet, here and in every limited cgroup above.
+pub(crate) fn free_ram_bytes() -> Option<u64> {
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let free = cgroup_ram_free(std::path::Path::new("/sys/fs/cgroup"), &own);
+    free.into_iter().chain(meminfo_bytes("MemAvailable")).min()
+}
+
+fn cgroup_ram_free(root: &std::path::Path, own: &str) -> Option<u64> {
+    let own = own_cgroup(root, own);
+    own.ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| {
+            let limit = cgroup_own_limit(dir)?;
+            let used = std::fs::read_to_string(dir.join("memory.current")).ok()?;
+            let used: u64 = used.trim().parse().ok()?;
+            // Files that were only read give way when memory is needed.
+            let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+            let files: u64 = stat
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .filter(|(name, _)| matches!(*name, "active_file" | "inactive_file"))
+                .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
+                .sum();
+            Some(limit.saturating_sub(used.saturating_sub(files)))
+        })
         .min()
 }
 
@@ -567,6 +605,27 @@ mod tests {
         ];
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(limits, [Some(2 << 30), Some(4 << 30), None, None]);
+    }
+
+    #[test]
+    fn what_is_free_leaves_out_files_that_were_only_read() {
+        let root = std::env::temp_dir().join(format!("greppy-web-free-{}", std::process::id()));
+        let service = root.join("user.slice/agent.service");
+        std::fs::create_dir_all(&service).unwrap();
+        std::fs::write(root.join("user.slice/memory.max"), "4000\n").unwrap();
+        std::fs::write(root.join("user.slice/memory.current"), "3900\n").unwrap();
+        std::fs::write(service.join("memory.max"), "2000\n").unwrap();
+        std::fs::write(service.join("memory.current"), "1500\n").unwrap();
+        let stat = "anon 800\nactive_file 300\ninactive_file 400\n";
+        std::fs::write(service.join("memory.stat"), stat).unwrap();
+        let free = [
+            cgroup_ram_free(&root, "0::/user.slice/agent.service\n"),
+            cgroup_ram_free(&root, ""),
+        ];
+        std::fs::write(root.join("user.slice/memory.current"), "1000\n").unwrap();
+        let roomy = cgroup_ram_free(&root, "0::/user.slice/agent.service\n");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!((free, roomy), ([Some(100), None], Some(1200)));
     }
 
     #[test]

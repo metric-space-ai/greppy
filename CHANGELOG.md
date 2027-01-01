@@ -4,6 +4,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Reading a PDF or an office file takes at most half of the memory that is free, in
+  the machine and in the limits of a service around it, and never more than the
+  1 GB it could take before. On a small server one such file could bring down the
+  service with the whole run in it.
+
 ### Fixed
 
 - The built-in Git takes commits into a repository whose `.git/objects/pack` is
