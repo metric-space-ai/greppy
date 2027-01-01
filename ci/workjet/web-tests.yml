@@ -17,6 +17,7 @@ jobs:
       - name: Toolchain and crates
         run: |
           cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked
           CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path crates/web-runtime/Cargo.toml
           # clang does not find the C++ headers when a newer GCC has none.
           headers=$(ls -d /usr/include/c++/* | sort -V | tail -1)
@@ -33,6 +34,22 @@ jobs:
           printf '%s\n' "Name: fontconfig" "Description: system fontconfig" "Version: 2.13.1" \
             "Libs: -L$kept -lfontconfig" "Cflags:" > "$kept/fontconfig.pc"
           echo "PKG_CONFIG_PATH=$kept" >> "$GITHUB_ENV"
+
+      - name: What the package tests look for
+        # They pack the built program and name the commit in the package. The
+        # source arrives without .git, so it gets a commit of its own.
+        run: |
+          if ! [ -e .git ]; then
+            git init -q
+            git add -A
+            git -c user.name=test -c user.email=test@localhost commit -qm "source of this job"
+          fi
+          mkdir -p crates/web-runtime/target
+          ln -sfn "$CARGO_TARGET_DIR/debug" crates/web-runtime/target/debug
+          echo "GREPPY=$CARGO_TARGET_DIR/debug/greppy" >> "$GITHUB_ENV"
+
+      - name: Greppy itself
+        run: cargo build --locked --package greppy --features ci-test-assets,cpu-only
 
       - name: Library and programs
         run: |
