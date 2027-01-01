@@ -1,0 +1,48 @@
+# The tests of the browser component, run by Workjet Actions on a machine of the team.
+# No required check of main covers them: run this before every release that touches crates/web-runtime.
+name: Workjet web tests
+
+on: workflow_dispatch
+
+jobs:
+  web:
+    runs-on: [self-hosted, linux, x64, work-gib-45]
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+
+      - name: Toolchain and crates
+        run: |
+          cargo --version | grep '^cargo 1\.95\.'
+          CARGO_NET_OFFLINE=false cargo fetch --locked --manifest-path crates/web-runtime/Cargo.toml
+          # clang does not find the C++ headers when a newer GCC has none.
+          headers=$(ls -d /usr/include/c++/* | sort -V | tail -1)
+          machine=$(ls -d /usr/include/*-linux-gnu/c++/"${headers##*/}" | head -1)
+          echo "BINDGEN_EXTRA_CLANG_ARGS=-I$headers -I$machine" >> "$GITHUB_ENV"
+
+      - name: Fontconfig
+        # A machine that has the library but not its development package is enough.
+        run: |
+          pkg-config --exists fontconfig && exit 0
+          kept="$CARGO_TARGET_DIR/fontconfig"
+          mkdir -p "$kept"
+          ln -sf "$(ls /usr/lib/*-linux-gnu/libfontconfig.so.1 | head -1)" "$kept/libfontconfig.so"
+          printf '%s\n' "Name: fontconfig" "Description: system fontconfig" "Version: 2.13.1" \
+            "Libs: -L$kept -lfontconfig" "Cflags:" > "$kept/fontconfig.pc"
+          echo "PKG_CONFIG_PATH=$kept" >> "$GITHUB_ENV"
+
+      - name: Library and programs
+        run: |
+          cargo test --locked --manifest-path crates/web-runtime/Cargo.toml --package web-runtime \
+            --lib --bins --no-fail-fast -- --test-threads 4
+
+      - name: Session daemon
+        # The skipped test compares with Playwright's Chromium, which the machine does not have.
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked --manifest-path crates/web-runtime/Cargo.toml --package web-runtime \
+            --test session-daemon --no-fail-fast -- --test-threads 4 \
+            --skip oracle_matches_playwright_chromium_on_setcontent
