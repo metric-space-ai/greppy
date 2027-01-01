@@ -272,6 +272,13 @@ fn remaining_fields(out: &mut String, result: &Value, actions: &[Value], text: &
             }
             continue;
         }
+        if key == "working_scope" && super::scope_projection::is_empty_dialog(value) {
+            let name = squeezed(&value["name"]);
+            let name = Some(name).filter(|name| !name.is_empty());
+            let name = name.map_or(String::new(), |name| format!(" {}", quote(&name)));
+            out.push_str(&format!("a dialog{name} without text lies over the page\n"));
+            continue;
+        }
         if key == "working_scope" {
             if let Some(rest) = page_scope(value) {
                 if rest != json!({}) {

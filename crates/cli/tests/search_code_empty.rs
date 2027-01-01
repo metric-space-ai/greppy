@@ -319,3 +319,44 @@ fn empty_search_pattern_scans_its_scope_without_a_grep() {
     assert!(stdout.contains("src/lib.rs:1"), "{stdout}");
     assert!(!stdout.contains("other/large.rs"), "{stdout}");
 }
+
+/// A folder for a research holds no code. A search in it unpacked the model,
+/// 272 MB, and then said only that an index is unavailable.
+#[test]
+fn a_folder_without_code_prepares_no_model() {
+    let (repo, store) = fresh_workspace("no-code");
+    std::fs::write(repo.join("schema.json"), "{\"type\": \"object\"}\n").unwrap();
+    for command in ["search", "search-symbol"] {
+        let output = Command::new(bin())
+            .args([command, "domain"])
+            .current_dir(&repo)
+            .env("GREPPY_STORE_DIR", &store)
+            .output()
+            .expect("run greppy");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{command}: {text}");
+        assert!(text.contains("status: no_matches"), "{command}: {text}");
+        if command == "search" {
+            assert!(text.contains("holds no functions"), "{text}");
+            assert!(text.contains("greppy web search domain"), "{text}");
+        }
+        assert!(!store.join("models").exists(), "{command} unpacked a model");
+    }
+
+    // What the index does not know yet is not missing: try again later.
+    std::fs::write(repo.join("more.json"), "{}\n").unwrap();
+    std::fs::write(repo.join("domain.rs"), "pub fn domain() {}\n").unwrap();
+    for form in [&["search", "domain"][..], &["search", "domain", "--json"]] {
+        let output = Command::new(bin())
+            .args(form)
+            .current_dir(&repo)
+            .env("GREPPY_STORE_DIR", &store)
+            .env("GREPPY_AUTO_INDEX_MAX_FILES", "1")
+            .output()
+            .expect("run greppy");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(75), "{form:?}: {text}");
+        assert!(!text.contains("holds no functions"), "{form:?}: {text}");
+        assert!(!store.join("models").exists(), "{form:?} unpacked a model");
+    }
+}

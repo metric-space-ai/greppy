@@ -4,7 +4,7 @@ use std::{
 };
 
 use enumflags2::{BitFlags, bitflags};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use zbus_names::{BusName, ErrorName, InterfaceName, MemberName, UniqueName};
@@ -69,6 +69,9 @@ impl From<EndianSig> for Endian {
 }
 
 /// Message header representing the D-Bus type of the message.
+///
+/// As the D-Bus specification requires, a connection ignores a well-formed message of any other
+/// type. A message of type 0 isn't well-formed: the specification defines that type as invalid.
 #[repr(u8)]
 #[derive(
     Debug, Copy, Clone, Deserialize_repr, PartialEq, Eq, Hash, Serialize_repr, VariantType,
@@ -104,14 +107,6 @@ pub enum Flags {
     /// complete. For instance, if this flag is set, it would be appropriate to query the user for
     /// passwords or confirmation via Polkit or a similar framework.
     AllowInteractiveAuth = 0x4,
-}
-
-/// The flags that zbus knows. The specification asks for any other to be ignored.
-fn known_flags<'de, D>(deserializer: D) -> Result<BitFlags<Flags>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    u8::deserialize(deserializer).map(BitFlags::from_bits_truncate)
 }
 
 /// The primary message header, which is present in all D-Bus messages.
@@ -311,6 +306,9 @@ impl<'m> Header<'m> {
     }
 
     /// The signature of the message body.
+    ///
+    /// On platforms other than Unix, it has a `u32` (`u`) in the place of a file descriptor (`h`),
+    /// as [`Body::signature`](super::Body::signature) does.
     pub fn signature(&self) -> &Signature {
         &self.fields.signature
     }
@@ -321,11 +319,41 @@ impl<'m> Header<'m> {
     }
 }
 
+/// The length of a message with a body of `body_len` bytes and `fields_len` bytes of header fields.
+pub(crate) fn message_len(body_len: u32, fields_len: u32) -> Result<usize, Error> {
+    // Within the limits of the specification, the lengths add up to no more than a 32-bit `usize`
+    // holds.
+    if fields_len > MAX_ARRAY_LEN || body_len as usize > MAX_MESSAGE_SIZE {
+        return Err(Error::ExcessData);
+    }
+    let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
+    // The body starts on an 8-byte boundary.
+    let len = header_len.next_multiple_of(8) + body_len as usize;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(Error::ExcessData);
+    }
+
+    Ok(len)
+}
+
+/// Deserialize message flags, without those that zbus doesn't know, which the D-Bus specification
+/// requires to be ignored.
+fn known_flags<'de, D>(deserializer: D) -> Result<BitFlags<Flags>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    u8::deserialize(deserializer).map(BitFlags::from_bits_truncate)
+}
+
 static SERIAL_NUM: AtomicU32 = AtomicU32::new(0);
+
+/// The most bytes that the elements of an array, such as that of the header fields, can take.
+const MAX_ARRAY_LEN: u32 = 64 * 1024 * 1024; // 64 MiB
 
 #[cfg(test)]
 mod tests {
-    use crate::message::{Fields, Header, PrimaryHeader, Type};
+    use super::{MAX_ARRAY_LEN, MAX_MESSAGE_SIZE, MIN_MESSAGE_SIZE, message_len};
+    use crate::message::{Fields, Flags, Header, PrimaryHeader, Type};
 
     use std::{borrow::Cow, error::Error};
     use test_log::test;
@@ -375,5 +403,37 @@ mod tests {
         assert_eq!(h.unix_fds(), Some(12));
 
         Ok(())
+    }
+
+    #[test]
+    fn unknown_flags() {
+        // All unknown flags, and two of the three that zbus knows.
+        let bytes = [b'l', 1, 0xfc | 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let (header, _) = PrimaryHeader::read(&bytes).unwrap();
+        assert_eq!(
+            header.flags(),
+            Flags::NoReplyExpected | Flags::AllowInteractiveAuth
+        );
+    }
+
+    #[test]
+    fn lengths() {
+        assert_eq!(message_len(0, 0).unwrap(), MIN_MESSAGE_SIZE);
+        assert_eq!(message_len(3, 9).unwrap(), MIN_MESSAGE_SIZE + 16 + 3);
+        let max_body_len = MAX_MESSAGE_SIZE - MIN_MESSAGE_SIZE - MAX_ARRAY_LEN as usize;
+        let len = message_len(max_body_len as u32, MAX_ARRAY_LEN).unwrap();
+        assert_eq!(len, MAX_MESSAGE_SIZE);
+
+        for (body_len, fields_len) in [
+            (0, MAX_ARRAY_LEN + 1),
+            (max_body_len as u32 + 1, MAX_ARRAY_LEN),
+            (MAX_MESSAGE_SIZE as u32, 0),
+            // These add up to more than a `u32` can hold.
+            (u32::MAX, 0),
+            (0, u32::MAX),
+            (u32::MAX, u32::MAX),
+        ] {
+            message_len(body_len, fields_len).unwrap_err();
+        }
     }
 }

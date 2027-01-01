@@ -24,12 +24,12 @@ members = [
 ]
 exclude = ["third_party/zbus"]
 
-# 5.19.0 with the correction of RUSTSEC-2026-0724, see third_party/zbus/GREPPY.md.
+# 5.19.3 in place of 5.19.0, for its security corrections, see third_party/zbus/GREPPY.md.
 [patch.crates-io]
 zbus = { path = "third_party/zbus" }
 
 [workspace.package]
-version = "0.4.15"
+version = "0.4.16"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"

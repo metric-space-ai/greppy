@@ -22,6 +22,9 @@ pub(super) fn project(payload: &Value) -> Option<Value> {
     if scope["schema"] != "greppy.web.working-scope.v1" || scope["kind"] != "modal" {
         return None;
     }
+    if is_empty_dialog(scope) {
+        return None;
+    }
     let fields = scope.as_object()?;
     if fields.keys().any(|key| {
         ![
@@ -113,9 +116,48 @@ pub(super) fn project(payload: &Value) -> Option<Value> {
     Some(projected)
 }
 
+/// A dialog with nothing of its own to read or to use. What it shows lies in a
+/// frame of another site, as with many consent banners, or is not there yet.
+/// The page behind it is all there is to see then.
+pub(super) fn is_empty_dialog(scope: &Value) -> bool {
+    scope["schema"] == "greppy.web.working-scope.v1"
+        && scope["kind"] == "modal"
+        && scope["text"]
+            .as_str()
+            .is_some_and(|text| text.trim().is_empty())
+        && scope["text_truncated"] == false
+        && scope["actionable_refs"] == json!([])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_empty_dialog_does_not_hide_the_page() {
+        let mut page = modal();
+        page["result"]["working_scope"]["text"] = json!(" ");
+        assert!(project(&page).is_some(), "it still has a control");
+        page["result"]["working_scope"]["actionable_refs"] = json!([]);
+        page["result"]["working_scope"]["background_returned"] = json!(2);
+        page["result"]["working_scope"]["background_count"] = json!(2);
+        assert!(project(&page).is_none());
+        page["result"]["actionable_schema"] = json!("greppy.web.actionable.v2");
+        let tmp = tempfile::tempdir().unwrap();
+        let out = crate::web::view::render(&page, Default::default(), tmp.path()).unwrap();
+        assert!(out.contains("Background table"), "{out}");
+        assert!(out.contains("@1") && out.contains("@2"), "{out}");
+        assert!(
+            out.contains("a dialog without text lies over the page\n"),
+            "{out}"
+        );
+        page["result"]["working_scope"]["name"] = json!("Extract not available");
+        let out = crate::web::view::render(&page, Default::default(), tmp.path()).unwrap();
+        assert!(
+            out.contains("a dialog \"Extract not available\" without text lies"),
+            "{out}"
+        );
+        assert!(!out.contains("working_scope"), "{out}");
+    }
     fn modal() -> Value {
         json!({"operation":"web.observe","result":{
             "text":"Background table Secret row Dialog text", "headings":["Background"],

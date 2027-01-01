@@ -86,8 +86,20 @@ pub(super) fn show_held(next: Option<(&Value, &Scope)>) -> Result<()> {
             println!("only right after the step before: {}", json!(gone));
             Ok(())
         }
-        None => super::common::emit_web_uncaptured(false, &payload, scope),
+        None => {
+            if let Some(note) = next.and_then(|(next, _)| two_tabs(&payload, next)) {
+                println!("{note}");
+            }
+            super::common::emit_web_uncaptured(false, &payload, scope)
+        }
     }
+}
+
+/// Says which page is whose when the next answer is about another tab.
+fn two_tabs(held: &Value, next: &Value) -> Option<String> {
+    let before = held["result"]["tab_id"].as_str()?;
+    let after = next["result"]["tab_id"].as_str()?;
+    (before != after).then(|| format!("two tabs: {}, then {}", json!(before), json!(after)))
 }
 
 /// The text of the page held that `next` no longer has; nothing when it is
@@ -95,10 +107,11 @@ pub(super) fn show_held(next: Option<(&Value, &Scope)>) -> Result<()> {
 fn gone(held: &Value, scope: &Scope, next: &Value, next_scope: &Scope) -> Option<String> {
     let page = &held["result"]["page_state"]["snapshot"];
     let now = &next["result"];
+    // Two tabs can show the same address and text, so it has to be known.
     let same = |mine: &Option<String>, key: &str, other: &Option<String>| {
-        let mine = mine.as_deref().or(held["result"][key].as_str());
-        let other = other.as_deref().or(now[key].as_str());
-        mine.is_none() || other.is_none() || mine == other
+        let mine = held["result"][key].as_str().or(mine.as_deref());
+        let other = now[key].as_str().or(other.as_deref());
+        mine.is_some() && mine == other
     };
     if next["operation"] != "web.observe"
         || next["status"] != "ok"
@@ -599,6 +612,20 @@ mod tests {
         // Another page, another tab, or no page at all: both are shown.
         assert_eq!(what(&observe("v", "Saved!\nName\nPlace"), "tab-a"), None);
         assert_eq!(what(&same, "tab-b"), None);
+        // No tab was named: the answer tells which one it was, or both are shown.
+        let unnamed = Scope::default();
+        let mut told = same.clone();
+        assert_eq!(gone(&click, &scope(), &told, &unnamed), None);
+        told["result"]["session_id"] = json!("session-a");
+        told["result"]["tab_id"] = json!("tab-b");
+        assert_eq!(gone(&click, &scope(), &told, &unnamed), None);
+        assert_eq!(
+            two_tabs(&click, &told).as_deref(),
+            Some("two tabs: \"tab-a\", then \"tab-b\"")
+        );
+        told["result"]["tab_id"] = json!("tab-a");
+        assert_eq!(two_tabs(&click, &told), None);
+        assert_eq!(gone(&click, &scope(), &told, &unnamed).as_deref(), Some(""));
         let failed = json!({"operation": "web.observe", "status": "error", "result": null});
         assert_eq!(what(&failed, "tab-a"), None);
 

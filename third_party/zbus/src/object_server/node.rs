@@ -6,13 +6,9 @@ use std::{
 };
 
 use zbus_names::InterfaceName;
-use zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+use zvariant::{ObjectPath, OwnedObjectPath};
 
-use crate::{
-    Connection, ObjectServer,
-    fdo::{self, Introspectable, ManagedObjects, ObjectManager, Peer, Properties},
-    object_server::SignalEmitter,
-};
+use crate::fdo::{Introspectable, ObjectManager, Peer, Properties};
 
 use super::{ArcInterface, Interface};
 
@@ -29,11 +25,21 @@ impl Node {
             path,
             ..Default::default()
         };
+        // Keep this set in sync with `is_default_interface`.
         assert!(node.add_interface(Peer));
         assert!(node.add_interface(Introspectable));
         assert!(node.add_interface(Properties));
 
         node
+    }
+
+    /// The interface named `name` at `path`.
+    pub(crate) fn interface_at(
+        &self,
+        path: &ObjectPath<'_>,
+        name: &InterfaceName<'_>,
+    ) -> Option<ArcInterface> {
+        self.get_child(path)?.interface_lock(name.as_ref())
     }
 
     // Get the child Node at path.
@@ -93,21 +99,71 @@ impl Node {
         self.interfaces.get(&interface_name).cloned()
     }
 
-    pub(super) fn remove_interface(&mut self, interface_name: &InterfaceName<'static>) -> bool {
-        self.interfaces.remove(interface_name).is_some()
+    pub(super) fn remove_interface(
+        &mut self,
+        interface_name: &InterfaceName<'static>,
+    ) -> Option<ArcInterface> {
+        self.interfaces.remove(interface_name)
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        !self.interfaces.keys().any(|k| {
-            *k != Peer::name()
-                && *k != Introspectable::name()
-                && *k != Properties::name()
-                && *k != ObjectManager::name()
-        })
+    /// Remove the node at `path` if it's no longer needed, along with any ancestors that are
+    /// thereby no longer needed either.
+    ///
+    /// A node is still needed if it has children or non-default interfaces (or is the root
+    /// node). Returns whether the node at `path` was removed.
+    pub(super) fn remove_node(&mut self, path: &ObjectPath<'_>) -> bool {
+        let parts = path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>();
+        if parts.is_empty() {
+            return false;
+        }
+
+        // First pass: check that the whole path exists and find the deepest ancestor that has to
+        // stay: the last one along the path with other children or non-default interfaces of its
+        // own. Everything below it only exists to lead to the target node.
+        let mut node = &*self;
+        let mut keep_depth = 0;
+        for (depth, part) in parts.iter().enumerate() {
+            let Some(child) = node.children.get(*part) else {
+                return false;
+            };
+            if depth + 1 < parts.len()
+                && (child.children.len() > 1 || !child.has_default_interfaces_only())
+            {
+                keep_depth = depth + 1;
+            }
+            node = child;
+        }
+        if !node.children.is_empty() || !node.has_default_interfaces_only() {
+            // The target node is still needed.
+            return false;
+        }
+
+        // Second pass: unlink the target node and the now-useless part of its ancestor chain in
+        // one go, by cutting the tree right below the deepest surviving ancestor.
+        let mut node = &mut *self;
+        for part in &parts[..keep_depth] {
+            // The first pass established that the whole path exists.
+            node = node.children.get_mut(*part).unwrap();
+        }
+        let mut disposal = Vec::from_iter(node.children.remove(parts[keep_depth]));
+        let removed = !disposal.is_empty();
+        // Dispose of the detached subtree iteratively: dropping it in one go would recurse per
+        // level, as each node owns its children.
+        while let Some(mut node) = disposal.pop() {
+            disposal.extend(node.children.drain().map(|(_, child)| child));
+        }
+        removed
     }
 
-    pub(super) fn remove_node(&mut self, node: &str) -> bool {
-        self.children.remove(node).is_some()
+    /// Whether the node only has the default interfaces that every node gets on creation.
+    ///
+    /// Note that this considers `ObjectManager` a non-default interface: it is explicitly
+    /// registered by the user, so a node serving one must not be removed behind their back.
+    fn has_default_interfaces_only(&self) -> bool {
+        self.interfaces.keys().all(is_default_interface)
     }
 
     pub(super) fn add_arc_interface(
@@ -131,7 +187,8 @@ impl Node {
         self.add_arc_interface(I::name(), ArcInterface::new(iface))
     }
 
-    async fn introspect_to_writer<W: Write + Send>(&self, writer: &mut W) {
+    /// The introspection XML of this node. It describes the child nodes too, recursively.
+    pub(crate) fn introspect(&self) -> Introspection {
         enum Fragment<'a> {
             /// Represent an unclosed node tree, could be further splitted into sub-`Fragment`s.
             Node {
@@ -143,6 +200,8 @@ impl Node {
             End { level: usize },
         }
 
+        let mut writer = String::with_capacity(1024);
+        let mut interfaces = Vec::new();
         let mut stack = Vec::new();
         stack.push(Fragment::Node {
             name: "",
@@ -187,11 +246,7 @@ impl Node {
                     }
 
                     for iface in node.interfaces.values() {
-                        iface
-                            .instance
-                            .read()
-                            .await
-                            .introspect_to_writer(writer, level + 2);
+                        interfaces.push((writer.len(), iface.clone(), level + 2));
                     }
                 }
                 Fragment::End { level } => {
@@ -199,59 +254,116 @@ impl Node {
                 }
             }
         }
+
+        Introspection {
+            nodes: writer,
+            interfaces,
+        }
     }
 
-    pub(crate) async fn introspect(&self) -> String {
-        let mut xml = String::with_capacity(1024);
+    /// The paths of the objects below this node.
+    pub(super) fn paths_below(&self) -> impl Iterator<Item = &OwnedObjectPath> {
+        let mut nodes: Vec<_> = self.children.values().collect();
 
-        self.introspect_to_writer(&mut xml).await;
+        std::iter::from_fn(move || {
+            let node = nodes.pop()?;
+            nodes.extend(node.children.values());
 
-        xml
+            Some(&node.path)
+        })
     }
 
-    pub(crate) async fn get_managed_objects(
-        &self,
-        object_server: &ObjectServer,
-        connection: &Connection,
-    ) -> fdo::Result<ManagedObjects> {
-        let mut managed_objects = ManagedObjects::new();
-
-        // Recursively get all properties of all interfaces of descendants.
+    /// The objects below this node, as an `ObjectManager` at this node reports them.
+    pub(super) fn objects_below(&self) -> Vec<ManagedObject> {
+        let mut objects = Vec::new();
         let mut node_list: Vec<_> = self.children.values().collect();
         while let Some(node) = node_list.pop() {
-            let mut interfaces = HashMap::new();
-            for iface_name in node.interfaces.keys().filter(|n| {
-                // Filter standard interfaces.
-                *n != &Peer::name()
-                    && *n != &Introspectable::name()
-                    && *n != &Properties::name()
-                    && *n != &ObjectManager::name()
-            }) {
-                let props = node
-                    .get_properties(object_server, connection, iface_name.clone())
-                    .await?;
-                interfaces.insert(iface_name.clone().into(), props);
-            }
-            managed_objects.insert(node.path.clone(), interfaces);
+            let interfaces = node
+                .interfaces
+                .iter()
+                // The default interfaces and `ObjectManager` itself are not managed.
+                .filter(|(n, _)| !is_default_interface(n) && **n != ObjectManager::name())
+                .map(|(name, iface)| (name.clone(), iface.clone()))
+                .collect();
+            objects.push(ManagedObject {
+                path: node.path.clone(),
+                interfaces,
+            });
             node_list.extend(node.children.values());
         }
 
-        Ok(managed_objects)
+        objects
+    }
+}
+
+/// The introspection XML of an object, but for what its interfaces write.
+///
+/// An interface has to be locked to write its part. The object tree must not be locked by then.
+pub(crate) struct Introspection {
+    /// The XML of the nodes alone.
+    nodes: String,
+    /// The interfaces, each with where in `nodes` its part goes, and the indentation level of
+    /// that.
+    interfaces: Vec<(usize, ArcInterface, usize)>,
+}
+
+impl Introspection {
+    /// The whole XML. This locks the interfaces, one after the other.
+    pub(crate) async fn into_xml(self) -> String {
+        let mut xml = String::with_capacity(self.nodes.len());
+        let mut written = 0;
+        for (position, iface, level) in self.interfaces {
+            xml.push_str(&self.nodes[written..position]);
+            written = position;
+            let iface = iface.instance.read().await;
+            iface.introspect_to_writer(&mut xml, level);
+        }
+        xml.push_str(&self.nodes[written..]);
+
+        xml
+    }
+}
+
+/// An object that an `ObjectManager` manages, with the interfaces that it reports about it.
+pub(super) struct ManagedObject {
+    pub path: OwnedObjectPath,
+    pub interfaces: Vec<(InterfaceName<'static>, ArcInterface)>,
+}
+
+/// Whether `name` is one of the default interfaces added to every node on creation.
+fn is_default_interface(name: &InterfaceName<'_>) -> bool {
+    *name == Peer::name() || *name == Introspectable::name() || *name == Properties::name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_node_only_has_the_default_interfaces() {
+        // Guards the coupling between `Node::new` and `is_default_interface`: a default
+        // interface registered by one but unknown to the other would silently break pruning.
+        let node = Node::new("/".try_into().unwrap());
+        assert!(node.has_default_interfaces_only());
     }
 
-    pub(super) async fn get_properties(
-        &self,
-        object_server: &ObjectServer,
-        connection: &Connection,
-        interface_name: InterfaceName<'_>,
-    ) -> fdo::Result<HashMap<String, OwnedValue>> {
-        let emitter = SignalEmitter::new(connection, self.path.clone())?;
-        self.interface_lock(interface_name)
-            .expect("Interface was added but not found")
-            .instance
-            .read()
-            .await
-            .get_all(object_server, connection, None, &emitter)
-            .await
+    #[test]
+    fn deep_path_removal_needs_no_deep_stack() {
+        // Neither the removal walk nor the disposal of the removed nodes may recurse per path
+        // component: with this many components on a deliberately small stack, a recursive
+        // implementation aborts with a stack overflow.
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let path_str = format!("/{}", ["n"; 2000].join("/"));
+                let path = ObjectPath::try_from(path_str.as_str()).unwrap();
+                let mut root = Node::new("/".try_into().unwrap());
+                root.get_child_mut(&path, true);
+                assert!(root.remove_node(&path));
+                assert!(root.children.is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

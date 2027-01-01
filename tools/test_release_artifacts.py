@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import tempfile
 import unittest
 
@@ -711,6 +712,17 @@ class ReleaseArtifactTests(unittest.TestCase):
         self.assertIn("fund-034-input-receipts", workflow)
         self.assertIn("fund-038-implicit-submit", workflow)
         self.assertIn("fund-033-checkbox-activation", workflow)
+        # A marker that the source no longer holds stops the release.
+        runtime = REPOSITORY_ROOT / "crates/web-runtime/runtime"
+        source = "".join(
+            path.read_text(encoding="utf-8")
+            for folder in ("src", "js")
+            for path in sorted((runtime / folder).rglob("*.[rj]s"))
+        )
+        markers = re.findall(r'"fund-[\w-]+": b"([^"]+)"', workflow)
+        self.assertEqual(len(markers), 3)
+        for marker in markers:
+            self.assertIn(marker, source)
         self.assertIn("GREPPY_SOURCE_COMMIT: ${{ github.sha }}", workflow)
         self.assertIn("web-runtime-ci.yml", workflow)
         self.assertIn("--manifest-path crates/web-runtime/Cargo.toml", workflow)

@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::{
     collections::{HashMap, HashSet},
-    vec,
+    mem, vec,
 };
 #[cfg(feature = "tokio")]
 use tokio::net::TcpStream;
@@ -337,6 +337,9 @@ impl<'a> Builder<'a> {
     /// The to-be-created connection will wait for incoming client authentication handshake and
     /// negotiation messages, for peer-to-peer communications after successful creation.
     ///
+    /// It waits for as long as the client takes. So if a server can have clients that it doesn't
+    /// trust, put a timeout around [`Builder::build`], and accept other connections meanwhile.
+    ///
     /// This method is only available when the `p2p` feature is enabled.
     ///
     /// **NOTE:** This method is redundant when using [`Builder::authenticated_socket`] since the
@@ -596,9 +599,9 @@ impl<'a> Builder<'a> {
 
         // SAFETY: `Authenticated` is always built with these fields set to `Some`.
         let socket_read = auth.socket_read.take().unwrap();
-        let already_received_bytes = auth.already_received_bytes.drain(..).collect();
+        let already_received_bytes = mem::take(&mut auth.already_received_bytes);
         #[cfg(unix)]
-        let already_received_fds = auth.already_received_fds.drain(..).collect();
+        let already_received_fds = mem::take(&mut auth.already_received_fds);
 
         let mut conn = Connection::new(auth, is_bus_conn, executor, self.method_timeout).await?;
         conn.set_max_queued(self.max_queued.unwrap_or(DEFAULT_MAX_QUEUED));

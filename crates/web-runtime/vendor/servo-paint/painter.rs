@@ -249,6 +249,20 @@ impl Painter {
                 // It mixes colours only by the blend equations of its own and ends the
                 // process at the factors that would stand in for screen and exclusion.
                 allow_advanced_blend_equation: software_webrender,
+                // Its textures lie in main memory. Shared ones are 2048 pixels square by
+                // default, 16 MB each, and a page soon holds four. What does not fit a
+                // smaller one gets one of its own size, and a full one gets a second.
+                max_shared_surface_size: if software_webrender { 1024 } else { 2048 },
+                texture_cache_config: if software_webrender {
+                    webrender::TextureCacheConfig {
+                        color8_linear_texture_size: 1024,
+                        color8_glyph_texture_size: 1024,
+                        alpha8_glyph_texture_size: 1024,
+                        ..webrender::TextureCacheConfig::DEFAULT
+                    }
+                } else {
+                    webrender::TextureCacheConfig::DEFAULT
+                },
                 clear_color,
                 upload_method,
                 workers,

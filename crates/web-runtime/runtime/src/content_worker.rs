@@ -7597,6 +7597,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
   // Reserve space before capping controls; do not invent unallocated refs.
   const capped = candidates.slice(0, __GREPPY_REF_LIMIT__ - (scopePlan ? scopePlan.extraNodes.length : 0));
   const compact = function(value) { return String(value || '').replace(/\s+/g, ' ').trim(); };
+  const knownLabels = new Map();
   const accessibleName = function(node, tag, type) {
     const labelledBy = (node.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
     const labels = labelledBy.map(function(id) { return document.getElementById(id); }).filter(Boolean);
@@ -7605,7 +7606,7 @@ const OBSERVE_JS: &str = r#"(function(snapshot, first, last, query, includeHtml,
     }
     const aria = compact(node.getAttribute('aria-label'));
     if (aria) return { name: aria, source: 'aria-label' };
-    const nativeLabels = greppyNativeLabels(node);
+    const nativeLabels = greppyNativeLabels(node, knownLabels);
     if (nativeLabels.length) return { name: compact(nativeLabels.map(function(label) { return greppyNativeLabelText(label, node); }).join(' ')), source: 'label' };
     if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') {
       const text = compact(node.innerText || node.textContent);

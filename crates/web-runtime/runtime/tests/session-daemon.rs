@@ -9989,6 +9989,12 @@ fn false_workflow_expectation_keeps_cpu_and_explicit_tab_usable() {
     assert_eq!(went.status, "ok", "{went:?}");
     let tab = went.result.as_ref().unwrap()["tab_id"].as_str().unwrap();
     let worker = content_worker_pid(supervisor.child.id()).expect("content worker");
+    // Neither it nor what it starts takes memory in pages of 2 MB unasked.
+    #[cfg(target_os = "linux")]
+    for pid in [supervisor.child.id(), worker] {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(!status.contains("THP_enabled:\t1"), "{status}");
+    }
 
     let waited = call(
         "web.workflow",

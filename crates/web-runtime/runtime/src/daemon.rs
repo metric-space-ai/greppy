@@ -3516,6 +3516,9 @@ impl Daemon {
                             }
                             _ => {
                                 self.finish_session(&session_id);
+                                // Which tab it was, where none was named.
+                                tree["session_id"] = json!(session_id);
+                                tree["tab_id"] = json!(page);
                                 Response::ok(request, tree)
                             }
                         }

@@ -1,21 +1,22 @@
-# zbus 5.19.0 with a security correction
+# zbus 5.19.3 under the version number 5.19.0
 
-This is `zbus` 5.19.0 from crates.io (archive SHA-256
-5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907, upstream
-commit 7518d73db4dbf830ec1c9c43865bf8aeae9a8ffd, MIT, see `LICENSE`).
+This is `zbus` 5.19.3 from crates.io (archive SHA-256
+02fe17943936ef422f1e867126531aff27e0380c0d7e4485deb083601536085b, upstream
+commit c77278cb441464768990ae70164eb564ba3fad59, MIT, see `LICENSE`). The source
+is unchanged.
 
-It closes [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724):
-one message with an unknown header field, or an unknown flag, ended the
-connection to the bus. Upstream corrected that in 6.9.0 and 6.0.0. The pinned
-agent-desktop asks for exactly 5.19.0, and there is no corrected 5.x release.
+The pinned agent-desktop asks for exactly 5.19.0, which has three advisories that
+5.19.3 corrects:
 
-Changes:
+- [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724): one
+  message with an unknown header field or flag ended the connection to the bus;
+- [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740): one
+  message could end the connection, cause a panic or use up memory;
+- [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752): a service
+  that registers objects while it answers calls could stop answering.
 
-- `src/message/field_code.rs`, `src/message/fields.rs`: a field with an unknown
-  code is skipped, code 0 stays an error, as in
-  [zbus 2251](https://github.com/z-galaxy/zbus/pull/2251).
-- `src/message/header.rs`: unknown flags are ignored.
-- `Cargo.toml`: without the examples, tests, benchmarks and their dependencies.
+Changes, all in `Cargo.toml`: the version number, and no examples, tests,
+benchmarks and their dependencies.
 
 The test `crates/desktop/tests/dbus_unknown_header.rs` sends such messages.
 

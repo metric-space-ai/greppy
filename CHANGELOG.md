@@ -2,6 +2,38 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [0.4.16] — 2027-01-01
+
+### Changed
+
+- The browser takes less memory. Its shared drawing surfaces were 16 MB each
+  however small the page, and on systems that hand out memory in pages of 2 MB
+  unasked, as AlmaLinux and its relatives do, 30 MB more were held and never
+  used. Two recorded series of searches and pages peaked at 534 MB instead
+  of 622 MB and at 576 MB instead of 696 MB (medians of six runs each), with the
+  same answers and no more computing.
+- A page with a large form is shown sooner. All labels were gone through again for
+  every field: 0.78 seconds for 200 fields and 1000 labels, now 0.06.
+
+### Security
+
+- One D-Bus message could end the connection of `greppy desktop` to the desktop on
+  Linux, or make it use up the memory (RUSTSEC-2026-0740, RUSTSEC-2026-0741). The
+  corrected releases are used now.
+
+### Fixed
+
+- `greppy search` and `search-symbol` in a folder without code answer at once and
+  say so. They unpacked the language model first, which took 3 seconds and
+  272 MB, and then reported an index that is not available. A research agent that
+  tried `search` in its empty folder needed twice the memory of one that did not.
+- A page under an empty dialog is shown. Many consent banners keep their content in
+  a frame of another site; of such a page, for example heise.de, only the dialog
+  without any text was shown.
+- `greppy web do "click … --tab A" :: "observe --tab B"` shows both tabs. When both
+  were open at the same address with the same text, the answer to the click was
+  left out. `web observe --json` names the session and the tab it looked at.
+
 ## [0.4.15] — 2026-12-27
 
 ### Added

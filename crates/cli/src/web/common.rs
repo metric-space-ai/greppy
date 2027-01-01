@@ -2262,7 +2262,17 @@ pub(super) fn emit_web_uncaptured(
     scope: super::view::Scope,
 ) -> Result<()> {
     if !json_out && super::view::enabled() && !super::chain_output::machine_active() {
-        match super::view::render(payload, scope, &super::view::cache_dir()) {
+        // Looking again at the tab in use does not name it each time.
+        let mut unnamed = None;
+        if payload["operation"] == "web.observe" && payload["result"]["tab_id"].is_string() {
+            let payload = unnamed.insert(payload.clone());
+            if let Some(result) = payload["result"].as_object_mut() {
+                result.remove("session_id");
+                result.remove("tab_id");
+            }
+        }
+        let shown = unnamed.as_ref().unwrap_or(payload);
+        match super::view::render(shown, scope, &super::view::cache_dir()) {
             Ok(text) => {
                 print!("{text}");
                 return Ok(());
