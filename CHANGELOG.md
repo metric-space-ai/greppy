@@ -11,6 +11,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   unasked, as AlmaLinux and its relatives do, 30 MB more were held and never
   used. Seven pages in a row peaked at 496 MB instead of 665 MB, and a Google
   Maps address at 520 to 547 MB instead of 601 to 669 MB, with the same answers.
+- A page with a large form is shown sooner. All labels were gone through again for
+  every field: 0.78 seconds for 200 fields and 1000 labels, now 0.06.
 
 ### Security
 
