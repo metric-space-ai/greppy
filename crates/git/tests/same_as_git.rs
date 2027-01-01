@@ -810,6 +810,37 @@ fn a_name_the_other_side_does_not_have() {
     assert_eq!(pair.same_in("other", &["rev-parse", "taken"]), head);
 }
 
+/// A shallow copy has a commit without its parents. Who has the commit is taken to
+/// have them too, so they are not sent, and that must not pass for a success.
+#[test]
+fn objects_that_did_not_come_are_an_error() {
+    if !installed() {
+        return;
+    }
+    let pair = Pair::with_history();
+    let root = pair.side(1);
+    let source = format!("file://{}", root.canonicalize().unwrap().display());
+    let clone = ["clone", "-q", "--depth=1", &source, "shallow"];
+    assert_eq!(run("git", &root, &clone, b"", &[]).code, Some(0));
+    let make = ["update-ref", "refs/heads/before", "HEAD~1"];
+    assert_eq!(run("git", &root, &make, b"", &[]).code, Some(0));
+    let shallow = root.join("shallow");
+    for (wanted, code) in [("main", Some(0)), ("before", Some(128))] {
+        let fetch = ["fetch", "--no-tags", "--no-write-fetch-head", "..", wanted];
+        assert_eq!(run(PROGRAMS[1], &shallow, &fetch, b"", &[]).code, code);
+    }
+    let told = Command::new(PROGRAMS[1])
+        .args(["fetch", "..", "before"])
+        .current_dir(&shallow)
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&told.stderr).into_owned();
+    assert!(
+        told.contains("did not send all necessary objects"),
+        "{told}"
+    );
+}
+
 #[test]
 fn what_people_type() {
     if !installed() {
