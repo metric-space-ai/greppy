@@ -1529,6 +1529,7 @@ name = "greppy-edit"
 version = "0.4.16"
 dependencies = [
  "greppy-core",
+ "greppy-discover",
  "greppy-git",
  "greppy-parser",
  "proptest",

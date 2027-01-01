@@ -6,6 +6,7 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 
 ### Changed
 
+- `web scroll` without a target goes one screen down instead of failing.
 - Reading a PDF or an office file takes at most half of the memory that is free, in
   the machine and in the limits of a service around it, and never more than the
   1 GB it could take before. On a small server one such file could bring down the
@@ -24,6 +25,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - `git stash pop` and `apply` no longer say "No stash entries found" when the stash
   only conflicts with newer changes; the entry was always kept. `stash save TEXT`
   keeps the text, and `stash -q` is quiet.
+- `rename` and a change of parameters look for what is left where the source is.
+  They passed over a module in a folder named `target`, and a file that a build had
+  written and Git ignores could refuse the edit.
 
 ## [0.4.16] — 2027-01-01
 
