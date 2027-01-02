@@ -462,6 +462,7 @@ impl WorkerGlobalScope {
         // Drop the runtime.
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);
+        crate::network_listener::release_ended_listeners();
     }
 
     pub(crate) fn runtime_handle(&self) -> ParentRuntime {

@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use content_security_policy::Violation;
 use js::context::JSContext;
@@ -176,7 +177,70 @@ impl<Listener: FetchResponseListener> NetworkListener<Listener> {
             }));
     }
 
-    pub(crate) fn into_callback(mut self) -> BoxedFetchCallback {
-        Box::new(move |response_msg| self.notify(response_msg))
+    /// The callback lets go of the listener with [`release_ended_listeners`].
+    pub(crate) fn into_callback(self) -> BoxedFetchCallback {
+        let ended = self.task_source.canceller.cancelled.clone();
+        let listener = Arc::new(Mutex::new(Some(self)));
+        let weak: Weak<dyn Releasable> = Arc::downgrade(&listener) as _;
+        LISTENERS.lock().unwrap().add(ended, weak);
+        Box::new(move |response_msg| {
+            if let Some(listener) = &mut *listener.lock().unwrap() {
+                listener.notify(response_msg);
+            }
+        })
+    }
+}
+
+/// A listener roots what asked, and with it the page. The page may be closed
+/// and the answer may never come, so each can be taken from its callback.
+trait Releasable: Send + Sync {
+    fn release(&self);
+}
+
+impl<Listener: FetchResponseListener> Releasable for Mutex<Option<NetworkListener<Listener>>> {
+    fn release(&self) {
+        // Dropped after the lock.
+        let listener = self.lock().unwrap().take();
+        drop(listener);
+    }
+}
+
+struct Listeners {
+    waiting: Vec<(Arc<AtomicBool>, Weak<dyn Releasable>)>,
+    /// How many there may be before those that are done are removed.
+    limit: usize,
+}
+
+const FEWEST_LISTENERS: usize = 64;
+
+static LISTENERS: Mutex<Listeners> = Mutex::new(Listeners {
+    waiting: Vec::new(),
+    limit: FEWEST_LISTENERS,
+});
+
+impl Listeners {
+    fn add(&mut self, ended: Arc<AtomicBool>, listener: Weak<dyn Releasable>) {
+        if self.waiting.len() >= self.limit {
+            self.waiting
+                .retain(|(_, listener)| listener.strong_count() > 0);
+            self.limit = (self.waiting.len() * 2).max(FEWEST_LISTENERS);
+        }
+        self.waiting.push((ended, listener));
+    }
+}
+
+/// To be called when a page is closed or a worker has ended: what its requests
+/// still bring is dropped anyway.
+pub(crate) fn release_ended_listeners() {
+    let ended: Vec<_> = LISTENERS
+        .lock()
+        .unwrap()
+        .waiting
+        .extract_if(.., |(ended, _)| ended.load(Ordering::SeqCst))
+        .collect();
+    for (_, listener) in ended {
+        if let Some(listener) = listener.upgrade() {
+            listener.release();
+        }
     }
 }

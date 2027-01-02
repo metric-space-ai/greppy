@@ -54,6 +54,8 @@ pub(crate) struct TaskQueue<T> {
     throttled: DomRefCell<FxHashMap<TaskSourceName, VecDeque<QueuedTask>>>,
     /// Tasks for not fully-active documents.
     inactive: DomRefCell<FxHashMap<PipelineId, VecDeque<QueuedTask>>>,
+    /// Documents that are closed and never become active again.
+    closed: DomRefCell<FxHashSet<PipelineId>>,
 }
 
 impl<T: QueuedTaskConversion> TaskQueue<T> {
@@ -65,7 +67,26 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
             taken_task_counter: Default::default(),
             throttled: Default::default(),
             inactive: Default::default(),
+            closed: Default::default(),
         }
+    }
+
+    /// Drop what waits for a document that is closed, and what still arrives for
+    /// it. Such a task roots what it is about, a worker or a timeline, and that
+    /// kept the whole page: 90 MB for every visit to a map.
+    pub(crate) fn close_pipeline(&self, pipeline_id: PipelineId) {
+        self.closed.borrow_mut().insert(pipeline_id);
+        // Dropped after the borrows: a task may own anything.
+        let waiting = self.inactive.borrow_mut().remove(&pipeline_id);
+        let mut dropped = Vec::new();
+        for queue in self.throttled.borrow_mut().values_mut() {
+            let (closed, kept): (VecDeque<_>, VecDeque<_>) = queue
+                .drain(..)
+                .partition(|task| task.pipeline_id == Some(pipeline_id));
+            *queue = kept;
+            dropped.push(closed);
+        }
+        drop((waiting, dropped));
     }
 
     /// Release previously held-back tasks for documents that are now fully-active.
@@ -89,12 +110,16 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
     /// Hold back tasks for currently not fully-active documents.
     /// <https://html.spec.whatwg.org/multipage/#event-loop-processing-model:fully-active>
     fn store_task_for_inactive_pipeline(&self, msg: T, pipeline_id: &PipelineId) {
-        let mut inactive = self.inactive.borrow_mut();
-        let inactive_queue = inactive.entry(*pipeline_id).or_default();
-        inactive_queue.push_back(
-            msg.into_queued_task()
-                .expect("Incoming messages should always be convertible into queued tasks"),
-        );
+        if self.closed.borrow().contains(pipeline_id) {
+            drop(msg);
+        } else {
+            let mut inactive = self.inactive.borrow_mut();
+            let inactive_queue = inactive.entry(*pipeline_id).or_default();
+            inactive_queue.push_back(
+                msg.into_queued_task()
+                    .expect("Incoming messages should always be convertible into queued tasks"),
+            );
+        }
         let mut msg_queue = self.msg_queue.borrow_mut();
         if msg_queue.is_empty() {
             // Ensure there is at least one message.

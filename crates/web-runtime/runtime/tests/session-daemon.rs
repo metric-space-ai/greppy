@@ -5475,12 +5475,7 @@ fn a_page_that_was_left_is_freed_on_a_small_machine() {
         assert!(answer.error.is_none(), "{method}: {answer:?}");
         answer.result.expect("result")
     };
-    let resident = || {
-        let pid = content_worker_pid(guard.child.id()).expect("content worker");
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
-        let line = status.lines().find(|line| line.starts_with("RssAnon:")).expect("RssAnon");
-        line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
-    };
+    let resident = || resident_mb(&guard);
     let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
     call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy-late") }));
     let heavy = resident();
@@ -5497,6 +5492,153 @@ fn a_page_that_was_left_is_freed_on_a_small_machine() {
         let moved = call(way, json!({ "session_id": id }));
         assert_eq!(moved["page_state"]["snapshot"]["title"], title, "{way}: {moved:?}");
     }
+}
+
+/// Its worker waits for an answer that never comes and reports all the time, its
+/// timeline is watched: none of that may keep the page once it is left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_with_a_busy_worker_is_freed_when_it_is_left() {
+    let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
+                if (location.search === '?heavy') {\
+                  window.kept = Array.from({ length: 50 }, () => new Uint8Array(4 << 20).fill(1));\
+                  new PerformanceObserver(() => {}).observe({ entryTypes: ['mark'] });\
+                  setInterval(() => performance.mark('m'), 1);\
+                  const code = `const ask = new XMLHttpRequest(); ask.open('GET', '${location.origin}/silent');\
+                    ask.send(); fetch('${location.origin}/silent'); setInterval(() => postMessage(1), 1);`;\
+                  const worker = new Worker(URL.createObjectURL(new Blob([code])));\
+                  worker.onmessage = () => { document.title = 'Heavy'; };\
+                  fetch('/silent');\
+                }</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-busy-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_busy", |command| {
+        command.arg("--fixture-url").arg(&site).env("GREPPY_MAX_RAM", "2G");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_busy", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    for _ in 0..2 {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy") }));
+        let started = Instant::now();
+        loop {
+            let title = call("web.evaluate", json!({ "session_id": id, "source": "document.title" }));
+            if title.to_string().contains("Heavy") {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "no word of the worker: {title}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let heavy = resident_mb(&guard);
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
+    let started = Instant::now();
+    while resident_mb(&guard) > 130 && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    let light = resident_mb(&guard);
+    assert!(heavy > 200 && light <= 130, "{heavy} MB, then {light} MB");
+}
+
+/// What the content process has allocated.
+#[cfg(target_os = "linux")]
+fn resident_mb(guard: &Supervisor) -> u64 {
+    let pid = content_worker_pid(guard.child.id()).expect("content worker");
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    let line = status.lines().find(|line| line.starts_with("RssAnon:")).expect("RssAnon");
+    line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
+}
+
+/// Scripts, workers and requests of `blob:` addresses a page made from its own
+/// data; such an address is not a place to go to.
+#[test]
+fn a_page_uses_addresses_of_its_own_data() {
+    let html = "<!DOCTYPE html><title>Blob</title><p id=said></p><script>\
+                const say = text => { said.textContent += text + ';'; };\
+                const address = code => URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));\
+                const worker = new Worker(address(`postMessage('worker')`));\
+                worker.onmessage = event => say(event.data);\
+                const module = new Worker(address(`postMessage('module')`), { type: 'module' });\
+                module.onmessage = event => say(event.data);\
+                const script = document.createElement('script');\
+                script.src = address(`say('script')`);\
+                document.head.append(script);\
+                fetch(address('12345')).then(r => r.text()).then(text => say('fetch ' + text.length));\
+                </script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-blob-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_blob", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_blob", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let started = Instant::now();
+    loop {
+        let source = json!({ "session_id": id, "source": "said.textContent" });
+        let said = ask("web.evaluate", source).result.expect("text").to_string();
+        if ["worker;", "module;", "script;", "fetch 5;"].iter().all(|word| said.contains(word)) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{said}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let there = ask("web.goto", json!({ "session_id": id, "url": format!("blob:{site}1") }));
+    assert!(there.error.is_some(), "{there:?}");
+}
+
+/// Each canvas had a thread pool of its own, one thread per core.
+#[cfg(target_os = "linux")]
+#[test]
+fn many_canvases_share_one_thread() {
+    let html = "<!DOCTYPE html><title>Canvases</title><body><script>\
+                for (let i = 0; i < 60; i++) {\
+                  const canvas = document.createElement('canvas');\
+                  const context = canvas.getContext('2d');\
+                  context.fillStyle = 'rgb(1, 2, ' + (100 + i) + ')';\
+                  context.fillRect(0, 0, 50, 50);\
+                  document.body.append(canvas);\
+                }\
+                document.title = [...document.querySelectorAll('canvas')]\
+                  .map(c => c.getContext('2d').getImageData(5, 5, 1, 1).data[2]).join();\
+                </script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-canvas-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_canvas", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_canvas", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let page = call("web.goto", json!({ "session_id": id, "url": site }));
+    let drawn = (100..160).map(|blue| blue.to_string()).collect::<Vec<_>>().join(",");
+    assert_eq!(page["page_state"]["snapshot"]["title"], drawn.as_str(), "{page}");
+    let pid = content_worker_pid(guard.child.id()).expect("content worker");
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).expect("threads");
+    let canvas = threads
+        .filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+        .filter(|name| name.trim() == "Canvas")
+        .count();
+    assert!(canvas <= 1, "{canvas} threads for 60 canvases");
 }
 
 /// The status is that of the document, whatever else its address answers.

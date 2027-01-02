@@ -898,7 +898,14 @@ impl WebViewDelegate for Delegate {
             .borrow()
             .iter()
             .any(|rule| rule.action == "abort" && pattern_matches(&rule.pattern, &url));
-        let policy = decide_url(self.profile.get(), &url);
+        // What a page made itself and keeps in memory; nothing goes out for it.
+        // Most workers start from such an address.
+        let own_data = !load.request.is_for_main_frame && load.request.url.scheme() == "blob";
+        let policy = if own_data {
+            UrlDecision::Allow
+        } else {
+            decide_url(self.profile.get(), &url)
+        };
         let failure = match &policy {
             UrlDecision::Deny { reason } => Some(format!("policy_denied: {reason}")),
             UrlDecision::Allow if abort_match => Some("net::ERR_FAILED".to_owned()),

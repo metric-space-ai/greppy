@@ -20,6 +20,13 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - On a machine with less than 4 GB a page is freed when it is left. The browser was
   meant to do so, but its page process never learned how much memory there is and
   kept two old pages whole, a map among them. `--max-ram` now reaches it, too.
+- A page that was left is freed even if one of its workers still reports or one of
+  its requests is never answered. Each visit to a map kept 90 MB for good.
+- Workers, scripts and requests whose address a page makes from its own data
+  (`blob:`) work. The browser took them for addresses outside the web and refused
+  them, so editors, maps and viewers that start their workers this way stood still.
+- A page with many canvases no longer starts a thread pool for each of them. On a
+  machine with five cores a map ran 370 threads, and 2,500 with its workers.
 - `web back` and `web forward` to a page that has to load again wait for it. They
   reported the page that was still shown.
 - A run in a folder without any code no longer unpacks and loads the model for the

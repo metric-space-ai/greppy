@@ -9,6 +9,8 @@ opt-level = 3
 
 [patch.crates-io]
 servo = { path = "vendor/servo" }
+# Each canvas draws on the one canvas thread, not in a thread pool of its own.
+servo-canvas = { path = "vendor/servo-canvas" }
 servo-constellation = { path = "vendor/servo-constellation" }
 servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
 servo-embedder-traits = { path = "vendor/servo-embedder-traits" }
