@@ -50,6 +50,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::window::Window;
 use crate::fetch::RequestWithGlobalScope;
+use crate::network_listener::WhileOpen;
 use crate::task::TaskOnce;
 use crate::task_source::SendableTaskSource;
 
@@ -303,36 +304,40 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
             .send(CoreResourceMsg::Fetch(request, channels));
 
         let task_source = global.task_manager().websocket_task_source().to_sendable();
+        // The task source of a worker holds its page, too.
+        let listener = WhileOpen::new(&task_source, (address, task_source.clone()));
         ROUTER.add_typed_route(
             dom_event_receiver.to_ipc_receiver(),
-            Box::new(move |message| match message.unwrap() {
-                WebSocketNetworkEvent::ReportCSPViolations(violations) => {
-                    let task = ReportCSPViolationTask {
-                        websocket: address.clone(),
-                        violations,
-                    };
-                    task_source.queue(task);
-                },
-                WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use } => {
-                    let open_thread = ConnectionEstablishedTask {
-                        address: address.clone(),
-                        protocol_in_use,
-                    };
-                    task_source.queue(open_thread);
-                },
-                WebSocketNetworkEvent::MessageReceived(message) => {
-                    let message_thread = MessageReceivedTask {
-                        address: address.clone(),
-                        message,
-                    };
-                    task_source.queue(message_thread);
-                },
-                WebSocketNetworkEvent::Fail => {
-                    fail_the_websocket_connection(address.clone(), &task_source);
-                },
-                WebSocketNetworkEvent::Close(code, reason) => {
-                    close_the_websocket_connection(address.clone(), &task_source, code, reason);
-                },
+            Box::new(move |message| {
+                listener.with(|(address, task_source)| match message.unwrap() {
+                    WebSocketNetworkEvent::ReportCSPViolations(violations) => {
+                        let task = ReportCSPViolationTask {
+                            websocket: address.clone(),
+                            violations,
+                        };
+                        task_source.queue(task);
+                    },
+                    WebSocketNetworkEvent::ConnectionEstablished { protocol_in_use } => {
+                        let open_thread = ConnectionEstablishedTask {
+                            address: address.clone(),
+                            protocol_in_use,
+                        };
+                        task_source.queue(open_thread);
+                    },
+                    WebSocketNetworkEvent::MessageReceived(message) => {
+                        let message_thread = MessageReceivedTask {
+                            address: address.clone(),
+                            message,
+                        };
+                        task_source.queue(message_thread);
+                    },
+                    WebSocketNetworkEvent::Fail => {
+                        fail_the_websocket_connection(address.clone(), task_source);
+                    },
+                    WebSocketNetworkEvent::Close(code, reason) => {
+                        close_the_websocket_connection(address.clone(), task_source, code, reason);
+                    },
+                })
             }),
         );
 

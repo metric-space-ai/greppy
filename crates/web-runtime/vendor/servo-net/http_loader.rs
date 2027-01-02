@@ -978,6 +978,10 @@ pub(crate) async fn http_fetch(
         // Step 4.4. If request’s response tainting is "cors" and a CORS check for request
         // and response returns failure, then return a network error.
         if cors_flag && cors_check(&fetch_params.request, &fetch_result).is_err() {
+            // No answer at all: say why there is none.
+            if fetch_result.is_network_error() {
+                return fetch_result;
+            }
             if let Some(status) = fetch_result.status.try_code() &&
                 (status.is_client_error() || status.is_server_error())
             {
@@ -1618,6 +1622,7 @@ async fn http_network_or_cache_fetch(
 
         // Step 10. If response is null, then:
         if response.is_none() {
+            let mut wait_for_confirmed = false;
             // Step 10.1 If httpRequest’s cache mode is "only-if-cached", then return a network error.
             if http_request.cache_mode == CacheMode::OnlyIfCached {
                 // Exit critical section of cache entry.
@@ -1664,6 +1669,8 @@ async fn http_network_or_cache_fetch(
                 if let Some(response) = &mut response {
                     response.cache_state = CacheState::Validated;
                 }
+                // greppy: what was confirmed may itself still be on its way.
+                wait_for_confirmed = response.is_some() && done_chan.is_some();
             }
 
             // Step 10.5 If response is null, then:
@@ -1679,7 +1686,7 @@ async fn http_network_or_cache_fetch(
                     cache_guard.insert(http_request, forward_response);
                 }
             }
-            false
+            wait_for_confirmed
         } else {
             true
         }
@@ -1690,7 +1697,29 @@ async fn http_network_or_cache_fetch(
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
         // will be able to stream it; all others receive a cached response in one chunk.
-        wait_for_inflight_requests(done_chan, &mut response).await;
+        let finished = tokio::select! {
+            finished = wait_for_inflight_requests(done_chan, &mut response) => Some(finished),
+            _ = context.cancellation_listener.when_cancelled() => None,
+        };
+        match finished {
+            Some(true) => {},
+            Some(false) => {
+                // Whoever fetched it has given up, so it is up to us.
+                *done_chan = None;
+                return http_network_or_cache_fetch(
+                    fetch_params,
+                    authentication_fetch_flag,
+                    cors_flag,
+                    done_chan,
+                    context,
+                )
+                .await;
+            },
+            None => {
+                *done_chan = None;
+                return Response::network_error(NetworkError::LoadCancelled);
+            },
+        }
     }
 
     let http_request = &mut http_fetch_params.request;
@@ -1976,27 +2005,41 @@ fn spawn_stale_while_revalidate(
 
 /// Wait for a cached response from channel.
 /// Happens when a fetch gets a cache hit, and the resource is pending completion from the network.
-async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut Option<Response>) {
-    if let Some(ref mut ch) = *done_chan {
+/// Returns whether the response is complete.
+async fn wait_for_inflight_requests(
+    done_chan: &mut DoneChannel,
+    response: &mut Option<Response>,
+) -> bool {
+    let mut complete = true;
+    if let Some((own_sender, mut receiver)) = done_chan.take() {
+        // greppy: with our own sender gone, the channel closes once the entry that
+        // was to tell us is no longer in the cache.
+        drop(own_sender);
         // The cache constructed a response with a body of ResponseBody::Receiving.
         // We wait for the response in the cache to "finish",
         // with a body of either Done or Cancelled.
         assert!(response.is_some());
 
         loop {
-            match ch.1.recv().await {
+            match receiver.recv().await {
                 Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                 Some(Data::Cancelled) => {
                     // The response was cancelled while the fetch was ongoing.
+                    complete = false;
                     break;
                 },
-                None => panic!("HTTP cache should always send Done or Cancelled"),
+                None => {
+                    complete = response.as_ref().is_some_and(|response| {
+                        !response.aborted.load(Ordering::Acquire) &&
+                            matches!(*response.body.lock(), ResponseBody::Done(_))
+                    });
+                    break;
+                },
             }
         }
     }
-    // Set done_chan back to None, it's cache-related usefulness ends here.
-    *done_chan = None;
+    complete
 }
 
 /// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
@@ -2282,7 +2325,13 @@ async fn http_network_fetch(
             );
 
             // This will only get the headers, the body is read later
-            let (res, msg) = match response_future.await {
+            let cancellation_listener = context.cancellation_listener.clone();
+            let answer = tokio::select! {
+                answer = response_future => answer,
+                // A page that is gone does not wait for a server any more.
+                _ = cancellation_listener.when_cancelled() => Err(NetworkError::LoadCancelled),
+            };
+            let (res, msg) = match answer {
                 Ok(wrapped_response) => wrapped_response,
                 Err(error) => return Response::network_error(error),
             };
@@ -2338,15 +2387,16 @@ async fn http_network_fetch(
 
     let res_body = response.body.clone();
 
+    let cancellation_listener = context.cancellation_listener.clone();
+    if cancellation_listener.cancelled() {
+        return Response::network_error(NetworkError::LoadCancelled);
+    }
+
     // We're about to spawn a future to be waited on here
     let (done_sender, done_receiver) = unbounded_channel();
     *done_chan = Some((done_sender.clone(), done_receiver));
 
     let devtools_sender = context.devtools_chan.clone();
-    let cancellation_listener = context.cancellation_listener.clone();
-    if cancellation_listener.cancelled() {
-        return Response::network_error(NetworkError::LoadCancelled);
-    }
 
     *res_body.lock() = ResponseBody::Receiving(vec![]);
     let res_body2 = res_body.clone();
@@ -2395,10 +2445,26 @@ async fn http_network_fetch(
         let _ = done_sender.send(Data::ContentLength(possible_length));
     }
 
+    use futures::StreamExt;
+    // The body ends when nobody wants it any more, also if the server is silent; a last
+    // empty piece lets the steps below see that.
+    let given_up = cancellation_listener.clone();
+    let until = cancellation_listener.clone();
+    let body = res
+        .into_body()
+        .take_until(Box::pin(async move { until.when_cancelled().await }))
+        .chain(
+            futures::stream::once(async move { given_up.cancelled().then(|| Ok(Bytes::new())) })
+                .filter_map(future::ready),
+        );
+
+    let aborted = response.aborted.clone();
+
     spawn_task(
-        res.into_body()
-            .try_fold(res_body, move |res_body, chunk| {
+        body.try_fold(res_body, move |res_body, chunk| {
                 if cancellation_listener.cancelled() {
+                    // Said before the body looks complete: others may read it from the cache.
+                    aborted.store(true, Ordering::Release);
                     *res_body.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);
                     return future::ready(Err(std::io::Error::new(

@@ -5402,6 +5402,821 @@ fn answers_that_were_replaced_do_not_pile_up() {
     assert!(last < first + 120, "{first} MB, then {last} MB");
 }
 
+/// The source of a function made at run time is no JavaScript object, so nothing
+/// called the collector for it: a check for bots that makes one with a megabyte
+/// of blanks every second let its page grow for as long as it was open.
+#[test]
+fn a_page_that_keeps_making_functions_stays_small() {
+    let html = "<!DOCTYPE html><title>Check</title><p id=now>0</p>\
+                <script>const blanks = ' '.repeat(1337337); let n = 0;\
+                setInterval(() => { now.textContent = new Function('return ' + ++n + ';' + blanks)() }, 50)</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-fn-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_functions", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_functions", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        let peak = answer.metrics.peak_rss_bytes / (1 << 20);
+        (answer.result.expect("result"), peak)
+    };
+    let id = call("web.session.create", json!({ "profile": "project" })).0["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let count = || {
+        let source = "Number(document.getElementById('now').textContent)";
+        let (answer, peak) = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        (answer["value"].as_f64().expect("a number"), peak)
+    };
+    let (first, before) = count();
+    let (mut last, mut after) = (first, before);
+    let started = Instant::now();
+    // 200 of them are 500 MB.
+    while last < first + 200.0 && started.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_secs(1));
+        (last, after) = count();
+    }
+    eprintln!("{} functions, {before} MB, then {after} MB", last - first);
+    assert!(last >= first + 200.0, "{first} {last}");
+    assert!(after < before + 200, "{before} MB, then {after} MB");
+}
+
+/// A small machine keeps no page that was left. Its content worker did not
+/// know that the machine is small and kept two as they were, a map with 200 MB.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_that_was_left_is_freed_on_a_small_machine() {
+    let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
+                if (location.search === '?heavy-late') {\
+                  document.title = 'Heavy';\
+                  window.kept = Array.from({ length: 50 }, () => new Uint8Array(4 << 20).fill(1));\
+                }</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-left-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_left", |command| {
+        command.arg("--fixture-url").arg(&site).env("GREPPY_MAX_RAM", "2G");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_left", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let resident = || resident_mb(&guard);
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy-late") }));
+    let heavy = resident();
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
+    let started = Instant::now();
+    while resident() + 150 > heavy && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    let light = resident();
+    eprintln!("{heavy} MB, then {light} MB");
+    assert!(light + 150 <= heavy, "{heavy} MB, then {light} MB");
+    // It loads again, slowly, and is not taken for the one that is still shown.
+    for (way, title) in [("web.back", "Heavy"), ("web.forward", "Light"), ("web.back", "Heavy")] {
+        let moved = call(way, json!({ "session_id": id }));
+        assert_eq!(moved["page_state"]["snapshot"]["title"], title, "{way}: {moved:?}");
+    }
+}
+
+/// Workers that report all the time, requests, a socket and a font that are never
+/// answered, a stream without an end, a frame, a watched timeline: none of that
+/// may keep the page once it is left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_with_a_busy_worker_is_freed_when_it_is_left() {
+    let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
+                if (location.search === '?heavy') {\
+                  window.kept = Array.from({ length: 50 }, () => new Uint8Array(4 << 20).fill(1));\
+                  new PerformanceObserver(() => {}).observe({ entryTypes: ['mark'] });\
+                  setInterval(() => performance.mark('m'), 1);\
+                  const code = `const ask = new XMLHttpRequest(); ask.open('GET', '${location.origin}/silent');\
+                    ask.send(); fetch('${location.origin}/silent'); setInterval(() => postMessage(1), 1);`;\
+                  const worker = new Worker(URL.createObjectURL(new Blob([code])));\
+                  worker.onmessage = () => { document.title = 'Heavy'; };\
+                  const wait = `const ask = new XMLHttpRequest(); ask.open('GET', '${location.origin}/silent', false);\
+                    ask.send();`;\
+                  window.waiting = new Worker(URL.createObjectURL(new Blob([wait])));\
+                  fetch('/silent');\
+                  fetch('/drip').then(async (r) => { for await (const part of r.body) window.part = part; });\
+                  new WebSocket('ws://' + location.host + '/silent').onopen = () => kept;\
+                  new FontFace('q', 'url(/silent)').load().then(() => kept);\
+                  window.shared = new SharedWorker(URL.createObjectURL(new Blob(['1'])));\
+                  const frame = document.createElement('iframe');\
+                  frame.src = '/?frame';\
+                  document.body.append(frame);\
+                }</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-busy-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_busy", |command| {
+        command.arg("--fixture-url").arg(&site).env("GREPPY_MAX_RAM", "2G");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_busy", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    for _ in 0..2 {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy") }));
+        let started = Instant::now();
+        loop {
+            let title = call("web.evaluate", json!({ "session_id": id, "source": "document.title" }));
+            if title.to_string().contains("Heavy") {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "no word of the worker: {title}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let heavy = resident_mb(&guard);
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
+    let started = Instant::now();
+    while resident_mb(&guard) > 130 && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    let light = resident_mb(&guard);
+    assert!(heavy > 200 && light <= 130, "{heavy} MB, then {light} MB");
+}
+
+/// The page that is left ends its workers and waits for their threads, and these
+/// waited for the server: the browser stood still for good.
+#[test]
+fn a_page_is_left_while_its_worker_waits_for_a_server() {
+    let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
+                const code = { '?ask': `const ask = new XMLHttpRequest();\
+                    ask.open('GET', '${location.origin}/silent', false); ask.send();`,\
+                  '?import': `importScripts('${location.origin}/silent.js');` }[location.search];\
+                if (code) {\
+                  window.worker = new Worker(URL.createObjectURL(new Blob(['postMessage(1);' + code])));\
+                  worker.onmessage = () => { document.title = 'Waiting'; };\
+                }</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-wait-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_wait", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_wait", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    for way in ["?ask", "?import"] {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}{way}") }));
+        let title = || call("web.evaluate", json!({ "session_id": id, "source": "document.title" })).to_string();
+        let started = Instant::now();
+        while !title().contains("Waiting") {
+            assert!(started.elapsed() < Duration::from_secs(20), "{way}: no word of the worker");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let started = Instant::now();
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
+        assert!(title().contains("Light"), "{way}: {}", title());
+        assert!(started.elapsed() < Duration::from_secs(5), "{way}: {:?}", started.elapsed());
+    }
+}
+
+/// Loads an address in every way a page has: fetch, script, picture and worker.
+const LOADS_OF_AN_ADDRESS: &str = "const picture = `<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'></svg>`;\
+    const make = (text, type) => URL.createObjectURL(new Blob([text], { type }));\
+    const all = () => [make('0', 'text/plain'), make('0', 'text/javascript'),\
+        make(picture, 'image/svg+xml'), make('postMessage(0)', 'text/javascript')];\
+    const load = ([text, code, image, work]) => Promise.all([\
+        fetch(text).then(r => r.text()).then(() => 'fetch', () => '-'),\
+        new Promise(done => { const s = document.createElement('script'); s.src = code;\
+            s.onload = () => done('script'); s.onerror = () => done('-'); document.head.append(s); }),\
+        new Promise(done => { const i = new Image(); i.src = image;\
+            i.onload = () => done('picture'); i.onerror = () => done('-'); }),\
+        new Promise(done => { try { const w = new Worker(work); w.onmessage = () => done('worker');\
+            w.onerror = () => done('-'); } catch { done('-'); } }),\
+    ]).then(said => said.join(' '));";
+
+/// An address a page made for its own data is good for pages of the same origin
+/// while it is open, and for nobody else.
+#[test]
+fn an_address_of_own_data_ends_with_its_page() {
+    const EVERY: &str = "fetch script picture worker";
+    const NONE: &str = "- - - -";
+    let (_stranger_owner, stranger) = serve_fixture(format!(
+        "<!DOCTYPE html><script>{LOADS_OF_AN_ADDRESS}\
+         onmessage = event => {{ event.data.forEach(url => URL.revokeObjectURL(url));\
+         load(event.data).then(said => parent.postMessage(said, '*')); }};</script>"
+    ));
+    let (_site_owner, site) = serve_fixture(format!(
+        "<!DOCTYPE html><title>Own</title><iframe src='{stranger}'></iframe><script>{LOADS_OF_AN_ADDRESS}\
+         const ask = urls => new Promise(done => {{ onmessage = event => done(event.data);\
+         document.querySelector('iframe').contentWindow.postMessage(urls, '*'); }});</script>"
+    ));
+    let socket = std::env::temp_dir().join(format!("greppy-web-own-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_own", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_own", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let goto = |url: &str| {
+        let opened = ask("web.goto", json!({ "session_id": id, "url": url }));
+        assert!(opened.error.is_none(), "{opened:?}");
+    };
+    let js = |source: &str| {
+        let said = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+        said.result.clone().unwrap_or_else(|| panic!("{source}: {said:?}"))["value"].clone()
+    };
+    goto(&site);
+    assert_eq!(js("load(window.mine = all())"), EVERY);
+    // A page of another origin can neither load nor revoke them.
+    assert_eq!(js("ask(mine)"), NONE);
+    assert_eq!(js("load(mine)"), EVERY);
+    // A revoked address is gone. Only a picture the page has shown before stays with that
+    // page, as the HTML standard has it (the list of available images).
+    let revoke = "urls.forEach(url => URL.revokeObjectURL(url)), load(urls)";
+    assert_eq!(js(&format!("(urls => ({revoke}))(all())")), NONE);
+    assert_eq!(js(&format!("(urls => ({revoke}))(mine)")), "- - picture -");
+
+    // A part of some data has an address of its own, also once the whole is gone.
+    assert_eq!(
+        js("fetch(URL.createObjectURL(new Blob(['abcdef']).slice(1, 3))).then(r => r.text())"),
+        "bc"
+    );
+    // Each address is one of its own, and making one leaves the data as it is.
+    js("window.whole = new Blob(['abcdef']), window.part = whole.slice(1, 5), 0");
+    assert_eq!(js("URL.createObjectURL(part) !== URL.createObjectURL(part)"), true);
+    assert_eq!(js("part.text()"), "bcde");
+    assert_eq!(js("part.size"), 4.0);
+    assert_eq!(js("part.slice(-3, 9).text()"), "cde");
+    assert_eq!(
+        js("fetch(URL.createObjectURL(part.slice(1)), { headers: { range: 'bytes=1-2' } }).then(r => r.text())"),
+        "de"
+    );
+    js("window.whole = null, window.part = part.slice(0, 2), 0");
+    for _ in 0..4 {
+        js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
+    }
+    assert_eq!(js("part.text()"), "bc");
+    assert_eq!(js("part.arrayBuffer().then(part => part.byteLength)"), 2.0);
+
+    // The address ends with the worker, the frame or the page that made it.
+    let of_worker = "window.maker = new Worker(make(`postMessage(URL.createObjectURL(new Blob(['x'])))`)),\
+                     new Promise(done => { maker.onerror = event => done('failed: ' + event.message); maker.onmessage = event => done(window.made = event.data); })";
+    let of_frame = "new Promise(done => { const frame = document.createElement('iframe');\
+                    frame.srcdoc = `<script>parent.made = URL.createObjectURL(new Blob(['x']))<\\/script>`;\
+                    frame.onload = () => done(made); document.body.append(window.maker = frame); })";
+    let fetched = "fetch(made).then(() => 'there', () => 'gone')";
+    for (make, end) in [(of_worker, "maker.terminate(), 0"), (of_frame, "maker.remove(), 0")] {
+        let made = js(make).to_string();
+        assert!(made.contains("blob:"), "{made}");
+        assert_eq!(js(fetched), "there", "{make}");
+        js(end);
+        let started = Instant::now();
+        while js(fetched) != "gone" {
+            assert!(started.elapsed() < Duration::from_secs(10), "{make}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    // A blob outlives the frame it was made in, if somebody still holds it.
+    js("new Promise(done => { const frame = document.createElement('iframe');\
+        frame.srcdoc = `<script>parent.kept = new Blob(['abcdef']).slice(1, 3)<\\/script>`;\
+        frame.onload = () => { frame.remove(); done(0); }; document.body.append(frame); })");
+    for _ in 0..4 {
+        js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
+    }
+    assert_eq!(js("kept.size"), 2.0);
+    assert_eq!(js("fetch(URL.createObjectURL(kept)).then(r => r.text())"), "bc");
+    let left = js("window.mine = all()").to_string();
+    assert_eq!(js("load(mine)"), EVERY);
+    // The page is kept for going back, and with it what it made.
+    goto(&format!("{site}?next"));
+    assert!(ask("web.back", json!({ "session_id": id })).error.is_none());
+    assert_eq!(js("load(mine)"), EVERY);
+    for next in ["?next", "?after", "?last"] {
+        goto(&format!("{site}{next}"));
+    }
+    assert_eq!(js(&format!("load({left})")), NONE);
+}
+
+/// A worker made of a page's own data asks under the rules of its page.
+#[test]
+fn a_worker_of_own_data_asks_under_the_rules_of_its_page() {
+    let inside = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    inside.set_nonblocking(true).expect("nonblocking");
+    let port = inside.local_addr().unwrap().port();
+    let socket = std::env::temp_dir().join(format!("greppy-web-rule-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_rule", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let source = r#"
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage();
+// The route is for the page, not for the addresses it makes.
+await page.route('http://site.test/', (route) =>
+  route.fulfill({ status: 200, contentType: 'text/html', body: '<!DOCTYPE html><title>Site</title>' }));
+await page.goto('http://site.test/');
+const ask = (address) => page.evaluate((address) => new Promise((done) => {
+  const code = `fetch(${JSON.stringify(address)}, { mode: 'no-cors' })
+    .then(() => postMessage('answered'), () => postMessage('refused'))`;
+  const worker = new Worker(URL.createObjectURL(new Blob([code])));
+  worker.onmessage = (event) => done(event.data);
+  worker.onerror = () => done('no worker');
+}), address);
+for (const address of [
+  'http://127.0.0.1:PORT/', 'http://localhost:PORT/', 'http://[::1]:PORT/', 'http://10.0.0.1/',
+  'http://192.168.1.1/', 'http://169.254.169.254/latest/meta-data/', 'file:///etc/hostname',
+]) {
+  const said = await ask(address);
+  if (said !== 'refused') throw new Error(`${address}: ${said}`);
+}
+await browser.close();
+"#
+    .replace("PORT", &port.to_string());
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_rule", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(90)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "research" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let run = json!({ "session_id": id, "script_source": "inline", "script_text": source });
+    let ran = ask("web.run", run);
+    assert_eq!(ran.status, "ok", "{ran:?}");
+    let came = inside.accept().err().map(|error| error.kind());
+    assert_eq!(came, Some(std::io::ErrorKind::WouldBlock), "something got through");
+}
+
+/// A page that asks an HTTP/2 server for many things at once gets them all over
+/// one connection, also when the first attempts to connect fail. Each request
+/// opened its own, and those over the limit failed.
+#[test]
+fn many_requests_at_once_share_a_connection() {
+    let server = spawn_tls_origin("one-connection-origin.py");
+    let (_page_owner, page) = serve_fixture(format!(
+        "<!DOCTYPE html><title>Many</title><p id=said></p><script>\
+         let most = 0;\
+         const one = i => fetch('https://{}/' + i).then(r => r.text()).then(\
+             text => {{ most = Math.max(most, +text); return 1; }}, () => 0);\
+         Promise.all(Array.from({{ length: 120 }}, (_, i) => one(i))).then(got => {{\
+             said.textContent = got.filter(Boolean).length + ' answers over ' + most; }});\
+         </script>",
+        server.addr
+    ));
+    let socket = std::env::temp_dir().join(format!("greppy-web-many-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_many", |command| {
+        command.env("GREPPY_WEB_TEST_IGNORE_CERTS", "1");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_many", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": page }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let started = Instant::now();
+    loop {
+        let source = json!({ "session_id": id, "source": "said.textContent" });
+        let said = ask("web.evaluate", source).result.expect("text")["value"].clone();
+        if said != "" {
+            // The requests whose attempts failed are lost, like in any browser.
+            let said = said.as_str().expect("text");
+            let (answers, connections) = said.split_once(" answers over ").expect("both");
+            assert!(answers.parse::<u32>().unwrap() >= 118, "{said}");
+            assert!(connections.parse::<u32>().unwrap() <= 8, "{said}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "no end");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whoever asks for what is on its way already gets all of it: from a request a
+/// worker stands still for, and after the server has confirmed it.
+#[test]
+fn whoever_waits_for_the_same_answer_gets_all_of_it() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    let (told, asked) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                let confirm = text.contains("if-none-match");
+                let (path, age) = if text.starts_with("get /slow") {
+                    ("slow", 60)
+                } else if text.starts_with("get /confirmed") {
+                    ("confirmed", 0)
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<!DOCTYPE html>"
+                    );
+                    return;
+                };
+                let _ = told.send((path, confirm));
+                let head = format!("Cache-Control: max-age={age}\r\nETag: \"a\"\r\nConnection: close\r\n");
+                if confirm {
+                    let _ = write!(stream, "HTTP/1.1 304 Not Modified\r\n{head}\r\n");
+                    return;
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}Content-Length: 10\r\n\r\nfirst");
+                thread::sleep(Duration::from_millis(1500));
+                let _ = stream.write_all(b" last");
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-same-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_same", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_same", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let source = "window.got = {};\
+        const code = `const x = new XMLHttpRequest(); x.open('GET', '${location.origin}/slow', false);\
+                      x.send(); postMessage(x.responseText);`;\
+        const worker = new Worker(URL.createObjectURL(new Blob([code])));\
+        worker.onmessage = event => { got.worker = event.data; };\
+        setTimeout(() => fetch('/slow').then(r => r.text()).then(text => { got.page = text; }), 700);\
+        fetch('/confirmed').then(first => {\
+            first.text().then(text => { got.first = text; });\
+            fetch('/confirmed').then(r => r.text()).then(text => { got.second = text; }); }); 1";
+    let begun = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+    assert!(begun.error.is_none(), "{begun:?}");
+    let whole = "first last first last first last first last";
+    let started = Instant::now();
+    loop {
+        let source = "[got.worker, got.page, got.first, got.second].join(' ')";
+        let got = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+        let got = got.result.expect("text")["value"].clone();
+        if got == whole {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15), "{got}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Each was sent once; the second look at the other was only confirmed.
+    let mut asked: Vec<_> = asked.try_iter().collect();
+    asked.sort();
+    assert_eq!(asked, [("confirmed", false), ("confirmed", true), ("slow", false)]);
+}
+
+/// A request ends with its page, also when the server stays silent, unless it
+/// is meant to outlive it.
+#[test]
+fn requests_of_a_page_end_with_it() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    let (ended, ends) = std::sync::mpsc::channel();
+    let asked_for_shared = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let ended = ended.clone();
+            let asked_for_shared = asked_for_shared.clone();
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let line = line.lines().next().unwrap_or_default().to_owned();
+                if line.contains("shared") {
+                    let cached = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n";
+                    if asked_for_shared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                        let _ = write!(stream, "{cached}Content-Length: 5\r\n\r\nwhole");
+                        return;
+                    }
+                    let _ = write!(stream, "{cached}Content-Length: 99\r\n\r\nbegun");
+                    while stream.read(&mut request).is_ok_and(|read| read > 0) {}
+                    return;
+                }
+                if line.contains("begun") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nbegun";
+                    let _ = stream.write_all(head.as_bytes());
+                } else if !line.contains("silent") {
+                    let html = "<!DOCTYPE html><title>Page</title>";
+                    let length = html.len();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{html}"
+                    );
+                    return;
+                }
+                while stream.read(&mut request).is_ok_and(|read| read > 0) {}
+                let _ = ended.send(line);
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-ends-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_ends", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_ends", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let source = "fetch('/silent'); fetch('/silent-but-kept', { keepalive: true });\
+                  fetch('/begun').then(answer => answer.status)";
+    let asked = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+    assert_eq!(asked.result.expect("status")["value"], 200.0);
+    assert!(ends.try_recv().is_err(), "ended too early");
+    // The page left last is kept for going back.
+    for next in ["next", "after", "last"] {
+        let left = ask("web.goto", json!({ "session_id": id, "url": format!("{site}{next}") }));
+        assert!(left.error.is_none(), "{left:?}");
+    }
+    let mut over = Vec::new();
+    while over.len() < 2 {
+        match ends.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) => over.push(line),
+            Err(_) => panic!("a request goes on without its page; over are {over:?}"),
+        }
+    }
+    over.extend(ends.recv_timeout(Duration::from_secs(1)));
+    assert!(over.iter().all(|line| !line.contains("kept")), "{over:?}");
+    // Who waited for the same answer gets all of it, not what had come until then.
+    let source = "(async () => { const stop = new AbortController();\
+        const first = await fetch('/shared', { signal: stop.signal });\
+        const second = fetch('/shared').then(answer => answer.text());\
+        await new Promise(done => setTimeout(done, 500)); stop.abort(); return second; })()";
+    let asked = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+    assert_eq!(asked.result.expect("text")["value"], "whole");
+}
+
+/// A page that still computes after it has loaded is shown once it is done, and
+/// one that never stops is shown all the same.
+#[test]
+fn a_page_that_still_computes_is_waited_for() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><title>Busy</title><p id=said>empty</p><script>\
+         const turns = location.search ? Infinity : 40;\
+         const channel = new MessageChannel(); let turn = 0;\
+         channel.port1.onmessage = () => {\
+             const until = performance.now() + 10; while (performance.now() < until);\
+             if (++turn < turns) channel.port2.postMessage(0); else said.textContent = 'built'; };\
+         addEventListener('load', () => channel.port2.postMessage(0));</script>"
+            .to_owned(),
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-busy-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_busy", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_busy", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let shown = ask("web.goto", json!({ "session_id": id, "url": page }));
+    let state = shown.result.expect("page")["page_state"].to_string();
+    assert!(state.contains("built") && !state.contains("empty"), "{state}");
+    let began = Instant::now();
+    let shown = ask("web.goto", json!({ "session_id": id, "url": format!("{page}?ever") }));
+    let state = shown.result.expect("page")["page_state"].to_string();
+    assert!(state.contains("empty"), "{state}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
+/// A form is sent once: not again by a later redirect, and not by going back
+/// to where it led when that page is no longer kept.
+#[test]
+fn a_form_is_sent_once() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    let (told, asked) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]);
+                let line = text.split(" HTTP").next().unwrap_or_default().to_owned();
+                let (status, location) = match line.as_str() {
+                    "POST /save" => ("303 See Other", "Location: /moved\r\n"),
+                    "GET /moved" | "POST /moved" => ("307 Temporary Redirect", "Location: /saved\r\n"),
+                    _ => ("200 OK", ""),
+                };
+                let html = format!("<!DOCTYPE html><title>{line}</title><form method=post><input name=a value=b></form>");
+                let length = html.len();
+                let _ = told.send(line);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{location}Content-Type: text/html\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{html}"
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-form-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_form", |command| {
+        command.env("GREPPY_MAX_RAM", "2G");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_form", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let title_is = |title: &str| {
+        let started = Instant::now();
+        loop {
+            let source = json!({ "session_id": id, "source": "document.title" });
+            let now = ask("web.evaluate", source).result.expect("title")["value"].clone();
+            if now == title {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(15), "{now}, not {title}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    for (action, title) in [("/save", "GET /saved"), ("/order", "POST /order")] {
+        ask("web.goto", json!({ "session_id": id, "url": site }));
+        let source = format!("setTimeout(() => {{ const f = document.forms[0]; f.action = '{action}'; f.submit(); }}, 0); 1");
+        ask("web.evaluate", json!({ "session_id": id, "source": source }));
+        title_is(title);
+    }
+    ask("web.goto", json!({ "session_id": id, "url": format!("{site}other") }));
+    ask("web.back", json!({ "session_id": id }));
+    title_is("GET /order");
+    ask("web.back", json!({ "session_id": id }));
+    ask("web.back", json!({ "session_id": id }));
+    title_is("GET /saved");
+    let asked: Vec<_> = asked.try_iter().filter(|line| line.starts_with("POST")).collect();
+    assert_eq!(asked, ["POST /save", "POST /order"]);
+}
+
+/// What a page asks for consent for takes its place in the history. Going back
+/// to the question led on to the same page once more.
+#[test]
+fn a_consent_page_leaves_no_entry_in_the_history() {
+    let socket = std::env::temp_dir().join(format!("greppy-web-ask-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_ask", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let source = r#"
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage();
+const html = (title, body) => ({ status: 200, contentType: 'text/html', body: `<!DOCTYPE html><title>${title}</title>${body}` });
+await page.route('http://site.test/first', (route) => route.fulfill(html('First', '<p>text</p>')));
+await page.route('http://site.test/asked*', (route) => route.fulfill(html('Asked', '<p>text</p>')));
+await page.route('http://consent.site.test/', (route) =>
+  route.fulfill(html('Question', `<form action="http://site.test/asked"><button>Reject all</button></form>`)));
+await page.goto('http://site.test/first');
+await page.goto('http://consent.site.test/');
+await page.click('button');
+await page.waitForURL('/asked');
+const there = await page.title();
+await page.goBack();
+const back = await page.title();
+if (there !== 'Asked' || back !== 'First') throw new Error(`from ${there} back to ${back}`);
+await browser.close();
+"#;
+    let ran = run_playwright_source(&socket, "run_ask", source, None, Duration::from_secs(60));
+    assert_eq!(ran.status, "ok", "{ran:?}");
+}
+
+/// What the content process has allocated.
+#[cfg(target_os = "linux")]
+fn resident_mb(guard: &Supervisor) -> u64 {
+    let pid = content_worker_pid(guard.child.id()).expect("content worker");
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+    let line = status.lines().find(|line| line.starts_with("RssAnon:")).expect("RssAnon");
+    line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
+}
+
+/// Scripts, workers and requests of `blob:` addresses a page made from its own
+/// data; such an address is not a place to go to.
+#[test]
+fn a_page_uses_addresses_of_its_own_data() {
+    let html = "<!DOCTYPE html><title>Blob</title><p id=said></p><script>\
+                const say = text => { said.textContent += text + ';'; };\
+                const address = code => URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));\
+                const worker = new Worker(address(`postMessage('worker')`));\
+                worker.onmessage = event => say(event.data);\
+                const module = new Worker(address(`postMessage('module')`), { type: 'module' });\
+                module.onmessage = event => say(event.data);\
+                const script = document.createElement('script');\
+                script.src = address(`say('script')`);\
+                document.head.append(script);\
+                fetch(address('12345')).then(r => r.text()).then(text => say('fetch ' + text.length));\
+                </script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-blob-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_blob", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_blob", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let started = Instant::now();
+    loop {
+        let source = json!({ "session_id": id, "source": "said.textContent" });
+        let said = ask("web.evaluate", source).result.expect("text").to_string();
+        if ["worker;", "module;", "script;", "fetch 5;"].iter().all(|word| said.contains(word)) {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{said}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let there = ask("web.goto", json!({ "session_id": id, "url": format!("blob:{site}1") }));
+    assert!(there.error.is_some(), "{there:?}");
+}
+
+/// Each canvas had a thread pool of its own, one thread per core.
+#[cfg(target_os = "linux")]
+#[test]
+fn many_canvases_share_one_thread() {
+    let html = "<!DOCTYPE html><title>Canvases</title><body><script>\
+                for (let i = 0; i < 60; i++) {\
+                  const canvas = document.createElement('canvas');\
+                  const context = canvas.getContext('2d');\
+                  context.fillStyle = 'rgb(1, 2, ' + (100 + i) + ')';\
+                  context.fillRect(0, 0, 50, 50);\
+                  document.body.append(canvas);\
+                }\
+                document.title = [...document.querySelectorAll('canvas')]\
+                  .map(c => c.getContext('2d').getImageData(5, 5, 1, 1).data[2]).join();\
+                </script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-canvas-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_canvas", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_canvas", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    let page = call("web.goto", json!({ "session_id": id, "url": site }));
+    let drawn = (100..160).map(|blue| blue.to_string()).collect::<Vec<_>>().join(",");
+    assert_eq!(page["page_state"]["snapshot"]["title"], drawn.as_str(), "{page}");
+    let pid = content_worker_pid(guard.child.id()).expect("content worker");
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).expect("threads");
+    let canvas = threads
+        .filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+        .filter(|name| name.trim() == "Canvas")
+        .count();
+    assert!(canvas <= 1, "{canvas} threads for 60 canvases");
+}
+
 /// The status is that of the document, whatever else its address answers.
 #[test]
 fn the_status_is_that_of_the_document_after_a_question() {
@@ -5480,6 +6295,9 @@ fn serve_with_silent_paths(html: &'static str) -> String {
             if line.lines().next().is_some_and(|line| line.contains("silent")) {
                 kept.push(stream);
                 continue;
+            }
+            if line.lines().next().is_some_and(|line| line.contains("-late")) {
+                thread::sleep(Duration::from_millis(700));
             }
             if line.lines().next().is_some_and(|line| line.contains("drip")) {
                 thread::spawn(move || {
@@ -14838,6 +15656,79 @@ fn live_context_releases_pages_and_native_object_metadata() {
 #[test]
 fn console_history_does_not_silently_rotate_at_a_new_row_cap() {
     run_named_fixture("console-retention.mjs", "run_console_retention");
+}
+
+/// A page that logs megabytes: `web console` shows what is newest. All of it
+/// was kept before, 6 MB a second, and the answer fit no frame.
+#[test]
+fn the_console_of_a_page_that_logs_megabytes_can_be_read() {
+    let html = "<!DOCTYPE html><title>Log</title><script>const blanks = ' '.repeat(1337337);\
+                for (let n = 0; n < 40; n++) console.log(n + blanks);\
+                for (let n = 0; n < 9000; n++) console.log('line ' + n + ' ' + 'a'.repeat(1000));\
+                console.warn('the last one')</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-cl-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_logs", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_logs", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let answer = call("web.console", json!({ "session_id": id }));
+    let console = answer["console"].as_array().expect("messages");
+    assert_eq!(console.last().unwrap()["text"], "the last one", "{}", console.len());
+    let dropped = answer["older_messages_dropped"].as_u64().expect("how many are missing");
+    assert_eq!(dropped as usize + console.len(), 9041);
+    assert!(console.len() > 2000, "{}", console.len());
+}
+
+/// The events of a script count on, whatever makes way for them.
+#[test]
+fn console_events_go_on_when_old_messages_make_way() {
+    let socket = std::env::temp_dir().join(format!("greppy-web-ce-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_events", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ran = run_playwright_source_with_limits(
+        &socket,
+        "run_events",
+        r#"
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage();
+const seen = [];
+page.on("console", (message) => seen.push(message.text().trim()));
+for (let round = 0; round < 8; round++) {
+  await page.evaluate((round) => { for (let i = 0; i < 1000; i++) console.log(round * 1000 + i + " ".repeat(1000)); }, round);
+}
+if (seen.length !== 8000 || seen.some((text, index) => text !== String(index))) throw new Error("events: " + seen.length);
+await page.evaluate(() => console.log("x".repeat(1337337)));
+if (!seen.at(-1).endsWith("the message has 1337337 bytes]")) throw new Error(seen.at(-1).slice(-80));
+await page.evaluate(() => { console.error("one"); console.error("two"); });
+await page.clearPageErrors();
+await page.evaluate(() => console.log("after the errors"));
+if (seen.at(-1) !== "after the errors") throw new Error("lost after clearPageErrors: " + seen.at(-1));
+await page.clearConsoleMessages();
+await page.evaluate(() => console.log("after all"));
+if (seen.at(-1) !== "after all") throw new Error("lost after clearConsoleMessages: " + seen.at(-1));
+await browser.close();
+"#,
+        None,
+        Duration::from_secs(60),
+        json!({ "max_console_bytes": 64 * 1024 * 1024 }),
+    );
+    assert_eq!(ran.status, "ok", "{ran:?}");
 }
 
 #[test]

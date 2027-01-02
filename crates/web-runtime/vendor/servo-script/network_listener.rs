@@ -2,7 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use content_security_policy::Violation;
 use js::context::JSContext;
@@ -20,6 +21,7 @@ use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performanceresourcetiming::{
     InitiatorType, PerformanceResourceTiming,
 };
+use crate::fetch::FetchCanceller;
 use crate::task_source::SendableTaskSource;
 
 pub(crate) trait ResourceTimingListener {
@@ -176,7 +178,133 @@ impl<Listener: FetchResponseListener> NetworkListener<Listener> {
             }));
     }
 
-    pub(crate) fn into_callback(mut self) -> BoxedFetchCallback {
-        Box::new(move |response_msg| self.notify(response_msg))
+    /// Like [`Self::into_callback`]; the request ends with the page, too.
+    pub(crate) fn into_callback_of_page(self, canceller: FetchCanceller) -> BoxedFetchCallback {
+        let ends = WhileOpen::new(&self.task_source, CancelOnDrop(canceller));
+        let mut callback = self.into_callback();
+        Box::new(move |response_msg| {
+            if matches!(response_msg, FetchResponseMsg::ProcessResponseEOF(..)) {
+                ends.with(|request| request.0.ignore());
+            }
+            callback(response_msg);
+        })
+    }
+
+    /// The callback lets go of the listener when the page is closed.
+    pub(crate) fn into_callback(self) -> BoxedFetchCallback {
+        // Others hold the context, too: the signal that can abort a fetch does.
+        let task_source = self.task_source.clone();
+        release_when_closed(&task_source, &self.context);
+        let listener = WhileOpen::new(&task_source, self);
+        Box::new(move |response_msg| {
+            listener.with(|listener| listener.notify(response_msg));
+        })
+    }
+}
+
+struct CancelOnDrop(FetchCanceller);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What a callback on another thread needs of a page. It roots that page, which
+/// may be closed while the callback waits for an answer that never comes, so it
+/// is dropped when the page is closed: see [`release_ended_listeners`].
+pub(crate) struct WhileOpen<T>(Arc<Mutex<Option<T>>>);
+
+impl<T: Send + 'static> WhileOpen<T> {
+    pub(crate) fn new(task_source: &SendableTaskSource, value: T) -> Self {
+        let value = Arc::new(Mutex::new(Some(value)));
+        release_when_closed(task_source, &value);
+        Self(value)
+    }
+
+    pub(crate) fn with(&self, action: impl FnOnce(&mut T)) {
+        if let Some(value) = &mut *self.0.lock().unwrap() {
+            action(value);
+        }
+    }
+}
+
+impl<T> Clone for WhileOpen<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for WhileOpen<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WhileOpen")
+    }
+}
+
+fn release_when_closed<T: Send + 'static>(
+    task_source: &SendableTaskSource,
+    value: &Arc<Mutex<Option<T>>>,
+) {
+    let value: Weak<dyn Releasable> = Arc::downgrade(value) as _;
+    LISTENERS
+        .lock()
+        .unwrap()
+        .add(task_source.canceller.closed.clone(), value);
+}
+
+trait Releasable: Send + Sync {
+    /// Whether nothing was using it just then.
+    fn release(&self) -> bool;
+}
+
+impl<T: Send> Releasable for Mutex<Option<T>> {
+    fn release(&self) -> bool {
+        let Ok(mut value) = self.try_lock() else {
+            return false;
+        };
+        let value = value.take();
+        // Dropped after the lock: it may own anything.
+        drop(value);
+        true
+    }
+}
+
+struct Listeners {
+    waiting: Vec<(Arc<AtomicBool>, Weak<dyn Releasable>)>,
+    /// How many there may be before those that are done are removed.
+    limit: usize,
+}
+
+const FEWEST_LISTENERS: usize = 64;
+
+static LISTENERS: Mutex<Listeners> = Mutex::new(Listeners {
+    waiting: Vec::new(),
+    limit: FEWEST_LISTENERS,
+});
+
+impl Listeners {
+    fn add(&mut self, ended: Arc<AtomicBool>, listener: Weak<dyn Releasable>) {
+        if self.waiting.len() >= self.limit {
+            self.waiting
+                .retain(|(_, listener)| listener.strong_count() > 0);
+            self.limit = (self.waiting.len() * 2).max(FEWEST_LISTENERS);
+        }
+        self.waiting.push((ended, listener));
+    }
+}
+
+/// To be called when a page is closed or a worker has ended: what its requests
+/// still bring is dropped anyway.
+pub(crate) fn release_ended_listeners() {
+    let ended: Vec<_> = LISTENERS
+        .lock()
+        .unwrap()
+        .waiting
+        .extract_if(.., |(ended, _)| ended.load(Ordering::SeqCst))
+        .collect();
+    for (ended, listener) in ended {
+        if listener.upgrade().is_some_and(|listener| !listener.release()) {
+            LISTENERS.lock().unwrap().add(ended, listener);
+        }
     }
 }

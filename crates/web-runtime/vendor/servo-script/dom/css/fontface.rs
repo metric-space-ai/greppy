@@ -40,6 +40,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::node::NodeTraits;
 use crate::dom::promise::Promise;
 use crate::dom::window::Window;
+use crate::network_listener::WhileOpen;
 
 /// <https://drafts.csswg.org/css-font-loading/#fontface-interface>
 #[dom_struct]
@@ -632,10 +633,15 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
             .task_manager()
             .font_loading_task_source()
             .to_sendable();
+        let waiting = WhileOpen::new(&task_source, trusted);
 
         let finished_callback = Box::new(
             move |family_name: LowercaseFontFamilyName, load_result: Option<_>| {
-                let trusted = trusted.clone();
+                let mut trusted = None;
+                waiting.with(|font_face| trusted = Some(font_face.clone()));
+                let Some(trusted) = trusted else {
+                    return;
+                };
 
                 // Step 5. When the load operation completes, successfully or not, queue a task to
                 // run the following steps synchronously:

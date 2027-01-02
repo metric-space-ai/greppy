@@ -7,7 +7,7 @@
 //! package manager (`--system`, the installer asks for sudo). The single static Linux file
 //! replaces itself and needs no other program for that.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -225,10 +225,19 @@ fn replace_file(exe: &Path, tag: &str) -> Result<String, String> {
     }
     // Closed first: Linux does not start a file that is open for writing.
     let program = program.into_temp_path();
-    let version = Command::new(&program)
-        .arg("--version")
-        .output()
-        .map_err(|error| format!("the new program does not start: {error}"))?;
+    let mut tries = 0;
+    let version = loop {
+        match Command::new(&program).arg("--version").output() {
+            // A process started in the meantime holds the file until it runs its own.
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            started => {
+                break started.map_err(|error| format!("the new program does not start: {error}"))?
+            }
+        }
+    };
     if !version.status.success() {
         return Err("the new program does not start".into());
     }

@@ -55,6 +55,20 @@ const SELECT_CHOICES_RUNTIME: &str = greppy_web_client::SELECT_CHOICES_JS;
 const SELECT_OPTION_RUNTIME: &str = include_str!("../js/select-option-runtime.js");
 const NAVIGATION_DOCUMENT_PROBE: &str = include_str!("../js/navigation-document-probe.js");
 const MAX_NETWORK_RECORDS_PER_PAGE: usize = 2_000;
+/// What is kept of a page's console. Some pages log a megabyte of blanks every
+/// second: all of it was kept, and the answer to `web console` fit no frame.
+const MAX_CONSOLE_BYTES_PER_PAGE: usize = MAX_FRAME_BYTES / 2;
+const MAX_CONSOLE_MESSAGE_BYTES: usize = 16 * 1024;
+
+fn shortened_console_message(mut message: String) -> String {
+    let length = message.len();
+    if length > MAX_CONSOLE_MESSAGE_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_CONSOLE_MESSAGE_BYTES));
+        message.shrink_to_fit();
+        message.push_str(&format!("… [cut here, the message has {length} bytes]"));
+    }
+    message
+}
 use crate::retained_records::{RecordBudget, RetainedRecords};
 #[cfg(debug_assertions)]
 static LIVE_DELEGATES: AtomicU64 = AtomicU64::new(0);
@@ -548,10 +562,10 @@ impl Delegate {
             init_scripts: RefCell::new(Vec::new()),
             viewport: RefCell::new((1280, 720)),
             extra_headers: RefCell::new(Vec::new()),
-            last_console: RefCell::new(RetainedRecords::with_budget(
-                usize::MAX,
-                Rc::clone(&record_budget),
-            )),
+            last_console: RefCell::new(
+                RetainedRecords::with_budget(usize::MAX, Rc::clone(&record_budget))
+                    .newest(MAX_CONSOLE_BYTES_PER_PAGE),
+            ),
             profile,
             denied_navigation: RefCell::new(None),
             last_file_choosers: RefCell::new(Vec::new()),
@@ -771,7 +785,7 @@ impl WebViewDelegate for Delegate {
         };
         self.last_console.borrow_mut().push(json!({
             "type": kind,
-            "text": message,
+            "text": shortened_console_message(message),
         }));
         self.wake.wake();
     }
@@ -879,12 +893,21 @@ impl WebViewDelegate for Delegate {
             });
             headers.push(json!({ "name": name, "value": value }));
         }
-        let abort_match = self
-            .routes
-            .borrow()
-            .iter()
-            .any(|rule| rule.action == "abort" && pattern_matches(&rule.pattern, &url));
-        let policy = decide_url(self.profile.get(), &url);
+        // What a page made itself and keeps in memory; nothing goes out for it.
+        // Most workers start from such an address. It holds the address of its
+        // page, so a route for that page is none for it.
+        let own_data = !load.request.is_for_main_frame && load.request.url.scheme() == "blob";
+        let abort_match = !own_data
+            && self
+                .routes
+                .borrow()
+                .iter()
+                .any(|rule| rule.action == "abort" && pattern_matches(&rule.pattern, &url));
+        let policy = if own_data {
+            UrlDecision::Allow
+        } else {
+            decide_url(self.profile.get(), &url)
+        };
         let failure = match &policy {
             UrlDecision::Deny { reason } => Some(format!("policy_denied: {reason}")),
             UrlDecision::Allow if abort_match => Some("net::ERR_FAILED".to_owned()),
@@ -952,7 +975,7 @@ impl WebViewDelegate for Delegate {
             .routes
             .borrow()
             .iter()
-            .find(|rule| pattern_matches(&rule.pattern, &url))
+            .find(|rule| !own_data && pattern_matches(&rule.pattern, &url))
             .map(|rule| {
                 (
                     rule.action.clone(),
@@ -1795,7 +1818,15 @@ impl ContentEngine {
     /// Lets the page finish what the last action started: the list that a
     /// choice reloads, the document that a script asks for. `start` is how long
     /// a first request may take to appear, `limit` ends the wait in any case.
-    fn settle(&self, page_id: &str, start: Duration, limit: Duration) -> io::Result<()> {
+    /// `busy` is how long a page may go on computing without asking for anything:
+    /// on one core, scripts need a while to show what they have fetched.
+    fn settle(
+        &self,
+        page_id: &str,
+        start: Duration,
+        limit: Duration,
+        mut busy: Duration,
+    ) -> io::Result<()> {
         let (webview, delegate) = self.page(page_id)?.clone();
         let wake = self.wake_for_webview(&webview);
         let began = Instant::now();
@@ -1807,7 +1838,23 @@ impl ContentEngine {
         };
         let left = || limit.saturating_sub(began.elapsed());
         self.spin_until_on(&wake, start.min(limit), waits)?;
-        while waits() && !left().is_zero() {
+        loop {
+            if !waits() {
+                let (looked, used) = (Instant::now(), own_cpu_time());
+                let look = Duration::from_millis(40).min(busy).min(left());
+                self.spin_until_on(&wake, look, waits)?;
+                busy = busy.saturating_sub(looked.elapsed());
+                let computed = own_cpu_time().saturating_sub(used) > looked.elapsed() / 4;
+                if !waits() {
+                    if computed && !busy.is_zero() && !left().is_zero() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if left().is_zero() {
+                break;
+            }
             self.spin_until_on(&wake, left(), || !waits())?;
             if webview.load_status() != LoadStatus::Complete {
                 self.spin_until_on(&wake, left(), || {
@@ -3025,7 +3072,7 @@ impl ContentEngine {
                 let ms = |name: &str| {
                     Duration::from_millis(params.get(name).and_then(|ms| ms.as_u64()).unwrap_or(0))
                 };
-                self.settle(&page_id, ms("start"), ms("limit"))?;
+                self.settle(&page_id, ms("start"), ms("limit"), ms("busy"))?;
                 Ok(json!({}))
             }
             "chromium.launch" => {
@@ -4714,8 +4761,12 @@ impl ContentEngine {
             }
             "page.consoleMessages" => {
                 let page_id = required_str(&params, "page")?;
+                let console = self.page(&page_id)?.1.last_console.borrow();
                 Ok(json!({
-                    "messages": self.page(&page_id)?.1.last_console.borrow().snapshot()?
+                    "messages": console.snapshot()?,
+                    "dropped": console.dropped(),
+                    "sequences": console.sequences(),
+                    "last_sequence": console.event_cursor(),
                 }))
             }
             "page.clearConsoleMessages" => {
@@ -6358,7 +6409,20 @@ fn engine_preferences(proxy_uri: &str) -> Preferences {
     preferences
 }
 
-/// `js.mem.max` is mebibytes. Servo accepts 1..256 (256 is exclusive) and
+/// What this process has computed so far.
+fn own_cpu_time() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `time` is a valid place for the answer.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } == 0 {
+            return Duration::new(time.tv_sec as u64, time.tv_nsec as u32);
+        }
+    }
+    Duration::ZERO
+}
+
+/// `js.mem.max` is mebibytes. Servo accepts 1..4096 (4096 is exclusive) and
 /// multiplies by 1024*1024 for JSGC_MAX_BYTES. Session history 0 closes the
 /// previous document pipeline on the next navigation instead of retaining it.
 fn apply_ram_budget(preferences: &mut Preferences, ram: u64) {
@@ -7006,7 +7070,7 @@ mod serialize_tests {
         );
         let mut tightened = Preferences::default();
         apply_ram_budget(&mut tightened, 1 << 30);
-        assert!((1..256).contains(&tightened.js_mem_max));
+        assert!((1..4096).contains(&tightened.js_mem_max));
         assert_eq!(tightened.session_history_max_length, 0);
     }
 

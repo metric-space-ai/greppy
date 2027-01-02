@@ -285,6 +285,7 @@ features = [
     "macros",
     "rt-multi-thread",
     "sync",
+    "time",
 ]
 
 [dependencies.tokio-rustls]

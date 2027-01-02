@@ -64,6 +64,7 @@ pub struct RetainedRecords {
     bytes: usize,
     budget: Rc<RecordBudget>,
     max_rows: usize,
+    newest_bytes: usize,
     dropped: u64,
     overflowed: bool,
 }
@@ -95,9 +96,23 @@ impl RetainedRecords {
             bytes: 0,
             budget,
             max_rows,
+            newest_bytes: usize::MAX,
             dropped: 0,
             overflowed: false,
         }
+    }
+    /// Keeps the newest rows within `bytes`; what makes way is counted as dropped.
+    pub fn newest(mut self, bytes: usize) -> Self {
+        self.newest_bytes = bytes;
+        self
+    }
+    fn drop_oldest(&mut self, count: usize) {
+        let released = self.sizes.drain(..count).sum::<usize>();
+        self.rows.drain(..count);
+        self.sequences.drain(..count);
+        self.bytes = self.bytes.saturating_sub(released);
+        self.budget.release(released);
+        self.dropped = self.dropped.saturating_add(count as u64);
     }
     fn admit(&mut self, size: usize) -> bool {
         if self.budget.reserve(size) {
@@ -122,14 +137,20 @@ impl RetainedRecords {
         // Only network histories rotate by count, preserving their existing
         // retention contract. Console/download histories have no new row cap.
         if self.rows.len() == self.max_rows {
-            let old_size = self.sizes.remove(0);
-            self.rows.remove(0);
-            self.sequences.remove(0);
-            self.bytes = self.bytes.saturating_sub(old_size);
-            self.budget.release(old_size);
-            self.dropped = self.dropped.saturating_add(1);
+            self.drop_oldest(1);
         }
         let size = row_bytes(&row).saturating_add(std::mem::size_of::<u64>());
+        if self.bytes.saturating_add(size) > self.newest_bytes {
+            // A quarter at a time, not one for each that comes.
+            let room = (self.newest_bytes / 4).max(size);
+            let mut released = 0;
+            let count = self.sizes.iter().take_while(|old| {
+                let more = released < room;
+                released += **old;
+                more
+            }).count();
+            self.drop_oldest(count);
+        }
         if self.admit(size) {
             self.bytes += size;
             self.sizes.push(size);
@@ -203,6 +224,10 @@ impl RetainedRecords {
     }
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+    /// The number of each row that is still there, counted from the first ever.
+    pub fn sequences(&self) -> &[u64] {
+        &self.sequences
     }
     /// A registration boundary survives rotation, pruning and clear().
     pub fn event_cursor(&self) -> u64 {
@@ -329,6 +354,20 @@ mod tests {
         assert!(budget.used.get() > 0);
         drop(rows);
         assert_eq!(budget.used.get(), 0);
+    }
+    #[test]
+    fn the_newest_rows_stay_within_their_bytes() {
+        let budget = Rc::new(RecordBudget::new(usize::MAX));
+        let mut rows = RetainedRecords::with_budget(usize::MAX, Rc::clone(&budget)).newest(4_000);
+        for number in 0..1_000 {
+            rows.push(json!({ "text": format!("{number} {}", "a".repeat(80)) }));
+            assert!(rows.bytes() <= 4_000, "{}", rows.bytes());
+        }
+        assert!(rows.len() > 20, "{}", rows.len());
+        assert!(rows.last().unwrap()["text"].as_str().unwrap().starts_with("999 "));
+        assert_eq!(rows.dropped() as usize + rows.len(), 1_000);
+        assert!(!rows.overflowed());
+        assert_eq!(budget.used.get(), rows.bytes());
     }
     #[test]
     fn retained_records_count_rotation_remains_explicit_without_false_byte_failure() {

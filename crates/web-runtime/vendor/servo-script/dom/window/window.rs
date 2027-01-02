@@ -179,6 +179,7 @@ use crate::dom::scrolling_box::{ScrollingBox, ScrollingBoxSource};
 use crate::dom::selection::Selection;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
 use crate::dom::shadowroot::ShadowRoot;
+use crate::dom::sharedworker::SharedWorker;
 use crate::dom::storage::Storage;
 #[cfg(feature = "bluetooth")]
 use crate::dom::testrunner::TestRunner;
@@ -194,7 +195,7 @@ use crate::dom::workletglobalscope::WorkletGlobalScopeType;
 use crate::layout_image::fetch_image_for_layout;
 use crate::messaging::{MainThreadScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::microtask::UserMicrotask;
-use crate::network_listener::{ResourceTimingListener, submit_timing};
+use crate::network_listener::{ResourceTimingListener, WhileOpen, submit_timing};
 use crate::realms::enter_auto_realm;
 use crate::script_runtime::Runtime;
 use crate::script_thread::ScriptThread;
@@ -941,7 +942,7 @@ impl Window {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let target_global = Trusted::new(global);
+        let target_global = WhileOpen::new(&task_source, Trusted::new(global));
         let document = self.document_unrooted(no_gc);
         WebFontDocumentContext {
             policy_container: document.policy_container().clone(),
@@ -1010,16 +1011,19 @@ impl Window {
 
 #[derive(Debug, MallocSizeOf)]
 struct FontCspHandler {
-    global: Trusted<GlobalScope>,
+    #[ignore_malloc_size_of = "Arc"]
+    global: WhileOpen<Trusted<GlobalScope>>,
     task_source: SendableTaskSource,
 }
 
 impl CspViolationHandler for FontCspHandler {
     fn process_violations(&self, violations: Vec<Violation>) {
-        let global = self.global.clone();
-        self.task_source.queue(task!(csp_violation: move |cx| {
-            global.root().report_csp_violations(cx, violations, None, None);
-        }));
+        self.global.with(|global| {
+            let global = global.clone();
+            self.task_source.queue(task!(csp_violation: move |cx| {
+                global.root().report_csp_violations(cx, violations, None, None);
+            }));
+        });
     }
 
     fn clone(&self) -> Box<dyn CspViolationHandler> {
@@ -1032,24 +1036,27 @@ impl CspViolationHandler for FontCspHandler {
 
 #[derive(Debug, MallocSizeOf)]
 struct FontNetworkTimingHandler {
-    global: Trusted<GlobalScope>,
+    #[ignore_malloc_size_of = "Arc"]
+    global: WhileOpen<Trusted<GlobalScope>>,
     task_source: SendableTaskSource,
 }
 
 impl NetworkTimingHandler for FontNetworkTimingHandler {
     fn submit_timing(&self, url: ServoUrl, response: ResourceFetchTiming) {
-        let global = self.global.clone();
-        self.task_source.queue(task!(network_timing: move |cx| {
-            submit_timing(
-                cx,
-                &FontFetchListener {
-                    url,
-                    global
-                },
-                &Ok(()),
-                &response,
-            );
-        }));
+        self.global.with(|global| {
+            let global = global.clone();
+            self.task_source.queue(task!(network_timing: move |cx| {
+                submit_timing(
+                    cx,
+                    &FontFetchListener {
+                        url,
+                        global
+                    },
+                    &Ok(()),
+                    &response,
+                );
+            }));
+        });
     }
 
     fn clone(&self) -> Box<dyn NetworkTimingHandler> {
@@ -2471,6 +2478,8 @@ impl Window {
     pub(crate) fn clear_js_runtime(&self) {
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
+        self.as_global_scope().clean_up_all_file_resources();
+        SharedWorker::remove_owner(self.pipeline_id(), None);
 
         // Clean up any active promises
         // https://github.com/servo/servo/issues/15318
@@ -2486,6 +2495,7 @@ impl Window {
         self.as_global_scope()
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
+        crate::network_listener::release_ended_listeners();
 
         // From <https://w3c.github.io/IndexedDB/#database-connection>
         // > The connection can be closed through several means. If the execution context where

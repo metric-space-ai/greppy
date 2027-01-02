@@ -2651,6 +2651,18 @@ mod tests {
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
     }
 
+    /// Children that other tests start at the same time hold an inheritable
+    /// lease, too, until they run their own program.
+    #[cfg(unix)]
+    fn lock_becomes_available(path: &std::path::Path) -> bool {
+        (0..100).any(|_| {
+            lock_available(path) || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                false
+            }
+        })
+    }
+
     #[cfg(unix)]
     fn lease_probe_command() -> std::process::Command {
         // Keep the probe alive until its owner closes stdin, even if another
@@ -2692,7 +2704,7 @@ mod tests {
         );
         drop(lease);
         assert!(
-            lock_available(&path),
+            lock_becomes_available(&path),
             "detached daemon inherited the host lease"
         );
         assert!(
@@ -2791,7 +2803,7 @@ mod tests {
         );
         drop(lease);
         assert!(
-            lock_available(&path),
+            lock_becomes_available(&path),
             "inference spawn retained the parent's host lease"
         );
         let mut status = 0;
@@ -2820,7 +2832,7 @@ mod tests {
             before
         );
         drop(lease);
-        assert!(lock_available(&path));
+        assert!(lock_becomes_available(&path));
     }
 
     #[cfg(unix)]
@@ -2840,7 +2852,7 @@ mod tests {
             "child did not remain alive"
         );
         drop(child);
-        assert!(lock_available(&path));
+        assert!(lock_becomes_available(&path));
     }
 
     #[cfg(unix)]
@@ -2876,7 +2888,10 @@ mod tests {
             "concurrent ordinary child lost the lease"
         );
         drop(ordinary);
-        assert!(lock_available(&path), "detached child retained the lease");
+        assert!(
+            lock_becomes_available(&path),
+            "detached child retained the lease"
+        );
         assert!(detached.0.try_wait().unwrap().is_none());
     }
 
@@ -2897,7 +2912,7 @@ mod tests {
         );
         assert_eq!(unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(lease);
-        assert!(lock_available(&path));
+        assert!(lock_becomes_available(&path));
     }
 
     #[test]

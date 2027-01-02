@@ -1266,6 +1266,11 @@ fn spawn_unix_in_window(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        // Its sandbox hides the limits of the machine. Without this the worker
+        // took every machine for a large one and kept whole pages for "back".
+        if let Some(ram) = crate::limits::effective_ram_bytes() {
+            command.env("GREPPY_MAX_RAM", ram.to_string());
+        }
         if let Some(dir) = content_config_dir.as_ref() {
             command.env("GREPPY_WEB_CONTENT_CONFIG_DIR", dir);
         }

@@ -17,7 +17,6 @@ use rustc_hash::FxHashMap;
 use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object_with_proto};
 use servo_base::id::{BlobId, BlobIndex};
 use servo_constellation_traits::{BlobData, BlobImpl};
-use uuid::Uuid;
 
 use crate::dom::bindings::buffer_source::{create_buffer_source, get_buffer_source_slice};
 use crate::dom::bindings::codegen::Bindings::BlobBinding;
@@ -86,10 +85,8 @@ impl Blob {
         self.global().get_blob_type_string(&self.blob_id)
     }
 
-    /// Get a FileID representing the Blob content,
-    /// used by URL.createObjectURL
-    pub(crate) fn get_blob_url_id(&self) -> Uuid {
-        self.global().get_blob_url_id(&self.blob_id)
+    pub(crate) fn blob_id(&self) -> &BlobId {
+        &self.blob_id
     }
 
     /// <https://w3c.github.io/FileAPI/#blob-get-stream>
@@ -319,15 +316,23 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
 
         // If our parent is already a sliced blob then we reference the data from the grandparent instead,
         // to keep the blob ancestry chain short.
-        let (parent, range) = match *global.get_blob_data(&self.blob_id) {
-            BlobData::Sliced(grandparent, parent_range) => {
+        let range = RelativePos::from_opts(start, end);
+        let cut_from = match *global.get_blob_data(&self.blob_id) {
+            BlobData::Sliced(grandparent, parent_range) => Some((grandparent, parent_range)),
+            _ => None,
+        };
+        let (parent, range) = match cut_from {
+            Some((grandparent, parent_range)) => {
+                // Positions count within our own part, also those from its end.
+                let ours = parent_range.to_abs_range(global.get_blob_size(&grandparent) as usize);
+                let part = range.to_abs_range(ours.len());
                 let range = RelativePos {
-                    start: parent_range.start + start.unwrap_or_default(),
-                    end: end.map(|end| end + parent_range.start).or(parent_range.end),
+                    start: (ours.start + part.start) as i64,
+                    end: Some((ours.start + part.end) as i64),
                 };
                 (grandparent, range)
             },
-            _ => (self.blob_id, RelativePos::from_opts(start, end)),
+            None => (self.blob_id, range),
         };
 
         let blob_impl = BlobImpl::new_sliced(range, parent, type_string);
@@ -338,9 +343,9 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
     fn Text(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
         let global = self.global();
         let p = Promise::new_in_realm(cx);
-        let id = self.get_blob_url_id();
-        global.read_file_async(
-            id,
+        global.read_blob_async(
+            cx,
+            &self.blob_id,
             p.clone(),
             Box::new(|cx, promise, bytes| match bytes {
                 Ok(b) => {

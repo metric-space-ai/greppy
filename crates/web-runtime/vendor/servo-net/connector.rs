@@ -34,6 +34,7 @@ use tower::Service;
 
 use crate::async_runtime::spawn_task;
 use crate::hosts::replace_host;
+use crate::shared_connections::{Shared, SharedConnections};
 
 pub const BUF_SIZE: usize = 32768;
 
@@ -101,11 +102,15 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Clone)]
 pub struct InstrumentedConnector<T> {
     inner: HyperRustlsHttpsConnector<T>,
+    shared: SharedConnections,
 }
 
 impl<T> InstrumentedConnector<T> {
     fn new(inner: HyperRustlsHttpsConnector<T>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            shared: SharedConnections::default(),
+        }
     }
 }
 
@@ -118,6 +123,8 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
 pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
     tls_info: Option<TlsHandshakeInfo>,
+    shared: Option<Shared>,
+    has_read: bool,
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -240,6 +247,8 @@ where
             MaybeHttpsStream::Http(inner) => Self {
                 inner: MaybeHttpsStream::Http(inner),
                 tls_info: None,
+                shared: None,
+                has_read: false,
             },
             MaybeHttpsStream::Https(tls_stream) => {
                 let (_tcp, tls) = tls_stream.inner().get_ref();
@@ -248,6 +257,8 @@ where
                 Self {
                     inner: MaybeHttpsStream::Https(tls_stream),
                     tls_info: Some(tls_info),
+                    shared: None,
+                    has_read: false,
                 }
             },
         }
@@ -289,7 +300,16 @@ where
         cx: &mut Context<'_>,
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<Result<(), io::Error>> {
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        // Who reads on has got something: the end or an error would have been the last.
+        if this.has_read &&
+            let Some(shared) = &mut this.shared
+        {
+            shared.is_in_use();
+        }
+        let read = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        this.has_read |= matches!(read, Poll::Ready(Ok(())));
+        read
     }
 }
 
@@ -350,10 +370,20 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
-        let future = self.inner.call(dst);
+        let future = self.inner.call(dst.clone());
+        let shared = self.shared.clone();
         Box::pin(async move {
-            let stream = future.await.map_err(|error| -> BoxError { error })?;
-            Ok(InstrumentedStream::from_maybe_https_stream(stream))
+            let stream = future.await.map_err(|error| -> BoxError {
+                shared.opened(&dst, None);
+                error
+            })?;
+            let mut stream = InstrumentedStream::from_maybe_https_stream(stream);
+            let many = stream
+                .tls_info
+                .as_ref()
+                .is_some_and(|info| info.alpn_protocol.as_deref() == Some(ALPN_H2));
+            stream.shared = shared.opened(&dst, Some(many));
+            Ok(stream)
         })
     }
 }
@@ -731,7 +761,21 @@ impl Service<Destination> for ProxyConnector {
     }
 }
 
-pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+#[derive(Clone)]
+pub struct ServoClient {
+    client: Client<InstrumentedConnector<ProxyConnector>, BoxedBody>,
+    shared: SharedConnections,
+}
+
+impl ServoClient {
+    pub async fn request(
+        &self,
+        request: http::Request<BoxedBody>,
+    ) -> Result<http::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+        let _first = self.shared.turn(request.uri()).await;
+        self.client.request(request).await
+    }
+}
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -741,7 +785,10 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
         .enable_http2()
         .wrap_connector(ProxyConnector::new());
 
-    Client::builder(TokioExecutor {})
+    let connector = InstrumentedConnector::from(connector);
+    let shared = connector.shared.clone();
+    let client = Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)
-        .build(InstrumentedConnector::from(connector))
+        .build(connector);
+    ServoClient { client, shared }
 }

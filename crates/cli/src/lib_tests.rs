@@ -2897,10 +2897,41 @@ fn only_a_search_by_meaning_starts_the_embedding_daemon() {
 /// the whole repository would stay without semantic search.
 #[test]
 fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
-    let root = test_tempdir("overlay-base-without-meanings");
+    for prefixes in [&[][..], &["lib.rs".to_owned()][..]] {
+        let (outcome, stamps, providers) =
+            embed_a_run_over_a_base("lib.rs", "pub fn run() {}\n", prefixes);
+        assert!(
+            !matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))),
+            "{prefixes:?}"
+        );
+        assert_eq!((stamps, providers), (0, 1), "{prefixes:?}");
+    }
+}
+
+/// Where neither holds a definition there is nothing to load a model for.
+#[test]
+fn a_run_over_data_files_loads_no_model() {
+    let (outcome, stamps, providers) =
+        embed_a_run_over_a_base("schema.json", "{\"type\": \"object\"}\n", &[]);
+    assert!(matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))));
+    assert_eq!((stamps, providers), (1, 0));
+}
+
+/// With a model that does not exist: what is complete after it needed none.
+fn embed_a_run_over_a_base(
+    file: &str,
+    text: &str,
+    prefixes: &[String],
+) -> (Result<EmbeddingBuildOutcome>, i64, usize) {
+    let made = || crate::embed_daemon::PROVIDERS_MADE.with(std::cell::Cell::get);
+    let made_before = made();
+    let root = test_tempdir(&format!(
+        "overlay-base-without-meanings-{file}-{}",
+        prefixes.len()
+    ));
     let source = root.join("source");
     std::fs::create_dir_all(&source).unwrap();
-    std::fs::write(source.join("lib.rs"), "pub fn run() {}\n").unwrap();
+    std::fs::write(source.join(file), text).unwrap();
     let base_path = root.join("base.db");
     {
         let mut base = greppy_store::Store::open(&base_path).unwrap();
@@ -2918,7 +2949,6 @@ fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
         &greppy_store::VisibilityIndex::default(),
     )
     .unwrap();
-    // This model does not exist, so nothing can be embedded here.
     let cfg = EmbeddingModelConfig {
         model_id: "test".into(),
         source: EmbeddingModelSource::Gguf {
@@ -2929,15 +2959,8 @@ fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
         device: greppy_embed_native::DevicePreference::Cpu,
     };
     let outcome = crate::indexing::index_embeddings_into_temp_store_scoped(
-        &mut run,
-        &source,
-        "fixture",
-        &cfg,
-        2,
-        None,
-        &[],
+        &mut run, &source, "fixture", &cfg, 2, None, prefixes,
     );
-    assert!(!matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))));
     let stamps: i64 = run
         .conn()
         .query_row(
@@ -2946,9 +2969,9 @@ fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stamps, 0);
     drop(run);
     std::fs::remove_dir_all(root).unwrap();
+    (outcome, stamps, made() - made_before)
 }
 
 #[test]

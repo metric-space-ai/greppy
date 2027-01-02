@@ -11064,6 +11064,9 @@ mod embeddinggemma_assets {
 
         #[test]
         fn cached_asset_resolves_while_model_has_shared_lease() {
+            let _env = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             const MODEL: &str = "embeddinggemma-asset-lock-test";
             const NAME: &str = "asset.bin";
             const BYTES: &[u8] = b"cached embedding asset";
@@ -11096,6 +11099,9 @@ mod embeddinggemma_assets {
 
         #[test]
         fn same_length_cached_asset_tampering_is_repaired() {
+            let _env = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             const MODEL: &str = "embeddinggemma-asset-tamper-test";
             const NAME: &str = "asset.bin";
             const BYTES: &[u8] = b"verified model bytes";
@@ -11221,6 +11227,9 @@ mod qwen35_assets {
 
         #[test]
         fn cached_asset_resolves_while_model_has_shared_lease() {
+            let _env = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             const MODEL: &str = "qwen35-asset-lock-test";
             const NAME: &str = "asset.bin";
             const BYTES: &[u8] = b"cached qwen asset";

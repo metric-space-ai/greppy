@@ -48,6 +48,8 @@ mod microtask;
 pub(crate) mod mime;
 mod mime_multipart;
 mod module_loading;
+#[expect(unsafe_code)]
+mod native_garbage;
 mod navigation;
 mod network_listener;
 mod realms;

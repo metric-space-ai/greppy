@@ -118,6 +118,7 @@ pub struct FetchContext {
 #[derive(Default)]
 pub struct CancellationListener {
     cancelled: AtomicBool,
+    told: tokio::sync::Notify,
 }
 
 impl CancellationListener {
@@ -126,7 +127,18 @@ impl CancellationListener {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed)
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.told.notify_waiters();
+    }
+
+    /// Returns once nobody wants the answer any more.
+    pub(crate) async fn when_cancelled(&self) {
+        let told = self.told.notified();
+        tokio::pin!(told);
+        told.as_mut().enable();
+        if !self.cancelled() {
+            told.await;
+        }
     }
 }
 
@@ -851,6 +863,12 @@ pub async fn main_fetch(
         }
         // overloaded similarly to process_response
         target.process_response_eof(request, &response);
+        // greppy: others may wait for this answer as for any other.
+        context
+            .state
+            .http_cache
+            .update_awaiting_consumers(request, &response)
+            .await;
         return response;
     }
 

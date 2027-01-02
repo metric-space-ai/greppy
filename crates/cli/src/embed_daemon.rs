@@ -147,6 +147,12 @@ fn decode_vector(value: Option<&serde_json::Value>) -> Option<Vec<f32>> {
     (!vector.is_empty()).then_some(vector)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Each of them loads the tokenizer, 300 MB in memory.
+    pub(super) static PROVIDERS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Indexing provider backed exclusively by the user-scoped embedding daemon.
 /// The client never maps or loads model assets itself.
 pub(super) struct DaemonCodeEmbeddingProvider<'a> {
@@ -165,6 +171,8 @@ pub(super) struct DaemonCodeEmbeddingProvider<'a> {
 
 impl<'a> DaemonCodeEmbeddingProvider<'a> {
     pub(super) fn new(cfg: &'a super::EmbeddingModelConfig) -> Self {
+        #[cfg(test)]
+        PROVIDERS_MADE.with(|made| made.set(made.get() + 1));
         let tokenizer = Self::load_tokenizer(cfg);
         Self {
             cfg,

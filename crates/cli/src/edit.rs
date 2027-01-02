@@ -5716,6 +5716,13 @@ mod nearest_old_tests {
 mod patch_rollback_tests {
     use super::*;
 
+    /// The journal lies where the environment says, which other tests change.
+    fn environment() -> std::sync::MutexGuard<'static, ()> {
+        crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn rename_edge_requires_selected_method_identity_evidence() {
         let selected = serde_json::json!({
@@ -5940,6 +5947,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn qualified_rust_free_function_unknown_caller_refuses_before_publish() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let selected = b"fn get_lit_str() {}\n";
         let unknown = b"mod selected;\nmod other { fn get_lit_str() {} }\nuse crate::selected::get_lit_str;\nfn caller() { get_lit_str(); }\n";
@@ -6316,6 +6324,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn partial_line_patch_refusal_identifies_hunk_and_preserves_original() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("example.txt");
         let original = b"head\nlock();declare();\ntail\n";
@@ -6366,6 +6375,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn patches_keep_line_breaks_and_find_the_stated_place() {
+        let _env = environment();
         let apply = |content: &str, hunks: &str| {
             let diff = format!("--- a/f.txt\n+++ b/f.txt\n{hunks}");
             let files = parse_trained_patch(diff.as_bytes())
@@ -6428,6 +6438,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn guarded_c_header_write_and_invalid_replacement_are_atomic() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let valid = include_bytes!("../../edit/tests/fixtures/guarded-protocol.h").to_vec();
         run_trained_write(
@@ -6464,6 +6475,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn duplicate_patch_targets_are_refused_before_any_publish() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("example.txt");
         std::fs::write(&path, b"one\nkeep\ntwo\n").unwrap();
@@ -6505,6 +6517,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn mixed_marker_patch_rolls_back_existence_changes_after_late_failure() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let update = dir.path().join("update.txt");
         let added = dir.path().join("nested/add.txt");
@@ -6556,6 +6569,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn mixed_marker_deletion_race_preserves_the_failed_target() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let update = dir.path().join("update.txt");
         let added = dir.path().join("add.txt");
@@ -6584,6 +6598,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn mixed_marker_interrupted_publication_retains_recoverable_preimages() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let update = dir.path().join("update.txt");
         let added = dir.path().join("add.txt");
@@ -6632,6 +6647,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn mixed_marker_creation_collision_rolls_back_only_published_updates() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let update = dir.path().join("update.txt");
         let added = dir.path().join("add.txt");
@@ -6657,6 +6673,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn failed_patch_never_rolls_back_the_unpublished_conflict_target() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.txt");
         let last = dir.path().join("last.txt");
@@ -6742,6 +6759,7 @@ mod patch_rollback_tests {
 
     #[test]
     fn rollback_restores_our_published_image() {
+        let _env = environment();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file.txt");
         std::fs::write(&path, b"our patch").unwrap();

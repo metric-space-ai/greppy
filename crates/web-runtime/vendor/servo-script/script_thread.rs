@@ -48,6 +48,7 @@ use embedder_traits::{
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
+use http::Method;
 use http::header::REFRESH;
 use hyper_serde::Serde;
 use ipc_channel::router::ROUTER;
@@ -477,6 +478,9 @@ pub struct ScriptThread {
 
     debugger_paused: Cell<bool>,
 
+    /// Whether what a page left is still to be collected.
+    page_was_closed: Cell<bool>,
+
     /// A list of URLs that can access privileged internal APIs.
     #[no_trace]
     privileged_urls: Vec<ServoUrl>,
@@ -554,6 +558,7 @@ impl ScriptThreadFactory for ScriptThread {
             .name(format!("Script#{script_thread_id}"))
             .stack_size(8 * 1024 * 1024) // 8 MiB stack to be consistent with other browsers.
             .spawn(move || {
+                let _give_back = crate::native_garbage::GiveBackAtTheEnd;
                 profile_traits::debug_event!(
                     "ScriptThread::spawned",
                     script_thread_id = script_thread_id.to_string()
@@ -1136,6 +1141,7 @@ impl ScriptThread {
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     debugger_global: debugger_global.as_traced(),
                     debugger_paused: Cell::new(false),
+                    page_was_closed: Cell::new(false),
                     privileged_urls: state.privileged_urls,
                     this: weak_script_thread.clone(),
                     devtools_state: Default::default(),
@@ -1168,9 +1174,26 @@ impl ScriptThread {
     /// messages on its port.
     pub(crate) fn start(&self, cx: &mut js::context::JSContext) {
         debug!("Starting script thread.");
+        let mut native_garbage = crate::native_garbage::NativeGarbage::new();
         while self.handle_msgs(cx) {
             // Go on...
             debug!("Running script thread.");
+            // The nodes of a closed page are freed by the garbage collector only,
+            // and it counts JavaScript objects, not the DOM behind them: a large
+            // page left 100 MB per visit until something else started it. Here and
+            // not where the page is closed: the message loop still holds it there.
+            if self.page_was_closed.take() {
+                self.task_queue.drop_arrived_for_closed();
+                // Once more: one may have been in use, and tasks own promises.
+                crate::network_listener::release_ended_listeners();
+                forget_dropped_promises();
+                #[expect(unsafe_code)]
+                unsafe {
+                    JS_GC(cx, GCReason::API)
+                };
+                crate::native_garbage::give_back();
+            }
+            native_garbage.look(|| unsafe { JS_GC(cx, GCReason::API) });
         }
         debug!("Stopped script thread.");
     }
@@ -3415,6 +3438,15 @@ impl ScriptThread {
                 window.discard_browsing_context();
             }
 
+            // The proxy of a frame holds its element, and with it this page. It
+            // was removed only with the element, so every page with a frame in
+            // it stayed for as long as this thread.
+            for iframe in document.iframes().iter() {
+                if let Some(browsing_context_id) = iframe.browsing_context_id() {
+                    self.window_proxies.remove(browsing_context_id);
+                }
+            }
+
             // Clear the image cache now, instead of waiting for the Window to be
             // garbage collected. See servo/servo#45239.
             window.image_cache().clear();
@@ -3427,6 +3459,7 @@ impl ScriptThread {
 
         // Prevent any further work for this Pipeline.
         self.closed_pipelines.borrow_mut().insert(pipeline_id);
+        self.task_queue.close_pipeline(pipeline_id);
 
         debug!("{pipeline_id}: Sending PipelineExited message to constellation");
         self.senders
@@ -3443,14 +3476,8 @@ impl ScriptThread {
 
         self.devtools_state.notify_pipeline_exited(pipeline_id);
 
-        // The nodes of a closed page are freed by the garbage collector only,
-        // and it counts JavaScript objects, not the DOM behind them: a large
-        // page left 100 MB per visit until something else started it.
         if was_page {
-            #[expect(unsafe_code)]
-            unsafe {
-                JS_GC(cx, GCReason::API)
-            };
+            self.page_was_closed.set(true);
         }
 
         debug!("{pipeline_id}: Finished pipeline exit");
@@ -4256,6 +4283,14 @@ impl ScriptThread {
         incomplete_load.url_list.push(metadata.final_url.clone());
 
         let mut request_builder = incomplete_load.request_builder();
+        // greppy: once a redirect has dropped the form, a later one does not bring it back.
+        let status = metadata.status.try_code().map_or(200, |code| code.as_u16());
+        let method = &incomplete_load.load_data.method;
+        if (matches!(status, 301 | 302) && *method == Method::POST) ||
+            (status == 303 && *method != Method::GET && *method != Method::HEAD)
+        {
+            incomplete_load.load_data.without_form();
+        }
         request_builder.referrer = metadata
             .referrer
             .clone()

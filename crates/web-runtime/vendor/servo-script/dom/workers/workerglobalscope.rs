@@ -425,7 +425,10 @@ impl WorkerGlobalScope {
             task_manager: Rc::new(TaskManager::new(
                 event_loop_sender,
                 init.pipeline_id,
-                Some(TaskCanceller { cancelled: closing }),
+                Some(TaskCanceller {
+                    cancelled: closing.clone(),
+                    closed: closing,
+                }),
             )),
             origin: MutableOrigin::new(init.origin),
         }
@@ -458,10 +461,12 @@ impl WorkerGlobalScope {
     pub(crate) fn clear_js_runtime(&self) {
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
+        self.upcast::<GlobalScope>().clean_up_all_file_resources();
 
         // Drop the runtime.
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);
+        crate::network_listener::release_ended_listeners();
     }
 
     pub(crate) fn runtime_handle(&self) -> ParentRuntime {

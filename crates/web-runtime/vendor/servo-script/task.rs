@@ -168,6 +168,10 @@ impl fmt::Debug for dyn TaskBox {
 pub(crate) struct TaskCanceller {
     #[conditional_malloc_size_of]
     pub(crate) cancelled: Arc<AtomicBool>,
+    /// Whether its page or worker is closed. An open page cancels tasks as well,
+    /// when it stops loading.
+    #[conditional_malloc_size_of]
+    pub(crate) closed: Arc<AtomicBool>,
 }
 
 impl TaskCanceller {

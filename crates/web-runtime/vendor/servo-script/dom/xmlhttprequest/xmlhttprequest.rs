@@ -79,6 +79,7 @@ use crate::dom::xmlhttprequestupload::XMLHttpRequestUpload;
 use crate::fetch::{FetchCanceller, RequestWithGlobalScope};
 use crate::mime::{APPLICATION, CHARSET, HTML, MimeExt, TEXT, XML};
 use crate::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::task::TaskCanceller;
 use crate::task_source::{SendableTaskSource, TaskSourceName};
 use crate::timers::{OneshotTimerCallback, OneshotTimerHandle};
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
@@ -1613,7 +1614,13 @@ impl XMLHttpRequest {
                     sender,
                     pipeline_id: global.pipeline_id(),
                     name: TaskSourceName::Networking,
-                    canceller: Default::default(),
+                    canceller: TaskCanceller {
+                        cancelled: Default::default(),
+                        closed: global
+                            .task_manager()
+                            .canceller(TaskSourceName::Networking)
+                            .closed,
+                    },
                 },
                 Some(receiver),
             )
@@ -1631,8 +1638,10 @@ impl XMLHttpRequest {
 
         if let Some(script_port) = script_port {
             loop {
-                if !global.process_event(script_port.recv().unwrap(), cx) {
+                let message = script_port.recv(|| global.is_closing_worker());
+                if !message.is_ok_and(|message| global.process_event(message, cx)) {
                     // We're exiting.
+                    self.canceller.borrow_mut().abort();
                     return Err(Error::Abort(None));
                 }
                 if let Some(ref status) = *sync_status.borrow() {

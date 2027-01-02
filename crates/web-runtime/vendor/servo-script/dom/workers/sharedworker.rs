@@ -13,8 +13,10 @@ use js::rust::HandleObject;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::pub_domains::reg_suffix;
 use net_traits::request::{CredentialsMode, Referrer};
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_base::generic_channel;
+use servo_base::id::PipelineId;
 use servo_constellation_traits::{MessagePortImpl, WorkerScriptLoadOrigin};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
@@ -44,6 +46,8 @@ use crate::dom::sharedworkerglobalscope::{
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::window::Window;
 use crate::dom::workerglobalscope::prepare_workerscope_init;
+use crate::network_listener::WhileOpen;
+use crate::script_runtime::ThreadSafeJSContext;
 use crate::task::TaskOnce;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
@@ -137,6 +141,8 @@ enum SharedWorkerRegistryState {
 
 struct SharedWorkerRegistryEntry {
     key: SharedWorkerKey,
+    /// The pages that use it: it ends with the last of them.
+    owners: FxHashSet<PipelineId>,
     state: SharedWorkerRegistryState,
 }
 
@@ -150,7 +156,9 @@ struct SharedWorkerRegistration {
     worker_is_secure_context: bool,
     closing: Arc<AtomicBool>,
     sender: Sender<SharedWorkerScriptMsg>,
-    _control_sender: Sender<SharedWorkerControlMsg>,
+    control_sender: Sender<SharedWorkerControlMsg>,
+    /// To stop a script that is running when the worker is to end.
+    context: ThreadSafeJSContext,
 }
 
 // A user agent has an associated shared worker manager which is the result of starting a new parallel queue.
@@ -165,7 +173,8 @@ static SHARED_WORKERS: LazyLock<(Mutex<Vec<SharedWorkerRegistryEntry>>, Condvar)
 // manager lookup/create work and avoid duplicate SharedWorker creation. These
 // are not spec states.
 enum SharedWorkerClaimResult {
-    Created(SharedWorkerRegistration),
+    /// With whether the page has just become one of its owners.
+    Created(SharedWorkerRegistration, bool),
     Claimed,
     Failed,
 }
@@ -194,7 +203,10 @@ fn find_matching_shared_worker(
 
 /// <https://html.spec.whatwg.org/multipage/#dom-sharedworker>
 /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
-fn find_or_claim_shared_worker(key: SharedWorkerKey) -> SharedWorkerClaimResult {
+fn find_or_claim_shared_worker(
+    key: SharedWorkerKey,
+    owner: PipelineId,
+) -> SharedWorkerClaimResult {
     let (workers, ready) = &*SHARED_WORKERS;
     let mut workers = workers.lock().expect("SharedWorker registry poisoned");
 
@@ -203,15 +215,17 @@ fn find_or_claim_shared_worker(key: SharedWorkerKey) -> SharedWorkerClaimResult 
     let Some(index) = find_matching_shared_worker(&workers, &key) else {
         workers.push(SharedWorkerRegistryEntry {
             key,
+            owners: FxHashSet::from_iter([owner]),
             state: SharedWorkerRegistryState::Creating { waiters: 0 },
         });
         return SharedWorkerClaimResult::Claimed;
     };
 
+    let is_new_owner = workers[index].owners.insert(owner);
     match &mut workers[index].state {
         SharedWorkerRegistryState::Creating { waiters } => *waiters += 1,
         SharedWorkerRegistryState::Created(registration) => {
-            return SharedWorkerClaimResult::Created(registration.clone());
+            return SharedWorkerClaimResult::Created(registration.clone(), is_new_owner);
         },
         SharedWorkerRegistryState::Failed { waiters } => *waiters += 1,
     };
@@ -226,7 +240,7 @@ fn find_or_claim_shared_worker(key: SharedWorkerKey) -> SharedWorkerClaimResult 
         match &mut workers[index].state {
             SharedWorkerRegistryState::Creating { .. } => {},
             SharedWorkerRegistryState::Created(registration) => {
-                return SharedWorkerClaimResult::Created(registration.clone());
+                return SharedWorkerClaimResult::Created(registration.clone(), is_new_owner);
             },
             SharedWorkerRegistryState::Failed { waiters } => {
                 debug_assert!(*waiters > 0);
@@ -314,6 +328,33 @@ fn send_connect_to_created_worker(
 }
 
 impl SharedWorker {
+    /// This page no longer uses its workers, or the one given: those that no
+    /// other page uses end.
+    /// <https://html.spec.whatwg.org/multipage/#terminate-a-worker>
+    pub(crate) fn remove_owner(owner: PipelineId, of: Option<Uuid>) {
+        let (workers, _) = &*SHARED_WORKERS;
+        let mut workers = workers.lock().expect("SharedWorker registry poisoned");
+        workers.retain_mut(|entry| {
+            let worker = match &entry.state {
+                SharedWorkerRegistryState::Created(worker) => Some(worker),
+                _ => None,
+            };
+            if of.is_some() && of != worker.map(|worker| worker.id) {
+                return true;
+            }
+            if !entry.owners.remove(&owner) || !entry.owners.is_empty() {
+                return true;
+            }
+            let Some(worker) = worker else {
+                return true;
+            };
+            worker.closing.store(true, Ordering::SeqCst);
+            let _ = worker.control_sender.send(SharedWorkerControlMsg::Exit);
+            worker.context.request_interrupt_callback();
+            false
+        });
+    }
+
     pub(crate) fn unregister_shared_worker(id: Uuid) {
         let (workers, ready) = &*SHARED_WORKERS;
         let mut workers = workers.lock().expect("SharedWorker registry poisoned");
@@ -387,8 +428,12 @@ impl SharedWorker {
     ) {
         let worker = address.root();
         let global = worker.global();
-        // Enable outside port's port message queue.
-        global.start_message_port(cx, worker.port.message_port_id());
+        // Enable outside port's port message queue, unless the page has handed it
+        // on or closed it while the worker started.
+        let port_id = worker.port.message_port_id();
+        if global.manages_message_port(port_id) {
+            global.start_message_port(cx, port_id);
+        }
     }
 }
 
@@ -482,10 +527,16 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
         // Servo also atomically records a Creating entry here when no matching
         // scope exists, so another same-key constructor cannot race into the
         // Step 11.6 fresh-worker path.
-        let shared_worker = find_or_claim_shared_worker(shared_worker_key.clone());
+        let shared_worker = find_or_claim_shared_worker(shared_worker_key.clone(), global.pipeline_id());
 
         match shared_worker {
-            SharedWorkerClaimResult::Created(registration) => {
+            SharedWorkerClaimResult::Created(registration, is_new_owner) => {
+                let refuse = |worker_addr| {
+                    if is_new_owner {
+                        SharedWorker::remove_owner(global.pipeline_id(), Some(registration.id));
+                    }
+                    SharedWorker::queue_simple_error(global, worker_addr);
+                };
                 // Step 11.2.2.1. Set workerGlobalScope to scope.
                 // Step 11.2.2.2. Break.
                 // TODO Step 11.3. If workerGlobalScope is not null, but the user agent has been configured to disallow communication between the worker represented by the workerGlobalScope and the scripts whose settings object is outsideSettings, then set workerGlobalScope to null.
@@ -498,7 +549,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
                     registration.extended_lifetime != extended_lifetime
                 {
                     // Step 11.4.1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
-                    SharedWorker::queue_simple_error(global, worker_addr);
+                    refuse(worker_addr);
                     // Step 11.4.2. Abort these steps.
                     return Ok(worker);
                 }
@@ -509,7 +560,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
                 // Step 11.5.3. If workerIsSecureContext is not callerIsSecureContext:
                 if registration.worker_is_secure_context != caller_is_secure_context {
                     // Step 11.5.3.1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
-                    SharedWorker::queue_simple_error(global, worker_addr);
+                    refuse(worker_addr);
                     // Step 11.5.3.2. Abort these steps.
                     return Ok(worker);
                 }
@@ -602,7 +653,13 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
             worker_name,
             worker_type,
             worker_url,
-            worker_addr.clone(),
+            WhileOpen::new(
+                &global
+                    .task_manager()
+                    .dom_manipulation_task_source()
+                    .to_sendable(),
+                worker_addr.clone(),
+            ),
             parent_event_loop_sender,
             devtools_receiver,
             sender.clone(),
@@ -635,7 +692,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
         };
 
         // Step 11.5.2. Let workerIsSecureContext be true if insideSettings is a secure context; otherwise, false.
-        let Ok(worker_is_secure_context) = setup_receiver.recv() else {
+        let Ok((worker_is_secure_context, context)) = setup_receiver.recv() else {
             remove_creating_shared_worker(&shared_worker_key);
             SharedWorker::queue_simple_error(global, worker_addr);
             return Ok(worker);
@@ -649,7 +706,8 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
             worker_is_secure_context,
             closing,
             sender,
-            _control_sender: control_sender,
+            control_sender,
+            context,
         };
 
         if !transition_creating_to_created(&shared_worker_key, registration.clone()) {

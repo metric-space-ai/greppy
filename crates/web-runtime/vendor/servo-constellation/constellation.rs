@@ -111,8 +111,8 @@ use embedder_traits::{
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
     JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButton, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
-    WebDriverCommandMsg, WebDriverLoadStatus, WebDriverScriptCommand,
+    NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, ViewportDetails, WakeLockDelegate,
+    WakeLockType, WebDriverCommandMsg, WebDriverLoadStatus, WebDriverScriptCommand,
 };
 use euclid::Size2D;
 use euclid::default::Size2D as UntypedSize2D;
@@ -430,6 +430,10 @@ pub struct Constellation<STF, SWF> {
     /// we store a `SessionHistoryChange` object for the navigation in progress.
     pending_changes: Vec<SessionHistoryChange>,
 
+    /// History traversals that wait for a discarded document to load again, by
+    /// the pipeline that loads it.
+    pending_traversals: FxHashMap<PipelineId, (WebViewId, TraversalId)>,
+
     /// Pipeline IDs are namespaced in order to avoid name collisions,
     /// and the namespaces are allocated by the constellation.
     next_pipeline_namespace_id: Cell<PipelineNamespaceId>,
@@ -710,6 +714,7 @@ where
                     pipelines: Default::default(),
                     browsing_contexts: Default::default(),
                     pending_changes: vec![],
+                    pending_traversals: Default::default(),
                     next_pipeline_namespace_id: Cell::new(FIRST_CONTENT_PIPELINE_NAMESPACE_ID),
                     time_profiler_chan: state.time_profiler_chan,
                     mem_profiler_chan: state.mem_profiler_chan.clone(),
@@ -1451,9 +1456,25 @@ where
                 traversal_id,
             ) => {
                 self.handle_traverse_history_msg(webview_id, direction);
-                self.constellation_to_embedder_proxy.send(
-                    ConstellationToEmbedderMsg::HistoryTraversalComplete(webview_id, traversal_id),
-                );
+                // A page that was discarded loads again, and until it is there
+                // the one before it is shown, complete as ever.
+                let reload = self
+                    .pending_changes
+                    .iter()
+                    .rev()
+                    .find(|change| {
+                        change.webview_id == webview_id &&
+                            change.browsing_context_id == webview_id &&
+                            matches!(change.replace, Some(NeedsToReload::Yes(..)))
+                    })
+                    .map(|change| change.new_pipeline_id);
+                match reload {
+                    Some(pipeline_id) => {
+                        self.pending_traversals
+                            .insert(pipeline_id, (webview_id, traversal_id));
+                    },
+                    None => self.send_traversal_complete(webview_id, traversal_id),
+                }
             },
             EmbedderToConstellationMessage::ChangeViewportDetails(
                 webview_id,
@@ -4278,6 +4299,9 @@ where
                 // Step 8. Otherwise, if entry's document state's ever populated is true, then set request's history-navigation flag.
                 load_data.history_navigation = true;
                 load_data.reload_navigation = false;
+                // greppy: the address may be the one a form led to, and going back
+                // must not order twice. Browsers ask before they send a form again.
+                load_data.without_form();
 
                 let (
                     webview_id,
@@ -5333,6 +5357,20 @@ where
             let _ = parent_pipeline.event_loop.send(msg);
         }
         self.change_session_history(change);
+        self.finish_traversal(pipeline_id);
+    }
+
+    /// The document that a history traversal waited for is there, or will not come.
+    fn finish_traversal(&mut self, pipeline_id: PipelineId) {
+        if let Some((webview_id, traversal_id)) = self.pending_traversals.remove(&pipeline_id) {
+            self.send_traversal_complete(webview_id, traversal_id);
+        }
+    }
+
+    fn send_traversal_complete(&self, webview_id: WebViewId, traversal_id: TraversalId) {
+        self.constellation_to_embedder_proxy.send(
+            ConstellationToEmbedderMsg::HistoryTraversalComplete(webview_id, traversal_id),
+        );
     }
 
     /// Called when the window is resized.
@@ -5760,6 +5798,7 @@ where
         exit_mode: ExitPipelineMode,
     ) {
         debug!("{}: Closing", pipeline_id);
+        self.finish_traversal(pipeline_id);
 
         // Sever connection to browsing context
         let browsing_context_id = self

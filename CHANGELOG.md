@@ -2,6 +2,74 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [0.4.18] — 2027-01-02
+
+### Changed
+
+- `web console` keeps the newest 4 MB of a page's messages and the first 16 KB of a
+  long one, and says how many older ones made way. Everything was kept before; a
+  page that logs megabytes grew by 6 MB a second, and its console could not be
+  read at all.
+
+### Fixed
+
+- A page that makes functions from long texts no longer grows for as long as it is
+  open. The check for bots that many sites use does this every second: its
+  page took 12 MB more each second, in the background as well, and brought a run
+  on a small server close to 1 GB.
+- On a machine with less than 4 GB a page is freed when it is left. The browser was
+  meant to do so, but its page process never learned how much memory there is and
+  kept two old pages whole, a map among them. `--max-ram` now reaches it, too.
+- A page that was left is freed even if it has a frame in it, if one of its workers
+  still reports, or if a request, a socket, a font or a stream of it never comes to
+  an end. Such a page stayed for as long as its site was open; each visit to a map
+  kept 90 MB.
+- A shared worker ends with the last page that uses it. It ran on for good.
+- A page can be left while one of its workers waits for a server that never answers.
+  The browser waited with it.
+- Workers, scripts and requests whose address a page makes from its own data
+  (`blob:`) work. The browser took them for addresses outside the web and refused
+  them, so editors, maps and viewers that start their workers this way stood still.
+- These addresses end with the page or worker that made them, and only pages of the
+  same origin can load them, pictures included. They outlived their page before. A
+  page that is kept for going back keeps them until it is freed. The address of a
+  part of some data (`slice`) works.
+- A page that kept only a part of some data, as when it sends a file piece by piece,
+  lost all its scripts once the whole was collected. A piece of a chosen file is that
+  piece, however it is read; some ways gave the whole file.
+- The requests of a page end with it, also when the server never answers. They took a place
+  among the connections for as long as the browser ran. Those meant to outlive the page
+  (`keepalive`) still do.
+- Going back or forward never sends a form again. On a small server, where a page is not
+  kept, `web back` to a page that a form had led to sent the form a second time, or sent
+  it to the address the site had led on to: `Error 405` instead of the map.
+- A worker that a page ends is gone at once. One that waited for work stayed with all it
+  held until the page was left.
+- A file that two parts of a page, or two pages, ask for at once is no longer empty for the
+  second when the first gives up, and the second no longer waits for ever when the
+  first is a worker that stands still for it. Nor is a file empty that the server
+  confirms as unchanged while it is still arriving.
+- A page that asks one server for more than about sixty files at once gets them all.
+  Each request opened a connection of its own, those beyond the limit failed as
+  `CORS check failed`, and about one visit in ten to a GitHub project stayed half
+  built. Over HTTP/2 the first connection now serves all of them.
+- A page that still computes after it has loaded is waited for, up to a second. On one
+  core `web open` showed some pages before their scripts had filled in what they fetched.
+- A page with many canvases no longer starts a thread pool for each of them. On a
+  machine with five cores a map ran 370 threads, and 2,500 with its workers.
+- `web back` and `web forward` to a page that has to load again wait for it. They
+  reported the page that was still shown.
+- `web back` from a page that came after a question of its own about cookies, as with
+  Google Maps, leads to the page before the question.
+- A run in a folder without any code no longer unpacks and loads the model for the
+  search by meaning. It took 320 MB and two seconds of CPU at the start.
+- `search --path` after a change that touched no code no longer takes an index
+  without meanings for a complete one.
+- `greppy update` tries again while the new file is still held by a process that was
+  just starting. It gave up with `Text file busy`.
+- An answer of the browser that is too large says so instead of closing the
+  connection, and scripts get the console messages after `clearPageErrors()`.
+
 ## [0.4.17] — 2027-01-01
 
 ### Changed

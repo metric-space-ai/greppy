@@ -379,6 +379,11 @@ fn create_cached_response(
         *done_chan = Some((done_sender.clone(), done_receiver));
         cached_resource.awaiting_body.lock().push(done_sender);
     }
+    // Given up in the meantime: then what there is of the body is not all.
+    if cached_resource.aborted.load(Ordering::Acquire) {
+        *done_chan = None;
+        return None;
+    }
     response
         .location_url
         .clone_from(&cached_resource.location_url);
@@ -757,6 +762,7 @@ pub fn refresh(
             Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
 
         constructed_response.body = cached_resource.body.clone();
+        constructed_response.aborted = cached_resource.aborted.clone();
 
         constructed_response
             .status
