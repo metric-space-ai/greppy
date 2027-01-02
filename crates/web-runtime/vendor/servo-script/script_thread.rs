@@ -477,6 +477,9 @@ pub struct ScriptThread {
 
     debugger_paused: Cell<bool>,
 
+    /// Whether what a page left is still to be collected.
+    page_was_closed: Cell<bool>,
+
     /// A list of URLs that can access privileged internal APIs.
     #[no_trace]
     privileged_urls: Vec<ServoUrl>,
@@ -1137,6 +1140,7 @@ impl ScriptThread {
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
                     debugger_global: debugger_global.as_traced(),
                     debugger_paused: Cell::new(false),
+                    page_was_closed: Cell::new(false),
                     privileged_urls: state.privileged_urls,
                     this: weak_script_thread.clone(),
                     devtools_state: Default::default(),
@@ -1173,6 +1177,17 @@ impl ScriptThread {
         while self.handle_msgs(cx) {
             // Go on...
             debug!("Running script thread.");
+            // The nodes of a closed page are freed by the garbage collector only,
+            // and it counts JavaScript objects, not the DOM behind them: a large
+            // page left 100 MB per visit until something else started it. Here and
+            // not where the page is closed: the message loop still holds it there.
+            if self.page_was_closed.take() {
+                #[expect(unsafe_code)]
+                unsafe {
+                    JS_GC(cx, GCReason::API)
+                };
+                crate::native_garbage::give_back();
+            }
             native_garbage.look(|| unsafe { JS_GC(cx, GCReason::API) });
         }
         debug!("Stopped script thread.");
@@ -3446,15 +3461,8 @@ impl ScriptThread {
 
         self.devtools_state.notify_pipeline_exited(pipeline_id);
 
-        // The nodes of a closed page are freed by the garbage collector only,
-        // and it counts JavaScript objects, not the DOM behind them: a large
-        // page left 100 MB per visit until something else started it.
         if was_page {
-            #[expect(unsafe_code)]
-            unsafe {
-                JS_GC(cx, GCReason::API)
-            };
-            crate::native_garbage::give_back();
+            self.page_was_closed.set(true);
         }
 
         debug!("{pipeline_id}: Finished pipeline exit");
