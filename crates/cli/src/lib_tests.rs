@@ -2897,22 +2897,38 @@ fn only_a_search_by_meaning_starts_the_embedding_daemon() {
 /// the whole repository would stay without semantic search.
 #[test]
 fn a_base_without_meanings_is_not_complete_because_the_run_changed_nothing() {
-    let (outcome, stamps) = embed_a_run_over_a_base("lib.rs", "pub fn run() {}\n");
-    assert!(!matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))));
-    assert_eq!(stamps, 0);
+    for prefixes in [&[][..], &["lib.rs".to_owned()][..]] {
+        let (outcome, stamps, providers) =
+            embed_a_run_over_a_base("lib.rs", "pub fn run() {}\n", prefixes);
+        assert!(
+            !matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))),
+            "{prefixes:?}"
+        );
+        assert_eq!((stamps, providers), (0, 1), "{prefixes:?}");
+    }
 }
 
 /// Where neither holds a definition there is nothing to load a model for.
 #[test]
 fn a_run_over_data_files_loads_no_model() {
-    let (outcome, stamps) = embed_a_run_over_a_base("schema.json", "{\"type\": \"object\"}\n");
+    let (outcome, stamps, providers) =
+        embed_a_run_over_a_base("schema.json", "{\"type\": \"object\"}\n", &[]);
     assert!(matches!(outcome, Ok(EmbeddingBuildOutcome::Complete(_))));
-    assert_eq!(stamps, 1);
+    assert_eq!((stamps, providers), (1, 0));
 }
 
 /// With a model that does not exist: what is complete after it needed none.
-fn embed_a_run_over_a_base(file: &str, text: &str) -> (Result<EmbeddingBuildOutcome>, i64) {
-    let root = test_tempdir(&format!("overlay-base-without-meanings-{file}"));
+fn embed_a_run_over_a_base(
+    file: &str,
+    text: &str,
+    prefixes: &[String],
+) -> (Result<EmbeddingBuildOutcome>, i64, usize) {
+    let made = || crate::embed_daemon::PROVIDERS_MADE.with(std::cell::Cell::get);
+    let made_before = made();
+    let root = test_tempdir(&format!(
+        "overlay-base-without-meanings-{file}-{}",
+        prefixes.len()
+    ));
     let source = root.join("source");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join(file), text).unwrap();
@@ -2943,13 +2959,7 @@ fn embed_a_run_over_a_base(file: &str, text: &str) -> (Result<EmbeddingBuildOutc
         device: greppy_embed_native::DevicePreference::Cpu,
     };
     let outcome = crate::indexing::index_embeddings_into_temp_store_scoped(
-        &mut run,
-        &source,
-        "fixture",
-        &cfg,
-        2,
-        None,
-        &[],
+        &mut run, &source, "fixture", &cfg, 2, None, prefixes,
     );
     let stamps: i64 = run
         .conn()
@@ -2961,7 +2971,7 @@ fn embed_a_run_over_a_base(file: &str, text: &str) -> (Result<EmbeddingBuildOutc
         .unwrap();
     drop(run);
     std::fs::remove_dir_all(root).unwrap();
-    (outcome, stamps)
+    (outcome, stamps, made() - made_before)
 }
 
 #[test]

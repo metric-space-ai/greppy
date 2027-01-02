@@ -4729,7 +4729,12 @@ impl ContentEngine {
             "page.consoleMessages" => {
                 let page_id = required_str(&params, "page")?;
                 let console = self.page(&page_id)?.1.last_console.borrow();
-                Ok(json!({ "messages": console.snapshot()?, "dropped": console.dropped() }))
+                Ok(json!({
+                    "messages": console.snapshot()?,
+                    "dropped": console.dropped(),
+                    "sequences": console.sequences(),
+                    "last_sequence": console.event_cursor(),
+                }))
             }
             "page.clearConsoleMessages" => {
                 let page_id = required_str(&params, "page")?;

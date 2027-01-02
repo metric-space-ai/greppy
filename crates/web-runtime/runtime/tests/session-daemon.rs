@@ -5454,7 +5454,7 @@ fn a_page_that_keeps_making_functions_stays_small() {
 #[test]
 fn a_page_that_was_left_is_freed_on_a_small_machine() {
     let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
-                if (location.search === '?heavy') {\
+                if (location.search === '?heavy-late') {\
                   document.title = 'Heavy';\
                   window.kept = Array.from({ length: 50 }, () => new Uint8Array(4 << 20).fill(1));\
                 }</script>";
@@ -5482,7 +5482,7 @@ fn a_page_that_was_left_is_freed_on_a_small_machine() {
         line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
     };
     let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
-    call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy") }));
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy-late") }));
     let heavy = resident();
     call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
     let started = Instant::now();
@@ -5492,8 +5492,11 @@ fn a_page_that_was_left_is_freed_on_a_small_machine() {
     let light = resident();
     eprintln!("{heavy} MB, then {light} MB");
     assert!(light + 150 <= heavy, "{heavy} MB, then {light} MB");
-    let back = call("web.back", json!({ "session_id": id }));
-    assert_eq!(back["page_state"]["snapshot"]["title"], "Heavy", "{back:?}");
+    // It loads again, slowly, and is not taken for the one that is still shown.
+    for (way, title) in [("web.back", "Heavy"), ("web.forward", "Light"), ("web.back", "Heavy")] {
+        let moved = call(way, json!({ "session_id": id }));
+        assert_eq!(moved["page_state"]["snapshot"]["title"], title, "{way}: {moved:?}");
+    }
 }
 
 /// The status is that of the document, whatever else its address answers.
@@ -5574,6 +5577,9 @@ fn serve_with_silent_paths(html: &'static str) -> String {
             if line.lines().next().is_some_and(|line| line.contains("silent")) {
                 kept.push(stream);
                 continue;
+            }
+            if line.lines().next().is_some_and(|line| line.contains("-late")) {
+                thread::sleep(Duration::from_millis(700));
             }
             if line.lines().next().is_some_and(|line| line.contains("drip")) {
                 thread::spawn(move || {
@@ -14991,6 +14997,13 @@ for (let round = 0; round < 8; round++) {
 if (seen.length !== 8000 || seen.some((text, index) => text !== String(index))) throw new Error("events: " + seen.length);
 await page.evaluate(() => console.log("x".repeat(1337337)));
 if (!seen.at(-1).endsWith("the message has 1337337 bytes]")) throw new Error(seen.at(-1).slice(-80));
+await page.evaluate(() => { console.error("one"); console.error("two"); });
+await page.clearPageErrors();
+await page.evaluate(() => console.log("after the errors"));
+if (seen.at(-1) !== "after the errors") throw new Error("lost after clearPageErrors: " + seen.at(-1));
+await page.clearConsoleMessages();
+await page.evaluate(() => console.log("after all"));
+if (seen.at(-1) !== "after all") throw new Error("lost after clearConsoleMessages: " + seen.at(-1));
 await browser.close();
 "#,
         None,

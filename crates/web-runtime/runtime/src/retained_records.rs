@@ -225,6 +225,10 @@ impl RetainedRecords {
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
+    /// The number of each row that is still there, counted from the first ever.
+    pub fn sequences(&self) -> &[u64] {
+        &self.sequences
+    }
     /// A registration boundary survives rotation, pruning and clear().
     pub fn event_cursor(&self) -> u64 {
         self.sequence

@@ -20,8 +20,14 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - On a machine with less than 4 GB a page is freed when it is left. The browser was
   meant to do so, but its page process never learned how much memory there is and
   kept two old pages whole, a map among them. `--max-ram` now reaches it, too.
-- A run in a folder without any code no longer loads the model for the search by
-  meaning. It took 320 MB and two seconds of CPU at the start.
+- `web back` and `web forward` to a page that has to load again wait for it. They
+  reported the page that was still shown.
+- A run in a folder without any code no longer unpacks and loads the model for the
+  search by meaning. It took 320 MB and two seconds of CPU at the start.
+- `search --path` after a change that touched no code no longer takes an index
+  without meanings for a complete one.
+- An answer of the browser that is too large says so instead of closing the
+  connection, and scripts get the console messages after `clearPageErrors()`.
 
 ## [0.4.17] — 2027-01-01
 

@@ -2298,9 +2298,10 @@ class Page {
     this._pendingConsole = this._pendingConsole || [];
     const result = await engineCall("page.consoleMessages", { page: this });
     const messages = result.messages || [];
-    // The oldest make way on a page that logs a lot; they count all the same.
-    const dropped = result.dropped || 0;
-    for (let i = Math.max(0, this._consoleSeen - dropped); i < messages.length; i++) {
+    // Messages make way or are cleared; the number of each one stays.
+    const sequences = result.sequences || [];
+    for (let i = 0; i < messages.length; i++) {
+      if (sequences[i] <= this._consoleSeen) continue;
       const rec = messages[i];
       const payload = withUnsupported({
         type: () => rec.type || "log",
@@ -2312,6 +2313,7 @@ class Page {
         waiter(payload);
       } else {
         this._pendingConsole.push(payload);
+        if (this._pendingConsole.length > 20_000) this._pendingConsole.splice(0, 10_000);
       }
       this._emit("console", payload);
       if ((rec.type || "log") === "error") {
@@ -2319,7 +2321,7 @@ class Page {
         this._emit("pageerror", error);
       }
     }
-    this._consoleSeen = dropped + messages.length;
+    this._consoleSeen = result.last_sequence || 0;
   }
 
   _waitForConsole() {
@@ -2793,7 +2795,6 @@ class Page {
 
   async clearConsoleMessages() {
     await engineCall("page.clearConsoleMessages", { page: this });
-    this._consoleSeen = 0;
   }
 
   async requests() {

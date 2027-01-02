@@ -3049,9 +3049,9 @@ pub(crate) fn index_embeddings_into_temp_store_scoped(
     // A structural-only Base may have no meanings yet. A later global query
     // must catch up every visible node before writing a global stamp, while
     // a complete Base retains the inexpensive Delta-only path.
-    let include_incomplete_base = prefixes.is_empty()
-        && store.is_overlay()
-        && !base_embedding_generation_complete(store, project, &cfg.model_id);
+    let base_is_incomplete =
+        store.is_overlay() && !base_embedding_generation_complete(store, project, &cfg.model_id);
+    let include_incomplete_base = prefixes.is_empty() && base_is_incomplete;
     let visible_root_scope = [String::new()];
     let index_prefixes = if include_incomplete_base {
         &visible_root_scope[..]
@@ -3063,9 +3063,10 @@ pub(crate) fn index_embeddings_into_temp_store_scoped(
     // A positive or unknown count must publish that fact before the walk,
     // which otherwise leaves status at `counting_embeddings` 0/0.
     // What is counted is what will be walked: with the Base while that one is
-    // incomplete. A folder of data files has nothing in either, and loading the
-    // model for it took 320 MB at the start of every such run.
-    let candidate_nodes = if include_incomplete_base {
+    // incomplete, also where only some paths of it are asked for. A folder of
+    // data files has nothing in either, and loading the model for it took
+    // 320 MB at the start of every such run.
+    let candidate_nodes = if base_is_incomplete {
         greppy_indexer::count_visible_embedding_candidate_nodes(store, project).ok()
     } else {
         greppy_indexer::count_embedding_candidate_nodes(store, project).ok()
@@ -3073,6 +3074,7 @@ pub(crate) fn index_embeddings_into_temp_store_scoped(
     let mut embedding_report = if candidate_nodes == Some(0) {
         greppy_indexer::EmbeddingIndexReport::default()
     } else {
+        let cfg = &crate::with_model_files(cfg)?;
         let mut provider = embed_daemon::DaemonCodeEmbeddingProvider::new(cfg);
         let report = if let Some(job) = background_job {
             let heartbeat_path = job.path.clone();

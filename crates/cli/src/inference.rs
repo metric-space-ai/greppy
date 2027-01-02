@@ -325,7 +325,45 @@ pub(crate) fn embedding_config_for_index(
     if test_inference_skipped() && !test_embedding_completion_forced() {
         return Ok(None);
     }
-    Ok(Some(embedding_config_required(args)?))
+    #[cfg(debug_assertions)]
+    if std::env::var_os(ENV_TEST_EMBED_ASSET_MISSING).is_some() {
+        return embedding_config_required(args).map(Some);
+    }
+    if test_inference_skipped() {
+        return embedding_config_required(args).map(Some);
+    }
+    // Whether there is anything to embed is known later, and unpacking the
+    // model writes 300 MB: `with_model_files` does it then.
+    embedding_config_for_daemon_probe(args)
+}
+
+/// The configuration with its model files in place.
+pub(crate) fn with_model_files(cfg: &EmbeddingModelConfig) -> Result<EmbeddingModelConfig> {
+    let EmbeddingModelSource::Gguf { gguf, tokenizer } = &cfg.source;
+    let (own_gguf, own_tokenizer) = embeddinggemma_assets::identity_paths();
+    if *gguf != std::path::Path::new(&own_gguf)
+        || *tokenizer != std::path::Path::new(&own_tokenizer)
+    {
+        return Ok(cfg.clone());
+    }
+    let (model_id, source) = embedded_embedding_model()?;
+    Ok(EmbeddingModelConfig {
+        model_id,
+        source,
+        ..cfg.clone()
+    })
+}
+
+fn embedded_embedding_model() -> Result<(String, EmbeddingModelSource)> {
+    let (gguf, tokenizer) = embeddinggemma_assets::paths()
+        .ok_or_else(|| Error::Config("embedded EmbeddingGemma assets are unavailable".into()))?;
+    let source = EmbeddingModelSource::Gguf {
+        gguf: gguf.into(),
+        tokenizer: tokenizer.into(),
+    };
+    let source_digest = embedding_source_content_digest(&source)?;
+    let model_id = format!("{DEFAULT_EMBEDDINGGEMMA_MODEL_ID}@sha256:{source_digest}");
+    Ok((model_id, source))
 }
 
 pub(crate) fn embedding_config_for_required_use(
@@ -448,20 +486,9 @@ pub(crate) fn embedding_config_required(
             device,
         });
     }
-    let source = match embeddinggemma_assets::paths() {
-        Some((gguf, tokenizer)) => EmbeddingModelSource::Gguf {
-            gguf: gguf.into(),
-            tokenizer: tokenizer.into(),
-        },
-        None => {
-            return Err(Error::Config(
-                "embedded EmbeddingGemma assets are unavailable".into(),
-            ));
-        }
-    };
-    let source_digest = embedding_source_content_digest(&source)?;
+    let (model_id, source) = embedded_embedding_model()?;
     Ok(EmbeddingModelConfig {
-        model_id: format!("{DEFAULT_EMBEDDINGGEMMA_MODEL_ID}@sha256:{source_digest}"),
+        model_id,
         source,
         max_length: None,
         device,

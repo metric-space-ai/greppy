@@ -6,6 +6,7 @@
 //! function with a megabyte of blanks every second, and its page grew by 12 MB
 //! a second for as long as it was open, behind other tabs, too.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// What may be added before it is worth a look by the collector.
@@ -14,6 +15,10 @@ const ALLOWANCE: usize = 48 << 20;
 /// asked more and more rarely then, but it is asked.
 const LARGEST_ALLOWANCE: usize = 384 << 20;
 const PAUSE: Duration = Duration::from_secs(1);
+
+/// Each site has a thread and a collector of its own, and all of them see the
+/// same growth. They take turns, so that one that frees it spares the others.
+static LAST_COLLECTION: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub(crate) struct NativeGarbage {
     next_look: Instant,
@@ -41,6 +46,13 @@ impl NativeGarbage {
         let before = in_use();
         if !self.is_due(before) {
             return;
+        }
+        {
+            let mut last = LAST_COLLECTION.lock().unwrap_or_else(|error| error.into_inner());
+            if last.is_some_and(|last| now < last + PAUSE) {
+                return;
+            }
+            *last = Some(now);
         }
         collect();
         let after = in_use();

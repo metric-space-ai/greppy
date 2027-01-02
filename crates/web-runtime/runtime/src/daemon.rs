@@ -505,8 +505,20 @@ pub fn serve(config: DaemonConfig) -> io::Result<()> {
         let waited = waited.and_then(|ms| ms.as_u64()).unwrap_or(0);
         daemon.asked = came.checked_sub(Duration::from_millis(waited)).unwrap_or(came);
         daemon.serial += 1;
-        let response = dispatch_request(request, |request| daemon.handle(request));
-        let _ = write_frame(&mut stream, &response);
+        let mut response = dispatch_request(request, |request| daemon.handle(request));
+        if let Err(greppy_web_client::FrameError::Oversize { len }) = write_frame(&mut stream, &response) {
+            // Nothing of it was sent, and a closed connection says nothing.
+            response.status = "error".to_owned();
+            response.result = None;
+            response.error = Some(ErrorObject::new(
+                "resource_limit",
+                format!("the answer has {len} bytes, more than fits into one"),
+                response.request_id.clone(),
+                34,
+                "ask for less of it, for one kind of record or with a query",
+            ));
+            let _ = write_frame(&mut stream, &response);
+        }
         if daemon.exiting {
             break;
         }
