@@ -48,6 +48,7 @@ use embedder_traits::{
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
 use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
+use http::Method;
 use http::header::REFRESH;
 use hyper_serde::Serde;
 use ipc_channel::router::ROUTER;
@@ -4282,6 +4283,14 @@ impl ScriptThread {
         incomplete_load.url_list.push(metadata.final_url.clone());
 
         let mut request_builder = incomplete_load.request_builder();
+        // greppy: once a redirect has dropped the form, a later one does not bring it back.
+        let status = metadata.status.try_code().map_or(200, |code| code.as_u16());
+        let method = &incomplete_load.load_data.method;
+        if (matches!(status, 301 | 302) && *method == Method::POST) ||
+            (status == 303 && *method != Method::GET && *method != Method::HEAD)
+        {
+            incomplete_load.load_data.without_form();
+        }
         request_builder.referrer = metadata
             .referrer
             .clone()

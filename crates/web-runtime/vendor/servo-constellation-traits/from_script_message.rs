@@ -144,6 +144,20 @@ pub struct LoadData {
 }
 
 impl LoadData {
+    /// greppy: what is asked for from now on is only the address, without the form.
+    pub fn without_form(&mut self) {
+        self.method = Method::GET;
+        self.data = None;
+        for name in [
+            http::header::CONTENT_ENCODING,
+            http::header::CONTENT_LANGUAGE,
+            http::header::CONTENT_LOCATION,
+            http::header::CONTENT_TYPE,
+        ] {
+            self.headers.remove(name);
+        }
+    }
+
     /// Create a new `LoadData` object.
     #[expect(clippy::too_many_arguments)]
     pub fn new(

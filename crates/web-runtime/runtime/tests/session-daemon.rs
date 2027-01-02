@@ -5981,6 +5981,80 @@ fn requests_of_a_page_end_with_it() {
     assert_eq!(asked.result.expect("text")["value"], "whole");
 }
 
+/// A form is sent once: not again by a later redirect, and not by going back
+/// to where it led when that page is no longer kept.
+#[test]
+fn a_form_is_sent_once() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    let (told, asked) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]);
+                let line = text.split(" HTTP").next().unwrap_or_default().to_owned();
+                let (status, location) = match line.as_str() {
+                    "POST /save" => ("303 See Other", "Location: /moved\r\n"),
+                    "GET /moved" | "POST /moved" => ("307 Temporary Redirect", "Location: /saved\r\n"),
+                    _ => ("200 OK", ""),
+                };
+                let html = format!("<!DOCTYPE html><title>{line}</title><form method=post><input name=a value=b></form>");
+                let length = html.len();
+                let _ = told.send(line);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{location}Content-Type: text/html\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{html}"
+                );
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-form-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_form", |command| {
+        command.env("GREPPY_MAX_RAM", "2G");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_form", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let title_is = |title: &str| {
+        let started = Instant::now();
+        loop {
+            let source = json!({ "session_id": id, "source": "document.title" });
+            let now = ask("web.evaluate", source).result.expect("title")["value"].clone();
+            if now == title {
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(15), "{now}, not {title}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    for (action, title) in [("/save", "GET /saved"), ("/order", "POST /order")] {
+        ask("web.goto", json!({ "session_id": id, "url": site }));
+        let source = format!("setTimeout(() => {{ const f = document.forms[0]; f.action = '{action}'; f.submit(); }}, 0); 1");
+        ask("web.evaluate", json!({ "session_id": id, "source": source }));
+        title_is(title);
+    }
+    ask("web.goto", json!({ "session_id": id, "url": format!("{site}other") }));
+    ask("web.back", json!({ "session_id": id }));
+    title_is("GET /order");
+    ask("web.back", json!({ "session_id": id }));
+    ask("web.back", json!({ "session_id": id }));
+    title_is("GET /saved");
+    let asked: Vec<_> = asked.try_iter().filter(|line| line.starts_with("POST")).collect();
+    assert_eq!(asked, ["POST /save", "POST /order"]);
+}
+
 /// What a page asks for consent for takes its place in the history. Going back
 /// to the question led on to the same page once more.
 #[test]

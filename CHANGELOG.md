@@ -31,17 +31,24 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   (`blob:`) work. The browser took them for addresses outside the web and refused
   them, so editors, maps and viewers that start their workers this way stood still.
 - These addresses end with the page or worker that made them, and only pages of the
-  same origin can load them, pictures included. They outlived their page before. The
-  address of a part of some data (`slice`) works.
+  same origin can load them, pictures included. They outlived their page before. A
+  page that is kept for going back keeps them until it is freed. The address of a
+  part of some data (`slice`) works.
 - A page that kept only a part of some data, as when it sends a file piece by piece,
   lost all its scripts once the whole was collected. A piece of a chosen file is that
   piece, however it is read; some ways gave the whole file.
 - The requests of a page end with it, also when the server never answers. They took a place
-  among the connections for as long as the browser ran.
+  among the connections for as long as the browser ran. Those meant to outlive the page
+  (`keepalive`) still do.
+- Going back or forward never sends a form again. On a small server, where a page is not
+  kept, `web back` to a page that a form had led to sent the form a second time, or sent
+  it to the address the site had led on to: `Error 405` instead of the map.
 - A worker that a page ends is gone at once. One that waited for work stayed with all it
   held until the page was left.
 - A file that two parts of a page, or two pages, ask for at once is no longer empty for the
-  second when the first gives up.
+  second when the first gives up, and the second no longer waits for ever when the
+  first is a worker that stands still for it. Nor is a file empty that the server
+  confirms as unchanged while it is still arriving.
 - A page that asks one server for more than about sixty files at once gets them all.
   Each request opened a connection of its own, those beyond the limit failed as
   `CORS check failed`, and about one visit in ten to a GitHub project stayed half
@@ -56,6 +63,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   search by meaning. It took 320 MB and two seconds of CPU at the start.
 - `search --path` after a change that touched no code no longer takes an index
   without meanings for a complete one.
+- `greppy update` tries again while the new file is still held by a process that was
+  just starting. It gave up with `Text file busy`.
 - An answer of the browser that is too large says so instead of closing the
   connection, and scripts get the console messages after `clearPageErrors()`.
 

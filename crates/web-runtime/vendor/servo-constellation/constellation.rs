@@ -4299,6 +4299,9 @@ where
                 // Step 8. Otherwise, if entry's document state's ever populated is true, then set request's history-navigation flag.
                 load_data.history_navigation = true;
                 load_data.reload_navigation = false;
+                // greppy: the address may be the one a form led to, and going back
+                // must not order twice. Browsers ask before they send a form again.
+                load_data.without_form();
 
                 let (
                     webview_id,
