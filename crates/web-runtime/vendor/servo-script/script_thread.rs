@@ -1183,6 +1183,9 @@ impl ScriptThread {
             // not where the page is closed: the message loop still holds it there.
             if self.page_was_closed.take() {
                 self.task_queue.drop_arrived_for_closed();
+                // Once more: one may have been in use, and tasks own promises.
+                crate::network_listener::release_ended_listeners();
+                forget_dropped_promises();
                 #[expect(unsafe_code)]
                 unsafe {
                     JS_GC(cx, GCReason::API)

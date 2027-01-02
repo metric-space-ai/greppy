@@ -1631,7 +1631,8 @@ impl XMLHttpRequest {
 
         if let Some(script_port) = script_port {
             loop {
-                if !global.process_event(script_port.recv().unwrap(), cx) {
+                let message = script_port.recv(|| global.is_closing_worker());
+                if !message.is_ok_and(|message| global.process_event(message, cx)) {
                     // We're exiting.
                     return Err(Error::Abort(None));
                 }

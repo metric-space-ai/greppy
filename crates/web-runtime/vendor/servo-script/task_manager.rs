@@ -3,8 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use core::cell::RefCell;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::cell::Ref;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use servo_base::id::PipelineId;
@@ -20,21 +21,32 @@ enum TaskCancellers {
     /// of them need to have the same canceller flag for all task sources.
     Shared(TaskCanceller),
     /// For `Window` each `TaskSource` has its own canceller.
-    OnePerTaskSource(RefCell<FxHashMap<TaskSourceName, TaskCanceller>>),
+    OnePerTaskSource(
+        RefCell<FxHashMap<TaskSourceName, TaskCanceller>>,
+        #[conditional_malloc_size_of] Arc<AtomicBool>,
+    ),
 }
 
 impl TaskCancellers {
     fn get(&self, name: TaskSourceName) -> TaskCanceller {
         match self {
             Self::Shared(canceller) => canceller.clone(),
-            Self::OnePerTaskSource(map) => map.borrow_mut().entry(name).or_default().clone(),
+            Self::OnePerTaskSource(map, closed) => map
+                .borrow_mut()
+                .entry(name)
+                .or_insert_with(|| TaskCanceller {
+                    cancelled: Default::default(),
+                    closed: closed.clone(),
+                })
+                .clone(),
         }
     }
 
     fn cancel_all_tasks_and_ignore_future_tasks(&self) {
         match self {
             Self::Shared(canceller) => canceller.cancelled.store(true, Ordering::SeqCst),
-            Self::OnePerTaskSource(..) => {
+            Self::OnePerTaskSource(_, closed) => {
+                closed.store(true, Ordering::SeqCst);
                 // We must create the canceller if they aren't created because we want future
                 // tasks to be ignored completely.
                 for task_source_name in TaskSourceName::VARIANTS.iter() {
@@ -47,7 +59,7 @@ impl TaskCancellers {
     }
 
     fn cancel_pending_tasks_for_source(&self, task_source_name: TaskSourceName) {
-        let Self::OnePerTaskSource(map) = self else {
+        let Self::OnePerTaskSource(map, _) = self else {
             unreachable!(
                 "It isn't possible to cancel pending tasks for Worker \
                  TaskManager's without ignoring future tasks."
@@ -90,7 +102,7 @@ impl TaskManager {
     ) -> Self {
         let cancellers = match shared_canceller {
             Some(shared_canceller) => TaskCancellers::Shared(shared_canceller),
-            None => TaskCancellers::OnePerTaskSource(Default::default()),
+            None => TaskCancellers::OnePerTaskSource(Default::default(), Default::default()),
         };
         let sender = RefCell::new(sender);
 

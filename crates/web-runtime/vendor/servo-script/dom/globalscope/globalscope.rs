@@ -3136,6 +3136,20 @@ impl GlobalScope {
         unreachable!();
     }
 
+    /// Whether this belongs to a worker that is to end.
+    pub(crate) fn is_closing_worker(&self) -> bool {
+        self.downcast::<WorkerGlobalScope>()
+            .is_some_and(WorkerGlobalScope::is_closing)
+    }
+
+    /// Whether a port with this id is still here and was not handed on or closed.
+    pub(crate) fn manages_message_port(&self, port_id: &MessagePortId) -> bool {
+        matches!(
+            &*self.message_port_state.borrow(),
+            MessagePortState::Managed(_, message_ports) if message_ports.contains_key(port_id)
+        )
+    }
+
     pub(crate) fn runtime_handle(&self) -> ParentRuntime {
         if self.is::<Window>() {
             ScriptThread::runtime_handle()

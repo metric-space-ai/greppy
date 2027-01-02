@@ -304,11 +304,12 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
             .send(CoreResourceMsg::Fetch(request, channels));
 
         let task_source = global.task_manager().websocket_task_source().to_sendable();
-        let address = WhileOpen::new(&task_source, address);
+        // The task source of a worker holds its page, too.
+        let listener = WhileOpen::new(&task_source, (address, task_source.clone()));
         ROUTER.add_typed_route(
             dom_event_receiver.to_ipc_receiver(),
             Box::new(move |message| {
-                address.with(|address| match message.unwrap() {
+                listener.with(|(address, task_source)| match message.unwrap() {
                     WebSocketNetworkEvent::ReportCSPViolations(violations) => {
                         let task = ReportCSPViolationTask {
                             websocket: address.clone(),
@@ -331,10 +332,10 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
                         task_source.queue(message_thread);
                     },
                     WebSocketNetworkEvent::Fail => {
-                        fail_the_websocket_connection(address.clone(), &task_source);
+                        fail_the_websocket_connection(address.clone(), task_source);
                     },
                     WebSocketNetworkEvent::Close(code, reason) => {
-                        close_the_websocket_connection(address.clone(), &task_source, code, reason);
+                        close_the_websocket_connection(address.clone(), task_source, code, reason);
                     },
                 })
             }),

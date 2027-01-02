@@ -425,7 +425,10 @@ impl WorkerGlobalScope {
             task_manager: Rc::new(TaskManager::new(
                 event_loop_sender,
                 init.pipeline_id,
-                Some(TaskCanceller { cancelled: closing }),
+                Some(TaskCanceller {
+                    cancelled: closing.clone(),
+                    closed: closing,
+                }),
             )),
             origin: MutableOrigin::new(init.origin),
         }

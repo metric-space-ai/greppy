@@ -2478,7 +2478,7 @@ impl Window {
     pub(crate) fn clear_js_runtime(&self) {
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
-        SharedWorker::remove_owner(self.pipeline_id());
+        SharedWorker::remove_owner(self.pipeline_id(), None);
 
         // Clean up any active promises
         // https://github.com/servo/servo/issues/15318

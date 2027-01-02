@@ -24,7 +24,7 @@ use net_traits::{
 use rustc_hash::FxHashMap;
 use script_bindings::cformat;
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::GenericCallback;
+use servo_base::generic_channel::{GenericCallback, TryReceiveError};
 use servo_base::id::WebViewId;
 use servo_url::ServoUrl;
 use timers::TimerEventRequest;
@@ -56,6 +56,7 @@ use crate::dom::request::Request;
 use crate::dom::response::Response;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
+use crate::messaging::CLOSING_CHECK_INTERVAL;
 use crate::network_listener::{
     self, FetchResponseListener, NetworkListener, ResourceTimingListener, submit_timing_data,
 };
@@ -734,7 +735,14 @@ pub(crate) fn load_whole_resource(
     let mut metadata = None;
     let mut muted_errors = false;
     loop {
-        match action_receiver.recv().unwrap() {
+        let message = loop {
+            match action_receiver.try_recv_timeout(CLOSING_CHECK_INTERVAL) {
+                Ok(message) => break message,
+                Err(TryReceiveError::Empty) if !global.is_closing_worker() => {},
+                Err(_) => return Err(NetworkError::LoadCancelled),
+            }
+        };
+        match message {
             FetchResponseMsg::ProcessRequestBody(..) => {},
             FetchResponseMsg::ProcessResponse(_, Ok(m)) => {
                 muted_errors = m.is_cors_cross_origin();

@@ -228,7 +228,7 @@ fn release_when_closed<T: Send + 'static>(
     LISTENERS
         .lock()
         .unwrap()
-        .add(task_source.canceller.cancelled.clone(), value);
+        .add(task_source.canceller.closed.clone(), value);
 }
 
 trait Releasable: Send + Sync {

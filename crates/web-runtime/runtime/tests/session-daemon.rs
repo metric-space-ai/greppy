@@ -5554,6 +5554,47 @@ fn a_page_with_a_busy_worker_is_freed_when_it_is_left() {
     assert!(heavy > 200 && light <= 130, "{heavy} MB, then {light} MB");
 }
 
+/// The page that is left ends its workers and waits for their threads, and these
+/// waited for the server: the browser stood still for good.
+#[test]
+fn a_page_is_left_while_its_worker_waits_for_a_server() {
+    let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
+                const code = { '?ask': `const ask = new XMLHttpRequest();\
+                    ask.open('GET', '${location.origin}/silent', false); ask.send();`,\
+                  '?import': `importScripts('${location.origin}/silent.js');` }[location.search];\
+                if (code) {\
+                  window.worker = new Worker(URL.createObjectURL(new Blob(['postMessage(1);' + code])));\
+                  worker.onmessage = () => { document.title = 'Waiting'; };\
+                }</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-wait-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_wait", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let request = Request::new("run_wait", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    for way in ["?ask", "?import"] {
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}{way}") }));
+        let title = || call("web.evaluate", json!({ "session_id": id, "source": "document.title" })).to_string();
+        let started = Instant::now();
+        while !title().contains("Waiting") {
+            assert!(started.elapsed() < Duration::from_secs(20), "{way}: no word of the worker");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let started = Instant::now();
+        call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
+        assert!(title().contains("Light"), "{way}: {}", title());
+        assert!(started.elapsed() < Duration::from_secs(5), "{way}: {:?}", started.elapsed());
+    }
+}
+
 /// What the content process has allocated.
 #[cfg(target_os = "linux")]
 fn resident_mb(guard: &Supervisor) -> u64 {

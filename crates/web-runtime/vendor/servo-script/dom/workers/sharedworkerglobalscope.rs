@@ -615,6 +615,8 @@ impl SharedWorkerGlobalScope {
                 TaskSourceName::DOMManipulation,
             ));
         });
+        // No page can reach it any more.
+        self.upcast::<WorkerGlobalScope>().close();
     }
 
     pub(crate) fn report_csp_violations(&self, violations: Vec<Violation>) {

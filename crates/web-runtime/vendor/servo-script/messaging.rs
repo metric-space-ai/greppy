@@ -7,8 +7,9 @@ use core::fmt;
 use std::cell::RefCell;
 use std::option::Option;
 use std::result::Result;
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Select, SelectedOperation, SendError, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Select, SelectedOperation, SendError, Sender};
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::{EmbedderControlId, EmbedderControlResponse, ScriptToEmbedderChan};
 use net_traits::FetchResponseMsg;
@@ -267,22 +268,36 @@ pub(crate) enum ScriptEventLoopReceiver {
     DedicatedWorker(Receiver<DedicatedWorkerScriptMsg>),
 }
 
+/// How long a wait of a worker that blocks its thread goes on after it was closed.
+pub(crate) const CLOSING_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 impl ScriptEventLoopReceiver {
-    pub(crate) fn recv(&self) -> Result<CommonScriptMsg, ()> {
+    /// Wait for a message, or until `is_closing` says that nobody needs it any
+    /// more: who closes a worker waits for its thread.
+    pub(crate) fn recv(&self, is_closing: impl Fn() -> bool) -> Result<CommonScriptMsg, ()> {
+        fn wait<T>(receiver: &Receiver<T>, is_closing: impl Fn() -> bool) -> Result<T, ()> {
+            loop {
+                match receiver.recv_timeout(CLOSING_CHECK_INTERVAL) {
+                    Ok(message) => return Ok(message),
+                    Err(RecvTimeoutError::Timeout) if !is_closing() => {},
+                    Err(_) => return Err(()),
+                }
+            }
+        }
         match self {
-            Self::MainThread(receiver) => match receiver.recv() {
+            Self::MainThread(receiver) => match wait(receiver, is_closing) {
                 Ok(MainThreadScriptMsg::Common(script_msg)) => Ok(script_msg),
                 Ok(_) => panic!("unexpected main thread event message!"),
                 Err(_) => Err(()),
             },
-            Self::SharedWorker(receiver) => match receiver.recv() {
+            Self::SharedWorker(receiver) => match wait(receiver, is_closing) {
                 Ok(SharedWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(message))) => {
                     Ok(message)
                 },
                 Ok(_) => panic!("unexpected shared worker event message!"),
                 Err(_) => Err(()),
             },
-            Self::DedicatedWorker(receiver) => match receiver.recv() {
+            Self::DedicatedWorker(receiver) => match wait(receiver, is_closing) {
                 Ok(DedicatedWorkerScriptMsg::CommonWorker(_, WorkerScriptMsg::Common(message))) => {
                     Ok(message)
                 },
@@ -462,9 +477,10 @@ impl ScriptThreadReceivers {
             if index == task_index {
                 let msg = operation.recv(task_recv).unwrap();
                 task_queue.take_tasks(msg, fully_active);
-                let event = task_queue.recv().expect(
-                    "Spurious wake-up of the event-loop, task-queue has no tasks available",
-                );
+                // None is left if what woke the loop was for a document that is closed.
+                let event = task_queue
+                    .recv()
+                    .unwrap_or(MainThreadScriptMsg::Inactive);
                 MixedMessage::FromScript(event)
             } else if index == constellation_index {
                 MixedMessage::FromConstellation(

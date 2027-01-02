@@ -25,6 +25,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   an end. Such a page stayed for as long as its site was open; each visit to a map
   kept 90 MB.
 - A shared worker ends with the last page that uses it. It ran on for good.
+- A page can be left while one of its workers waits for a server that never answers.
+  The browser waited with it.
 - Workers, scripts and requests whose address a page makes from its own data
   (`blob:`) work. The browser took them for addresses outside the web and refused
   them, so editors, maps and viewers that start their workers this way stood still.
