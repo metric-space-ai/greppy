@@ -5494,8 +5494,9 @@ fn a_page_that_was_left_is_freed_on_a_small_machine() {
     }
 }
 
-/// Its worker waits for an answer that never comes and reports all the time, its
-/// timeline is watched: none of that may keep the page once it is left.
+/// Workers that report all the time, requests, a socket and a font that are never
+/// answered, a stream without an end, a frame, a watched timeline: none of that
+/// may keep the page once it is left.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_page_with_a_busy_worker_is_freed_when_it_is_left() {
@@ -5509,6 +5510,13 @@ fn a_page_with_a_busy_worker_is_freed_when_it_is_left() {
                   const worker = new Worker(URL.createObjectURL(new Blob([code])));\
                   worker.onmessage = () => { document.title = 'Heavy'; };\
                   fetch('/silent');\
+                  fetch('/drip').then(async (r) => { for await (const part of r.body) window.part = part; });\
+                  new WebSocket('ws://' + location.host + '/silent').onopen = () => kept;\
+                  new FontFace('q', 'url(/silent)').load().then(() => kept);\
+                  window.shared = new SharedWorker(URL.createObjectURL(new Blob(['1'])));\
+                  const frame = document.createElement('iframe');\
+                  frame.src = '/?frame';\
+                  document.body.append(frame);\
                 }</script>";
     let site = serve_with_silent_paths(html);
     let socket = std::env::temp_dir().join(format!("greppy-web-busy-{}.sock", std::process::id()));

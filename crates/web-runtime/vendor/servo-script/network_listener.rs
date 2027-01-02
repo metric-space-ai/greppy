@@ -177,31 +177,74 @@ impl<Listener: FetchResponseListener> NetworkListener<Listener> {
             }));
     }
 
-    /// The callback lets go of the listener with [`release_ended_listeners`].
+    /// The callback lets go of the listener when the page is closed.
     pub(crate) fn into_callback(self) -> BoxedFetchCallback {
-        let ended = self.task_source.canceller.cancelled.clone();
-        let listener = Arc::new(Mutex::new(Some(self)));
-        let weak: Weak<dyn Releasable> = Arc::downgrade(&listener) as _;
-        LISTENERS.lock().unwrap().add(ended, weak);
+        // Others hold the context, too: the signal that can abort a fetch does.
+        let task_source = self.task_source.clone();
+        release_when_closed(&task_source, &self.context);
+        let listener = WhileOpen::new(&task_source, self);
         Box::new(move |response_msg| {
-            if let Some(listener) = &mut *listener.lock().unwrap() {
-                listener.notify(response_msg);
-            }
+            listener.with(|listener| listener.notify(response_msg));
         })
     }
 }
 
-/// A listener roots what asked, and with it the page. The page may be closed
-/// and the answer may never come, so each can be taken from its callback.
-trait Releasable: Send + Sync {
-    fn release(&self);
+/// What a callback on another thread needs of a page. It roots that page, which
+/// may be closed while the callback waits for an answer that never comes, so it
+/// is dropped when the page is closed: see [`release_ended_listeners`].
+pub(crate) struct WhileOpen<T>(Arc<Mutex<Option<T>>>);
+
+impl<T: Send + 'static> WhileOpen<T> {
+    pub(crate) fn new(task_source: &SendableTaskSource, value: T) -> Self {
+        let value = Arc::new(Mutex::new(Some(value)));
+        release_when_closed(task_source, &value);
+        Self(value)
+    }
+
+    pub(crate) fn with(&self, action: impl FnOnce(&mut T)) {
+        if let Some(value) = &mut *self.0.lock().unwrap() {
+            action(value);
+        }
+    }
 }
 
-impl<Listener: FetchResponseListener> Releasable for Mutex<Option<NetworkListener<Listener>>> {
-    fn release(&self) {
-        // Dropped after the lock.
-        let listener = self.lock().unwrap().take();
-        drop(listener);
+impl<T> Clone for WhileOpen<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for WhileOpen<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WhileOpen")
+    }
+}
+
+fn release_when_closed<T: Send + 'static>(
+    task_source: &SendableTaskSource,
+    value: &Arc<Mutex<Option<T>>>,
+) {
+    let value: Weak<dyn Releasable> = Arc::downgrade(value) as _;
+    LISTENERS
+        .lock()
+        .unwrap()
+        .add(task_source.canceller.cancelled.clone(), value);
+}
+
+trait Releasable: Send + Sync {
+    /// Whether nothing was using it just then.
+    fn release(&self) -> bool;
+}
+
+impl<T: Send> Releasable for Mutex<Option<T>> {
+    fn release(&self) -> bool {
+        let Ok(mut value) = self.try_lock() else {
+            return false;
+        };
+        let value = value.take();
+        // Dropped after the lock: it may own anything.
+        drop(value);
+        true
     }
 }
 
@@ -238,9 +281,9 @@ pub(crate) fn release_ended_listeners() {
         .waiting
         .extract_if(.., |(ended, _)| ended.load(Ordering::SeqCst))
         .collect();
-    for (_, listener) in ended {
-        if let Some(listener) = listener.upgrade() {
-            listener.release();
+    for (ended, listener) in ended {
+        if listener.upgrade().is_some_and(|listener| !listener.release()) {
+            LISTENERS.lock().unwrap().add(ended, listener);
         }
     }
 }

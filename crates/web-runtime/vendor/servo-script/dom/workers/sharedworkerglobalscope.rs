@@ -57,9 +57,10 @@ use crate::dom::types::DebuggerGlobalScope;
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
+use crate::network_listener::WhileOpen;
 use crate::script_module::fetch_a_module_worker_script_graph;
-use crate::script_runtime::Runtime;
 use crate::script_runtime::ScriptThreadEventCategory::WorkerEvent;
+use crate::script_runtime::{Runtime, ThreadSafeJSContext};
 use crate::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 use crate::task_source::TaskSourceName;
 
@@ -164,7 +165,9 @@ pub(crate) struct SharedWorkerGlobalScope {
     #[ignore_malloc_size_of = "Defined in std"]
     task_queue: TaskQueue<SharedWorkerScriptMsg>,
     own_sender: Sender<SharedWorkerScriptMsg>,
-    worker: DomRefCell<Option<TrustedSharedWorkerAddress>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Arc"]
+    worker: WhileOpen<TrustedSharedWorkerAddress>,
     parent_event_loop_sender: ScriptEventLoopSender,
     #[ignore_malloc_size_of = "ImageCache"]
     #[no_trace]
@@ -239,7 +242,7 @@ impl SharedWorkerGlobalScope {
         worker_name: DOMString,
         worker_type: WorkerType,
         worker_url: ServoUrl,
-        worker: TrustedSharedWorkerAddress,
+        worker: WhileOpen<TrustedSharedWorkerAddress>,
         parent_event_loop_sender: ScriptEventLoopSender,
         from_devtools_receiver: RoutedReceiver<DevtoolScriptControlMsg>,
         runtime: Runtime,
@@ -278,7 +281,7 @@ impl SharedWorkerGlobalScope {
             webview_id,
             task_queue: TaskQueue::new(receiver, own_sender.clone()),
             own_sender,
-            worker: DomRefCell::new(Some(worker)),
+            worker,
             parent_event_loop_sender,
             image_cache,
             browsing_context,
@@ -301,7 +304,7 @@ impl SharedWorkerGlobalScope {
         worker_name: DOMString,
         worker_type: WorkerType,
         worker_url: ServoUrl,
-        worker: TrustedSharedWorkerAddress,
+        worker: WhileOpen<TrustedSharedWorkerAddress>,
         parent_event_loop_sender: ScriptEventLoopSender,
         from_devtools_receiver: RoutedReceiver<DevtoolScriptControlMsg>,
         runtime: Runtime,
@@ -364,7 +367,7 @@ impl SharedWorkerGlobalScope {
         worker_name: DOMString,
         worker_type: WorkerType,
         worker_url: UrlWithBlobClaim,
-        worker: TrustedSharedWorkerAddress,
+        worker: WhileOpen<TrustedSharedWorkerAddress>,
         parent_event_loop_sender: ScriptEventLoopSender,
         from_devtools_receiver: GenericReceiver<DevtoolScriptControlMsg>,
         own_sender: Sender<SharedWorkerScriptMsg>,
@@ -374,7 +377,7 @@ impl SharedWorkerGlobalScope {
         image_cache: Arc<dyn ImageCache>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<SharedWorkerControlMsg>,
-        setup_sender: Sender<bool>,
+        setup_sender: Sender<(bool, ThreadSafeJSContext)>,
         registration_receiver: Receiver<()>,
         registration_id: Uuid,
         credentials: CredentialsMode,
@@ -431,6 +434,7 @@ impl SharedWorkerGlobalScope {
                 // SAFETY: We are in a new thread, so this first cx.
                 // It is OK to have it separated of runtime here,
                 // because it will never outlive it (runtime destruction happens at the end of this function)
+                let context_for_interrupt = runtime.thread_safe_js_context();
                 let mut cx = unsafe { runtime.cx() };
                 let cx = &mut cx;
                 let debugger_global = DebuggerGlobalScope::new(
@@ -507,7 +511,10 @@ impl SharedWorkerGlobalScope {
                     );
                 }
 
-                if setup_sender.send(worker_is_secure_context).is_err() {
+                if setup_sender
+                    .send((worker_is_secure_context, context_for_interrupt))
+                    .is_err()
+                {
                     scope.clear_js_runtime();
                     return;
                 }
@@ -599,16 +606,15 @@ impl SharedWorkerGlobalScope {
     pub(crate) fn forward_simple_error_at_worker(&self) {
         SharedWorker::unregister_shared_worker(self.registration_id);
         let pipeline_id = self.upcast::<GlobalScope>().pipeline_id();
-        let worker = self.worker.borrow().clone().expect("worker must be set");
         // Step 1.1. Queue a global task on the DOM manipulation task source given worker's relevant global object to fire an event named error at worker.
-        self.parent_event_loop_sender
-            .send(CommonScriptMsg::Task(
+        self.worker.with(|worker| {
+            let _ = self.parent_event_loop_sender.send(CommonScriptMsg::Task(
                 WorkerEvent,
-                Box::new(SimpleWorkerErrorHandler::new(worker)),
+                Box::new(SimpleWorkerErrorHandler::new(worker.clone())),
                 Some(pipeline_id),
                 TaskSourceName::DOMManipulation,
-            ))
-            .expect("Sending to parent failed");
+            ));
+        });
     }
 
     pub(crate) fn report_csp_violations(&self, violations: Vec<Violation>) {
@@ -626,10 +632,9 @@ impl SharedWorkerGlobalScope {
     /// Step 11 of onComplete of <https://html.spec.whatwg.org/multipage/#run-a-worker>
     pub(crate) fn enable_outside_port_message_queue(&self) {
         let pipeline_id = self.upcast::<GlobalScope>().pipeline_id();
-        let worker = self.worker.borrow().clone().expect("worker must be set");
-
-        self.parent_event_loop_sender
-            .send(CommonScriptMsg::Task(
+        self.worker.with(|worker| {
+            let worker = worker.clone();
+            let _ = self.parent_event_loop_sender.send(CommonScriptMsg::Task(
                 WorkerEvent,
                 Box::new(
                     task!(sharedworker_enable_outside_port_message_queue: move |cx| {
@@ -638,8 +643,8 @@ impl SharedWorkerGlobalScope {
                 ),
                 Some(pipeline_id),
                 TaskSourceName::DOMManipulation,
-            ))
-            .expect("Sending to parent failed");
+            ));
+        });
     }
 
     fn handle_connect(

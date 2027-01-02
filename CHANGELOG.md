@@ -20,8 +20,11 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - On a machine with less than 4 GB a page is freed when it is left. The browser was
   meant to do so, but its page process never learned how much memory there is and
   kept two old pages whole, a map among them. `--max-ram` now reaches it, too.
-- A page that was left is freed even if one of its workers still reports or one of
-  its requests is never answered. Each visit to a map kept 90 MB for good.
+- A page that was left is freed even if it has a frame in it, if one of its workers
+  still reports, or if a request, a socket, a font or a stream of it never comes to
+  an end. Such a page stayed for as long as its site was open; each visit to a map
+  kept 90 MB.
+- A shared worker ends with the last page that uses it. It ran on for good.
 - Workers, scripts and requests whose address a page makes from its own data
   (`blob:`) work. The browser took them for addresses outside the web and refused
   them, so editors, maps and viewers that start their workers this way stood still.

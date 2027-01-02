@@ -1182,6 +1182,7 @@ impl ScriptThread {
             // page left 100 MB per visit until something else started it. Here and
             // not where the page is closed: the message loop still holds it there.
             if self.page_was_closed.take() {
+                self.task_queue.drop_arrived_for_closed();
                 #[expect(unsafe_code)]
                 unsafe {
                     JS_GC(cx, GCReason::API)
@@ -3431,6 +3432,15 @@ impl ScriptThread {
             let window = document.window();
             if discard_bc == DiscardBrowsingContext::Yes {
                 window.discard_browsing_context();
+            }
+
+            // The proxy of a frame holds its element, and with it this page. It
+            // was removed only with the element, so every page with a frame in
+            // it stayed for as long as this thread.
+            for iframe in document.iframes().iter() {
+                if let Some(browsing_context_id) = iframe.browsing_context_id() {
+                    self.window_proxies.remove(browsing_context_id);
+                }
             }
 
             // Clear the image cache now, instead of waiting for the Window to be

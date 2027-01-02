@@ -56,6 +56,8 @@ pub(crate) struct TaskQueue<T> {
     inactive: DomRefCell<FxHashMap<PipelineId, VecDeque<QueuedTask>>>,
     /// Documents that are closed and never become active again.
     closed: DomRefCell<FxHashSet<PipelineId>>,
+    /// Tasks taken from the port by [`Self::drop_arrived_for_closed`].
+    arrived: DomRefCell<Vec<T>>,
 }
 
 impl<T: QueuedTaskConversion> TaskQueue<T> {
@@ -68,6 +70,7 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
             throttled: Default::default(),
             inactive: Default::default(),
             closed: Default::default(),
+            arrived: DomRefCell::new(Vec::new()),
         }
     }
 
@@ -87,6 +90,24 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
             dropped.push(closed);
         }
         drop((waiting, dropped));
+    }
+
+    /// Drop what closed documents were sent before their workers ended. To be
+    /// called before the garbage of a closed page is collected.
+    pub(crate) fn drop_arrived_for_closed(&self) {
+        while let Ok(msg) = self.port.try_recv() {
+            let is_for_closed = msg
+                .pipeline_id()
+                .is_some_and(|pipeline_id| self.closed.borrow().contains(&pipeline_id));
+            if is_for_closed {
+                drop(msg);
+            } else {
+                self.arrived.borrow_mut().push(msg);
+            }
+        }
+        if !self.arrived.borrow().is_empty() {
+            let _ = self.wake_up_sender.send(T::wake_up_msg());
+        }
     }
 
     /// Release previously held-back tasks for documents that are now fully-active.
@@ -135,6 +156,13 @@ impl<T: QueuedTaskConversion> TaskQueue<T> {
     fn process_incoming_tasks(&self, first_msg: T, fully_active: &FxHashSet<PipelineId>) {
         // 1. Make any previously stored task from now fully-active document available.
         let mut incoming = self.release_tasks_for_fully_active_documents(fully_active);
+
+        incoming.extend(
+            self.arrived
+                .take()
+                .into_iter()
+                .filter(|msg| !msg.is_wake_up()),
+        );
 
         // 2. Process the first message(artifact of the fact that select always returns a message).
         if !first_msg.is_wake_up() {
