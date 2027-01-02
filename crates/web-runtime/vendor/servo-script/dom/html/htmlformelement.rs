@@ -871,7 +871,16 @@ impl HTMLFormElement {
         // Step 24. Let historyHandling be "auto".
         // Step 25. If form document equals targetNavigable's active document, and form document has not yet completely loaded,
         // then set historyHandling to "replace".
-        let history_handling = if doc == target_document && !doc.completely_loaded() {
+        // greppy: nor does a page that only asks for consent stay in the history. What
+        // was asked for takes its place: going back would show the question again and
+        // from there lead here once more.
+        let only_asks_for_consent = doc.window().is_top_level() &&
+            doc.url()
+                .host_str()
+                .is_some_and(|host| host.starts_with("consent."));
+        let history_handling = if doc == target_document &&
+            (!doc.completely_loaded() || only_asks_for_consent)
+        {
             NavigationHistoryBehavior::Replace
         } else {
             NavigationHistoryBehavior::Auto

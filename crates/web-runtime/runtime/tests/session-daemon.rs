@@ -5598,6 +5598,37 @@ fn a_page_is_left_while_its_worker_waits_for_a_server() {
     }
 }
 
+/// What a page asks for consent for takes its place in the history. Going back
+/// to the question led on to the same page once more.
+#[test]
+fn a_consent_page_leaves_no_entry_in_the_history() {
+    let socket = std::env::temp_dir().join(format!("greppy-web-ask-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_ask", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let source = r#"
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage();
+const html = (title, body) => ({ status: 200, contentType: 'text/html', body: `<!DOCTYPE html><title>${title}</title>${body}` });
+await page.route('http://site.test/first', (route) => route.fulfill(html('First', '<p>text</p>')));
+await page.route('http://site.test/asked*', (route) => route.fulfill(html('Asked', '<p>text</p>')));
+await page.route('http://consent.site.test/', (route) =>
+  route.fulfill(html('Question', `<form action="http://site.test/asked"><button>Reject all</button></form>`)));
+await page.goto('http://site.test/first');
+await page.goto('http://consent.site.test/');
+await page.click('button');
+await page.waitForURL('/asked');
+const there = await page.title();
+await page.goBack();
+const back = await page.title();
+if (there !== 'Asked' || back !== 'First') throw new Error(`from ${there} back to ${back}`);
+await browser.close();
+"#;
+    let ran = run_playwright_source(&socket, "run_ask", source, None, Duration::from_secs(60));
+    assert_eq!(ran.status, "ok", "{ran:?}");
+}
+
 /// What the content process has allocated.
 #[cfg(target_os = "linux")]
 fn resident_mb(guard: &Supervisor) -> u64 {

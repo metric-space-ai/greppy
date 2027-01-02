@@ -34,6 +34,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   machine with five cores a map ran 370 threads, and 2,500 with its workers.
 - `web back` and `web forward` to a page that has to load again wait for it. They
   reported the page that was still shown.
+- `web back` from a page that came after a question of its own about cookies, as with
+  Google Maps, leads to the page before the question.
 - A run in a folder without any code no longer unpacks and loads the model for the
   search by meaning. It took 320 MB and two seconds of CPU at the start.
 - `search --path` after a change that touched no code no longer takes an index
