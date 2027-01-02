@@ -978,6 +978,10 @@ pub(crate) async fn http_fetch(
         // Step 4.4. If request’s response tainting is "cors" and a CORS check for request
         // and response returns failure, then return a network error.
         if cors_flag && cors_check(&fetch_params.request, &fetch_result).is_err() {
+            // No answer at all: say why there is none.
+            if fetch_result.is_network_error() {
+                return fetch_result;
+            }
             if let Some(status) = fetch_result.status.try_code() &&
                 (status.is_client_error() || status.is_server_error())
             {
