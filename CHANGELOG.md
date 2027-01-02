@@ -2,6 +2,27 @@
 
 All notable changes are documented here. Greppy follows Semantic Versioning.
 
+## [0.4.18] — 2027-01-02
+
+### Changed
+
+- `web console` keeps the newest 4 MB of a page's messages and the first 16 KB of a
+  long one, and says how many older ones made way. Everything was kept before; a
+  page that logs megabytes grew by 6 MB a second, and its console could not be
+  read at all.
+
+### Fixed
+
+- A page that makes functions from long texts no longer grows for as long as it is
+  open. The check for bots that many sites use does this every second: its
+  page took 12 MB more each second, in the background as well, and brought a run
+  on a small server close to 1 GB.
+- On a machine with less than 4 GB a page is freed when it is left. The browser was
+  meant to do so, but its page process never learned how much memory there is and
+  kept two old pages whole, a map among them. `--max-ram` now reaches it, too.
+- A run in a folder without any code no longer loads the model for the search by
+  meaning. It took 320 MB and two seconds of CPU at the start.
+
 ## [0.4.17] — 2027-01-01
 
 ### Changed

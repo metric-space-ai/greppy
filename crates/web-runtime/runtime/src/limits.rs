@@ -94,7 +94,9 @@ pub fn host_shape(ram_bytes: u64) -> HostShape {
     } else {
         u32::try_from((ram_bytes / (2 * GIB)).clamp(1, 8)).unwrap_or(1)
     };
-    let js_heap_mib = i64::try_from((ram_bytes / (8 * MIB)).clamp(32, 255)).unwrap_or(255);
+    // A page that reaches this fails, it does not get smaller: one that shows a
+    // map needs 150 MiB of it. This only stops the one that never ends.
+    let js_heap_mib = i64::try_from((ram_bytes / (4 * MIB)).clamp(256, 4095)).unwrap_or(4095);
     HostShape {
         ram_bytes,
         live_pages,
@@ -813,7 +815,7 @@ mod tests {
         for ram in sizes {
             let shape = super::host_shape(ram);
             assert!(shape.recycle_rss_bytes < ram, "recycle must stay under the cap");
-            assert!(shape.js_heap_mib >= 32 && shape.js_heap_mib <= 255);
+            assert!(shape.js_heap_mib >= 256 && shape.js_heap_mib <= 4095);
             assert!(shape.frame_bytes <= ram);
             assert!(shape.cache_bytes < ram);
             let (text, exit_code) = super::read_page_under_ram(page, ram);

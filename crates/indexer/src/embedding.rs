@@ -211,6 +211,22 @@ pub struct EmbeddingValidationProgress {
 /// This cheap count is used before model load for an initial conservative ETA
 /// and for deciding whether foreground indexing should defer a large job.
 pub fn count_embedding_candidate_nodes(store: &Store, project: &str) -> Result<usize> {
+    count_candidates(|label| {
+        if store.is_overlay() {
+            store.count_private_nodes_by_label(project, label)
+        } else {
+            store.count_nodes_by_label(project, label)
+        }
+    })
+}
+
+/// The same with what an attached Base holds, for a pass that catches up the
+/// Base, too.
+pub fn count_visible_embedding_candidate_nodes(store: &Store, project: &str) -> Result<usize> {
+    count_candidates(|label| store.count_nodes_by_label(project, label))
+}
+
+fn count_candidates(count: impl Fn(&str) -> greppy_store::Result<i64>) -> Result<usize> {
     const LABELS: &[&str] = &[
         "Function",
         "Method",
@@ -223,12 +239,7 @@ pub fn count_embedding_candidate_nodes(store: &Store, project: &str) -> Result<u
         "TypeAlias",
     ];
     LABELS.iter().try_fold(0usize, |total, label| {
-        let count = if store.is_overlay() {
-            store.count_private_nodes_by_label(project, label)?
-        } else {
-            store.count_nodes_by_label(project, label)?
-        };
-        let count = usize::try_from(count)
+        let count = usize::try_from(count(label)?)
             .map_err(|_| Error::Store(format!("negative embedding node count for {label}")))?;
         Ok(total.saturating_add(count))
     })

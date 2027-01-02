@@ -55,6 +55,20 @@ const SELECT_CHOICES_RUNTIME: &str = greppy_web_client::SELECT_CHOICES_JS;
 const SELECT_OPTION_RUNTIME: &str = include_str!("../js/select-option-runtime.js");
 const NAVIGATION_DOCUMENT_PROBE: &str = include_str!("../js/navigation-document-probe.js");
 const MAX_NETWORK_RECORDS_PER_PAGE: usize = 2_000;
+/// What is kept of a page's console. Some pages log a megabyte of blanks every
+/// second: all of it was kept, and the answer to `web console` fit no frame.
+const MAX_CONSOLE_BYTES_PER_PAGE: usize = MAX_FRAME_BYTES / 2;
+const MAX_CONSOLE_MESSAGE_BYTES: usize = 16 * 1024;
+
+fn shortened_console_message(mut message: String) -> String {
+    let length = message.len();
+    if length > MAX_CONSOLE_MESSAGE_BYTES {
+        message.truncate(message.floor_char_boundary(MAX_CONSOLE_MESSAGE_BYTES));
+        message.shrink_to_fit();
+        message.push_str(&format!("… [cut here, the message has {length} bytes]"));
+    }
+    message
+}
 use crate::retained_records::{RecordBudget, RetainedRecords};
 #[cfg(debug_assertions)]
 static LIVE_DELEGATES: AtomicU64 = AtomicU64::new(0);
@@ -548,10 +562,10 @@ impl Delegate {
             init_scripts: RefCell::new(Vec::new()),
             viewport: RefCell::new((1280, 720)),
             extra_headers: RefCell::new(Vec::new()),
-            last_console: RefCell::new(RetainedRecords::with_budget(
-                usize::MAX,
-                Rc::clone(&record_budget),
-            )),
+            last_console: RefCell::new(
+                RetainedRecords::with_budget(usize::MAX, Rc::clone(&record_budget))
+                    .newest(MAX_CONSOLE_BYTES_PER_PAGE),
+            ),
             profile,
             denied_navigation: RefCell::new(None),
             last_file_choosers: RefCell::new(Vec::new()),
@@ -771,7 +785,7 @@ impl WebViewDelegate for Delegate {
         };
         self.last_console.borrow_mut().push(json!({
             "type": kind,
-            "text": message,
+            "text": shortened_console_message(message),
         }));
         self.wake.wake();
     }
@@ -4714,9 +4728,8 @@ impl ContentEngine {
             }
             "page.consoleMessages" => {
                 let page_id = required_str(&params, "page")?;
-                Ok(json!({
-                    "messages": self.page(&page_id)?.1.last_console.borrow().snapshot()?
-                }))
+                let console = self.page(&page_id)?.1.last_console.borrow();
+                Ok(json!({ "messages": console.snapshot()?, "dropped": console.dropped() }))
             }
             "page.clearConsoleMessages" => {
                 let page_id = required_str(&params, "page")?;
@@ -6358,7 +6371,7 @@ fn engine_preferences(proxy_uri: &str) -> Preferences {
     preferences
 }
 
-/// `js.mem.max` is mebibytes. Servo accepts 1..256 (256 is exclusive) and
+/// `js.mem.max` is mebibytes. Servo accepts 1..4096 (4096 is exclusive) and
 /// multiplies by 1024*1024 for JSGC_MAX_BYTES. Session history 0 closes the
 /// previous document pipeline on the next navigation instead of retaining it.
 fn apply_ram_budget(preferences: &mut Preferences, ram: u64) {
@@ -7006,7 +7019,7 @@ mod serialize_tests {
         );
         let mut tightened = Preferences::default();
         apply_ram_budget(&mut tightened, 1 << 30);
-        assert!((1..256).contains(&tightened.js_mem_max));
+        assert!((1..4096).contains(&tightened.js_mem_max));
         assert_eq!(tightened.session_history_max_length, 0);
     }
 

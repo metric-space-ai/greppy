@@ -4354,6 +4354,7 @@ impl Daemon {
             Err(response) => response,
             Ok((session_id, page)) => {
                 let mut console = json!([]);
+                let mut console_dropped = 0;
                 let mut requests = json!([]);
                 let mut request_retention = json!({});
                 let mut response_retention = json!({});
@@ -4361,6 +4362,7 @@ impl Daemon {
                     match self.engine_call("page.consoleMessages", json!({ "page": page })) {
                         Ok(value) => {
                             console = value.get("messages").cloned().unwrap_or(json!([]));
+                            console_dropped = value["dropped"].as_u64().unwrap_or(0);
                         }
                         Err(error) => {
                             self.finish_session(&session_id);
@@ -4455,6 +4457,9 @@ impl Daemon {
                 if let Some(object) = result.as_object_mut() {
                     if kind != "network" {
                         object.insert("console".into(), console);
+                        if console_dropped > 0 {
+                            object.insert("older_messages_dropped".into(), json!(console_dropped));
+                        }
                     }
                     if kind != "console" {
                         object.insert("requests".into(), requests);

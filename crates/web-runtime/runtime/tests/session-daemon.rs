@@ -5402,6 +5402,100 @@ fn answers_that_were_replaced_do_not_pile_up() {
     assert!(last < first + 120, "{first} MB, then {last} MB");
 }
 
+/// The source of a function made at run time is no JavaScript object, so nothing
+/// called the collector for it: a check for bots that makes one with a megabyte
+/// of blanks every second let its page grow for as long as it was open.
+#[test]
+fn a_page_that_keeps_making_functions_stays_small() {
+    let html = "<!DOCTYPE html><title>Check</title><p id=now>0</p>\
+                <script>const blanks = ' '.repeat(1337337); let n = 0;\
+                setInterval(() => { now.textContent = new Function('return ' + ++n + ';' + blanks)() }, 50)</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-fn-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_functions", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_functions", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        let peak = answer.metrics.peak_rss_bytes / (1 << 20);
+        (answer.result.expect("result"), peak)
+    };
+    let id = call("web.session.create", json!({ "profile": "project" })).0["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let count = || {
+        let source = "Number(document.getElementById('now').textContent)";
+        let (answer, peak) = call("web.evaluate", json!({ "session_id": id, "source": source }));
+        (answer["value"].as_f64().expect("a number"), peak)
+    };
+    let (first, before) = count();
+    let (mut last, mut after) = (first, before);
+    let started = Instant::now();
+    // 200 of them are 500 MB.
+    while last < first + 200.0 && started.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_secs(1));
+        (last, after) = count();
+    }
+    eprintln!("{} functions, {before} MB, then {after} MB", last - first);
+    assert!(last >= first + 200.0, "{first} {last}");
+    assert!(after < before + 200, "{before} MB, then {after} MB");
+}
+
+/// A small machine keeps no page that was left. Its content worker did not
+/// know that the machine is small and kept two as they were, a map with 200 MB.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_that_was_left_is_freed_on_a_small_machine() {
+    let html = "<!DOCTYPE html><title>Light</title><p>text</p><script>\
+                if (location.search === '?heavy') {\
+                  document.title = 'Heavy';\
+                  window.kept = Array.from({ length: 50 }, () => new Uint8Array(4 << 20).fill(1));\
+                }</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-left-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let guard = Supervisor::spawn(&socket, "run_left", |command| {
+        command.arg("--fixture-url").arg(&site).env("GREPPY_MAX_RAM", "2G");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_left", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let resident = || {
+        let pid = content_worker_pid(guard.child.id()).expect("content worker");
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        let line = status.lines().find(|line| line.starts_with("RssAnon:")).expect("RssAnon");
+        line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?heavy") }));
+    let heavy = resident();
+    call("web.goto", json!({ "session_id": id, "url": format!("{site}?light") }));
+    let started = Instant::now();
+    while resident() + 150 > heavy && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    let light = resident();
+    eprintln!("{heavy} MB, then {light} MB");
+    assert!(light + 150 <= heavy, "{heavy} MB, then {light} MB");
+    let back = call("web.back", json!({ "session_id": id }));
+    assert_eq!(back["page_state"]["snapshot"]["title"], "Heavy", "{back:?}");
+}
+
 /// The status is that of the document, whatever else its address answers.
 #[test]
 fn the_status_is_that_of_the_document_after_a_question() {
@@ -14838,6 +14932,72 @@ fn live_context_releases_pages_and_native_object_metadata() {
 #[test]
 fn console_history_does_not_silently_rotate_at_a_new_row_cap() {
     run_named_fixture("console-retention.mjs", "run_console_retention");
+}
+
+/// A page that logs megabytes: `web console` shows what is newest. All of it
+/// was kept before, 6 MB a second, and the answer fit no frame.
+#[test]
+fn the_console_of_a_page_that_logs_megabytes_can_be_read() {
+    let html = "<!DOCTYPE html><title>Log</title><script>const blanks = ' '.repeat(1337337);\
+                for (let n = 0; n < 40; n++) console.log(n + blanks);\
+                for (let n = 0; n < 9000; n++) console.log('line ' + n + ' ' + 'a'.repeat(1000));\
+                console.warn('the last one')</script>";
+    let site = serve_with_silent_paths(html);
+    let socket = std::env::temp_dir().join(format!("greppy-web-cl-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_logs", |command| {
+        command.arg("--fixture-url").arg(&site);
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let call = |method: &str, payload| {
+        let answer = unix_request(
+            &socket,
+            &Request::new("run_logs", method, payload),
+            Duration::from_secs(60),
+        )
+        .expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer.result.expect("result")
+    };
+    let id = call("web.session.create", json!({ "profile": "project" }))["session_id"].clone();
+    call("web.goto", json!({ "session_id": id, "url": site }));
+    let answer = call("web.console", json!({ "session_id": id }));
+    let console = answer["console"].as_array().expect("messages");
+    assert_eq!(console.last().unwrap()["text"], "the last one", "{}", console.len());
+    let dropped = answer["older_messages_dropped"].as_u64().expect("how many are missing");
+    assert_eq!(dropped as usize + console.len(), 9041);
+    assert!(console.len() > 2000, "{}", console.len());
+}
+
+/// The events of a script count on, whatever makes way for them.
+#[test]
+fn console_events_go_on_when_old_messages_make_way() {
+    let socket = std::env::temp_dir().join(format!("greppy-web-ce-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_events", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ran = run_playwright_source_with_limits(
+        &socket,
+        "run_events",
+        r#"
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage();
+const seen = [];
+page.on("console", (message) => seen.push(message.text().trim()));
+for (let round = 0; round < 8; round++) {
+  await page.evaluate((round) => { for (let i = 0; i < 1000; i++) console.log(round * 1000 + i + " ".repeat(1000)); }, round);
+}
+if (seen.length !== 8000 || seen.some((text, index) => text !== String(index))) throw new Error("events: " + seen.length);
+await page.evaluate(() => console.log("x".repeat(1337337)));
+if (!seen.at(-1).endsWith("the message has 1337337 bytes]")) throw new Error(seen.at(-1).slice(-80));
+await browser.close();
+"#,
+        None,
+        Duration::from_secs(60),
+        json!({ "max_console_bytes": 64 * 1024 * 1024 }),
+    );
+    assert_eq!(ran.status, "ok", "{ran:?}");
 }
 
 #[test]

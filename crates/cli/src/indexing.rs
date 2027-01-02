@@ -3062,9 +3062,15 @@ pub(crate) fn index_embeddings_into_temp_store_scoped(
     // document walk to wait on, so the completeness stamp can advance now.
     // A positive or unknown count must publish that fact before the walk,
     // which otherwise leaves status at `counting_embeddings` 0/0.
-    // It leaves out the Base, so it says nothing while that one is incomplete.
-    let candidate_nodes = greppy_indexer::count_embedding_candidate_nodes(store, project).ok();
-    let mut embedding_report = if candidate_nodes == Some(0) && !include_incomplete_base {
+    // What is counted is what will be walked: with the Base while that one is
+    // incomplete. A folder of data files has nothing in either, and loading the
+    // model for it took 320 MB at the start of every such run.
+    let candidate_nodes = if include_incomplete_base {
+        greppy_indexer::count_visible_embedding_candidate_nodes(store, project).ok()
+    } else {
+        greppy_indexer::count_embedding_candidate_nodes(store, project).ok()
+    };
+    let mut embedding_report = if candidate_nodes == Some(0) {
         greppy_indexer::EmbeddingIndexReport::default()
     } else {
         let mut provider = embed_daemon::DaemonCodeEmbeddingProvider::new(cfg);

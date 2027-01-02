@@ -2298,7 +2298,9 @@ class Page {
     this._pendingConsole = this._pendingConsole || [];
     const result = await engineCall("page.consoleMessages", { page: this });
     const messages = result.messages || [];
-    for (let i = this._consoleSeen; i < messages.length; i++) {
+    // The oldest make way on a page that logs a lot; they count all the same.
+    const dropped = result.dropped || 0;
+    for (let i = Math.max(0, this._consoleSeen - dropped); i < messages.length; i++) {
       const rec = messages[i];
       const payload = withUnsupported({
         type: () => rec.type || "log",
@@ -2317,7 +2319,7 @@ class Page {
         this._emit("pageerror", error);
       }
     }
-    this._consoleSeen = messages.length;
+    this._consoleSeen = dropped + messages.length;
   }
 
   _waitForConsole() {

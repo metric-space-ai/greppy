@@ -554,6 +554,7 @@ impl ScriptThreadFactory for ScriptThread {
             .name(format!("Script#{script_thread_id}"))
             .stack_size(8 * 1024 * 1024) // 8 MiB stack to be consistent with other browsers.
             .spawn(move || {
+                let _give_back = crate::native_garbage::GiveBackAtTheEnd;
                 profile_traits::debug_event!(
                     "ScriptThread::spawned",
                     script_thread_id = script_thread_id.to_string()
@@ -1168,9 +1169,11 @@ impl ScriptThread {
     /// messages on its port.
     pub(crate) fn start(&self, cx: &mut js::context::JSContext) {
         debug!("Starting script thread.");
+        let mut native_garbage = crate::native_garbage::NativeGarbage::new();
         while self.handle_msgs(cx) {
             // Go on...
             debug!("Running script thread.");
+            native_garbage.look(|| unsafe { JS_GC(cx, GCReason::API) });
         }
         debug!("Stopped script thread.");
     }
@@ -3451,6 +3454,7 @@ impl ScriptThread {
             unsafe {
                 JS_GC(cx, GCReason::API)
             };
+            crate::native_garbage::give_back();
         }
 
         debug!("{pipeline_id}: Finished pipeline exit");
