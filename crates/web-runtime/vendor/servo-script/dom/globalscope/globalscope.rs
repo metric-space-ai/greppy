@@ -144,7 +144,9 @@ use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::Window;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::dom::workletglobalscope::WorkletGlobalScope;
-use crate::fetch::{DeferredFetchRecordId, FetchGroup, QueuedDeferredFetchRecord};
+use crate::fetch::{
+    DeferredFetchRecordId, FetchCanceller, FetchGroup, QueuedDeferredFetchRecord,
+};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::microtask::MicrotaskRunnable;
 use crate::network_listener::{FetchResponseListener, NetworkListener};
@@ -458,6 +460,31 @@ pub(crate) struct BlobInfo {
     /// The data and logic backing the DOM object.
     #[no_trace]
     blob_impl: BlobImpl,
+    /// The file it is in, if it is in one.
+    #[no_trace]
+    #[ignore_malloc_size_of = "ids only"]
+    _file: Option<HeldFile>,
+}
+
+/// An entry of the file manager that a blob needs. It is given back with the blob,
+/// also when that outlives its page.
+struct HeldFile {
+    id: Uuid,
+    origin: ImmutableOrigin,
+    core_resource_thread: CoreResourceThread,
+}
+
+impl Drop for HeldFile {
+    fn drop(&mut self) {
+        // Nobody waits for the acknowledgement.
+        let Some((acknowledge, _)) = generic_channel::channel() else {
+            return;
+        };
+        let msg = FileManagerThreadMsg::DecRef(self.id, self.origin.clone(), acknowledge);
+        let _ = self
+            .core_resource_thread
+            .send(CoreResourceMsg::ToFileManager(msg));
+    }
 }
 
 impl BlobInfo {
@@ -1862,11 +1889,23 @@ impl GlobalScope {
         self.blob_state.borrow_mut().insert(blob_id, blob_info);
     }
 
+    fn hold_file(&self, blob_impl: &BlobImpl) -> Option<HeldFile> {
+        match blob_impl.blob_data() {
+            BlobData::File(file) => Some(HeldFile {
+                id: file.get_id(),
+                origin: self.origin().immutable().clone(),
+                core_resource_thread: self.core_resource_thread(),
+            }),
+            _ => None,
+        }
+    }
+
     /// Start tracking a blob
     pub(crate) fn track_blob(&self, dom_blob: &Blob, blob_impl: BlobImpl) {
         let blob_id = blob_impl.blob_id();
 
         let blob_info = BlobInfo {
+            _file: self.hold_file(&blob_impl),
             blob_impl,
             tracker: BlobTracker::Blob(WeakRef::new(dom_blob)),
         };
@@ -1879,6 +1918,7 @@ impl GlobalScope {
         let blob_id = blob_impl.blob_id();
 
         let blob_info = BlobInfo {
+            _file: self.hold_file(&blob_impl),
             blob_impl,
             tracker: BlobTracker::File(WeakRef::new(file)),
         };
@@ -1902,14 +1942,7 @@ impl GlobalScope {
             })
             .collect();
         blob_state.0.retain(|id, blob_info| {
-            if !blob_info.is_reachable() && !cut_from.contains(id) {
-                if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
-                    self.decrement_file_ref(f.get_id());
-                }
-                false
-            } else {
-                true
-            }
+            blob_info.is_reachable() || cut_from.contains(id)
         });
     }
 
@@ -3324,12 +3357,17 @@ impl GlobalScope {
         request_builder: RequestBuilder,
         network_listener: NetworkListener<Listener>,
     ) {
-        fetch_async(
-            &self.core_resource_thread(),
-            request_builder,
-            None,
-            network_listener.into_callback(),
-        );
+        let core_resource_thread = self.core_resource_thread();
+        let callback = if request_builder.keep_alive {
+            network_listener.into_callback()
+        } else {
+            network_listener.into_callback_of_page(FetchCanceller::new(
+                request_builder.id,
+                false,
+                core_resource_thread.clone(),
+            ))
+        };
+        fetch_async(&core_resource_thread, request_builder, None, callback);
     }
 
     pub(crate) fn unminify_js(&self) -> bool {

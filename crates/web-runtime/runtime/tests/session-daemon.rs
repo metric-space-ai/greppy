@@ -5756,7 +5756,7 @@ await browser.close();
 }
 
 /// A page that asks an HTTP/2 server for many things at once gets them all over
-/// one connection, also when the first attempt to connect fails. Each request
+/// one connection, also when the first attempts to connect fail. Each request
 /// opened its own, and those over the limit failed.
 #[test]
 fn many_requests_at_once_share_a_connection() {
@@ -5790,10 +5790,10 @@ fn many_requests_at_once_share_a_connection() {
         let source = json!({ "session_id": id, "source": "said.textContent" });
         let said = ask("web.evaluate", source).result.expect("text")["value"].clone();
         if said != "" {
-            // The request whose attempt failed is lost, like in any browser.
+            // The requests whose attempts failed are lost, like in any browser.
             let said = said.as_str().expect("text");
             let (answers, connections) = said.split_once(" answers over ").expect("both");
-            assert!(answers.parse::<u32>().unwrap() >= 119, "{said}");
+            assert!(answers.parse::<u32>().unwrap() >= 118, "{said}");
             assert!(connections.parse::<u32>().unwrap() <= 8, "{said}");
             break;
         }
@@ -5809,15 +5809,27 @@ fn requests_of_a_page_end_with_it() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
     let site = format!("http://{}/", listener.local_addr().unwrap());
     let (ended, ends) = std::sync::mpsc::channel();
+    let asked_for_shared = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let ended = ended.clone();
+            let asked_for_shared = asked_for_shared.clone();
             thread::spawn(move || {
                 let mut request = [0u8; 4096];
                 let read = stream.read(&mut request).unwrap_or(0);
                 let line = String::from_utf8_lossy(&request[..read]);
                 let line = line.lines().next().unwrap_or_default().to_owned();
+                if line.contains("shared") {
+                    let cached = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n";
+                    if asked_for_shared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                        let _ = write!(stream, "{cached}Content-Length: 5\r\n\r\nwhole");
+                        return;
+                    }
+                    let _ = write!(stream, "{cached}Content-Length: 99\r\n\r\nbegun");
+                    while stream.read(&mut request).is_ok_and(|read| read > 0) {}
+                    return;
+                }
                 if line.contains("begun") {
                     let head = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nbegun";
                     let _ = stream.write_all(head.as_bytes());
@@ -5856,6 +5868,13 @@ fn requests_of_a_page_end_with_it() {
     for _ in 0..2 {
         ends.recv_timeout(Duration::from_secs(10)).expect("a request goes on without its page");
     }
+    // Who waited for the same answer gets all of it, not what had come until then.
+    let source = "(async () => { const stop = new AbortController();\
+        const first = await fetch('/shared', { signal: stop.signal });\
+        const second = fetch('/shared').then(answer => answer.text());\
+        await new Promise(done => setTimeout(done, 500)); stop.abort(); return second; })()";
+    let asked = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+    assert_eq!(asked.result.expect("text")["value"], "whole");
 }
 
 /// What a page asks for consent for takes its place in the history. Going back

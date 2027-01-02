@@ -21,6 +21,7 @@ use crate::dom::performance::performanceentry::PerformanceEntry;
 use crate::dom::performance::performanceresourcetiming::{
     InitiatorType, PerformanceResourceTiming,
 };
+use crate::fetch::FetchCanceller;
 use crate::task_source::SendableTaskSource;
 
 pub(crate) trait ResourceTimingListener {
@@ -177,6 +178,18 @@ impl<Listener: FetchResponseListener> NetworkListener<Listener> {
             }));
     }
 
+    /// Like [`Self::into_callback`]; the request ends with the page, too.
+    pub(crate) fn into_callback_of_page(self, canceller: FetchCanceller) -> BoxedFetchCallback {
+        let ends = WhileOpen::new(&self.task_source, CancelOnDrop(canceller));
+        let mut callback = self.into_callback();
+        Box::new(move |response_msg| {
+            if matches!(response_msg, FetchResponseMsg::ProcessResponseEOF(..)) {
+                ends.with(|request| request.0.ignore());
+            }
+            callback(response_msg);
+        })
+    }
+
     /// The callback lets go of the listener when the page is closed.
     pub(crate) fn into_callback(self) -> BoxedFetchCallback {
         // Others hold the context, too: the signal that can abort a fetch does.
@@ -186,6 +199,14 @@ impl<Listener: FetchResponseListener> NetworkListener<Listener> {
         Box::new(move |response_msg| {
             listener.with(|listener| listener.notify(response_msg));
         })
+    }
+}
+
+struct CancelOnDrop(FetchCanceller);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

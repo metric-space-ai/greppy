@@ -37,6 +37,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   lost all its scripts once the whole was collected. A piece of a chosen file is that
   piece, however it is read; some ways gave the whole file.
 - A request of a page that was left ends also when the server never answers.
+- A file that two parts of a page, or two pages, ask for at once is no longer empty for the
+  second when the first gives up.
 - A page that asks one server for more than about sixty files at once gets them all.
   Each request opened a connection of its own, those beyond the limit failed as
   `CORS check failed`, and about one visit in ten to a GitHub project stayed half

@@ -366,6 +366,7 @@ impl FileManager {
                     type_string.parse().unwrap_or(mime::TEXT_PLAIN),
                     content_range,
                 );
+                *response.body.lock() = ResponseBody::Done(bytes.clone());
                 let _ = done_sender.send(Data::Payload(bytes));
                 let _ = done_sender.send(Data::Done);
             },
@@ -838,11 +839,14 @@ impl FileManagerStore {
 
 async fn read_file_in_chunks(
     sender: &IpcSender<FileManagerResult<ReadFileProgress>>,
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     size: usize,
     opt_filename: Option<String>,
     type_string: String,
 ) {
+    // Not beyond the part that is asked for.
+    let mut file = file.take(size as u64);
+
     // First chunk
     let mut buf = vec![0; FILE_CHUNK_SIZE];
     match file.read(&mut buf).await {

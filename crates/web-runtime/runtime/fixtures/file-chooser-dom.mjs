@@ -43,7 +43,7 @@ if (got.count !== 1 || got.name !== "sample.txt" || got.modified !== 16000000000
   );
 }
 // A page that sends a file piece by piece gets each piece alone, however it reads it.
-const pieces = await page.evaluate(async () => {
+const pieces = () => page.evaluate(async () => {
   const file = document.getElementById("f").files[0];
   const piece = file.slice(2, 6);
   const text = async (blob) => (await fetch(URL.createObjectURL(blob))).text();
@@ -57,7 +57,12 @@ const pieces = await page.evaluate(async () => {
     await text(file), await text(file.slice(4, 4)), piece.size, await file.text(),
   ].join("|");
 });
-if (pieces !== "load|load|load|load|upload-bytes||4|upload-bytes") {
-  throw new Error("pieces of a file: " + pieces);
-}
+const expected = "load|load|load|load|upload-bytes||4|upload-bytes";
+const inMemory = await pieces();
+if (inMemory !== expected) throw new Error("pieces of a file: " + inMemory);
+// Chosen in the dialog of the browser, the file stays on the disk.
+await page.locator("#f").click();
+await page.waitForFunction(() => window.changed > 2);
+const onDisk = await pieces();
+if (onDisk !== expected) throw new Error("pieces of a file on the disk: " + onDisk);
 await browser.close();

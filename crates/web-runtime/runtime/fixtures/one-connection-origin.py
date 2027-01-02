@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""An HTTP/2 server. It turns the first connection away, and answers each request with
+"""An HTTP/2 server. It turns two connections away, one before the
+handshake and one after it, and answers each request with
 the number of connections made so far."""
 import socket
 import ssl
@@ -33,10 +34,12 @@ def handle(conn):
         time.sleep(0.3)
         with LOCK:
             COUNT["tried"] += 1
-            first = COUNT["tried"] == 1
-        if first:
+            tried = COUNT["tried"]
+        if tried == 1:
             return
         conn = CONTEXT.wrap_socket(conn, server_side=True)
+        if tried == 2:
+            return
         with LOCK:
             COUNT["made"] += 1
         read(conn, 24)

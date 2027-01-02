@@ -206,6 +206,7 @@ impl SendReportsToEndpoints for GlobalScope {
         .with_global_scope(self)
         .method(http::Method::POST)
         .body(request_body)
+        .keep_alive(true)
         .origin(origin)
         .mode(RequestMode::CorsMode)
         .credentials_mode(CredentialsMode::CredentialsSameOrigin)

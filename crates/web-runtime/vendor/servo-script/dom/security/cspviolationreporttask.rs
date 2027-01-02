@@ -117,6 +117,7 @@ impl CSPViolationReportTask {
             .with_global_scope(&global)
             .method(http::Method::POST)
             .body(request_body)
+            .keep_alive(true)
             .credentials_mode(CredentialsMode::CredentialsSameOrigin)
             .headers(headers);
             // Step 3.4.2.4. Fetch request. The result will be ignored.

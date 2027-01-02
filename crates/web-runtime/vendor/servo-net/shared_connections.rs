@@ -153,9 +153,10 @@ impl Drop for Shared {
         if let Some(host) = hosts.get_mut(&self.host) {
             host.open = host.open.saturating_sub(1);
             if !self.in_use {
-                host.decide();
+                // It never worked, so another request has to go ahead.
+                host.opening = None;
             }
-            if host.open == 0 && host.opening.is_none() {
+            if host.open == 0 && host.opening.is_none() && !host.one_each {
                 hosts.remove(&self.host);
             }
         }

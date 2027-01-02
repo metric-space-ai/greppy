@@ -124,6 +124,7 @@ pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
     tls_info: Option<TlsHandshakeInfo>,
     shared: Option<Shared>,
+    has_read: bool,
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -247,6 +248,7 @@ where
                 inner: MaybeHttpsStream::Http(inner),
                 tls_info: None,
                 shared: None,
+                has_read: false,
             },
             MaybeHttpsStream::Https(tls_stream) => {
                 let (_tcp, tls) = tls_stream.inner().get_ref();
@@ -256,6 +258,7 @@ where
                     inner: MaybeHttpsStream::Https(tls_stream),
                     tls_info: Some(tls_info),
                     shared: None,
+                    has_read: false,
                 }
             },
         }
@@ -298,12 +301,14 @@ where
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<Result<(), io::Error>> {
         let this = self.get_mut();
-        let read = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
-        if read.is_ready() &&
+        // Who reads on has got something: the end or an error would have been the last.
+        if this.has_read &&
             let Some(shared) = &mut this.shared
         {
             shared.is_in_use();
         }
+        let read = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        this.has_read |= matches!(read, Poll::Ready(Ok(())));
         read
     }
 }
