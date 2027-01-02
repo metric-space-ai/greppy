@@ -34,7 +34,9 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   same origin can load them, pictures included. They outlived their page before. The
   address of a part of some data (`slice`) works.
 - A page that kept only a part of some data, as when it sends a file piece by piece,
-  lost all its scripts once the whole was collected.
+  lost all its scripts once the whole was collected. A piece of a chosen file is that
+  piece, however it is read; some ways gave the whole file.
+- A request of a page that was left ends also when the server never answers.
 - A page that asks one server for more than about sixty files at once gets them all.
   Each request opened a connection of its own, those beyond the limit failed as
   `CORS check failed`, and about one visit in ten to a GitHub project stayed half

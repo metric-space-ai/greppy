@@ -2286,7 +2286,13 @@ async fn http_network_fetch(
             );
 
             // This will only get the headers, the body is read later
-            let (res, msg) = match response_future.await {
+            let cancellation_listener = context.cancellation_listener.clone();
+            let answer = tokio::select! {
+                answer = response_future => answer,
+                // A page that is gone does not wait for a server any more.
+                _ = cancellation_listener.when_cancelled() => Err(NetworkError::LoadCancelled),
+            };
+            let (res, msg) = match answer {
                 Ok(wrapped_response) => wrapped_response,
                 Err(error) => return Response::network_error(error),
             };
@@ -2399,9 +2405,21 @@ async fn http_network_fetch(
         let _ = done_sender.send(Data::ContentLength(possible_length));
     }
 
+    use futures::StreamExt;
+    // The body ends when nobody wants it any more, also if the server is silent; a last
+    // empty piece lets the steps below see that.
+    let given_up = cancellation_listener.clone();
+    let until = cancellation_listener.clone();
+    let body = res
+        .into_body()
+        .take_until(Box::pin(async move { until.when_cancelled().await }))
+        .chain(
+            futures::stream::once(async move { given_up.cancelled().then(|| Ok(Bytes::new())) })
+                .filter_map(future::ready),
+        );
+
     spawn_task(
-        res.into_body()
-            .try_fold(res_body, move |res_body, chunk| {
+        body.try_fold(res_body, move |res_body, chunk| {
                 if cancellation_listener.cancelled() {
                     *res_body.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);

@@ -1641,6 +1641,7 @@ impl XMLHttpRequest {
                 let message = script_port.recv(|| global.is_closing_worker());
                 if !message.is_ok_and(|message| global.process_event(message, cx)) {
                     // We're exiting.
+                    self.canceller.borrow_mut().abort();
                     return Err(Error::Abort(None));
                 }
                 if let Some(ref status) = *sync_status.borrow() {

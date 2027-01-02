@@ -23,6 +23,9 @@ use tokio::sync::watch;
 /// A server that takes longer than this to shake hands is not waited for.
 const PATIENCE: Duration = Duration::from_secs(2);
 
+/// More hosts than this are not kept in mind; what they can do shows again.
+const MANY_HOSTS: usize = 1000;
+
 #[derive(Clone, Default)]
 pub(crate) struct SharedConnections(Arc<Mutex<HashMap<String, Host>>>);
 
@@ -68,6 +71,7 @@ impl SharedConnections {
     pub(crate) async fn turn(&self, uri: &Uri) -> Option<First> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let host = host_of(uri)?;
+        let patience = tokio::time::Instant::now() + PATIENCE;
         loop {
             let mut decided = {
                 let mut hosts = self.0.lock();
@@ -88,8 +92,8 @@ impl SharedConnections {
                 };
                 opening.decided.subscribe()
             };
-            match tokio::time::timeout(PATIENCE, decided.changed()).await {
-                // The first one was given up; somebody else has to go ahead.
+            match tokio::time::timeout_at(patience, decided.changed()).await {
+                // The first one failed or was given up; somebody else has to go ahead.
                 Ok(Err(_)) => continue,
                 Ok(Ok(())) | Err(_) => return None,
             }
@@ -110,8 +114,15 @@ impl SharedConnections {
                 in_use: false,
             });
         }
-        known.one_each |= shared == Some(false);
-        known.decide();
+        if shared == Some(false) {
+            known.one_each = true;
+            known.decide();
+        } else {
+            known.opening = None;
+        }
+        if hosts.len() > MANY_HOSTS {
+            hosts.retain(|_, host| host.open > 0 || host.opening.is_some());
+        }
         None
     }
 }
@@ -143,6 +154,9 @@ impl Drop for Shared {
             host.open = host.open.saturating_sub(1);
             if !self.in_use {
                 host.decide();
+            }
+            if host.open == 0 && host.opening.is_none() {
+                hosts.remove(&self.host);
             }
         }
     }

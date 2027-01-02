@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""An HTTP/2 server. The first request gets a page that asks for 120 things at
-once; each of these is answered with the number of connections made so far."""
+"""An HTTP/2 server. It turns the first connection away, and answers each request with
+the number of connections made so far."""
 import socket
 import ssl
 import struct
@@ -10,15 +10,7 @@ import time
 
 CERT, KEY, HOST, PORT = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 LOCK = threading.Lock()
-COUNT = {"connections": 0, "requests": 0}
-PAGE = b"""<!DOCTYPE html><title>Many</title><p id=said></p><script>
-let most = 0;
-const one = i => fetch('/' + i).then(r => r.text()).then(
-    text => { most = Math.max(most, +text); return 1; }, () => 0);
-Promise.all(Array.from({ length: 120 }, (_, i) => one(i))).then(got => {
-    said.textContent = got.filter(Boolean).length + ' answers, ' + (most > 8 ? most : 'few') + ' connections';
-});
-</script>"""
+COUNT = {"tried": 0, "made": 0}
 
 
 def frame(kind, flags, stream, payload=b""):
@@ -39,9 +31,14 @@ def handle(conn):
     try:
         # A handshake takes a while; all requests are made before the first ends.
         time.sleep(0.3)
+        with LOCK:
+            COUNT["tried"] += 1
+            first = COUNT["tried"] == 1
+        if first:
+            return
         conn = CONTEXT.wrap_socket(conn, server_side=True)
         with LOCK:
-            COUNT["connections"] += 1
+            COUNT["made"] += 1
         read(conn, 24)
         conn.sendall(frame(4, 0, 0))
         while True:
@@ -54,12 +51,9 @@ def handle(conn):
                 conn.sendall(frame(6, 1, 0, payload))
             elif kind == 1:
                 with LOCK:
-                    first = COUNT["requests"] == 0
-                    COUNT["requests"] += 1
-                    body = PAGE if first else str(COUNT["connections"]).encode()
-                # :status 200 and a content-type, as literals.
-                name = b"text/html" if first else b"text/plain"
-                headers = b"\x88\x0f\x10" + bytes([len(name)]) + name
+                    body = str(COUNT["made"]).encode()
+                # :status 200 and access-control-allow-origin: *, as literals.
+                headers = b"\x88\x0f\x05\x01*"
                 conn.sendall(frame(1, 4, stream, headers) + frame(0, 1, stream, body))
     except (EOFError, OSError):
         pass

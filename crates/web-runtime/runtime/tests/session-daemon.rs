@@ -5659,7 +5659,17 @@ fn an_address_of_own_data_ends_with_its_page() {
         js("fetch(URL.createObjectURL(new Blob(['abcdef']).slice(1, 3))).then(r => r.text())"),
         "bc"
     );
-    js("window.part = new Blob(['abcdef']).slice(1, 3), 0");
+    // Each address is one of its own, and making one leaves the data as it is.
+    js("window.whole = new Blob(['abcdef']), window.part = whole.slice(1, 5), 0");
+    assert_eq!(js("URL.createObjectURL(part) !== URL.createObjectURL(part)"), true);
+    assert_eq!(js("part.text()"), "bcde");
+    assert_eq!(js("part.size"), 4);
+    assert_eq!(js("part.slice(-3, 9).text()"), "cde");
+    assert_eq!(
+        js("fetch(URL.createObjectURL(part.slice(1)), { headers: { range: 'bytes=1-2' } }).then(r => r.text())"),
+        "de"
+    );
+    js("window.whole = null, window.part = part.slice(0, 2), 0");
     for _ in 0..4 {
         js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
     }
@@ -5683,6 +5693,15 @@ fn an_address_of_own_data_ends_with_its_page() {
             thread::sleep(Duration::from_millis(100));
         }
     }
+    // A blob outlives the frame it was made in, if somebody still holds it.
+    js("new Promise(done => { const frame = document.createElement('iframe');\
+        frame.srcdoc = `<script>parent.kept = new Blob(['abcdef']).slice(1, 3)<\\/script>`;\
+        frame.onload = () => { frame.remove(); done(0); }; document.body.append(frame); })");
+    for _ in 0..4 {
+        js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
+    }
+    assert_eq!(js("kept.size"), 2);
+    assert_eq!(js("fetch(URL.createObjectURL(kept)).then(r => r.text())"), "bc");
     let left = js("window.mine = all()").to_string();
     goto(&format!("{site}?next"));
     assert_eq!(js(&format!("load({left})")), NONE);
@@ -5737,10 +5756,21 @@ await browser.close();
 }
 
 /// A page that asks an HTTP/2 server for many things at once gets them all over
-/// one connection. Each request opened its own, and those over the limit failed.
+/// one connection, also when the first attempt to connect fails. Each request
+/// opened its own, and those over the limit failed.
 #[test]
 fn many_requests_at_once_share_a_connection() {
     let server = spawn_tls_origin("one-connection-origin.py");
+    let (_page_owner, page) = serve_fixture(format!(
+        "<!DOCTYPE html><title>Many</title><p id=said></p><script>\
+         let most = 0;\
+         const one = i => fetch('https://{}/' + i).then(r => r.text()).then(\
+             text => {{ most = Math.max(most, +text); return 1; }}, () => 0);\
+         Promise.all(Array.from({{ length: 120 }}, (_, i) => one(i))).then(got => {{\
+             said.textContent = got.filter(Boolean).length + ' answers over ' + most; }});\
+         </script>",
+        server.addr
+    ));
     let socket = std::env::temp_dir().join(format!("greppy-web-many-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&socket);
     let _guard = Supervisor::spawn(&socket, "run_many", |command| {
@@ -5753,7 +5783,6 @@ fn many_requests_at_once_share_a_connection() {
     };
     let session = ask("web.session.create", json!({ "profile": "project" }));
     let id = session.result.expect("session")["session_id"].clone();
-    let page = format!("https://{}/", server.addr);
     let opened = ask("web.goto", json!({ "session_id": id, "url": page }));
     assert!(opened.error.is_none(), "{opened:?}");
     let started = Instant::now();
@@ -5761,11 +5790,71 @@ fn many_requests_at_once_share_a_connection() {
         let source = json!({ "session_id": id, "source": "said.textContent" });
         let said = ask("web.evaluate", source).result.expect("text")["value"].clone();
         if said != "" {
-            assert_eq!(said, "120 answers, few connections");
+            // The request whose attempt failed is lost, like in any browser.
+            let said = said.as_str().expect("text");
+            let (answers, connections) = said.split_once(" answers over ").expect("both");
+            assert!(answers.parse::<u32>().unwrap() >= 119, "{said}");
+            assert!(connections.parse::<u32>().unwrap() <= 8, "{said}");
             break;
         }
         assert!(started.elapsed() < Duration::from_secs(20), "no end");
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A request of a page that was left ends, also when the server stays silent.
+#[test]
+fn requests_of_a_page_end_with_it() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    let (ended, ends) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let ended = ended.clone();
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let line = String::from_utf8_lossy(&request[..read]);
+                let line = line.lines().next().unwrap_or_default().to_owned();
+                if line.contains("begun") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nbegun";
+                    let _ = stream.write_all(head.as_bytes());
+                } else if !line.contains("silent") {
+                    let html = "<!DOCTYPE html><title>Page</title>";
+                    let length = html.len();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{html}"
+                    );
+                    return;
+                }
+                while stream.read(&mut request).is_ok_and(|read| read > 0) {}
+                let _ = ended.send(line);
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-ends-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_ends", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_ends", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let source = "fetch('/silent'); fetch('/begun').then(answer => answer.status)";
+    let asked = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+    assert_eq!(asked.result.expect("status")["value"], 200);
+    assert!(ends.try_recv().is_err(), "ended too early");
+    let left = ask("web.goto", json!({ "session_id": id, "url": format!("{site}next") }));
+    assert!(left.error.is_none(), "{left:?}");
+    for _ in 0..2 {
+        ends.recv_timeout(Duration::from_secs(10)).expect("a request goes on without its page");
     }
 }
 

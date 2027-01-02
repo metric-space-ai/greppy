@@ -132,6 +132,7 @@ pub enum FileManagerThreadMsg {
     ReadFile(
         IpcSender<FileManagerResult<ReadFileProgress>>,
         Uuid,
+        RelativePos,
         ImmutableOrigin,
     ),
 

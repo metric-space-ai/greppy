@@ -67,7 +67,7 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
+    BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, MessagePortImpl,
     MessagePortMsg, PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScriptToConstellationSender,
 };
@@ -231,11 +231,11 @@ pub(crate) struct GlobalScope {
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
 
-    /// The blob URLs this global made and nobody revoked, with the blob each is for.
-    /// They end with this global: <https://w3c.github.io/FileAPI/#lifeTime>.
+    /// The blob URLs this global made and nobody revoked. They end with it:
+    /// <https://w3c.github.io/FileAPI/#lifeTime>.
     #[no_trace]
     #[ignore_malloc_size_of = "ids only"]
-    blob_urls: DomRefCell<FxHashMap<Uuid, BlobId>>,
+    blob_urls: DomRefCell<FxHashSet<Uuid>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
@@ -458,9 +458,6 @@ pub(crate) struct BlobInfo {
     /// The data and logic backing the DOM object.
     #[no_trace]
     blob_impl: BlobImpl,
-    /// Whether this blob has an outstanding URL,
-    /// <https://w3c.github.io/FileAPI/#url>.
-    has_url: bool,
 }
 
 impl BlobInfo {
@@ -478,7 +475,7 @@ impl BlobInfo {
 /// or the file-id.
 enum BlobResult {
     Bytes(Vec<u8>),
-    File(Uuid, usize),
+    File(Uuid, RelativePos, usize),
 }
 
 /// Data representing a message-port managed by this global.
@@ -1872,7 +1869,6 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::Blob(WeakRef::new(dom_blob)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
@@ -1885,7 +1881,6 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::File(WeakRef::new(file)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
@@ -1900,14 +1895,14 @@ impl GlobalScope {
         let cut_from: FxHashSet<BlobId> = blob_state
             .0
             .values()
-            .filter(|blob_info| blob_info.has_url || blob_info.is_reachable())
+            .filter(|blob_info| blob_info.is_reachable())
             .filter_map(|blob_info| match blob_info.blob_impl.blob_data() {
                 BlobData::Sliced(parent, _) => Some(*parent),
                 _ => None,
             })
             .collect();
         blob_state.0.retain(|id, blob_info| {
-            if !blob_info.is_reachable() && !blob_info.has_url && !cut_from.contains(id) {
+            if !blob_info.is_reachable() && !cut_from.contains(id) {
                 if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
                     self.decrement_file_ref(f.get_id());
                 }
@@ -1918,41 +1913,27 @@ impl GlobalScope {
         });
     }
 
-    /// Revoke the blob URLs of this global, on document unload and when a worker ends.
+    /// Revoke the blob URLs of this global, on document unload and when it ends.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     pub(crate) fn revoke_all_blob_urls(&self) {
         let urls = mem::take(&mut *self.blob_urls.borrow_mut());
-        for id in urls.into_keys() {
+        for id in urls {
             self.end_validity_of_blob_url(id);
-        }
-        for (_, blob_info) in self.blob_state.borrow_mut().0.iter_mut() {
-            blob_info.has_url = false;
         }
     }
 
-    /// Give back all file related resources when this global ends.
+    /// Give back the file related resources nobody can reach when this global ends.
+    /// What another window still holds stays.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     pub(crate) fn clean_up_all_file_resources(&self) {
         self.revoke_all_blob_urls();
-        // What script can still reach stays known, another window may ask it for its size.
-        self.blob_state.borrow_mut().0.retain(|_id, blob_info| {
-            if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
-                self.decrement_file_ref(f.get_id());
-            }
-            blob_info.is_reachable()
-        });
+        self.perform_a_blob_garbage_collection_checkpoint();
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-revokeObjectURL>
     pub(crate) fn revoke_blob_url(&self, id: Uuid) {
+        self.blob_urls.borrow_mut().remove(&id);
         self.end_validity_of_blob_url(id);
-        let Some(blob_id) = self.blob_urls.borrow_mut().remove(&id) else {
-            return;
-        };
-        let has_another = self.blob_urls.borrow().values().any(|of| *of == blob_id);
-        if !has_another && let Some(blob_info) = self.blob_state.borrow_mut().get_mut(&blob_id) {
-            blob_info.has_url = false;
-        }
     }
 
     fn end_validity_of_blob_url(&self, id: Uuid) {
@@ -1975,20 +1956,14 @@ impl GlobalScope {
     /// Get a slice to the inner data of a Blob,
     /// In the case of a File-backed blob, this might incur synchronous read and caching.
     pub(crate) fn get_blob_bytes(&self, blob_id: &BlobId) -> Result<Vec<u8>, ()> {
-        let parent = {
-            match *self.get_blob_data(blob_id) {
-                BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
-                _ => None,
-            }
-        };
-
-        match parent {
-            Some((parent_id, rel_pos)) => self.get_blob_bytes_non_sliced(&parent_id).map(|v| {
-                let range = rel_pos.to_abs_range(v.len());
-                v.index(range).to_vec()
-            }),
-            None => self.get_blob_bytes_non_sliced(blob_id),
+        if matches!(*self.get_blob_data(blob_id), BlobData::Sliced(_, _)) {
+            // The part alone, not the whole file.
+            return match self.get_blob_bytes_or_file(blob_id) {
+                BlobResult::Bytes(bytes) => Ok(bytes),
+                BlobResult::File(id, part, _) => self.read_file(id, part),
+            };
         }
+        self.get_blob_bytes_non_sliced(blob_id)
     }
 
     /// Retrieve information about a specific blob from the blob store
@@ -2012,7 +1987,7 @@ impl GlobalScope {
                 let (buffer, is_new_buffer) = match f.get_cache() {
                     Some(bytes) => (bytes, false),
                     None => {
-                        let bytes = self.read_file(f.get_id())?;
+                        let bytes = self.read_file(f.get_id(), RelativePos::full_range())?;
                         (bytes, true)
                     },
                 };
@@ -2029,51 +2004,25 @@ impl GlobalScope {
         }
     }
 
-    /// Get a slice to the inner data of a Blob,
-    /// if it's a memory blob, or it's file-id and file-size otherwise.
-    ///
-    /// Note: this is almost a duplicate of `get_blob_bytes`,
-    /// tweaked for integration with streams.
-    /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
-    fn get_blob_bytes_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
-        let parent = {
-            match *self.get_blob_data(blob_id) {
-                BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
-                _ => None,
-            }
+    /// Get the data of a blob if it is in memory, or else the file it is in,
+    /// with the part of the file and the size of that part.
+    fn get_blob_bytes_or_file(&self, blob_id: &BlobId) -> BlobResult {
+        let (source, part) = match *self.get_blob_data(blob_id) {
+            BlobData::Sliced(parent, part) => (parent, part),
+            _ => (*blob_id, RelativePos::full_range()),
         };
-
-        match parent {
-            Some((parent_id, rel_pos)) => {
-                match self.get_blob_bytes_non_sliced_or_file_id(&parent_id) {
-                    BlobResult::Bytes(bytes) => {
-                        let range = rel_pos.to_abs_range(bytes.len());
-                        BlobResult::Bytes(bytes.index(range).to_vec())
-                    },
-                    // The part alone, not the whole file.
-                    BlobResult::File(_, parent_size) => {
-                        let size = rel_pos.to_abs_range(parent_size).len();
-                        BlobResult::File(self.get_blob_file_id(blob_id), size)
-                    },
-                }
-            },
-            None => self.get_blob_bytes_non_sliced_or_file_id(blob_id),
-        }
-    }
-
-    /// Get bytes from a non-sliced blob if in memory, or it's file-id and file-size.
-    ///
-    /// Note: this is almost a duplicate of `get_blob_bytes_non_sliced`,
-    /// tweaked for integration with streams.
-    /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
-    fn get_blob_bytes_non_sliced_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
-        match *self.get_blob_data(blob_id) {
+        match *self.get_blob_data(&source) {
             BlobData::File(ref f) => match f.get_cache() {
-                Some(bytes) => BlobResult::Bytes(bytes),
-                None => BlobResult::File(f.get_id(), f.get_size() as usize),
+                Some(bytes) => BlobResult::Bytes(bytes.index(part.to_abs_range(bytes.len())).to_vec()),
+                None => {
+                    let size = part.to_abs_range(f.get_size() as usize).len();
+                    BlobResult::File(f.get_id(), part, size)
+                },
             },
-            BlobData::Memory(ref s) => BlobResult::Bytes(s.clone()),
-            BlobData::Sliced(_, _) => panic!("This blob doesn't have a parent."),
+            BlobData::Memory(ref bytes) => {
+                BlobResult::Bytes(bytes.index(part.to_abs_range(bytes.len())).to_vec())
+            },
+            BlobData::Sliced(_, _) => panic!("Blob ancestry should be only one level."),
         }
     }
 
@@ -2113,168 +2062,50 @@ impl GlobalScope {
         }
     }
 
-    pub(crate) fn get_blob_url_id(&self, blob_id: &BlobId) -> Uuid {
-        let id = self.get_blob_store_id(blob_id, true);
-        self.blob_urls.borrow_mut().insert(id, *blob_id);
+    /// Make a URL for a blob, which may be of another window.
+    /// It has an entry of its own, which ends when the URL is revoked.
+    /// <https://w3c.github.io/FileAPI/#url>
+    pub(crate) fn create_blob_url_id(&self, blob: &Blob) -> Uuid {
+        let id = blob.global().create_entry_for_url(blob.blob_id());
+        self.blob_urls.borrow_mut().insert(id);
         id
     }
 
-    /// The id to read the content of a blob by, which is no URL.
-    pub(crate) fn get_blob_file_id(&self, blob_id: &BlobId) -> Uuid {
-        self.get_blob_store_id(blob_id, false)
-    }
-
-    fn get_blob_store_id(&self, blob_id: &BlobId, for_url: bool) -> Uuid {
-        let mut blob_state = self.blob_state.borrow_mut();
-        let parent = {
-            let blob_info = blob_state
-                .get_mut(blob_id)
-                .expect("get_blob_store_id called for a unknown blob.");
-
-            // Keep track of blobs with outstanding URLs.
-            blob_info.has_url |= for_url;
-
-            match blob_info.blob_impl.blob_data() {
-                BlobData::Sliced(parent, rel_pos) => Some((*parent, *rel_pos)),
-                _ => None,
-            }
-        };
-        match parent {
-            Some((parent_id, rel_pos)) => {
-                let parent_info = blob_state
-                    .get_mut(&parent_id)
-                    .expect("Parent of blob whose url is requested is unknown.");
-                let parent_file_id = self.promote(parent_info, /* set_valid is */ false);
-                let parent_size = match parent_info.blob_impl.blob_data() {
-                    BlobData::File(f) => f.get_size(),
-                    BlobData::Memory(v) => v.len() as u64,
-                    BlobData::Sliced(_, _) => panic!("Blob ancestry should be only one level."),
-                };
-                let parent_size = rel_pos.to_abs_range(parent_size as usize).len() as u64;
-                let blob_info = blob_state
-                    .get_mut(blob_id)
-                    .expect("Blob whose url is requested is unknown.");
-                let id =
-                    self.create_sliced_url_id(blob_info, &parent_file_id, &rel_pos, parent_size);
-                if !for_url {
-                    self.end_validity_of_blob_url(id);
-                }
-                id
+    fn create_entry_for_url(&self, blob_id: &BlobId) -> Uuid {
+        let id = match self.get_blob_bytes_or_file(blob_id) {
+            BlobResult::Bytes(bytes) => {
+                self.promote_memory_entry(self.get_blob_type_string(blob_id), bytes)
             },
-            None => {
-                let blob_info = blob_state
-                    .get_mut(blob_id)
-                    .expect("Blob whose url is requested is unknown.");
-                self.promote(blob_info, /* set_valid is */ for_url)
-            },
-        }
-    }
-
-    /// Get a FileID representing sliced parent-blob content
-    fn create_sliced_url_id(
-        &self,
-        blob_info: &mut BlobInfo,
-        parent_file_id: &Uuid,
-        rel_pos: &RelativePos,
-        parent_len: u64,
-    ) -> Uuid {
-        let origin = self.origin().immutable().clone();
-
-        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, *rel_pos, tx, origin);
-        self.send_to_file_manager(msg);
-        match rx.recv().expect("File manager thread is down.") {
-            Ok(new_id) => {
-                *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-                    new_id,
-                    None,
-                    None,
-                    rel_pos.to_abs_range(parent_len as usize).len() as u64,
+            BlobResult::File(file_id, part, _) => {
+                let origin = self.origin().immutable().clone();
+                let (tx, rx) =
+                    profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+                self.send_to_file_manager(FileManagerThreadMsg::AddSlicedURLEntry(
+                    file_id, part, tx, origin,
                 ));
-
-                // Return the indirect id reference
-                new_id
+                match rx.recv() {
+                    Ok(Ok(id)) => id,
+                    // The file is gone; so is what the URL leads to.
+                    _ => return Uuid::new_v4(),
+                }
             },
-            Err(_) => {
-                // Return dummy id
-                Uuid::new_v4()
-            },
-        }
+        };
+        // Nothing but the URL needs the entry.
+        self.decrement_file_ref(id);
+        id
     }
 
-    /// Send a PromoteMemory message to register a new blob URL entry
-    /// with the file manager for the given byte data.
-    /// Return the generated UUID.
-    fn promote_memory_entry(
-        &self,
-        blob_info: &BlobInfo,
-        blob_bytes: &[u8],
-        set_valid: bool,
-    ) -> Uuid {
+    /// Hand data to the file manager, as the content of a valid URL.
+    fn promote_memory_entry(&self, type_string: String, bytes: Vec<u8>) -> Uuid {
         let origin = self.origin().immutable().clone();
         let blob_buf = BlobBuf {
             filename: None,
-            type_string: blob_info.blob_impl.type_string(),
-            size: blob_bytes.len() as u64,
-            bytes: blob_bytes.to_vec(),
+            type_string,
+            size: bytes.len() as u64,
+            bytes,
         };
         let id = Uuid::new_v4();
-        let msg = FileManagerThreadMsg::PromoteMemory(id, blob_buf, set_valid, origin);
-        self.send_to_file_manager(msg);
-        id
-    }
-
-    /// Promote non-Slice blob:
-    /// 1. Memory-based: The bytes in data slice will be transferred to file manager thread.
-    /// 2. File-based: If set_valid, then activate the FileID so it can serve as URL
-    ///    Depending on set_valid, the returned FileID can be part of
-    ///    valid or invalid Blob URL.
-    pub(crate) fn promote(&self, blob_info: &mut BlobInfo, set_valid: bool) -> Uuid {
-        let mut bytes = vec![];
-
-        match blob_info.blob_impl.blob_data_mut() {
-            BlobData::Sliced(_, _) => {
-                panic!("Sliced blobs should use create_sliced_url_id instead of promote.");
-            },
-            BlobData::File(f) => {
-                if set_valid {
-                    // File blobs with cached byte data (converted from Memory)
-                    // need a unique UUID per URL.createObjectURL call.
-                    if let Some(cached_bytes) = f.get_cache() {
-                        let id = self.promote_memory_entry(blob_info, &cached_bytes, true);
-                        // Only the URL needs this entry; it ends with it.
-                        self.decrement_file_ref(id);
-                        return id;
-                    }
-
-                    let origin = self.origin().immutable().clone();
-                    let (tx, rx) = profile_ipc::channel(self.time_profiler_chan().clone()).unwrap();
-
-                    let msg = FileManagerThreadMsg::ActivateBlobURL(f.get_id(), tx, origin);
-                    self.send_to_file_manager(msg);
-
-                    match rx.recv().unwrap() {
-                        Ok(_) => return f.get_id(),
-                        // Return a dummy id on error
-                        Err(_) => return Uuid::new_v4(),
-                    }
-                } else {
-                    // no need to activate
-                    return f.get_id();
-                }
-            },
-            BlobData::Memory(bytes_in) => mem::swap(bytes_in, &mut bytes),
-        };
-
-        let id = self.promote_memory_entry(blob_info, &bytes, set_valid);
-
-        *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-            id,
-            None,
-            Some(bytes.to_vec()),
-            bytes.len() as u64,
-        ));
-
+        self.send_to_file_manager(FileManagerThreadMsg::PromoteMemory(id, blob_buf, true, origin));
         id
     }
 
@@ -2283,8 +2114,8 @@ impl GlobalScope {
         let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
     }
 
-    fn read_file(&self, id: Uuid) -> Result<Vec<u8>, ()> {
-        let recv = self.send_msg(id);
+    fn read_file(&self, id: Uuid, part: RelativePos) -> Result<Vec<u8>, ()> {
+        let recv = self.send_msg(id, part);
         GlobalScope::read_msg(recv)
     }
 
@@ -2294,12 +2125,12 @@ impl GlobalScope {
         cx: &mut js::context::JSContext,
         blob_id: &BlobId,
     ) -> Fallible<DomRoot<ReadableStream>> {
-        let (file_id, size) = match self.get_blob_bytes_or_file_id(blob_id) {
+        let (file_id, part, size) = match self.get_blob_bytes_or_file(blob_id) {
             BlobResult::Bytes(bytes) => {
                 // If we have all the bytes in memory, queue them and close the stream.
                 return ReadableStream::new_from_bytes_with_byte_reading_support(cx, self, bytes);
             },
-            BlobResult::File(id, size) => (id, size),
+            BlobResult::File(id, part, size) => (id, part, size),
         };
 
         let stream = ReadableStream::new_with_external_underlying_byte_source(
@@ -2308,7 +2139,7 @@ impl GlobalScope {
             UnderlyingSourceType::Blob(size),
         )?;
 
-        let recv = self.send_msg(file_id);
+        let recv = self.send_msg(file_id, part);
 
         let trusted_stream = Trusted::new(&*stream);
         let mut file_listener = FileListener {
@@ -2328,13 +2159,19 @@ impl GlobalScope {
         Ok(stream)
     }
 
-    pub(crate) fn read_file_async(
+    /// Read a blob and settle `promise` with what `callback` makes of the data.
+    pub(crate) fn read_blob_async(
         &self,
-        id: Uuid,
+        cx: &mut js::context::JSContext,
+        blob_id: &BlobId,
         promise: Rc<Promise>,
         callback: FileListenerCallback,
     ) {
-        let recv = self.send_msg(id);
+        let (id, part) = match self.get_blob_bytes_or_file(blob_id) {
+            BlobResult::Bytes(bytes) => return callback(cx, promise, Ok(bytes)),
+            BlobResult::File(id, part, _) => (id, part),
+        };
+        let recv = self.send_msg(id, part);
 
         let trusted_promise = TrustedPromise::new(promise);
         let mut file_listener = FileListener {
@@ -2353,11 +2190,15 @@ impl GlobalScope {
         );
     }
 
-    fn send_msg(&self, id: Uuid) -> profile_ipc::IpcReceiver<FileManagerResult<ReadFileProgress>> {
+    fn send_msg(
+        &self,
+        id: Uuid,
+        part: RelativePos,
+    ) -> profile_ipc::IpcReceiver<FileManagerResult<ReadFileProgress>> {
         let resource_threads = self.resource_threads();
         let (chan, recv) = profile_ipc::channel(self.time_profiler_chan().clone()).unwrap();
         let origin = self.origin().immutable().clone();
-        let msg = FileManagerThreadMsg::ReadFile(chan, id, origin);
+        let msg = FileManagerThreadMsg::ReadFile(chan, id, part, origin);
         let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
         recv
     }

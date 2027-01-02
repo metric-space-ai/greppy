@@ -193,7 +193,7 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         //      and should not be trusted. See issue https://github.com/servo/servo/issues/11722
         let origin = global.origin();
 
-        let id = blob.get_blob_url_id();
+        let id = global.create_blob_url_id(blob);
 
         DOMString::from(URL::unicode_serialization_blob_url(origin.immutable(), &id))
     }
