@@ -2244,7 +2244,7 @@ impl Document {
         self.unloading_cleanup_steps();
 
         // https://w3c.github.io/FileAPI/#lifeTime
-        self.window.as_global_scope().clean_up_all_file_resources();
+        self.window.as_global_scope().revoke_all_blob_urls();
 
         // Step 15, End
         self.decr_ignore_opens_during_unload_counter();

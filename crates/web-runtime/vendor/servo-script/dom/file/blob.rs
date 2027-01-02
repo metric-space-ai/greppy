@@ -338,7 +338,7 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
     fn Text(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
         let global = self.global();
         let p = Promise::new_in_realm(cx);
-        let id = self.get_blob_url_id();
+        let id = global.get_blob_file_id(&self.blob_id);
         global.read_file_async(
             id,
             p.clone(),

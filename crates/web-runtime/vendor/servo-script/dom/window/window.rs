@@ -2478,6 +2478,7 @@ impl Window {
     pub(crate) fn clear_js_runtime(&self) {
         self.as_global_scope()
             .remove_web_messaging_and_dedicated_workers_infra();
+        self.as_global_scope().clean_up_all_file_resources();
         SharedWorker::remove_owner(self.pipeline_id(), None);
 
         // Clean up any active promises

@@ -446,54 +446,68 @@ impl FileManagerStore {
     }
 
     fn invalidate_token(&self, token: &FileTokenCheck, file_id: &Uuid) {
-        if let FileTokenCheck::Required(token) = token {
+        let FileTokenCheck::Required(token_id) = token else {
+            return;
+        };
+        let (do_remove, parent) = {
             let mut entries = self.entries.write();
-            if let Some(entry) = entries.get_mut(file_id) {
-                entry.outstanding_tokens.remove(token);
+            let Some(entry) = entries.get_mut(file_id) else {
+                return;
+            };
+            entry.outstanding_tokens.remove(token_id);
 
-                // Check if there are references left.
-                let zero_refs = entry.refs.load(Ordering::Acquire) == 0;
+            // Check if there are references left.
+            let zero_refs = entry.refs.load(Ordering::Acquire) == 0;
 
-                // Check if no other fetch has acquired a token for this file.
-                let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
+            // Check if no other fetch has acquired a token for this file.
+            let no_outstanding_tokens = entry.outstanding_tokens.is_empty();
 
-                // Check if there is still a blob URL outstanding.
-                let valid = entry.is_valid_url.load(Ordering::Acquire);
+            // Check if there is still a blob URL outstanding.
+            let valid = entry.is_valid_url.load(Ordering::Acquire);
 
-                // Can we remove this file?
-                let do_remove = zero_refs && no_outstanding_tokens && !valid;
+            let parent = match entry.file_impl {
+                FileImpl::Sliced(parent_id, _) => Some((parent_id, entry.origin.clone())),
+                _ => None,
+            };
 
-                if do_remove {
-                    entries.remove(file_id);
-                }
+            // Can we remove this file?
+            let do_remove = zero_refs && no_outstanding_tokens && !valid;
+            if do_remove {
+                entries.remove(file_id);
             }
+            (do_remove, parent)
+        };
+
+        // The token for a slice is good for the file it was cut from, too.
+        if let Some((parent_id, origin)) = parent {
+            if do_remove {
+                let _ = self.dec_ref(&parent_id, &origin);
+            }
+            self.invalidate_token(token, &parent_id);
         }
     }
 
     pub(crate) fn get_token_for_file(&self, file_id: &Uuid, allow_revoked: bool) -> FileTokenCheck {
         let mut entries = self.entries.write();
-        let parent_id = match entries.get(file_id) {
-            Some(entry) => {
-                if let FileImpl::Sliced(ref parent_id, _) = entry.file_impl {
-                    Some(*parent_id)
-                } else {
-                    None
-                }
-            },
-            None => return FileTokenCheck::ShouldFail,
+        let Some(entry) = entries.get_mut(file_id) else {
+            return FileTokenCheck::ShouldFail;
         };
-        let file_id = parent_id.as_ref().unwrap_or(file_id);
-
-        if let Some(entry) = entries.get_mut(file_id) {
-            if !allow_revoked && !entry.is_valid_url.load(Ordering::Acquire) {
-                log::warn!("Refusing to grant token for revoked blob url: {file_id:?}");
-                return FileTokenCheck::ShouldFail;
-            }
-            let token = Uuid::new_v4();
-            entry.outstanding_tokens.insert(token);
-            return FileTokenCheck::Required(token);
+        if !allow_revoked && !entry.is_valid_url.load(Ordering::Acquire) {
+            log::warn!("Refusing to grant token for revoked blob url: {file_id:?}");
+            return FileTokenCheck::ShouldFail;
         }
-        FileTokenCheck::ShouldFail
+        let token = Uuid::new_v4();
+        entry.outstanding_tokens.insert(token);
+        let parent_id = match entry.file_impl {
+            FileImpl::Sliced(parent_id, _) => Some(parent_id),
+            _ => None,
+        };
+
+        // A slice is read from the file it was cut from.
+        if let Some(parent) = parent_id.and_then(|id| entries.get_mut(&id)) {
+            parent.outstanding_tokens.insert(token);
+        }
+        FileTokenCheck::Required(token)
     }
 
     fn insert(&self, id: Uuid, entry: FileStoreEntry) {
@@ -754,7 +768,13 @@ impl FileManagerStore {
         let (do_remove, opt_parent_id) = match self.entries.read().get(id) {
             Some(entry) => {
                 if entry.origin == *origin_in {
-                    let old_refs = entry.refs.fetch_sub(1, Ordering::Release);
+                    // Not below zero: an entry may be given back again when its page ends.
+                    let old_refs = entry
+                        .refs
+                        .fetch_update(Ordering::Release, Ordering::Relaxed, |refs| {
+                            Some(refs.saturating_sub(1))
+                        })
+                        .unwrap_or_default();
 
                     if old_refs > 1 {
                         // not the last reference, no need to touch parent

@@ -10,9 +10,10 @@ use http::Method;
 use log::debug;
 use net_traits::blob_url_store::{BlobURLStoreError, parse_blob_url};
 use net_traits::http_status::HttpStatus;
-use net_traits::request::Request;
+use net_traits::request::{Origin, Request};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTiming};
+use servo_url::ImmutableOrigin;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::fetch::methods::{Data, DoneChannel, FetchContext};
@@ -48,7 +49,12 @@ impl ProtocolHandler for BlobProtocolHander {
                     NetworkError::ResourceLoadError("Invalid blob URL".into()),
                 )));
             };
-            (id, url_and_blob_claim.url().origin())
+            // Who asks decides, not what the address says: a page reads only its own blobs.
+            let origin = match &request.origin {
+                Origin::Origin(origin) => origin.clone(),
+                Origin::Client => ImmutableOrigin::new_opaque(),
+            };
+            (id, origin)
         };
 
         let mut response = Response::new(

@@ -8,14 +8,10 @@ use std::rc::Rc;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
-use net_traits::CoreResourceMsg;
 use net_traits::blob_url_store::parse_blob_url;
-use net_traits::filemanager_thread::FileManagerThreadMsg;
-use profile_traits::generic_channel;
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::reflector::{Reflector, reflect_weak_referenceable_dom_object_with_proto};
-use servo_base::generic_channel::GenericSend;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use url::Url;
 use uuid::Uuid;
@@ -207,18 +203,11 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         // If the value provided for the url argument is not a Blob URL OR
         // if the value provided for the url argument does not have an entry in the Blob URL Store,
         // this method call does nothing. User agents may display a message on the error console.
-        let origin = global.origin().immutable().clone();
-
         if let Ok(url) = ServoUrl::parse(&url.str()) &&
             url.fragment().is_none() &&
             let Ok((id, _)) = parse_blob_url(&url)
         {
-            let resource_threads = global.resource_threads();
-            let (tx, rx) = generic_channel::channel(global.time_profiler_chan().clone()).unwrap();
-            let msg = FileManagerThreadMsg::RevokeBlobURL(id, origin, tx);
-            let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
-
-            let _ = rx.recv().unwrap();
+            global.revoke_blob_url(id);
         }
     }
 

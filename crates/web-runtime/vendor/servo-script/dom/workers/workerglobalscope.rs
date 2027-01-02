@@ -461,6 +461,7 @@ impl WorkerGlobalScope {
     pub(crate) fn clear_js_runtime(&self) {
         self.upcast::<GlobalScope>()
             .remove_web_messaging_and_dedicated_workers_infra();
+        self.upcast::<GlobalScope>().clean_up_all_file_resources();
 
         // Drop the runtime.
         let runtime = self.runtime.borrow_mut().take();

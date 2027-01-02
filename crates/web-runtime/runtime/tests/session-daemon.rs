@@ -5598,6 +5598,177 @@ fn a_page_is_left_while_its_worker_waits_for_a_server() {
     }
 }
 
+/// Loads an address in every way a page has: fetch, script, picture and worker.
+const LOADS_OF_AN_ADDRESS: &str = "const picture = `<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'></svg>`;\
+    const make = (text, type) => URL.createObjectURL(new Blob([text], { type }));\
+    const all = () => [make('0', 'text/plain'), make('0', 'text/javascript'),\
+        make(picture, 'image/svg+xml'), make('postMessage(0)', 'text/javascript')];\
+    const load = ([text, code, image, work]) => Promise.all([\
+        fetch(text).then(r => r.text()).then(() => 'fetch', () => '-'),\
+        new Promise(done => { const s = document.createElement('script'); s.src = code;\
+            s.onload = () => done('script'); s.onerror = () => done('-'); document.head.append(s); }),\
+        new Promise(done => { const i = new Image(); i.src = image;\
+            i.onload = () => done('picture'); i.onerror = () => done('-'); }),\
+        new Promise(done => { try { const w = new Worker(work); w.onmessage = () => done('worker');\
+            w.onerror = () => done('-'); } catch { done('-'); } }),\
+    ]).then(said => said.join(' '));";
+
+/// An address a page made for its own data is good for pages of the same origin
+/// while it is open, and for nobody else.
+#[test]
+fn an_address_of_own_data_ends_with_its_page() {
+    const EVERY: &str = "fetch script picture worker";
+    const NONE: &str = "- - - -";
+    let (_stranger_owner, stranger) = serve_fixture(format!(
+        "<!DOCTYPE html><script>{LOADS_OF_AN_ADDRESS}\
+         onmessage = event => {{ event.data.forEach(url => URL.revokeObjectURL(url));\
+         load(event.data).then(said => parent.postMessage(said, '*')); }};</script>"
+    ));
+    let (_site_owner, site) = serve_fixture(format!(
+        "<!DOCTYPE html><title>Own</title><iframe src='{stranger}'></iframe><script>{LOADS_OF_AN_ADDRESS}\
+         const ask = urls => new Promise(done => {{ onmessage = event => done(event.data);\
+         document.querySelector('iframe').contentWindow.postMessage(urls, '*'); }});</script>"
+    ));
+    let socket = std::env::temp_dir().join(format!("greppy-web-own-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_own", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_own", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let goto = |url: &str| {
+        let opened = ask("web.goto", json!({ "session_id": id, "url": url }));
+        assert!(opened.error.is_none(), "{opened:?}");
+    };
+    let js = |source: &str| {
+        let said = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+        said.result.clone().unwrap_or_else(|| panic!("{source}: {said:?}"))["value"].clone()
+    };
+    goto(&site);
+    assert_eq!(js("load(window.mine = all())"), EVERY);
+    // A page of another origin can neither load nor revoke them.
+    assert_eq!(js("ask(mine)"), NONE);
+    assert_eq!(js("load(mine)"), EVERY);
+    assert_eq!(js("mine.forEach(url => URL.revokeObjectURL(url)), load(mine)"), NONE);
+
+    // A part of some data has an address of its own, also once the whole is gone.
+    assert_eq!(
+        js("fetch(URL.createObjectURL(new Blob(['abcdef']).slice(1, 3))).then(r => r.text())"),
+        "bc"
+    );
+    js("window.part = new Blob(['abcdef']).slice(1, 3), 0");
+    for _ in 0..4 {
+        js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
+    }
+    assert_eq!(js("part.text()"), "bc");
+    assert_eq!(js("part.arrayBuffer().then(part => part.byteLength)"), 2);
+
+    // The address ends with the worker, the frame or the page that made it.
+    let of_worker = "window.maker = new Worker(make(`postMessage(URL.createObjectURL(new Blob(['x'])))`)),\
+                     new Promise(done => maker.onmessage = event => done(window.made = event.data))";
+    let of_frame = "new Promise(done => { const frame = document.createElement('iframe');\
+                    frame.srcdoc = `<script>parent.made = URL.createObjectURL(new Blob(['x']))<\\/script>`;\
+                    frame.onload = () => done(made); document.body.append(window.maker = frame); })";
+    let fetched = "fetch(made).then(() => 'there', () => 'gone')";
+    for (make, end) in [(of_worker, "maker.terminate(), 0"), (of_frame, "maker.remove(), 0")] {
+        js(make);
+        assert_eq!(js(fetched), "there", "{make}");
+        js(end);
+        let started = Instant::now();
+        while js(fetched) != "gone" {
+            assert!(started.elapsed() < Duration::from_secs(10), "{make}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let left = js("window.mine = all()").to_string();
+    goto(&format!("{site}?next"));
+    assert_eq!(js(&format!("load({left})")), NONE);
+}
+
+/// A worker made of a page's own data asks under the rules of its page.
+#[test]
+fn a_worker_of_own_data_asks_under_the_rules_of_its_page() {
+    let inside = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    inside.set_nonblocking(true).expect("nonblocking");
+    let port = inside.local_addr().unwrap().port();
+    let socket = std::env::temp_dir().join(format!("greppy-web-rule-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_rule", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let source = r#"
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+const page = await browser.newPage();
+// The route is for the page, not for the addresses it makes.
+await page.route('http://site.test/', (route) =>
+  route.fulfill({ status: 200, contentType: 'text/html', body: '<!DOCTYPE html><title>Site</title>' }));
+await page.goto('http://site.test/');
+const ask = (address) => page.evaluate((address) => new Promise((done) => {
+  const code = `fetch(${JSON.stringify(address)}, { mode: 'no-cors' })
+    .then(() => postMessage('answered'), () => postMessage('refused'))`;
+  const worker = new Worker(URL.createObjectURL(new Blob([code])));
+  worker.onmessage = (event) => done(event.data);
+  worker.onerror = () => done('no worker');
+}), address);
+for (const address of [
+  'http://127.0.0.1:PORT/', 'http://localhost:PORT/', 'http://[::1]:PORT/', 'http://10.0.0.1/',
+  'http://192.168.1.1/', 'http://169.254.169.254/latest/meta-data/', 'file:///etc/hostname',
+]) {
+  const said = await ask(address);
+  if (said !== 'refused') throw new Error(`${address}: ${said}`);
+}
+await browser.close();
+"#
+    .replace("PORT", &port.to_string());
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_rule", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(90)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "research" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let run = json!({ "session_id": id, "script_source": "inline", "script_text": source });
+    let ran = ask("web.run", run);
+    assert_eq!(ran.status, "ok", "{ran:?}");
+    let came = inside.accept().err().map(|error| error.kind());
+    assert_eq!(came, Some(std::io::ErrorKind::WouldBlock), "something got through");
+}
+
+/// A page that asks an HTTP/2 server for many things at once gets them all over
+/// one connection. Each request opened its own, and those over the limit failed.
+#[test]
+fn many_requests_at_once_share_a_connection() {
+    let server = spawn_tls_origin("one-connection-origin.py");
+    let socket = std::env::temp_dir().join(format!("greppy-web-many-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_many", |command| {
+        command.env("GREPPY_WEB_TEST_IGNORE_CERTS", "1");
+    });
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_many", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let page = format!("https://{}/", server.addr);
+    let opened = ask("web.goto", json!({ "session_id": id, "url": page }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let started = Instant::now();
+    loop {
+        let source = json!({ "session_id": id, "source": "said.textContent" });
+        let said = ask("web.evaluate", source).result.expect("text")["value"].clone();
+        if said != "" {
+            assert_eq!(said, "120 answers, few connections");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "no end");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// What a page asks for consent for takes its place in the history. Going back
 /// to the question led on to the same page once more.
 #[test]

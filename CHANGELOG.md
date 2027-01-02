@@ -30,6 +30,15 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - Workers, scripts and requests whose address a page makes from its own data
   (`blob:`) work. The browser took them for addresses outside the web and refused
   them, so editors, maps and viewers that start their workers this way stood still.
+- These addresses end with the page or worker that made them, and only pages of the
+  same origin can load them, pictures included. They outlived their page before. The
+  address of a part of some data (`slice`) works.
+- A page that kept only a part of some data, as when it sends a file piece by piece,
+  lost all its scripts once the whole was collected.
+- A page that asks one server for more than about sixty files at once gets them all.
+  Each request opened a connection of its own, those beyond the limit failed as
+  `CORS check failed`, and about one visit in ten to a GitHub project stayed half
+  built. Over HTTP/2 the first connection now serves all of them.
 - A page with many canvases no longer starts a thread pool for each of them. On a
   machine with five cores a map ran 370 threads, and 2,500 with its workers.
 - `web back` and `web forward` to a page that has to load again wait for it. They

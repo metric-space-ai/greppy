@@ -893,14 +893,16 @@ impl WebViewDelegate for Delegate {
             });
             headers.push(json!({ "name": name, "value": value }));
         }
-        let abort_match = self
-            .routes
-            .borrow()
-            .iter()
-            .any(|rule| rule.action == "abort" && pattern_matches(&rule.pattern, &url));
         // What a page made itself and keeps in memory; nothing goes out for it.
-        // Most workers start from such an address.
+        // Most workers start from such an address. It holds the address of its
+        // page, so a route for that page is none for it.
         let own_data = !load.request.is_for_main_frame && load.request.url.scheme() == "blob";
+        let abort_match = !own_data
+            && self
+                .routes
+                .borrow()
+                .iter()
+                .any(|rule| rule.action == "abort" && pattern_matches(&rule.pattern, &url));
         let policy = if own_data {
             UrlDecision::Allow
         } else {
@@ -973,7 +975,7 @@ impl WebViewDelegate for Delegate {
             .routes
             .borrow()
             .iter()
-            .find(|rule| pattern_matches(&rule.pattern, &url))
+            .find(|rule| !own_data && pattern_matches(&rule.pattern, &url))
             .map(|rule| {
                 (
                     rule.action.clone(),
