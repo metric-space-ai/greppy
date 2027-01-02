@@ -762,6 +762,7 @@ pub fn refresh(
             Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
 
         constructed_response.body = cached_resource.body.clone();
+        constructed_response.aborted = cached_resource.aborted.clone();
 
         constructed_response
             .status

@@ -5814,7 +5814,89 @@ fn many_requests_at_once_share_a_connection() {
     }
 }
 
-/// A request ends with its page, also when the server stays silent.
+/// Whoever asks for what is on its way already gets all of it: from a request a
+/// worker stands still for, and after the server has confirmed it.
+#[test]
+fn whoever_waits_for_the_same_answer_gets_all_of_it() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
+    let site = format!("http://{}/", listener.local_addr().unwrap());
+    let (told, asked) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let told = told.clone();
+            thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                let confirm = text.contains("if-none-match");
+                let (path, age) = if text.starts_with("get /slow") {
+                    ("slow", 60)
+                } else if text.starts_with("get /confirmed") {
+                    ("confirmed", 0)
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 15\r\nConnection: close\r\n\r\n<!DOCTYPE html>"
+                    );
+                    return;
+                };
+                let _ = told.send((path, confirm));
+                let head = format!("Cache-Control: max-age={age}\r\nETag: \"a\"\r\nConnection: close\r\n");
+                if confirm {
+                    let _ = write!(stream, "HTTP/1.1 304 Not Modified\r\n{head}\r\n");
+                    return;
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n{head}Content-Length: 10\r\n\r\nfirst");
+                thread::sleep(Duration::from_millis(1500));
+                let _ = stream.write_all(b" last");
+            });
+        }
+    });
+    let socket = std::env::temp_dir().join(format!("greppy-web-same-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_same", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_same", method, payload);
+        unix_request(&socket, &request, Duration::from_secs(60)).expect("answer")
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
+    assert!(opened.error.is_none(), "{opened:?}");
+    let source = "window.got = {};\
+        const code = `const x = new XMLHttpRequest(); x.open('GET', '${location.origin}/slow', false);\
+                      x.send(); postMessage(x.responseText);`;\
+        const worker = new Worker(URL.createObjectURL(new Blob([code])));\
+        worker.onmessage = event => { got.worker = event.data; };\
+        setTimeout(() => fetch('/slow').then(r => r.text()).then(text => { got.page = text; }), 700);\
+        fetch('/confirmed').then(first => {\
+            first.text().then(text => { got.first = text; });\
+            fetch('/confirmed').then(r => r.text()).then(text => { got.second = text; }); }); 1";
+    let begun = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+    assert!(begun.error.is_none(), "{begun:?}");
+    let whole = "first last first last first last first last";
+    let started = Instant::now();
+    loop {
+        let source = "[got.worker, got.page, got.first, got.second].join(' ')";
+        let got = ask("web.evaluate", json!({ "session_id": id, "source": source }));
+        let got = got.result.expect("text")["value"].clone();
+        if got == whole {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15), "{got}");
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Each was sent once; the second look at the other was only confirmed.
+    let mut asked: Vec<_> = asked.try_iter().collect();
+    asked.sort();
+    assert_eq!(asked, [("confirmed", false), ("confirmed", true), ("slow", false)]);
+}
+
+/// A request ends with its page, also when the server stays silent, unless it
+/// is meant to outlive it.
 #[test]
 fn requests_of_a_page_end_with_it() {
     use std::io::{Read, Write};
@@ -5871,7 +5953,8 @@ fn requests_of_a_page_end_with_it() {
     let id = session.result.expect("session")["session_id"].clone();
     let opened = ask("web.goto", json!({ "session_id": id, "url": site }));
     assert!(opened.error.is_none(), "{opened:?}");
-    let source = "fetch('/silent'); fetch('/begun').then(answer => answer.status)";
+    let source = "fetch('/silent'); fetch('/silent-but-kept', { keepalive: true });\
+                  fetch('/begun').then(answer => answer.status)";
     let asked = ask("web.evaluate", json!({ "session_id": id, "source": source }));
     assert_eq!(asked.result.expect("status")["value"], 200.0);
     assert!(ends.try_recv().is_err(), "ended too early");
@@ -5887,6 +5970,8 @@ fn requests_of_a_page_end_with_it() {
             Err(_) => panic!("a request goes on without its page; over are {over:?}"),
         }
     }
+    over.extend(ends.recv_timeout(Duration::from_secs(1)));
+    assert!(over.iter().all(|line| !line.contains("kept")), "{over:?}");
     // Who waited for the same answer gets all of it, not what had come until then.
     let source = "(async () => { const stop = new AbortController();\
         const first = await fetch('/shared', { signal: stop.signal });\

@@ -156,6 +156,7 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     .body(request.body)
     .destination(request.destination)
     .synchronous(request.synchronous)
+    .keep_alive(request.keep_alive)
     .mode(request.mode)
     .cache_mode(request.cache_mode)
     .use_cors_preflight(request.use_cors_preflight)
@@ -724,6 +725,7 @@ pub(crate) fn load_whole_resource(
 ) -> Result<(Metadata, Vec<u8>, bool), NetworkError> {
     let (action_sender, action_receiver) = GenericCallback::new_blocking().unwrap();
     let url = request.url.url();
+    let request_id = request.id;
     core_resource_thread
         .send(CoreResourceMsg::Fetch(
             request,
@@ -739,7 +741,11 @@ pub(crate) fn load_whole_resource(
             match action_receiver.try_recv_timeout(CLOSING_CHECK_INTERVAL) {
                 Ok(message) => break message,
                 Err(TryReceiveError::Empty) if !global.is_closing_worker() => {},
-                Err(_) => return Err(NetworkError::LoadCancelled),
+                Err(_) => {
+                    // greppy: nobody waits for it any more.
+                    cancel_async_fetch(vec![request_id], core_resource_thread);
+                    return Err(NetworkError::LoadCancelled);
+                },
             }
         };
         match message {

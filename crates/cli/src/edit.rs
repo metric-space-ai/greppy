@@ -6584,6 +6584,10 @@ mod patch_rollback_tests {
 
     #[test]
     fn mixed_marker_interrupted_publication_retains_recoverable_preimages() {
+        // The journal lies where the environment says, which other tests change.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let update = dir.path().join("update.txt");
         let added = dir.path().join("add.txt");

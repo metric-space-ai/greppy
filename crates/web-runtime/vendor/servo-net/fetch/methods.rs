@@ -863,6 +863,12 @@ pub async fn main_fetch(
         }
         // overloaded similarly to process_response
         target.process_response_eof(request, &response);
+        // greppy: others may wait for this answer as for any other.
+        context
+            .state
+            .http_cache
+            .update_awaiting_consumers(request, &response)
+            .await;
         return response;
     }
 

@@ -1622,6 +1622,7 @@ async fn http_network_or_cache_fetch(
 
         // Step 10. If response is null, then:
         if response.is_none() {
+            let mut wait_for_confirmed = false;
             // Step 10.1 If httpRequest’s cache mode is "only-if-cached", then return a network error.
             if http_request.cache_mode == CacheMode::OnlyIfCached {
                 // Exit critical section of cache entry.
@@ -1668,6 +1669,8 @@ async fn http_network_or_cache_fetch(
                 if let Some(response) = &mut response {
                     response.cache_state = CacheState::Validated;
                 }
+                // greppy: what was confirmed may itself still be on its way.
+                wait_for_confirmed = response.is_some() && done_chan.is_some();
             }
 
             // Step 10.5 If response is null, then:
@@ -1683,7 +1686,7 @@ async fn http_network_or_cache_fetch(
                     cache_guard.insert(http_request, forward_response);
                 }
             }
-            false
+            wait_for_confirmed
         } else {
             true
         }
@@ -2008,14 +2011,17 @@ async fn wait_for_inflight_requests(
     response: &mut Option<Response>,
 ) -> bool {
     let mut complete = true;
-    if let Some(ref mut ch) = *done_chan {
+    if let Some((own_sender, mut receiver)) = done_chan.take() {
+        // greppy: with our own sender gone, the channel closes once the entry that
+        // was to tell us is no longer in the cache.
+        drop(own_sender);
         // The cache constructed a response with a body of ResponseBody::Receiving.
         // We wait for the response in the cache to "finish",
         // with a body of either Done or Cancelled.
         assert!(response.is_some());
 
         loop {
-            match ch.1.recv().await {
+            match receiver.recv().await {
                 Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                 Some(Data::Cancelled) => {
@@ -2023,12 +2029,16 @@ async fn wait_for_inflight_requests(
                     complete = false;
                     break;
                 },
-                None => panic!("HTTP cache should always send Done or Cancelled"),
+                None => {
+                    complete = response.as_ref().is_some_and(|response| {
+                        !response.aborted.load(Ordering::Acquire) &&
+                            matches!(*response.body.lock(), ResponseBody::Done(_))
+                    });
+                    break;
+                },
             }
         }
     }
-    // Set done_chan back to None, it's cache-related usefulness ends here.
-    *done_chan = None;
     complete
 }
 
