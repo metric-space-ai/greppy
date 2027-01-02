@@ -1216,6 +1216,11 @@ fn is_failed_navigation(error: &str) -> bool {
 /// So many pages back a reference leads to its tab.
 const REMEMBERED_REF_RANGES: usize = 256;
 
+/// How long a page that has just loaded may go on computing, and one after a
+/// click. Some never stop.
+const LOADED_BUSY_MS: u64 = 1_000;
+const ACTED_BUSY_MS: u64 = 300;
+
 /// How long an action waits for what it asked the server.
 const SETTLE_MS: u64 = 5_000;
 
@@ -2899,7 +2904,12 @@ impl Daemon {
             "web.fill" | "web.type" | "web.clear" | "web.scroll" | "web.hover" => 0,
             _ => FIRST_REQUEST_MS,
         };
-        self.settle(page, start, SETTLE_MS);
+        let busy = match request.operation.as_str() {
+            "web.goto" | "web.reload" | "web.back" | "web.forward" => LOADED_BUSY_MS,
+            _ if start > 0 => ACTED_BUSY_MS,
+            _ => 0,
+        };
+        self.settle_busy(page, start, SETTLE_MS, busy);
         // Consume only a terminal failure produced by this action's native
         // navigation. This check must run even when a workflow defers the
         // full page observation until a later step.
@@ -3048,9 +3058,14 @@ impl Daemon {
     /// Gives the page time for what the last action asked the server. That it
     /// does not finish is no failure: the page is shown as it is then.
     fn settle(&mut self, page: &str, start: u64, limit: u64) {
+        self.settle_busy(page, start, limit, 0);
+    }
+
+    /// The same, and `busy` is how long it may go on computing by itself.
+    fn settle_busy(&mut self, page: &str, start: u64, limit: u64, busy: u64) {
         let _ = self.engine_call(
             "page.settle",
-            json!({ "page": page, "start": start, "limit": limit }),
+            json!({ "page": page, "start": start, "limit": limit, "busy": busy }),
         );
     }
 

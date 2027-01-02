@@ -1818,7 +1818,15 @@ impl ContentEngine {
     /// Lets the page finish what the last action started: the list that a
     /// choice reloads, the document that a script asks for. `start` is how long
     /// a first request may take to appear, `limit` ends the wait in any case.
-    fn settle(&self, page_id: &str, start: Duration, limit: Duration) -> io::Result<()> {
+    /// `busy` is how long a page may go on computing without asking for anything:
+    /// on one core, scripts need a while to show what they have fetched.
+    fn settle(
+        &self,
+        page_id: &str,
+        start: Duration,
+        limit: Duration,
+        mut busy: Duration,
+    ) -> io::Result<()> {
         let (webview, delegate) = self.page(page_id)?.clone();
         let wake = self.wake_for_webview(&webview);
         let began = Instant::now();
@@ -1830,7 +1838,23 @@ impl ContentEngine {
         };
         let left = || limit.saturating_sub(began.elapsed());
         self.spin_until_on(&wake, start.min(limit), waits)?;
-        while waits() && !left().is_zero() {
+        loop {
+            if !waits() {
+                let (looked, used) = (Instant::now(), own_cpu_time());
+                let look = Duration::from_millis(40).min(busy).min(left());
+                self.spin_until_on(&wake, look, waits)?;
+                busy = busy.saturating_sub(looked.elapsed());
+                let computed = own_cpu_time().saturating_sub(used) > looked.elapsed() / 4;
+                if !waits() {
+                    if computed && !busy.is_zero() && !left().is_zero() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if left().is_zero() {
+                break;
+            }
             self.spin_until_on(&wake, left(), || !waits())?;
             if webview.load_status() != LoadStatus::Complete {
                 self.spin_until_on(&wake, left(), || {
@@ -3048,7 +3072,7 @@ impl ContentEngine {
                 let ms = |name: &str| {
                     Duration::from_millis(params.get(name).and_then(|ms| ms.as_u64()).unwrap_or(0))
                 };
-                self.settle(&page_id, ms("start"), ms("limit"))?;
+                self.settle(&page_id, ms("start"), ms("limit"), ms("busy"))?;
                 Ok(json!({}))
             }
             "chromium.launch" => {
@@ -6383,6 +6407,19 @@ fn engine_preferences(proxy_uri: &str) -> Preferences {
         apply_ram_budget(&mut preferences, ram);
     }
     preferences
+}
+
+/// What this process has computed so far.
+fn own_cpu_time() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `time` is a valid place for the answer.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } == 0 {
+            return Duration::new(time.tv_sec as u64, time.tv_nsec as u32);
+        }
+    }
+    Duration::ZERO
 }
 
 /// `js.mem.max` is mebibytes. Servo accepts 1..4096 (4096 is exclusive) and

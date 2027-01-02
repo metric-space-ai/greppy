@@ -5981,6 +5981,42 @@ fn requests_of_a_page_end_with_it() {
     assert_eq!(asked.result.expect("text")["value"], "whole");
 }
 
+/// A page that still computes after it has loaded is shown once it is done, and
+/// one that never stops is shown all the same.
+#[test]
+fn a_page_that_still_computes_is_waited_for() {
+    let (_owner, page) = serve_fixture(
+        "<!DOCTYPE html><title>Busy</title><p id=said>empty</p><script>\
+         const turns = location.search ? Infinity : 40;\
+         const channel = new MessageChannel(); let turn = 0;\
+         channel.port1.onmessage = () => {\
+             const until = performance.now() + 10; while (performance.now() < until);\
+             if (++turn < turns) channel.port2.postMessage(0); else said.textContent = 'built'; };\
+         addEventListener('load', () => channel.port2.postMessage(0));</script>"
+            .to_owned(),
+    );
+    let socket = std::env::temp_dir().join(format!("greppy-web-busy-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let _guard = Supervisor::spawn(&socket, "run_busy", |_| {});
+    wait_for_socket(&socket, Duration::from_secs(30));
+    let ask = |method: &str, payload| {
+        let request = Request::new("run_busy", method, payload);
+        let answer = unix_request(&socket, &request, Duration::from_secs(60)).expect("answer");
+        assert!(answer.error.is_none(), "{method}: {answer:?}");
+        answer
+    };
+    let session = ask("web.session.create", json!({ "profile": "project" }));
+    let id = session.result.expect("session")["session_id"].clone();
+    let shown = ask("web.goto", json!({ "session_id": id, "url": page }));
+    let state = shown.result.expect("page")["page_state"].to_string();
+    assert!(state.contains("built") && !state.contains("empty"), "{state}");
+    let began = Instant::now();
+    let shown = ask("web.goto", json!({ "session_id": id, "url": format!("{page}?ever") }));
+    let state = shown.result.expect("page")["page_state"].to_string();
+    assert!(state.contains("empty"), "{state}");
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+}
+
 /// A form is sent once: not again by a later redirect, and not by going back
 /// to where it led when that page is no longer kept.
 #[test]

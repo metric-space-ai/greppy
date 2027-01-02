@@ -53,6 +53,8 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
   Each request opened a connection of its own, those beyond the limit failed as
   `CORS check failed`, and about one visit in ten to a GitHub project stayed half
   built. Over HTTP/2 the first connection now serves all of them.
+- A page that still computes after it has loaded is waited for, up to a second. On one
+  core `web open` showed some pages before their scripts had filled in what they fetched.
 - A page with many canvases no longer starts a thread pool for each of them. On a
   machine with five cores a map ran 370 threads, and 2,500 with its workers.
 - `web back` and `web forward` to a page that has to load again wait for it. They
