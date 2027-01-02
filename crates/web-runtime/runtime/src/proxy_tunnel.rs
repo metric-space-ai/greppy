@@ -275,6 +275,34 @@ fn wait(
     Ok(())
 }
 
+/// Sleep until the server sends or the client does (or closes), no longer than reads
+/// of the server may take. True when it was the client.
+pub(crate) fn wait_for_either(server: &TcpStream, client: &TcpStream) -> io::Result<bool> {
+    let millis = match server.read_timeout()? {
+        Some(limit) => i32::try_from(limit.as_millis()).unwrap_or(i32::MAX),
+        None => -1,
+    };
+    let mut sides = [server, client].map(|stream| libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: both descriptors belong to streams borrowed for this call.
+        let ready = unsafe { libc::poll(sides.as_mut_ptr(), sides.len() as libc::nfds_t, millis) };
+        match ready {
+            0 => return Err(io::ErrorKind::TimedOut.into()),
+            1.. => return Ok(sides[1].revents != 0),
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

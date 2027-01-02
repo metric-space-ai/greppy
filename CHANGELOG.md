@@ -36,7 +36,10 @@ All notable changes are documented here. Greppy follows Semantic Versioning.
 - A page that kept only a part of some data, as when it sends a file piece by piece,
   lost all its scripts once the whole was collected. A piece of a chosen file is that
   piece, however it is read; some ways gave the whole file.
-- A request of a page that was left ends also when the server never answers.
+- The requests of a page end with it, also when the server never answers. They took a place
+  among the connections for as long as the browser ran.
+- A worker that a page ends is gone at once. One that waited for work stayed with all it
+  held until the page was left.
 - A file that two parts of a page, or two pages, ask for at once is no longer empty for the
   second when the first gives up.
 - A page that asks one server for more than about sixty files at once gets them all.

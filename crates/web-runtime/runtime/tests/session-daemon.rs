@@ -5652,7 +5652,11 @@ fn an_address_of_own_data_ends_with_its_page() {
     // A page of another origin can neither load nor revoke them.
     assert_eq!(js("ask(mine)"), NONE);
     assert_eq!(js("load(mine)"), EVERY);
-    assert_eq!(js("mine.forEach(url => URL.revokeObjectURL(url)), load(mine)"), NONE);
+    // A revoked address is gone. Only a picture the page has shown before stays with that
+    // page, as the HTML standard has it (the list of available images).
+    let revoke = "urls.forEach(url => URL.revokeObjectURL(url)), load(urls)";
+    assert_eq!(js(&format!("(urls => ({revoke}))(all())")), NONE);
+    assert_eq!(js(&format!("(urls => ({revoke}))(mine)")), "- - picture -");
 
     // A part of some data has an address of its own, also once the whole is gone.
     assert_eq!(
@@ -5663,7 +5667,7 @@ fn an_address_of_own_data_ends_with_its_page() {
     js("window.whole = new Blob(['abcdef']), window.part = whole.slice(1, 5), 0");
     assert_eq!(js("URL.createObjectURL(part) !== URL.createObjectURL(part)"), true);
     assert_eq!(js("part.text()"), "bcde");
-    assert_eq!(js("part.size"), 4);
+    assert_eq!(js("part.size"), 4.0);
     assert_eq!(js("part.slice(-3, 9).text()"), "cde");
     assert_eq!(
         js("fetch(URL.createObjectURL(part.slice(1)), { headers: { range: 'bytes=1-2' } }).then(r => r.text())"),
@@ -5674,17 +5678,18 @@ fn an_address_of_own_data_ends_with_its_page() {
         js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
     }
     assert_eq!(js("part.text()"), "bc");
-    assert_eq!(js("part.arrayBuffer().then(part => part.byteLength)"), 2);
+    assert_eq!(js("part.arrayBuffer().then(part => part.byteLength)"), 2.0);
 
     // The address ends with the worker, the frame or the page that made it.
     let of_worker = "window.maker = new Worker(make(`postMessage(URL.createObjectURL(new Blob(['x'])))`)),\
-                     new Promise(done => maker.onmessage = event => done(window.made = event.data))";
+                     new Promise(done => { maker.onerror = event => done('failed: ' + event.message); maker.onmessage = event => done(window.made = event.data); })";
     let of_frame = "new Promise(done => { const frame = document.createElement('iframe');\
                     frame.srcdoc = `<script>parent.made = URL.createObjectURL(new Blob(['x']))<\\/script>`;\
                     frame.onload = () => done(made); document.body.append(window.maker = frame); })";
     let fetched = "fetch(made).then(() => 'there', () => 'gone')";
     for (make, end) in [(of_worker, "maker.terminate(), 0"), (of_frame, "maker.remove(), 0")] {
-        js(make);
+        let made = js(make).to_string();
+        assert!(made.contains("blob:"), "{made}");
         assert_eq!(js(fetched), "there", "{make}");
         js(end);
         let started = Instant::now();
@@ -5700,10 +5705,17 @@ fn an_address_of_own_data_ends_with_its_page() {
     for _ in 0..4 {
         js("Array.from({ length: 200 }, () => new ArrayBuffer(1e6)).length");
     }
-    assert_eq!(js("kept.size"), 2);
+    assert_eq!(js("kept.size"), 2.0);
     assert_eq!(js("fetch(URL.createObjectURL(kept)).then(r => r.text())"), "bc");
     let left = js("window.mine = all()").to_string();
+    assert_eq!(js("load(mine)"), EVERY);
+    // The page is kept for going back, and with it what it made.
     goto(&format!("{site}?next"));
+    assert!(ask("web.back", json!({ "session_id": id })).error.is_none());
+    assert_eq!(js("load(mine)"), EVERY);
+    for next in ["?next", "?after", "?last"] {
+        goto(&format!("{site}{next}"));
+    }
     assert_eq!(js(&format!("load({left})")), NONE);
 }
 
@@ -5802,7 +5814,7 @@ fn many_requests_at_once_share_a_connection() {
     }
 }
 
-/// A request of a page that was left ends, also when the server stays silent.
+/// A request ends with its page, also when the server stays silent.
 #[test]
 fn requests_of_a_page_end_with_it() {
     use std::io::{Read, Write};
@@ -5861,12 +5873,19 @@ fn requests_of_a_page_end_with_it() {
     assert!(opened.error.is_none(), "{opened:?}");
     let source = "fetch('/silent'); fetch('/begun').then(answer => answer.status)";
     let asked = ask("web.evaluate", json!({ "session_id": id, "source": source }));
-    assert_eq!(asked.result.expect("status")["value"], 200);
+    assert_eq!(asked.result.expect("status")["value"], 200.0);
     assert!(ends.try_recv().is_err(), "ended too early");
-    let left = ask("web.goto", json!({ "session_id": id, "url": format!("{site}next") }));
-    assert!(left.error.is_none(), "{left:?}");
-    for _ in 0..2 {
-        ends.recv_timeout(Duration::from_secs(10)).expect("a request goes on without its page");
+    // The page left last is kept for going back.
+    for next in ["next", "after", "last"] {
+        let left = ask("web.goto", json!({ "session_id": id, "url": format!("{site}{next}") }));
+        assert!(left.error.is_none(), "{left:?}");
+    }
+    let mut over = Vec::new();
+    while over.len() < 2 {
+        match ends.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) => over.push(line),
+            Err(_) => panic!("a request goes on without its page; over are {over:?}"),
+        }
     }
     // Who waited for the same answer gets all of it, not what had come until then.
     let source = "(async () => { const stop = new AbortController();\

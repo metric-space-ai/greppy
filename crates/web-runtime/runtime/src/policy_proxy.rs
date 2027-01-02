@@ -369,7 +369,36 @@ fn handle_forward(
     }
     // The sending side stays open. A server that sees it close takes the reader
     // for gone: Go cancels the request, nginx the one to the server behind it.
-    forward_response(&mut server, client, head, transferred)
+    let client: &TcpStream = client;
+    let mut answer = Answer { server: &server, client, watched: true };
+    forward_response(&mut answer, &mut &*client, head, transferred)
+}
+
+/// What a server sends, as long as the client is there. One that has given up a request
+/// closes its side; the server was still waited for then, and its place was taken.
+struct Answer<'a> {
+    server: &'a TcpStream,
+    client: &'a TcpStream,
+    /// Not once it has sent more, which is for later.
+    watched: bool,
+}
+
+impl Read for Answer<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.watched {
+            let client = crate::proxy_tunnel::wait_for_either(self.server, self.client)?;
+            if !client {
+                break;
+            }
+            match self.client.peek(&mut [0_u8; 1]) {
+                Ok(0) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Ok(_) => self.watched = false,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.server.read(buffer)
+    }
 }
 
 /// How the end of a response body shows.
@@ -385,8 +414,8 @@ const AFTER_LAST_CHUNK: Duration = Duration::from_secs(1);
 /// Hands the response on and says whether the client connection can take the
 /// next request, for which the end of the body has to be known.
 fn forward_response(
-    server: &mut TcpStream,
-    client: &mut TcpStream,
+    server: &mut Answer,
+    client: &mut &TcpStream,
     request: &str,
     transferred: &AtomicU64,
 ) -> io::Result<bool> {
@@ -431,7 +460,7 @@ fn forward_response(
 }
 
 /// Reads until `seen` holds a whole head and returns where it ends.
-fn read_response_head(server: &mut TcpStream, seen: &mut Vec<u8>) -> io::Result<Option<usize>> {
+fn read_response_head(server: &mut Answer, seen: &mut Vec<u8>) -> io::Result<Option<usize>> {
     let mut chunk = [0_u8; 4096];
     let mut from = 0;
     loop {
@@ -493,12 +522,12 @@ fn with_connection(head: &[u8], keep: bool) -> Vec<u8> {
 /// A server that keeps its side open after the last chunk is not waited for.
 fn copy_chunked(
     seen: Vec<u8>,
-    server: &mut TcpStream,
-    client: &mut TcpStream,
+    server: &mut Answer,
+    client: &mut &TcpStream,
     transferred: &AtomicU64,
 ) -> io::Result<()> {
     const LAST: &[u8] = b"0\r\n\r\n";
-    let usual = server.read_timeout()?;
+    let usual = server.server.read_timeout()?;
     let mut tail = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
     let mut data = seen;
@@ -508,7 +537,7 @@ fn copy_chunked(
         tail.extend_from_slice(&data[data.len().saturating_sub(LAST.len())..]);
         tail.drain(..tail.len().saturating_sub(LAST.len()));
         let is_last = tail == LAST;
-        server.set_read_timeout(if is_last { Some(AFTER_LAST_CHUNK) } else { usual })?;
+        server.server.set_read_timeout(if is_last { Some(AFTER_LAST_CHUNK) } else { usual })?;
         data = match server.read(&mut chunk) {
             Ok(0) => return Ok(()),
             Ok(n) => chunk[..n].to_vec(),
@@ -1115,6 +1144,42 @@ mod tests {
             stream.read_to_string(&mut answer).unwrap();
             assert!(answer.contains("ready") && answer.contains("Connection: close"), "{answer}");
             assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    /// A request that is given up ends at the server, too, and leaves its place.
+    #[test]
+    fn a_request_ends_when_the_reader_is_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ended, ends) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for (at, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                let ended = ended.clone();
+                thread::spawn(move || {
+                    let _ = stream.read(&mut [0_u8; 2048]);
+                    if at > 0 {
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nbegun");
+                    }
+                    let _ = stream.read(&mut [0_u8; 1]);
+                    let _ = ended.send(at);
+                });
+            }
+        });
+        let proxy = PolicyProxy::spawn(SharedProfile::new(NetworkProfile::Project)).unwrap();
+        for at in 0..2 {
+            let mut stream = TcpStream::connect(proxy.addr()).unwrap();
+            let get = format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\n\r\n");
+            stream.write_all(get.as_bytes()).unwrap();
+            assert!(ends.recv_timeout(Duration::from_millis(300)).is_err(), "ended too early");
+            drop(stream);
+            assert_eq!(ends.recv_timeout(Duration::from_secs(5)), Ok(at));
+        }
+        let started = std::time::Instant::now();
+        while proxy.active_connections() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "a place stays taken");
+            thread::sleep(Duration::from_millis(5));
         }
     }
 

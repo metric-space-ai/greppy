@@ -2243,9 +2243,6 @@ impl Document {
         // Step 18. Run any unloading document cleanup steps for oldDocument that are defined by this specification and other applicable specifications.
         self.unloading_cleanup_steps();
 
-        // https://w3c.github.io/FileAPI/#lifeTime
-        self.window.as_global_scope().revoke_all_blob_urls();
-
         // Step 15, End
         self.decr_ignore_opens_during_unload_counter();
 
