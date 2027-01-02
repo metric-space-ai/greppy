@@ -5509,6 +5509,9 @@ fn a_page_with_a_busy_worker_is_freed_when_it_is_left() {
                     ask.send(); fetch('${location.origin}/silent'); setInterval(() => postMessage(1), 1);`;\
                   const worker = new Worker(URL.createObjectURL(new Blob([code])));\
                   worker.onmessage = () => { document.title = 'Heavy'; };\
+                  const wait = `const ask = new XMLHttpRequest(); ask.open('GET', '${location.origin}/silent', false);\
+                    ask.send();`;\
+                  window.waiting = new Worker(URL.createObjectURL(new Blob([wait])));\
                   fetch('/silent');\
                   fetch('/drip').then(async (r) => { for await (const part of r.body) window.part = part; });\
                   new WebSocket('ws://' + location.host + '/silent').onopen = () => kept;\
